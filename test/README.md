@@ -15,7 +15,7 @@ make install                     # uv sync --frozen --extra test
 # Run against the prepared environment without synchronization.
 make unit_test                   # test/unit
 make compile_test                # fast compile-only gate (trn2,trn3_a0)
-make build                       # ty + unit_test + compile_test
+make check                       # ty + unit_test + compile_test
 make test ARGS="test/integration/nkilib/core/cumsum --test-mode simulation"
 
 # Or call pytest directly.
@@ -32,6 +32,7 @@ Conventions:
 - Type checking targets the project interpreter; set `TY_PYTHON` to check a different environment.
 - `unit_test` and `compile_test` retain their standard suite defaults. Use `make test ARGS="path/to/test.py ..."` for selected tests or a different test mode.
 - `ARGS="..."` passes ordinary pytest arguments; `MAXPROCS` sets the compile gate worker limit.
+- With more than one xdist worker, each worker's OpenMP, OpenBLAS, MKL and numexpr thread pools default to one thread. Set `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` or `NUMEXPR_NUM_THREADS` to choose another size.
 - Standard `PYTEST_ADDOPTS` is honored.
 
 ## Directory Structure
@@ -91,6 +92,30 @@ make test ARGS="test/integration --test-mode compile-only -k 'test_name'"
 make test ARGS="test/integration -k 'test_name' --target-host <hostname>"
 ```
 
+### Profile artifacts and metrics
+
+With hardware profiling enabled, the harness captures an NTFF trace and processes it with
+`neuron-explorer view --output-format=parquet --output-file=profiler_db --ingest-only`.
+Summary metrics and optional detailed performance analysis share this one export. Multiple
+profiled captures produce `profiler_db_0/`, `profiler_db_1/`, etc., under `infer_result/`.
+The Explorer binary on the execution host must support this export and its `Summary` table.
+
+`InferenceTime`, `MbuEstimatedPercent`, and `ProfilerMFU` use the last capture's summary.
+`ActiveInferenceTime` uses `total_exec_time` (seconds), with IQR filtering across captures;
+it is not `total_active_time`, the union of active engine intervals. Existing metric names
+and units are retained. Export processing time is recorded as `ProfileParquetGenerationTime`
+(previously `ProfileJsonGenerationTime` for the JSON export).
+
+`show-session -j` still produces `show_session_*.json` for per-core device timing. Tensor
+outputs used for correctness validation are unchanged. The harness no longer generates or
+reads `ntff*.json` for summary metrics.
+
+For scripts, `nkilib_testing.profiler_tables.read_profile_summary(path)` reads the Summary
+row. `read_profile_table(path, table)` supports both single-file and numbered-shard tables.
+See the [Explorer profile schema](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/tools/neuron-explorer/profile-schema-reference.html)
+for field definitions. Parquet floating-point values can differ slightly from the JSON
+representation; use a tolerance when comparing historical metrics.
+
 ### CLI Reference
 
 | Option | Description | Default |
@@ -118,6 +143,7 @@ For running tests on remote Trainium/Inferentia hosts:
 | `--target-host-file <path>` | JSON file with host definitions |
 | `--ssh-config-path <path>` | SSH config file path (default: `~/.ssh/config`) |
 | `--skip-remote-cleanup` | Skip cleanup of remote directories after test execution (useful for debugging) |
+| `--ssh-host-rotation-patience-seconds <n>` | Longest worst-case queue wait (seconds) a test accepts on a host before trying another; 180 by default, negative disables the rotation. Raise it for a session whose tests declare long hold budgets on few hosts |
 
 ### S3 Artifact Options
 
@@ -143,12 +169,50 @@ For large file transfers via S3:
 | `@pytest.mark.coverage_parametrize` | Intelligent test case generation with coverage strategies |
 | `KernelArgs` | Main test config: `kernel_func`, `compiler_input`, `kernel_input`, `validation_args`, `inference_args` |
 | `CompilerArgs` | Compiler config: `logical_nc_config`, `platform_target`, `additional_cmd_args` |
-| `InferenceArgs` | Inference config: `collective_ranks`, `enable_determinism_check`, `num_runs`, `profile_all_runs` |
+| `InferenceArgs` | Inference config: `collective_ranks`, `enable_determinism_check`, `num_runs`, `profile_all_runs`, `hold_budget_seconds` (seconds the cores stay locked for the capture: 60 by default, at most 3600) |
 | `ValidationArgs` | Golden validation: `golden_output`, `relative_accuracy`, `absolute_accuracy` |
 | `LazyGoldenGenerator` | Defers golden computation: `output_ndarray` (shape/dtype), `lazy_golden_generator` (callable) |
 | `PerRankLazyInputGenerator` | Per-rank input generation for collectives: `generator_func(rank_id) -> dict` |
 | `PerRankLazyGoldenGenerator` | Per-rank golden generation for collectives: `generator_func(rank_id) -> dict` |
 | `Orchestrator` | Test executor, provided via `test_manager` fixture |
+
+### Hardware Hold Budget and Multi-Node Requests
+
+On hardware a test's cores are locked for a bounded **hold budget** that covers the capture's launch, execution and
+cleanup (compilation, upload and validation are outside it). `InferenceArgs(hold_budget_seconds=N)` declares it per
+test: 60 s when undeclared, otherwise any value from the request's minimum (12 s on one host) up to 3600 s. A value
+outside that range fails the test before compilation, naming the limit; nothing is clamped and the lock is never
+renewed, so a capture that outlives its budget is stopped at its remote deadline with a message that names the budget
+and the test that declared it. No environment variable sets the budget; a hardware run that still exports
+`MEGA_LOCK_TIMEOUT` is refused before compilation.
+
+A request for more physical cores than one host provides (above 128, e.g. `collective_ranks=256` at `lnc_config=2`)
+runs as **one kernel across every host of a multi-node deployment**: the same NEFF launches on each host with the
+global ranks laid out per host, and the outputs of every rank are collected and validated. Such a request has a
+larger minimum budget (33 s for four hosts: the single-host minimum plus the rendezvous checks and one commit round)
+and must use `PerRankLazyGoldenGenerator` for its golden (a golden every rank shares is rejected before compilation).
+Not supported for a multi-node request, each rejected before compilation with the option named: a logical NC
+configuration other than 2, `profile_all_ranks`, the separation trace mode or a separation pass, the debugger mode,
+device dumps, performance analysis, an accuracy run without validation arguments, and setting the runtime's placement
+variables in `env_vars`.
+
+### Determinism Checks
+
+Hardware tests enable determinism checking by default: `InferenceArgs()` runs the
+kernel **three times** with the same inputs, saves every run's outputs, and compares
+them byte-for-byte (on every rank for collectives). Only the last run is profiled
+unless `profile_all_runs=True`. Golden-reference accuracy validation still runs.
+
+All saved outputs are transferred and checked locally. Compilation, input generation,
+and golden-reference computation run once per test. Repeated execution, output
+transfer, and comparison can increase runtime, especially for large outputs.
+
+Use `InferenceArgs(num_runs=N)` to override the number of executions (`N >= 2`
+when checking determinism). Existing explicit run counts are preserved. For tests
+whose outputs are intentionally nondeterministic, pass
+`InferenceArgs(enable_determinism_check=False)` and document why; this defaults to
+one execution. Simulation produces only one output and skips determinism checking;
+compile-only mode does not execute or validate outputs.
 
 ### Coverage Parametrize
 
@@ -211,12 +275,16 @@ Kernel input arrays must not be Fortran-ordered (column-major); `UnitTestFramewo
 ```python
 from test.utils.pytest_test_metadata import pytest_test_metadata
 from test.utils.test_orchestrator import Orchestrator
-from test.utils.common_dataclasses import CompilerArgs, KernelArgs, LazyGoldenGenerator, ValidationArgs
-from test.utils.coverage_parametrized_tests import assert_negative_test_case
+from test.utils.common_dataclasses import CompilerArgs, Platforms
+from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
 from test.integration.nkilib.utils.tensor_generators import gaussian_tensor_generator
 from typing import final
 import numpy as np
 import pytest
+import torch
+
+def my_kernel_torch_ref(x):
+    return {"y": torch.sum(x, dim=-1)}
 
 @pytest_test_metadata(name="MyKernel", pytest_marks=["my_kernel"])
 @final
@@ -228,22 +296,31 @@ class TestMyKernel:
         dtype=[np.float32],
         coverage="singles",
     )
-    def test_my_kernel_fast(self, test_manager: Orchestrator, batch, hidden, dtype, is_negative_test_case):
-        inputs = {"x": gaussian_tensor_generator()(name="x", shape=(batch, hidden), dtype=dtype)}
-        with assert_negative_test_case(is_negative_test_case):
-            test_manager.execute(KernelArgs(
-                kernel_func=my_kernel,
-                compiler_input=CompilerArgs(),
-                kernel_input=inputs,
-                validation_args=ValidationArgs(
-                    golden_output=LazyGoldenGenerator(
-                        output_ndarray={"y": np.zeros((batch,), dtype=dtype)},
-                        lazy_golden_generator=lambda: {"y": np.sum(inputs["x"], axis=-1)},
-                    ),
-                    absolute_accuracy=1e-4,
-                ),
-            ))
+    def test_my_kernel_fast(
+        self, test_manager: Orchestrator, platform_target: Platforms, batch, hidden, dtype, is_negative_test_case
+    ):
+        def input_generator(test_config):
+            return {"x": gaussian_tensor_generator()(name="x", shape=(batch, hidden), dtype=dtype)}
+
+        def output_tensors(kernel_input):
+            return {"y": np.zeros((batch,), dtype=dtype)}
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=my_kernel,
+            torch_ref=torch_ref_wrapper(my_kernel_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensors,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=CompilerArgs(platform_target=platform_target),
+            atol=1e-4,
+            is_negative_test=is_negative_test_case,
+        )
 ```
+
+`UnitTestFramework` checks the reference against the kernel's signature when it is made, and `run_test` checks the inputs against it, then runs the test with `test_manager.execute(kernel_args)`. Integration tests call `run_test` (or `CollectiveUnitTestFramework.run_test`) rather than `test_manager.execute`, as `test/unit/test_unit_test_framework_enforcement.py` enforces.
 
 For complete examples, see [`test/integration/nkilib/core/cumsum/test_cumsum.py`](integration/nkilib/core/cumsum/test_cumsum.py).
 
@@ -252,6 +329,7 @@ For complete examples, see [`test/integration/nkilib/core/cumsum/test_cumsum.py`
 | Marker | Description |
 |--------|-------------|
 | `@pytest.mark.fast` | Fast tests with curated test vectors (for compile-only validation) |
+| `@pytest.mark.fast(cases=[{...}])` | Fast only for the tests whose parameters match a case, e.g. one platform or one combination of stacked parametrize axes |
 | `@pytest.mark.skip_compilation` | Skip compilation phase |
 | `@pytest.mark.slow_simulation` | Mark test as slow for CPU simulation (large tensor shapes) |
 
@@ -348,3 +426,7 @@ The CSV contains: `TestName`, `TpbSgCyclesSum` (a duration in **picoseconds**, d
 
 - **Always rebuild before testing** - Tests run against built artifacts
 - **Use parallelism** (`-n auto --maxprocesses 64 --dist worksteal`) - Always use unless <20 test configs
+
+## Reference-vs-NKI accuracy comparison
+
+Use [`test.utils.kernel_comparison`](docs/kernel_comparison.md) to compare named final outputs and intermediates from an FP32 reference, a reduced-precision reference, and an NKI implementation. `ComparisonType` makes dtype-aware, Frobenius-ratio, and exact policies explicit; the default applies a precision-normalized Frobenius error gate (`ratio < 1.1`) to floating/complex outputs and exact comparison to discrete outputs. The module returns a structured JSON-safe report and supports both direct callable execution and independently dumped artifacts.

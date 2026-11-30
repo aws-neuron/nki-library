@@ -36,17 +36,19 @@ def _alias_for(fullname: str) -> str:
 #     avoid depending on import-machinery internals on the older runtime.
 if sys.version_info >= (3, 12):
     from importlib.abc import Loader, MetaPathFinder
-    from importlib.util import spec_from_loader
+    from importlib.machinery import ModuleSpec
 
     class _NkilibTestingRedirector(MetaPathFinder, Loader):
         """Modern find_spec/exec_module redirector (Python >= 3.12)."""
 
         def find_spec(self, fullname, path=None, target=None):
             if fullname.startswith(_PREFIX) and _alias_for(fullname) in sys.modules:
+                alias = sys.modules[_alias_for(fullname)]
                 # is_package mirrors the already-loaded alias module so submodule
-                # imports beneath a redirected package keep resolving.
-                is_package = hasattr(sys.modules[_alias_for(fullname)], "__path__")
-                return spec_from_loader(fullname, self, is_package=is_package)
+                # imports beneath a redirected package keep resolving. The alias's
+                # own spec is carried as loader_state for exec_module to restore.
+                is_package = hasattr(alias, "__path__")
+                return ModuleSpec(fullname, self, loader_state=alias.__spec__, is_package=is_package)
             return None
 
         def create_module(self, spec):
@@ -54,7 +56,13 @@ if sys.version_info >= (3, 12):
             return sys.modules[_alias_for(spec.name)]
 
         def exec_module(self, module):
-            # Module was already executed under its nkilib_testing name; no-op.
+            # Module was already executed under its nkilib_testing name. The import
+            # system has just set its __spec__ to the redirect spec; restore its own,
+            # since a __spec__.parent that differs from __package__ makes every
+            # relative import in the module warn "__package__ != __spec__.parent".
+            spec = module.__spec__
+            if spec is not None and spec.loader is self:
+                module.__spec__ = spec.loader_state
             sys.modules[module.__name__] = module
 
 else:

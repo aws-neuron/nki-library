@@ -68,13 +68,13 @@ def down_projection_lhs_rhs_swap(
     I = weight.shape[0]
     H = dims.H_per_shard
     H0 = dims.H0
-    num_Itiles = div_ceil(I, I0)
+    num_i_tiles = div_ceil(I, I0)
 
     weight_base_idx = tiles.weight_base_idx
 
     # ---------- Compute matmul ----------
-    perBankT = dims._psum_fmax // T
-    num_required_down_psum_banks = div_ceil(dims.H1_shard, perBankT)
+    per_bank_t = dims._psum_fmax // T
+    num_required_down_psum_banks = div_ceil(dims.H1_shard, per_bank_t)
     kernel_assert(
         num_required_down_psum_banks <= dims._psum_bmax,
         f"Required psum banks for down projection: {num_required_down_psum_banks}, which exceeds hardware limit of {dims._psum_bmax}, please use CTE mode",
@@ -99,7 +99,9 @@ def down_projection_lhs_rhs_swap(
 
         for i_tile in TiledRange(I, I0):
             # Load weight [I0, HTile] from HBM into SBUF tile
-            weight_idx = (weight_base_idx + hidden_tiles.index * num_Itiles + i_tile.index) % tiles.num_allocated_w_tile
+            weight_idx = (
+                weight_base_idx + hidden_tiles.index * num_i_tiles + i_tile.index
+            ) % tiles.num_allocated_w_tile
 
             hidden_sb_tile_slice = hidden.slice(dim=0, start=0, end=i_tile.size).slice(
                 dim=1, start=i_tile.index, end=i_tile.index + 1
@@ -113,7 +115,7 @@ def down_projection_lhs_rhs_swap(
             nisa.dma_copy(
                 dst=weight_sb_tile_slice,
                 src=weight_hbm_tile_slice.slice(dim=0, start=i_tile.start_offset, end=i_tile.end_offset),
-                dge_mode=_down_proj_dge_mode(weight, use_dge, sbm.is_auto_alloc()),
+                dge_mode=_down_proj_dge_mode(tensor=weight, use_dge=use_dge, auto_alloc=sbm.is_auto_alloc()),
             )
 
             """
@@ -123,8 +125,7 @@ def down_projection_lhs_rhs_swap(
             """
             if params.use_tkg_down_proj_optimized_layout:
                 for h1_tile in TiledRange(hidden_tiles.size, H0):
-                    psum_idx = (h1_offset + h1_tile.index) // perBankT
-                    psum_offset = (h1_offset + h1_tile.index) % perBankT
+                    psum_idx, psum_offset = divmod(h1_offset + h1_tile.index, per_bank_t)
                     nisa.nc_matmul(
                         dst=result_psums[psum_idx][0:H0, nl.ds(psum_offset * T, T)],
                         stationary=weight_sb_tile_slice.slice(
@@ -133,13 +134,12 @@ def down_projection_lhs_rhs_swap(
                         moving=hidden_sb_tile_slice,
                     )
             else:
-                num_Htiles = div_ceil(hidden_tiles.size, H0)
-                weight_reshaped = weight_sb_tile_slice.reshape_dim(dim=1, shape=(H0, num_Htiles)).permute(
+                num_h_tiles = div_ceil(hidden_tiles.size, H0)
+                weight_reshaped = weight_sb_tile_slice.reshape_dim(dim=1, shape=(H0, num_h_tiles)).permute(
                     dims=(0, 2, 1)
                 )
                 for h1_tile in TiledRange(hidden_tiles.size, H0):
-                    psum_idx = (h1_offset + h1_tile.index) // perBankT
-                    psum_offset = (h1_offset + h1_tile.index) % perBankT
+                    psum_idx, psum_offset = divmod(h1_offset + h1_tile.index, per_bank_t)
                     nisa.nc_matmul(
                         dst=result_psums[psum_idx][0:H0, nl.ds(psum_offset * T, T)],
                         stationary=weight_reshaped.select(dim=1, index=h1_tile.index),
@@ -153,9 +153,9 @@ def down_projection_lhs_rhs_swap(
         output_tile_nd = output_tile
 
     # Copy PSUM output to SBUF
-    perBankElem = perBankT * T
-    for psum_tiles in TiledRange(dims.H1_shard, perBankT):
-        numElements = psum_tiles.size * T
+    per_bank_elem = per_bank_t * T
+    for psum_tiles in TiledRange(dims.H1_shard, per_bank_t):
+        num_elements = psum_tiles.size * T
 
         if params.quant_params.is_quant_row():
             dequant_tile_view = (
@@ -171,9 +171,9 @@ def down_projection_lhs_rhs_swap(
         interleave_copy(
             index=psum_tiles.index,
             dst=output_tile_nd.slice(
-                dim=1, start=psum_tiles.index * perBankElem, end=psum_tiles.index * perBankElem + numElements
+                dim=1, start=psum_tiles.index * per_bank_elem, end=psum_tiles.index * per_bank_elem + num_elements
             ),
-            src=result_psums[psum_tiles.index][0:H0, 0:numElements],
+            src=result_psums[psum_tiles.index][0:H0, 0:num_elements],
             scale=dequant_tile_view,
             bias=None,
         )

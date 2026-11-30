@@ -14,11 +14,14 @@
 """Integration tests for the capacity-bounded unpermute_a2av kernel."""
 
 import ml_dtypes
+import nki
+import nki.isa as nisa
+import nki.language as nl
 import numpy as np
 import pytest
 from nki.collectives import ReplicaGroup
-from nkilib_src.nkilib.experimental.collectives.a2av_train import unpermute_a2av
-from nkilib_src.nkilib.experimental.collectives.a2av_train.unpermute_a2av_torch import (
+from nkilib.experimental.collectives.a2av_train import unpermute_a2av
+from nkilib.experimental.collectives.a2av_train.unpermute_a2av_torch import (
     unpermute_a2av_torch_ref,
 )
 
@@ -29,22 +32,58 @@ from test.utils.test_orchestrator import Orchestrator
 from test.utils.unit_test_collective_framework import CollectiveUnitTestFramework
 
 
+@nki.jit
+def _unpermute_with_graph_producer(
+    output,
+    packed_source_indices,
+    send_counts,
+    recv_counts,
+    replica_group,
+    regroup_indices=None,
+    num_local_experts=1,
+    graph_owned_buffers=False,
+    *,
+    name_prefix="",
+):
+    """Keep the collective send internal; copy only at the test graph boundary."""
+    capacity = output.shape[0]
+    produced = nl.ndarray(output.shape, dtype=output.dtype, buffer=nl.shared_hbm)
+    for tile_idx in nl.affine_range((capacity + 127) // 128):
+        start = tile_idx * 128
+        end = min(start + 128, capacity)
+        nisa.dma_copy(dst=produced[start:end, :], src=output[start:end, :])
+    nisa.core_barrier(produced, (0, 1))
+    return unpermute_a2av(
+        produced,
+        packed_source_indices,
+        send_counts,
+        recv_counts,
+        replica_group,
+        regroup_indices=regroup_indices,
+        num_local_experts=num_local_experts,
+        graph_owned_buffers=graph_owned_buffers,
+        name_prefix=name_prefix,
+    )
+
+
 @pytest.mark.collectives
 @pytest.mark.UnpermuteA2av
 @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
 @pytest.mark.high_rank
-@pytest.mark.skip_simulation
 @pytest.mark.parametrize(
     "rows,ep_size,hidden,concentrated",
     [
-        pytest.param(1, 8, 128, True, marks=pytest.mark.fast),
-        pytest.param(129, 8, 128, False, marks=pytest.mark.fast),
-        pytest.param(257, 8, 128, True, marks=pytest.mark.fast),
+        pytest.param(1, 8, 128, True, marks=pytest.mark.fast(cases=[{"graph_boundary": False}])),
+        pytest.param(129, 8, 128, False),
+        pytest.param(257, 8, 128, True),
         (130, 64, 4096, True),
         (8192, 64, 4096, False),
     ],
 )
-def test_packed_unpermute_exact(test_manager, platform_target, rows, ep_size, hidden, concentrated):
+@pytest.mark.parametrize(("graph_owned_buffers", "graph_boundary"), [(False, False), (True, False), (True, True)])
+def test_packed_unpermute_exact(
+    test_manager, platform_target, rows, ep_size, hidden, concentrated, graph_owned_buffers, graph_boundary
+):
     """Check unique scatter ownership, partial tiles, skew and small BF16 values."""
     all_indices, all_counts = _generate_routing(rows, ep_size, seed=42)
     if concentrated:
@@ -71,12 +110,13 @@ def test_packed_unpermute_exact(test_manager, platform_target, rows, ep_size, hi
             "send_counts": counts,
             "recv_counts": recv_counts[rank_id],
             "replica_group": ReplicaGroup([list(range(ep_size))]),
+            "graph_owned_buffers": graph_owned_buffers,
         }
         return inputs
 
     CollectiveUnitTestFramework(
         test_manager=test_manager,
-        kernel_entry=unpermute_a2av,
+        kernel_entry=_unpermute_with_graph_producer if graph_owned_buffers and not graph_boundary else unpermute_a2av,
         torch_ref=unpermute_a2av_torch_ref,
         per_rank_input_generator=create_inputs,
         collective_ranks=ep_size,
@@ -145,11 +185,9 @@ def _make_rank_outputs(
 @pytest_marks(["collectives", "UnpermuteA2av"])
 @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
 @pytest.mark.high_rank
-@pytest.mark.skip_simulation
 class TestUnpermuteA2av:
     """Validate packed combine across the prior and new coverage matrices."""
 
-    @pytest.mark.fast
     @pytest.mark.coverage_parametrize(
         tokens=[64, 192, 256],
         hidden=[128],
@@ -215,7 +253,6 @@ class TestUnpermuteA2av:
             atol=1e-2,
         )
 
-    @pytest.mark.fast
     @pytest.mark.coverage_parametrize(
         tokens=[64, 192, 256],
         hidden=[128],
@@ -275,7 +312,7 @@ class TestUnpermuteA2av:
             atol=1e-2,
         )
 
-    @pytest.mark.fast
+    @pytest.mark.fast(cases=[{"rows": 128, "hidden": 128, "dtype": np.float32}])
     @pytest.mark.coverage_parametrize(
         rows=[128, 131],
         hidden=[128, 256],
@@ -337,7 +374,6 @@ class TestUnpermuteA2av:
             atol=1e-2,
         )
 
-    @pytest.mark.fast
     def test_unpermute_handles_exact_capacity(
         self,
         test_manager: Orchestrator,
@@ -459,11 +495,13 @@ class TestUnpermuteA2av:
 @pytest.mark.UnpermuteA2av
 @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
 @pytest.mark.high_rank
-@pytest.mark.skip_simulation
-@pytest.mark.fast
-@pytest.mark.parametrize("num_local_experts", [2, 4, 8])
+@pytest.mark.fast(cases=[{"hidden": 4096}, {"hidden": 128, "num_local_experts": 4}])
+@pytest.mark.parametrize(
+    ("num_local_experts", "graph_owned_buffers"),
+    [(2, False), (4, False), (8, False), (2, True)],
+)
 @pytest.mark.parametrize("hidden", [128, 4096])
-def test_unpermute_expert_major(test_manager, platform_target, num_local_experts, hidden):
+def test_unpermute_expert_major(test_manager, platform_target, num_local_experts, graph_owned_buffers, hidden):
     """Scatter expert-major rows internally, including empty experts and a partial tail."""
     rows, ep_size = 129, 8
     all_indices, all_counts = _generate_routing(rows, ep_size, seed=42)
@@ -499,6 +537,7 @@ def test_unpermute_expert_major(test_manager, platform_target, num_local_experts
             "replica_group": ReplicaGroup([list(range(ep_size))]),
             "regroup_indices": inverse,
             "num_local_experts": num_local_experts,
+            "graph_owned_buffers": graph_owned_buffers,
         }
         return inputs
 

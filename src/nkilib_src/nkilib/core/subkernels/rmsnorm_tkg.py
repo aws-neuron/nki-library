@@ -14,8 +14,6 @@
 
 """RMSNorm kernel optimized for token generation (decoding) phase with efficient sharding and memory management."""
 
-from typing import Optional, Tuple
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -24,7 +22,7 @@ from ..utils.common_types import MoEBlockIOLayout
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
 from ..utils.logging import get_logger
-from ..utils.tiled_range import TiledRange
+from ..utils.tiled_range import TiledRange, TiledRangeIterator
 from .norm_tkg_utils import (
     _DGE_MODE_NONE,
     load_gamma_to_sbuf,
@@ -37,6 +35,9 @@ from .norm_tkg_utils import (
 # Minimum BxS size to enable sharding (balances computation vs communication overhead)
 SHARDING_THRESHOLD = 18
 
+# Core count (LNC size) for which BxS sharding is enabled
+_BXS_SHARDING_LNC_SIZE = 2
+
 # Tile size for BxS dimension processing
 BxS_FULL_TILE_SIZE = 512
 
@@ -46,12 +47,12 @@ def rmsnorm_tkg(
     gamma: nl.NkiTensor,
     output: nl.NkiTensor,
     eps: float = 1e-6,
-    hidden_actual: Optional[int] = None,
+    hidden_actual: int | None = None,
     hidden_dim_tp: bool = False,
     single_core_forced: bool = False,
     shard_on_h: bool = False,
     use_heap_memory: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
     inp_layout: MoEBlockIOLayout = MoEBlockIOLayout.B_S_H,
 ):
     """
@@ -166,11 +167,11 @@ def _rmsnorm_tkg_shard_on_bxs(
     gamma_view: nl.NkiTensor,
     output_view: nl.NkiTensor,
     eps: float = 1e-6,
-    hidden_actual: Optional[int] = None,
+    hidden_actual: int | None = None,
     hidden_dim_tp: bool = False,
     single_core_forced: bool = False,
     use_heap_memory: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     """
     RMSNorm with sharding on the BxS dimension.
@@ -193,7 +194,7 @@ def _rmsnorm_tkg_shard_on_bxs(
     Returns:
         None: Results written to output_view.
     """
-    BxS, H, H0, H1 = validate_shapes(input_view, gamma_view, output_view)
+    BxS, H, H0, H1 = validate_shapes(input_view=input_view, gamma_view=gamma_view, output_view=output_view)
 
     if output_view.buffer == nl.sbuf:
         output_sb_view = output_view
@@ -205,7 +206,7 @@ def _rmsnorm_tkg_shard_on_bxs(
     _, lnc, shard_id = get_verified_program_sharding_info("rmsnorm_tkg", (0, 1))
 
     num_shards = lnc if not single_core_forced else 1
-    do_shard = num_shards == 2 and BxS > SHARDING_THRESHOLD and BxS % lnc == 0
+    do_shard = num_shards == _BXS_SHARDING_LNC_SIZE and BxS > SHARDING_THRESHOLD and BxS % lnc == 0
     if not do_shard:
         num_shards, shard_id = 1, 0
 
@@ -260,11 +261,11 @@ def _rmsnorm_tkg_shard_on_h(
     gamma_view: nl.NkiTensor,
     output_view: nl.NkiTensor,
     eps: float = 1e-6,
-    hidden_actual: Optional[int] = None,
+    hidden_actual: int | None = None,
     hidden_dim_tp: bool = False,
     single_core_forced: bool = False,
     use_heap_memory: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     """
     RMSNorm with sharding on the H (hidden) dimension.
@@ -287,7 +288,9 @@ def _rmsnorm_tkg_shard_on_h(
     Returns:
         None: Results written to output_view.
     """
-    BxS, H, H0, H1, shard_H, shard_H1 = validate_shapes_shard_on_h(input_view, gamma_view, output_view)
+    BxS, H, H0, H1, shard_H, shard_H1 = validate_shapes_shard_on_h(
+        input_view=input_view, gamma_view=gamma_view, output_view=output_view
+    )
 
     if output_view.buffer == nl.sbuf:
         output_sb_view = output_view
@@ -331,7 +334,7 @@ def _process_rmsnorm_tile(
     output_sb_view: nl.NkiTensor,
     eps_view: nl.NkiTensor,
     matmul_reduction_const_view: nl.NkiTensor,
-    bxs_tile: Tuple,
+    bxs_tile: TiledRangeIterator,
     hidden_actual: int,
     shard_on_h: bool,
     use_heap_memory: bool = False,
@@ -346,7 +349,7 @@ def _process_rmsnorm_tile(
         output_sb_view (NkiTensor): [H0, BxS, H1], Output tensor view in SBUF
         eps_view (NkiTensor): [H0, 1], Epsilon value for numerical stability
         matmul_reduction_const_view (NkiTensor): [H0, H0], Constant matrix for reduction
-        bxs_tile (Tuple): Tile information containing index and size
+        bxs_tile (TiledRangeIterator): Tile information containing index and size
         hidden_actual (int): Actual hidden dimension size
         shard_on_h (bool): If True, exchange partial sums between cores.
         use_heap_memory (bool): If True, allocate on heap; otherwise on stack
@@ -367,7 +370,8 @@ def _process_rmsnorm_tile(
     inter_dtype = nl.float32
 
     kernel_assert(
-        input_sb_view.shape == output_sb_view.shape, "Input and output tensor shapes must match for RMSNorm processing"
+        input_sb_view.shape == output_sb_view.shape,
+        f"Input and output tensor shapes must match for RMSNorm processing ({input_sb_view.shape=}, {output_sb_view.shape=})",
     )
     H0, BxS, H1 = input_sb_view.shape
 
@@ -504,7 +508,9 @@ def rmsnorm_tkg_th(
     _q_width = 4  # x4 packing width
 
     if use_contiguous_x4:
-        kernel_assert(H_per_shard % 512 == 0, "H_per_shard must be divisible by 512 for contiguous x4")
+        kernel_assert(
+            H_per_shard % 512 == 0, f"H_per_shard must be divisible by 512 for contiguous x4 ({H_per_shard=})"
+        )
         n_H512 = H_per_shard // 512  # = H2 // _q_width
 
     _, lnc, shard_id = get_verified_program_sharding_info("rmsnorm_tkg", (0, 1))
@@ -560,7 +566,7 @@ def rmsnorm_tkg_th(
         )
 
         # Temp buffer for pe_transpose output (reused across T-tiles)
-        xpose_out_buf = alloc_tensor(
+        transpose_out_buf = alloc_tensor(
             shape=(_pmax, T0, n_H512 * _q_width), dtype=input_hbm.dtype, buffer=nl.sbuf, name="rmsnorm_th_xpose_out"
         )
 
@@ -568,7 +574,7 @@ def rmsnorm_tkg_th(
     H_shard_start = shard_id * H_per_shard
 
     # Compute PSUM banks per T-tile for bank rotation across tiles
-    _psum_fmax = nl.tile_size.psum_fmax
+    _psum_fmax = nl.tile_size.psum_bank_fmax
     _dtype_size = sizeinbytes(input_hbm.dtype)
     _padded_tile_size = div_ceil(H0 * _dtype_size, 4) * 4 // _dtype_size  # 4 byte aligment
     _tiles_per_psum = _psum_fmax // _padded_tile_size
@@ -580,7 +586,7 @@ def rmsnorm_tkg_th(
         # Slice per-tile views from pre-allocated buffers
         tile_buf = sbuf_buffer.slice(dim=0, start=0, end=tile_T)  # [T_tile, H]
         tile_sq = square_sb.slice(dim=0, start=0, end=tile_T)  # [T_tile , H]
-        tile_red = reduced_sq.slice(dim=0, start=0, end=tile_T)  # [T_tile, 1]
+        tile_reduced = reduced_sq.slice(dim=0, start=0, end=tile_T)  # [T_tile, 1]
 
         # --- Step 1: Contiguous load [tile_T, H] from HBM to SBUF ---
         input_hbm_tile = input_hbm.slice(dim=0, start=t_tile.start_offset, end=t_tile.end_offset)
@@ -593,11 +599,11 @@ def rmsnorm_tkg_th(
             op=nl.square,
             data=tile_buf,
             reduce_op=nl.add,
-            reduce_res=tile_red,
+            reduce_res=tile_reduced,
         )
 
         # Normalization factor: 1/sqrt(mean(x^2) + eps)
-        nisa.activation(tile_red, op=nl.rsqrt, data=tile_red, scale=hidden_scale, bias=eps)
+        nisa.activation(tile_reduced, op=nl.rsqrt, data=tile_reduced, scale=hidden_scale, bias=eps)
 
         # input * normalization_factor for this shard's H slice
         input_shard = tile_buf.slice(dim=1, start=H_shard_start, end=H_shard_start + H_per_shard)  # [T_tile, H_shard]
@@ -606,7 +612,7 @@ def rmsnorm_tkg_th(
             norm_result_shard,
             input_shard,
             op0=nl.multiply,
-            operand0=tile_red,
+            operand0=tile_reduced,
         )
 
         if not use_contiguous_x4:
@@ -661,10 +667,10 @@ def rmsnorm_tkg_th(
             # into a dedicated contiguous temp buffer, then tensor_copy permute
             # to output [128, n_H512*4, tile_T].
             perm_src_3d = perm_tile.reshape_dim(dim=1, shape=[_pmax, n_H512 * _q_width])
-            xpose_out_tile = xpose_out_buf.slice(dim=1, start=0, end=tile_T)
+            transpose_out_tile = transpose_out_buf.slice(dim=1, start=0, end=tile_T)
             pe_transpose(
                 src=perm_src_3d,
-                dst=xpose_out_tile,
+                dst=transpose_out_tile,
                 tile_size=_pmax,
                 dtype=input_hbm.dtype,
                 sbm=sbm,
@@ -676,12 +682,12 @@ def rmsnorm_tkg_th(
             out_tile = output.slice(dim=2, start=t_tile.start_offset, end=t_tile.end_offset)
             nisa.tensor_copy(
                 dst=out_tile,
-                src=xpose_out_tile.permute(dims=[0, 2, 1]),
+                src=transpose_out_tile.permute(dims=[0, 2, 1]),
             )
 
     # Cleanup (reverse allocation order)
     if use_contiguous_x4:
-        sbm.pop_heap()  # deallocate xpose_out_buf
+        sbm.pop_heap()  # deallocate transpose_out_buf
         sbm.pop_heap()  # deallocate cx4_perm_buf
         sbm.pop_heap()  # deallocate gamma_flat_sb
     else:
@@ -696,7 +702,7 @@ def _rmsnorm_tkg_llama_impl(
     gamma: nl.NkiTensor,
     output: nl.NkiTensor,
     num_H_shards: int,
-    hidden_actual: Optional[int],
+    hidden_actual: int | None,
     eps: float,
     hidden_dim_tp: bool = False,
     shard_on_h: bool = False,
@@ -737,7 +743,7 @@ def _rmsnorm_tkg_llama_impl(
         H1 = H // H0
 
     if hidden_dim_tp:
-        kernel_assert(num_H_shards == 1, "When hidden_dim_tp is True, num_H_shards must be 1")
+        kernel_assert(num_H_shards == 1, f"When hidden_dim_tp is True, num_H_shards must be 1 ({num_H_shards=})")
 
     inter_dtype = nl.float32
 
@@ -808,7 +814,7 @@ def _rmsnorm_tkg_llama_impl(
 
 
 # Tile size for partition dimension in DLoC rmsnorm
-_DLOC_T_TILE_SIZE = 128
+_DLOC_T_TILE_SIZE = nl.tile_size.pmax
 
 
 def _rmsnorm_tkg_dloc(
@@ -817,9 +823,9 @@ def _rmsnorm_tkg_dloc(
     output_hbm: nl.NkiTensor,
     output_sb: nl.NkiTensor,
     eps: float = 1e-6,
-    hidden_actual: Optional[int] = None,
+    hidden_actual: int | None = None,
     sync_output: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     """
     RMSNorm for dynamic all-expert MoE (DLoC layout).

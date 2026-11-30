@@ -14,9 +14,6 @@
 
 """QKV TKG MXFP Projection Kernel for token generation with MX quantization."""
 
-import math
-from typing import Optional, Tuple
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -45,29 +42,32 @@ P_MAX = 128  # Partition dimension size (128)
 # MX packing: 4 elements packed into one float8_e4m3fn_x4 scalar
 _MX_PACK_FACTOR = 4
 
+# Q, K and V scales in a static quantization weight scale tensor
+_NUM_QKV_SEGMENTS = 3
+
 
 def _qkv_tkg_mx_impl(
     hidden: nl.NkiTensor,
     weights_qtz_hbm: nl.NkiTensor,
-    norm_w: Optional[nl.NkiTensor] = None,
+    norm_w: nl.NkiTensor | None = None,
     fused_add: bool = False,
-    mlp_prev: Optional[nl.NkiTensor] = None,
-    attn_prev: Optional[nl.NkiTensor] = None,
-    d_head: Optional[int] = None,
-    num_kv_heads: Optional[int] = None,
-    num_q_heads: Optional[int] = None,
+    mlp_prev: nl.NkiTensor | None = None,
+    attn_prev: nl.NkiTensor | None = None,
+    d_head: int | None = None,
+    num_kv_heads: int | None = None,
+    num_q_heads: int | None = None,
     output_layout: QKVOutputLayout = QKVOutputLayout.BSD,
     eps: float = 1e-6,
     norm_type: NormType = NormType.RMS_NORM,
     quantization_type: QuantizationType = QuantizationType.MX,
     is_h_dim_4h_transposed: bool = False,
-    weight_scales_hbm: Optional[nl.NkiTensor] = None,
-    input_scale_hbm: Optional[nl.NkiTensor] = None,
+    weight_scales_hbm: nl.NkiTensor | None = None,
+    input_scale_hbm: nl.NkiTensor | None = None,
     output_in_sbuf: bool = False,
-    qkv_bias: Optional[nl.NkiTensor] = None,
-    norm_bias: Optional[nl.NkiTensor] = None,
-    hidden_actual: Optional[int] = None,
-    sbm: Optional[SbufManager] = None,
+    qkv_bias: nl.NkiTensor | None = None,
+    norm_bias: nl.NkiTensor | None = None,
+    hidden_actual: int | None = None,
+    sbm: SbufManager | None = None,
 ) -> nl.NkiTensor:
     """
     QKV MXFP Projection Kernel for Token Generation
@@ -305,9 +305,9 @@ def _load_hidden_and_apply_rms_norm(
     hidden_hbm: nl.NkiTensor,
     output_sb: nl.NkiTensor,
     cfg: QKV_TKG_MXFP_Config,
-    gamma_hbm: Optional[nl.NkiTensor],
-    eps: Optional[float] = 1e-6,
-    hidden_actual: Optional[int] = None,
+    gamma_hbm: nl.NkiTensor | None,
+    eps: float | None = 1e-6,
+    hidden_actual: int | None = None,
 ):
     """
     Loads the input to hidden_sb and (optionally) applies RMSNorm.
@@ -362,7 +362,7 @@ def _load_hidden_and_apply_rms_norm(
 def _quantize_mx_input(
     hidden_sb: nl.NkiTensor,
     cfg: QKV_TKG_MXFP_Config,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Quantize hidden states for MXFP matmul.
 
@@ -389,7 +389,7 @@ def _quantize_mx_input(
         hidden_scales_sb (nl.NkiTensor): [H0, H1_packed_shard, BxS], where H1_packed = H // 512, with nl.uint8 dtype.
     """
     H0, BxS, H1 = hidden_sb.shape
-    H1_packed = H1 // 4
+    H1_packed = H1 // _MX_PACK_FACTOR
     H1_packed_shard = H1_packed // cfg.num_shards
 
     """
@@ -419,7 +419,7 @@ def _quantize_static_mx_input(
     hidden_sb: nl.NkiTensor,
     input_scale_hbm: nl.NkiTensor,
     cfg: QKV_TKG_MXFP_Config,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]:
     """
     Software static quantization for STATIC_MX: static_quantization + dummy MX scales (127).
 
@@ -438,7 +438,7 @@ def _quantize_static_mx_input(
         input_scale (nl.NkiTensor): [P_MAX, 1], fp32, kept for post-matmul dequantization.
     """
     H0, BxS, H1 = hidden_sb.shape
-    H1_packed = H1 // 4
+    H1_packed = H1 // _MX_PACK_FACTOR
     H1_packed_shard = H1_packed // cfg.num_shards
 
     # Load input scale to SBUF and broadcast to all partitions via DVE
@@ -460,11 +460,11 @@ def _quantize_static_mx_input(
     quantized_sb = quantized_flat.reshape((H0, BxS, H1))
     hidden_swizzled_sb = _layout_adapter_sb(src=quantized_sb, n_prgs=cfg.num_shards, prg_id=cfg.shard_id)
     # _layout_adapter_sb does padding for BxS; Shape: [H0, H1_packed_shard, T_padded, 4_H]
-    T_padded = div_ceil(BxS, 4) * 4
+    T_padded = div_ceil(BxS, _MX_PACK_FACTOR) * _MX_PACK_FACTOR
 
     # Reinterpret cast fp8 -> fp8_x4 (pack 4 consecutive fp8 bytes)
-    inp_tv = hidden_swizzled_sb
-    hidden_qtz_tv = inp_tv.view(nl.float8_e4m3fn_x4)
+    input_tensor_view = hidden_swizzled_sb
+    hidden_qtz_tv = input_tensor_view.view(nl.float8_e4m3fn_x4)
     hidden_qtz_sb = hidden_qtz_tv.reshape((H0, H1_packed_shard, T_padded))
 
     # Dummy MX scales (127 = identity in UE8M0) — minimal free dim, reused at index 0
@@ -477,7 +477,7 @@ def _quantize_static_mx_input(
 def _quantize_row_mx_input(
     hidden_sb: nl.NkiTensor,
     cfg: QKV_TKG_MXFP_Config,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]:
     """
     Per-token dynamic quantization for ROW_MX: row_quantization + dummy MX scales (127).
 
@@ -495,12 +495,12 @@ def _quantize_row_mx_input(
         input_dequant_scale (nl.NkiTensor): [H0, BxS, 1], fp32, per-token dequant scale.
     """
     H0, BxS, H1 = hidden_sb.shape
-    H1_packed = H1 // 4
+    H1_packed = H1 // _MX_PACK_FACTOR
     H1_packed_shard = H1_packed // cfg.num_shards
 
     # Per-token dynamic quantization on [H0, BxS, H1], output fp8 directly
     quantized_sb, input_dequant_scale = row_quantization(
-        hidden_sb, dtype=nl.float8_e4m3fn, output_dtype=nl.float8_e4m3fn
+        hidden_state=hidden_sb, dtype=nl.float8_e4m3fn, output_dtype=nl.float8_e4m3fn
     )
     # quantized_sb: [H0, BxS, H1] fp8, input_dequant_scale: [H0, BxS, 1] fp32
 
@@ -509,11 +509,11 @@ def _quantize_row_mx_input(
     # _layout_adapter_sb assumes H1 = 4_H * H1_packed (4H at front), which requires pre-shuffled input.
     hidden_swizzled_sb = _layout_adapter_sb(src=quantized_sb, n_prgs=cfg.num_shards, prg_id=cfg.shard_id)
     # _layout_adapter_sb pads BxS to next multiple of 4; Shape: [H0, H1_packed_shard, T_padded, 4_H]
-    T_padded = div_ceil(BxS, 4) * 4
+    T_padded = div_ceil(BxS, _MX_PACK_FACTOR) * _MX_PACK_FACTOR
 
     # Reinterpret cast fp8 -> fp8_x4 (pack 4 consecutive fp8 bytes)
-    inp_tv = hidden_swizzled_sb
-    hidden_qtz_tv = inp_tv.view(nl.float8_e4m3fn_x4)
+    input_tensor_view = hidden_swizzled_sb
+    hidden_qtz_tv = input_tensor_view.view(nl.float8_e4m3fn_x4)
     hidden_qtz_sb = hidden_qtz_tv.reshape((H0, H1_packed_shard, T_padded))
 
     # Dummy MX scales (127 = identity in UE8M0) — minimal free dim, reused at index 0
@@ -529,8 +529,8 @@ def _qkv_tkg_projection_mxfp(
     weights_qtz_hbm: nl.NkiTensor,
     weight_scales_hbm: nl.NkiTensor,
     cfg: QKV_TKG_MXFP_Config,
-    bias_hbm: Optional[nl.NkiTensor] = None,
-    input_scale: Optional[nl.NkiTensor] = None,
+    bias_hbm: nl.NkiTensor | None = None,
+    input_scale: nl.NkiTensor | None = None,
 ) -> nl.NkiTensor:
     """
     QKV MXFP Projection:
@@ -606,12 +606,12 @@ def _qkv_tkg_projection_mxfp(
     )
 
     # Calculate MXFP tiling constants
-    NUM_WEIGHT_LOAD_BLOCKS = math.ceil(H_packed_shard / WEIGHT_LOAD_BLOCK_SIZE)
+    NUM_WEIGHT_LOAD_BLOCKS = div_ceil(H_packed_shard, WEIGHT_LOAD_BLOCK_SIZE)
     # NUM_128_TILES_PER_WEIGHT_LOAD_BLOCK is the same constant as in non-MXFP kernel, however we are
     # processing 4x tiles per WEIGHT_LOAD_BLOCK. WEIGHT_LOAD_BLOCK is number of rows of H we
     # load/process at once, e.g., load only [2048, I] and do the compute.
-    NUM_128_TILES_PER_WEIGHT_LOAD_BLOCK = math.ceil(WEIGHT_LOAD_BLOCK_SIZE / P_MAX)
-    NUM_I_BLOCKS = math.ceil(I / I_BLOCK_SIZE)
+    NUM_128_TILES_PER_WEIGHT_LOAD_BLOCK = div_ceil(WEIGHT_LOAD_BLOCK_SIZE, P_MAX)
+    NUM_I_BLOCKS = div_ceil(I, I_BLOCK_SIZE)
 
     # Allocate output in HBM with physical (unpadded) BxS
     output_hbm = nl.ndarray((BxS, I), dtype=hidden_orig_dtype, buffer=nl.shared_hbm)
@@ -624,12 +624,12 @@ def _qkv_tkg_projection_mxfp(
     # weight_scales_hbm: [1, 3] per-Q/K/V, input_scale: [P_MAX, 1] scalar
     # combined: [BxS, 3] — only BxS partitions needed for post-matmul dequant
     if cfg.is_static_quant:
-        w_scale_sb = nl.ndarray((T_padded, 3), dtype=nl.float32, buffer=nl.sbuf)
+        w_scale_sb = nl.ndarray((T_padded, _NUM_QKV_SEGMENTS), dtype=nl.float32, buffer=nl.sbuf)
         if weight_scales_hbm.shape[0] == 1:
-            nisa.dma_copy(dst=w_scale_sb[0:1, 0:3], src=weight_scales_hbm[0:1, 0:3])
+            nisa.dma_copy(dst=w_scale_sb[0:1, 0:_NUM_QKV_SEGMENTS], src=weight_scales_hbm[0:1, 0:_NUM_QKV_SEGMENTS])
             stream_shuffle_broadcast(w_scale_sb, w_scale_sb)
         else:
-            nisa.dma_copy(dst=w_scale_sb, src=weight_scales_hbm[:BxS, 0:3])
+            nisa.dma_copy(dst=w_scale_sb, src=weight_scales_hbm[:BxS, 0:_NUM_QKV_SEGMENTS])
         # combined_dequant_scale[P, i] = w_scale[P, i] * input_scale[P, 0]
         nisa.activation(dst=w_scale_sb, op=nl.copy, data=w_scale_sb, scale=input_scale[:T_padded, 0:1])
         combined_dequant_scale = w_scale_sb  # [BxS, 3]
@@ -673,7 +673,7 @@ def _qkv_tkg_projection_mxfp(
 
         """
         If WEIGHT_LOAD_BLOCK_SIZE were maximum of H_packed, then weight_qtz_sb shape would be:
-        (H0, NUM_W_BUFFERS, H1_packed = H // 512, i_block_sz * Q_WIDTH) in fp8.
+        (H0, NUM_W_BUFFERS, H1_packed = H // 512, i_block_size * Q_WIDTH) in fp8.
         We use fixed block size, but since H in weights is packed, we process fewer H_BLOCKS
         than in non-quant version.
         """
@@ -714,7 +714,7 @@ def _qkv_tkg_projection_mxfp(
         # Process WEIGHT_LOAD_BLOCK_SIZE at a time, e.g., load [WEIGHT_LOAD_BLOCK_SIZE, I] and do the compute.
         for h_weight_block in TiledRange(H_packed_shard, WEIGHT_LOAD_BLOCK_SIZE):
             # TODO: Remove this once below loops are changed to TiledRange.
-            num_128_tiles_in_current_weight_load_block = math.ceil(h_weight_block.size / P_MAX)
+            num_128_tiles_in_current_weight_load_block = div_ceil(h_weight_block.size, P_MAX)
 
             # Buffer index for double-buffering (cycles 0, 1, 0, 1, ...)
             weight_buffer_idx = h_weight_block.index % NUM_W_BUFFERS
@@ -735,7 +735,7 @@ def _qkv_tkg_projection_mxfp(
                 h_shard_base_offset + h_weight_block.index * I * Q_WIDTH + i_block.start_offset * Q_WIDTH
             )
 
-            # SBUF dest pattern: weights_qtz_sb is [H0, NUM_W_BUFFERS, NUM_128_TILES_PER_WEIGHT_LOAD_BLOCK, i_block_sz*4] fp8
+            # SBUF dest pattern: weights_qtz_sb is [H0, NUM_W_BUFFERS, NUM_128_TILES_PER_WEIGHT_LOAD_BLOCK, i_block_size*4] fp8
             weights_sb_load_pattern = [
                 [NUM_W_BUFFERS * NUM_128_TILES_PER_WEIGHT_LOAD_BLOCK * i_block.size * Q_WIDTH, P_MAX],
                 [i_block.size * Q_WIDTH, num_128_tiles_in_current_weight_load_block],
@@ -769,8 +769,6 @@ def _qkv_tkg_projection_mxfp(
                 H_packed_shard_scale_rows = H_packed_shard // 8  # Number of scale rows for this shard
                 scale_shard_base_offset = shard_id * H_packed_shard_scale_rows * I
 
-                # num_128_tiles_in_current_weight_load_block iterations
-                # for h_tile_idx_in_block in range(num_128_tiles_in_current_weight_load_block):
                 for h_tile_in_block in TiledRange(h_weight_block.size, P_MAX):
                     h_tile_idx_in_h = h_weight_block.index * NUM_128_TILES_PER_WEIGHT_LOAD_BLOCK + h_tile_in_block.index
 
@@ -796,18 +794,17 @@ def _qkv_tkg_projection_mxfp(
                         )
 
             # Matmul for current weight load
-            # num_128_tiles_in_current_weight_load_block iterations
             for h_tile_in_block in TiledRange(h_weight_block.size, P_MAX):
                 h_tile_idx_in_h = h_weight_block.index * NUM_128_TILES_PER_WEIGHT_LOAD_BLOCK + h_tile_in_block.index
 
                 for i_tile in TiledRange(i_block.size, I_TILE_SIZE):
                     # STATIC_MX / ROW_MX: scales are minimal, always index at 0 in free dims
                     if cfg.is_static_quant or cfg.is_row_quant:
-                        stat_scale = hidden_scales_sb[0:H0, 0, 0:T_padded]
-                        mov_scale = weight_scales_sb[0:H0, 0, 0, 0 : i_tile.size]
+                        stationary_scale = hidden_scales_sb[0:H0, 0, 0:T_padded]
+                        moving_scale = weight_scales_sb[0:H0, 0, 0, 0 : i_tile.size]
                     else:
-                        stat_scale = hidden_scales_sb[0:H0, h_tile_idx_in_h, 0:T_padded]
-                        mov_scale = weight_scales_sb[
+                        stationary_scale = hidden_scales_sb[0:H0, h_tile_idx_in_h, 0:T_padded]
+                        moving_scale = weight_scales_sb[
                             0:H0,
                             weight_buffer_idx,
                             h_tile_in_block.index,
@@ -826,8 +823,8 @@ def _qkv_tkg_projection_mxfp(
                             h_tile_in_block.index,
                             i_tile.start_offset : i_tile.start_offset + i_tile.size,
                         ],
-                        stationary_scale=stat_scale,
-                        moving_scale=mov_scale,
+                        stationary_scale=stationary_scale,
+                        moving_scale=moving_scale,
                     )
 
         # Copy PSUM results to SBUF.
@@ -1010,16 +1007,5 @@ def _load_and_broadcast_bias(
         src=bias_hbm[0:1, 0:I],
     )
 
-    # Stream Shuffle works on 32 partitions only, apply it nl.tile_size.pmax // 32 = 4 times.
-    MAX_STREAM_SHUFFLE_PARTITIONS = 32
-    NUM_BROADCASTS = nl.tile_size.pmax // MAX_STREAM_SHUFFLE_PARTITIONS
-    for broadcast_idx in nl.affine_range(NUM_BROADCASTS):
-        nisa.nc_stream_shuffle(
-            dst=bias_sb[
-                nl.ds(broadcast_idx * MAX_STREAM_SHUFFLE_PARTITIONS, MAX_STREAM_SHUFFLE_PARTITIONS),
-                0:I,
-            ],
-            src=bias_sb[0:1, 0:I],
-            shuffle_mask=[0] * MAX_STREAM_SHUFFLE_PARTITIONS,
-        )
+    stream_shuffle_broadcast(src=bias_sb[0:1, 0:I], dst=bias_sb)
     return bias_sb

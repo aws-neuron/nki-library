@@ -34,15 +34,15 @@ import pytest
 import torch
 
 # nkilib's own torch references (what the kernel tests diff against).
-from nkilib_src.nkilib.core.moe_block.moe_block_tkg_torch import moe_block_tkg_torch_ref
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.moe_block.moe_block_tkg_torch import moe_block_tkg_torch_ref
+from nkilib.core.utils.common_types import (
     ActFnType,
     DtypeMode,
     ExpertAffinityScaleMode,
     QuantizationType,
     RouterActFnType,
 )
-from nkilib_src.nkilib.experimental.transformer.attention_block_tkg_torch import (
+from nkilib.experimental.transformer.attention_block_tkg_torch import (
     AttentionBlockTkgTorchRef,
 )
 

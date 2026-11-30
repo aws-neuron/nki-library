@@ -69,10 +69,13 @@ class MlaDecodeAttentionShape(nl.NKIObject):
     dtype: nl.DType
     """Kernel compute dtype."""
 
+    softmax_stats: bool = False
+    """Return the softmax partial for a cross-rank merge: no current-token key, no out-absorb or o-projection."""
+
     @property
     def n_keys(self) -> int:
-        """Key positions scored per token: the selected prior plus the current token."""
-        return self.n_prior + 1
+        """Key positions scored per token: the selected prior, plus the current token unless ``softmax_stats``."""
+        return self.n_prior if self.softmax_stats else self.n_prior + 1
 
     @property
     def kv_row_k_pe_dim(self) -> int:
@@ -107,6 +110,11 @@ class MlaDecodeAttentionShape(nl.NKIObject):
     def attn_packed_dim(self) -> int:
         """Width the o-projection contracts: every head's ``v_head_dim`` output concatenated."""
         return self.n_heads * self.v_head_dim
+
+    @property
+    def n_v_tiles(self) -> int:
+        """Partition tiles ``v_head_dim`` spans, which the out-absorb emits and the o-projection contracts."""
+        return div_ceil(self.v_head_dim, P_MAX)
 
     @property
     def n_latent_tiles(self) -> int:
@@ -149,9 +157,11 @@ class MlaDecodeAttentionShape(nl.NKIObject):
 def get_mla_decode_attention_shape(
     kv_cache: nl.NkiTensor,
     positions: nl.NkiTensor,
-    out_absorb_w: nl.NkiTensor,
-    o_proj_w: nl.NkiTensor,
+    out_absorb_w: nl.NkiTensor | None,
+    o_proj_w: nl.NkiTensor | None,
     n_prior: int,
+    softmax_stats: bool = False,
+    q_absorbed_sbuf: nl.NkiTensor | None = None,
 ) -> MlaDecodeAttentionShape:
     """
     Derive the shape object from the kernel's own tensors, so that callers pass only ``n_prior``.
@@ -161,22 +171,30 @@ def get_mla_decode_attention_shape(
     width fixes ``qk_rope_dim`` once ``kv_lora_rank`` is known. Only ``n_prior`` is not, because the
     index tables are already tiled onto partitions and a ragged selection count cannot be recovered
     from its tile count.
+
+    A softmax-stats call passes no weights, so ``q_absorbed_sbuf`` gives the head count and latent width instead.
     """
 
-    kv_lora_rank = out_absorb_w.shape[2]
+    if softmax_stats:
+        n_heads, kv_lora_rank = q_absorbed_sbuf.shape[3], q_absorbed_sbuf.shape[1] * P_MAX
+        v_head_dim, hidden, dtype = 0, 0, q_absorbed_sbuf.dtype
+    else:
+        n_heads, kv_lora_rank, v_head_dim = out_absorb_w.shape[0], out_absorb_w.shape[2], out_absorb_w.shape[1]
+        hidden, dtype = o_proj_w.shape[1], out_absorb_w.dtype
     kv_row_dim = kv_cache.shape[3]
 
     shapes = MlaDecodeAttentionShape(
         n_tokens=positions.shape[0],
-        n_heads=out_absorb_w.shape[0],
+        n_heads=n_heads,
         n_prior=n_prior,
         kv_lora_rank=kv_lora_rank,
         qk_rope_dim=kv_row_dim - kv_lora_rank,
-        v_head_dim=out_absorb_w.shape[1],
-        hidden=o_proj_w.shape[1],
+        v_head_dim=v_head_dim,
+        hidden=hidden,
         n_blocks=kv_cache.shape[0],
         block_size=kv_cache.shape[2],
-        dtype=out_absorb_w.dtype,
+        dtype=dtype,
+        softmax_stats=softmax_stats,
     )
 
     kernel_assert(shapes.n_tokens <= P_MAX, f"n_tokens={shapes.n_tokens} must be <= {P_MAX}, one token per partition")
@@ -189,10 +207,6 @@ def get_mla_decode_attention_shape(
         f"kv_lora_rank={shapes.kv_lora_rank}, must be in (0, {P_MAX}]",
     )
     kernel_assert(
-        shapes.v_head_dim <= P_MAX,
-        f"v_head_dim={shapes.v_head_dim} must be <= {P_MAX}, it is the o-projection contraction",
-    )
-    kernel_assert(
         shapes.kv_lora_rank <= F_MAX,
         f"kv_lora_rank={shapes.kv_lora_rank} must be <= {F_MAX} so the latent output fits one PSUM bank",
     )
@@ -200,6 +214,8 @@ def get_mla_decode_attention_shape(
         shapes.block_size & (shapes.block_size - 1) == 0,
         f"block_size={shapes.block_size} must be a power of two, the row resolve shifts and masks by it",
     )
+    if softmax_stats:
+        return shapes
     kernel_assert(
         o_proj_w.shape[0] == shapes.attn_packed_dim,
         f"o_proj_w.shape[0]={o_proj_w.shape[0]} must equal attn_packed_dim={shapes.attn_packed_dim}",

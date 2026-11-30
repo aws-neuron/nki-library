@@ -24,22 +24,22 @@ import numpy.typing as npt
 
 # BWMMFunc and _mx_internal_data live in src/ so torch_refs can import them
 # without depending on test/. Re-exported here for existing test callers.
-from nkilib_src.nkilib.core.moe.moe_cte.bwmm_func import BWMMFunc  # noqa: F401
-from nkilib_src.nkilib.core.moe.moe_cte.bwmm_shard_on_block import bwmm_shard_on_block
-from nkilib_src.nkilib.core.moe.moe_cte.bwmm_shard_on_I import (
+from nkilib.core.moe.moe_cte.bwmm_func import BWMMFunc  # noqa: F401
+from nkilib.core.moe.moe_cte.bwmm_shard_on_block import bwmm_shard_on_block
+from nkilib.core.moe.moe_cte.bwmm_shard_on_I import (
     SkipMode,
     blockwise_mm_baseline_shard_intermediate,
     blockwise_mm_baseline_shard_intermediate_hybrid,
     blockwise_mm_shard_intermediate_dropping,
 )
-from nkilib_src.nkilib.core.moe.moe_cte.moe_cte_utils import (
+from nkilib.core.moe.moe_cte.moe_cte_utils import (
     BlockShardStrategy,
 )
-from nkilib_src.nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, QuantizationType
-from nkilib_src.nkilib.experimental.moe.moe_cte.bwmm_shard_on_block_v2 import (
+from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, QuantizationType
+from nkilib.experimental.moe.moe_cte.bwmm_shard_on_block_v2 import (
     bwmm_shard_on_block as bwmm_shard_on_block_v2,
 )
-from nkilib_src.nkilib.experimental.moe.moe_cte.bwmm_shard_on_block_v2 import (
+from nkilib.experimental.moe.moe_cte.bwmm_shard_on_block_v2 import (
     bwmm_shard_on_block_hybrid,
 )
 from typing_extensions import override
@@ -368,7 +368,7 @@ def build_bwmm_inputs(
             B=block_size,
             dma_skip=dma_skip,
             N=N,
-            use_split_padding=False,
+            use_split_padding=non_overlapping_shards,
             vnc_degree=vnc_degree,
             n_block_per_iter=n_block_per_iter,
             alpha=alpha,
@@ -771,7 +771,7 @@ def moe_cte_torch_wrapper(
 ) -> dict:
     """Torch reference wrapper matching moe_cte_kernel_wrapper signature."""
     _ = accumulation_dtype
-    from nkilib_src.nkilib.core.moe.moe_cte.moe_cte_torch import _moe_cte_torch_ref_impl
+    from nkilib.core.moe.moe_cte.moe_cte_torch import _moe_cte_torch_ref_impl
 
     return _moe_cte_torch_ref_impl(
         hidden_states=hidden_states,
@@ -880,6 +880,7 @@ def generate_moe_cte_inputs(
         expert_affinity_multiply_on_I=expert_affinity_multiply_on_I,
         down_bias_tp_degree=down_bias_tp_degree,
         down_bias_tp_rank=down_bias_tp_rank,
+        non_overlapping_shards=block_sharding_strategy == "HI_LO_NO",
         is_block_quant=is_block_quant,
         is_per_tensor=is_per_tensor,
     )
@@ -1031,7 +1032,7 @@ def _shard_on_block_mx_output_validator(
     """
     from inspect import signature
 
-    from nkilib_src.nkilib.core.moe.moe_cte.bwmm_shard_on_block_mx_torch import bwmm_shard_on_block_mx_torch_ref
+    from nkilib.core.moe.moe_cte.bwmm_shard_on_block_mx_torch import bwmm_shard_on_block_mx_torch_ref
 
     from test.integration.nkilib.core.moe.moe_cte.test_utils import (
         gather_from_packed_down,
@@ -1154,7 +1155,7 @@ def moe_cte_output_tensors(
 # Module-level storage for MX _internal data lives in src/ so torch_refs can
 # share state with test input generators without test/ depending on src/. The
 # re-export keeps existing test callers working.
-from nkilib_src.nkilib.core.moe.moe_cte.bwmm_func import (  # noqa: E402, F401
+from nkilib.core.moe.moe_cte.bwmm_func import (  # noqa: E402, F401
     store_mx_internal,
 )
 
@@ -1191,8 +1192,8 @@ def generate_moe_cte_unified_inputs(
 ):
     """Generate inputs dict for unified moe_cte() entry point, compatible with UnitTestFramework.
 
-    Keys match moe_cte() signature: uses spec and quantization_config instead of
-    raw bwmm_func/gate_up_proj_scale/down_proj_scale.
+    Keys match moe_cte() signature: uses spec instead of raw bwmm_func, and passes
+    gate_up_proj_scale/down_proj_scale directly.
 
     Args:
         impl: MoECTEImplementation enum value
@@ -1201,10 +1202,9 @@ def generate_moe_cte_unified_inputs(
     Returns:
         dict with keys matching moe_cte() parameter names
     """
-    from nkilib_src.nkilib.core.moe.moe_cte import (
+    from nkilib.core.moe.moe_cte import (
         MoECTEImplementation,
         MoECTESpec,
-        QuantizationConfig,
         ShardOnBlockConfig,
         ShardOnIConfig,
     )
@@ -1332,7 +1332,7 @@ def generate_moe_cte_unified_inputs(
 
     # Non-MX path: reuse build_bwmm_inputs
     # Map impl back to BWMMFunc for build_bwmm_inputs
-    from nkilib_src.nkilib.core.moe.moe_cte import MoECTEImplementation
+    from nkilib.core.moe.moe_cte import MoECTEImplementation
 
     impl_to_bwmm = {
         MoECTEImplementation.shard_on_block: BWMMFunc.SHARD_ON_BLOCK,
@@ -1399,11 +1399,11 @@ def generate_moe_cte_unified_inputs(
         inputs["gate_and_up_proj_bias"] = raw["gate_and_up_proj_bias"]
     if "down_proj_bias" in raw:
         inputs["down_proj_bias"] = raw["down_proj_bias"]
-    if raw.get("gate_up_proj_scale") is not None or raw.get("down_proj_scale") is not None:
-        inputs["quantization_config"] = QuantizationConfig(
-            gate_up_proj_scale=raw.get("gate_up_proj_scale"),
-            down_proj_scale=raw.get("down_proj_scale"),
-        )
+    # Pass scales directly, not in QuantizationConfig: the tracer does not turn arrays inside a dataclass into tensors
+    if raw.get("gate_up_proj_scale") is not None:
+        inputs["gate_up_proj_scale"] = raw["gate_up_proj_scale"]
+    if raw.get("down_proj_scale") is not None:
+        inputs["down_proj_scale"] = raw["down_proj_scale"]
     for clamp_key in (
         "gate_clamp_upper_limit",
         "gate_clamp_lower_limit",
@@ -1439,7 +1439,7 @@ def moe_cte_unified_output_tensors(
         dict of numpy zero arrays matching expected output shapes
     """
 
-    from nkilib_src.nkilib.core.moe.moe_cte import MoECTEImplementation
+    from nkilib.core.moe.moe_cte import MoECTEImplementation
 
     is_block_parallel = impl in (
         MoECTEImplementation.shard_on_block,

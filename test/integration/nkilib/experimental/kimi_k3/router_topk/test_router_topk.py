@@ -18,7 +18,7 @@ import ml_dtypes
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.kimi_k3.router_topk import (
+from nkilib.experimental.kimi_k3.router_topk import (
     kimi_k3_router_topk,
     kimi_k3_router_topk_torch_ref,
 )
@@ -51,7 +51,7 @@ def _output_tensors(kernel_input):
 
 # fmt: off
 _ROUTER_CASES = [
-    pytest.param(4,   128,  24,  3,  marks=pytest.mark.fast, id="component_T4_H128_E24_k3"),
+    pytest.param(4,   128,  24,  3,  id="component_T4_H128_E24_k3"),
     pytest.param(4,   128, 257, 16,  marks=pytest.mark.fast, id="tail_T4_H128_E257_k16"),
     pytest.param(4,  7168, 896, 16, marks=pytest.mark.fast, id="decode_T4_H7168_E896_k16"),
     pytest.param(128, 7168, 896, 16, id="prefill_T128_H7168_E896_k16"),
@@ -85,7 +85,6 @@ def test_kimi_k3_router_topk(
     )
 
 
-@pytest.mark.fast
 def test_kimi_k3_router_topk_tie_break(
     test_manager: Orchestrator,
     platform_target: Platforms,

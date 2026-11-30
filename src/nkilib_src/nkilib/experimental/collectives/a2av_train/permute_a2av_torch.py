@@ -26,15 +26,15 @@ def _validate_routed_row_permutation(
     packed_source_indices: np.ndarray,
     rank_send_counts: np.ndarray,
 ) -> None:
-    """Validate that peer segments partition a permutation of routed rows."""
+    """Validate that the peer segments are a prefix (all of it, or less) of a permutation of routed rows."""
     if packed_source_indices.ndim != 1 or packed_source_indices.dtype != np.int32:
         raise ValueError("packed_source_indices must be int32 [N]")
     num_rows = packed_source_indices.shape[0]
     rank_send_counts = np.asarray(rank_send_counts).reshape(-1)
     if rank_send_counts.dtype not in (np.int32, np.uint32, np.int64, np.uint64):
         raise ValueError("send_counts must be int32/uint32")
-    if np.any(rank_send_counts < 0) or int(rank_send_counts.sum()) != num_rows:
-        raise ValueError("send_counts must partition the packed vector")
+    if np.any(rank_send_counts < 0) or int(rank_send_counts.sum()) > num_rows:
+        raise ValueError("send_counts must partition a prefix of the packed vector")
     if not np.array_equal(np.sort(packed_source_indices), np.arange(num_rows)):
         raise ValueError("packed_source_indices must be a permutation of routed rows")
 
@@ -45,16 +45,31 @@ def permute_a2av_torch_ref(
     send_counts: np.ndarray,
     recv_capacity: int,
     replica_group: ReplicaGroup,
+    graph_owned_buffers: bool = False,
+    zero_tail: bool = True,
+    given_regroup_indices: np.ndarray = None,
+    *,
+    name_prefix: str = "",
+    read_ready_gate: bool = False,
 ) -> dict:
-    """Gather routed rows and emulate expert-major explicit-displacement A2AV."""
+    """Gather routed rows and emulate expert-major explicit-displacement A2AV.
+
+    The rows past the receive count are always zero, which is valid with or without
+    ``zero_tail``. With several local experts, a ``given_regroup_indices`` replaces the
+    permutation built from the received counts: expert-major row ``r`` is source-major
+    received row ``given_regroup_indices[r]``; the permutation and padded counts then
+    come back as ``[1]`` placeholders, as from the kernel. ``name_prefix`` and
+    ``read_ready_gate`` affect only the compiled kernel.
+    """
+    del zero_tail, name_prefix, read_ready_gate
     num_rows, hidden = hidden_states.shape
     if send_counts.ndim != 2:
         raise ValueError(f"send_counts must have shape [EP, NLE], got {send_counts.shape}")
     ep_size = send_counts.shape[0]
     num_local_experts = send_counts.shape[1]
     rank_send_counts = send_counts.sum(axis=1).astype(np.int64)
-    if int(rank_send_counts.sum()) != num_rows:
-        raise ValueError(f"send_counts must sum to {num_rows}, got {rank_send_counts.sum()}")
+    if int(rank_send_counts.sum()) > num_rows:
+        raise ValueError(f"send_counts must sum to at most {num_rows}, got {rank_send_counts.sum()}")
 
     dtype = hidden_states.dtype
     pg = get_pg(replica_group)
@@ -100,17 +115,21 @@ def permute_a2av_torch_ref(
             recv_flat.reshape(recv_total, hidden),
             dtype,
         )
-        source_starts = np.concatenate([[0], np.cumsum(rank_recv_counts[:-1])])
-        expert_offsets = np.cumsum(recv_expert_counts, axis=1) - recv_expert_counts
-        output_offset = 0
-        for expert in range(num_local_experts):
-            for source in range(ep_size):
-                count = int(recv_expert_counts[source, expert])
-                input_offset = int(source_starts[source] + expert_offsets[source, expert])
-                recv_data[output_offset : output_offset + count, :] = source_major[
-                    input_offset : input_offset + count, :
-                ]
-                output_offset += count
+        if num_local_experts > 1 and given_regroup_indices is not None:
+            gather = np.asarray(given_regroup_indices).reshape(-1)[:recv_total].astype(np.intp)
+            recv_data[:recv_total, :] = source_major[gather, :]
+        else:
+            source_starts = np.concatenate([[0], np.cumsum(rank_recv_counts[:-1])])
+            expert_offsets = np.cumsum(recv_expert_counts, axis=1) - recv_expert_counts
+            output_offset = 0
+            for expert in range(num_local_experts):
+                for source in range(ep_size):
+                    count = int(recv_expert_counts[source, expert])
+                    input_offset = int(source_starts[source] + expert_offsets[source, expert])
+                    recv_data[output_offset : output_offset + count, :] = source_major[
+                        input_offset : input_offset + count, :
+                    ]
+                    output_offset += count
 
     send_displs = np.concatenate([[0], np.cumsum(rank_send_counts[:-1])]).astype(np.uint32)
     recv_displs = np.concatenate([[0], np.cumsum(rank_recv_counts[:-1])]).astype(np.uint32)
@@ -122,11 +141,12 @@ def permute_a2av_torch_ref(
             recv_displs * hidden,
         ]
     )
-    if num_local_experts > 1:
+    if num_local_experts > 1 and given_regroup_indices is None:
         layout = _a2av_packed_regroup_indices_torch_ref(torch.from_numpy(recv_expert_counts), recv_capacity)
         regroup_indices = layout["regroup_indices"].numpy()
         bwmm_counts = layout["bwmm_counts"].numpy()
     else:
+        # One local expert, or a given permutation: the kernel returns placeholders.
         regroup_indices = np.zeros(1, dtype=np.int32)
         bwmm_counts = np.array([recv_capacity], dtype=np.int32)
     return {

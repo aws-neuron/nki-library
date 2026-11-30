@@ -79,7 +79,7 @@ import nki
 import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
-from nkilib_src.nkilib.core.utils.kernel_assert import kernel_assert
+from nkilib.core.utils.kernel_assert import kernel_assert
 
 _PMAX = nl.tile_size.pmax  # 128
 

@@ -47,6 +47,7 @@ import nki.language as nl
 from nki.collectives import ReplicaGroup
 
 from ...core.utils.common_types import QuantizationType
+from ...core.utils.dma_names import dma_name
 from ..transformer.attention_block_tkg import attention_block_tkg
 
 
@@ -103,9 +104,9 @@ def attention_block_tp_kernel(
     dtype = X_shard.dtype
 
     # ── Dispatch: AllGather[TP] the SP token shards -> full [T, H] on every rank.
-    ag_src = nl.ndarray((T_shard, H), dtype=dtype, buffer=nl.private_hbm, name="ag_src")
-    ag_dst = nl.ndarray((T, H), dtype=dtype, buffer=nl.private_hbm, name="ag_dst")
-    nisa.dma_copy(dst=ag_src, src=X_shard)
+    ag_src = nl.ndarray((T_shard, H), dtype=dtype, buffer=nl.shared_hbm, name="ag_src")
+    ag_dst = nl.ndarray((T, H), dtype=dtype, buffer=nl.shared_hbm, name="ag_dst")
+    nisa.dma_copy(dst=ag_src, src=X_shard, name=dma_name("attn_tp_allgather_src_store"))
     ncc.all_gather(dsts=[ag_dst], srcs=[ag_src], replica_group=replica_group, collective_dim=0)
 
     X = ag_dst.reshape((B, S_tkg, H))
@@ -161,10 +162,10 @@ def attention_block_tp_kernel(
 
     # ── Combine: ReduceScatter[TP] sums head-partials across ranks and re-shards
     # over tokens -> [T // num_ranks, H] per rank (SP layout).
-    rs_src = nl.ndarray((T, H), dtype=out.dtype, buffer=nl.private_hbm, name="rs_src")
-    rs_dst = nl.ndarray((T_shard, H), dtype=out.dtype, buffer=nl.private_hbm, name="rs_dst")
+    rs_src = nl.ndarray((T, H), dtype=out.dtype, buffer=nl.shared_hbm, name="rs_src")
+    rs_dst = nl.ndarray((T_shard, H), dtype=out.dtype, buffer=nl.shared_hbm, name="rs_dst")
     result = nl.ndarray((T_shard, H), dtype=out.dtype, buffer=nl.shared_hbm)
-    nisa.dma_copy(dst=rs_src, src=out)
+    nisa.dma_copy(dst=rs_src, src=out, name=dma_name("attn_tp_reduce_scatter_src_store"))
     ncc.reduce_scatter(dsts=[rs_dst], srcs=[rs_src], op=nl.add, replica_group=replica_group, collective_dim=0)
-    nisa.dma_copy(dst=result, src=rs_dst)
+    nisa.dma_copy(dst=result, src=rs_dst, name=dma_name("attn_tp_reduce_scatter_result_load"))
     return result

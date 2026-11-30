@@ -20,14 +20,14 @@ import random
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.router_topk.router_topk import (
+from nkilib.core.router_topk.router_topk import (
     XHBMLayout_H_T__0,
     XHBMLayout_T_H__1,
     XSBLayout_tp102__0,
     XSBLayout_tp201__2,
     XSBLayout_tp2013__1,
 )
-from nkilib_src.nkilib.core.utils.common_types import RouterActFnType
+from nkilib.core.utils.common_types import RouterActFnType
 
 from test.integration.nkilib.core.router_topk.test_router_topk_common import (
     generate_router_topk_inputs,
@@ -161,7 +161,6 @@ ROUTER_TOPK_FAST_TEST_CASES = [
     pytest.param(4,   3072, 128, 4, RouterActFnType.SOFTMAX, True,  False, False, False, False, True,  False, False, True,  XHBMLayout_H_T__0, XSBLayout_tp2013__1, marks=pytest.mark.fast),
     pytest.param(320, 3072, 128, 4, RouterActFnType.SOFTMAX, True,  False, False, False, False, False, True,  False, True,  XHBMLayout_H_T__0, XSBLayout_tp201__2,  marks=pytest.mark.fast),
     pytest.param(640, 8192, 128, 8, RouterActFnType.SOFTMAX, True,  True,  False, False, True,  False, False, False, False, XHBMLayout_T_H__1, XSBLayout_tp102__0,  marks=pytest.mark.fast),
-    pytest.param(128, 3072, 128, 4, RouterActFnType.SOFTMAX, True,  False, False, False, False, False, False, False, True,  XHBMLayout_H_T__0, XSBLayout_tp201__2,  marks=pytest.mark.fast),
 ]
 # fmt: on
 

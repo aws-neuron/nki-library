@@ -20,7 +20,7 @@ import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils.tp_broadcast import tp_broadcast
+from nkilib.core.utils.tp_broadcast import tp_broadcast
 
 from test.integration.nkilib.utils.tensor_generators import np_random_sample
 from test.utils.common_dataclasses import CompilerArgs, Platforms

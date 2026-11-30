@@ -1157,6 +1157,8 @@ def _sequential_store_block(
         # Copy token indices from input to output (only NC0 writes the 2 trailing columns)
         if shard_id == 0:
             token_idx_sb = nl.ndarray((dynamism_cfg.blk_tile_T, BF16_PER_INT32), dtype=io_dtype, buffer=nl.sbuf)
+            # Zero it first: the gather skips padding rows (token index -1), which are still stored
+            nisa.memset(token_idx_sb, 0)
             nisa.dma_copy(
                 src=hidden_input.ap(
                     pattern=[[input_row_stride, dynamism_cfg.blk_tile_T], [1, BF16_PER_INT32]],

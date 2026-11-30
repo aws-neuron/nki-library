@@ -95,15 +95,15 @@ def mlp_cte_mx(
         for shard_idx in range(len(sharding_info.shards)):
             shard = sharding_info.shards[shard_idx]
             _execute_on_shard(
-                shard.shard_mlp_params,
-                sharding_info.sharded_dim,
-                shard,
-                total_programs,
-                program_id,
-                shard_idx,
-                sbm,
-                output_tensor_hbm,
-                output_stored_add_tensor_hbm,
+                shard_mlp_params=shard.shard_mlp_params,
+                sharded_dim=sharding_info.sharded_dim,
+                dim_shard=shard,
+                total_programs=total_programs,
+                program_id=program_id,
+                shard_idx=shard_idx,
+                sbm=sbm,
+                output_tensor_hbm=output_tensor_hbm,
+                output_stored_add_tensor_hbm=output_stored_add_tensor_hbm,
             )
 
     else:  # No SPMD
@@ -113,15 +113,15 @@ def mlp_cte_mx(
             shard_mlp_params=mlp_params,
         )
         _execute_on_shard(
-            mlp_params,
-            ShardedDim.BATCH_X_SEQUENCE_LENGTH,
-            dim_shard,
-            1,
-            0,
-            0,
-            sbm,
-            output_tensor_hbm,
-            output_stored_add_tensor_hbm,
+            shard_mlp_params=mlp_params,
+            sharded_dim=ShardedDim.BATCH_X_SEQUENCE_LENGTH,
+            dim_shard=dim_shard,
+            total_programs=1,
+            program_id=0,
+            shard_idx=0,
+            sbm=sbm,
+            output_tensor_hbm=output_tensor_hbm,
+            output_stored_add_tensor_hbm=output_stored_add_tensor_hbm,
         )
 
     sbm.close_scope()  # mlp_cte_mx
@@ -139,24 +139,30 @@ def _execute_on_shard(
     output_stored_add_tensor_hbm: nl.NkiTensor,
 ):
     constants = build_mlp_cte_constants(
-        shard_mlp_params,
-        sharded_dim,
-        total_programs,
-        sbm,
-        shard_idx,
-        program_id,
-        dim_shard,
+        mlp_params=shard_mlp_params,
+        sharded_dim=sharded_dim,
+        total_programs=total_programs,
+        sbm=sbm,
+        shard_idx=shard_idx,
+        program_id=program_id,
+        dim_shard=dim_shard,
     )
-    tile_info = build_mlp_cte_mx_tile_info(shard_mlp_params, constants, sbm.get_free_space(), sharded_dim, dim_shard)
+    tile_info = build_mlp_cte_mx_tile_info(
+        mlp_params=shard_mlp_params,
+        constants=constants,
+        sbuf_free_space=sbm.get_free_space(),
+        sharded_dim=sharded_dim,
+        dim_shard=dim_shard,
+    )
     _mlp_cte_single_shard(
-        program_id,
-        shard_idx,
-        shard_mlp_params,
-        tile_info,
-        constants,
-        output_tensor_hbm,
-        output_stored_add_tensor_hbm,
-        sbm,
+        program_id=program_id,
+        shard_idx=shard_idx,
+        mlp_params=shard_mlp_params,
+        tile_info=tile_info,
+        constants=constants,
+        output_tensor_hbm=output_tensor_hbm,
+        output_stored_add_tensor_hbm=output_stored_add_tensor_hbm,
+        sbm=sbm,
     )
     cleanup_mlp_cte_constants(shard_mlp_params, sbm)
 
@@ -171,7 +177,8 @@ def _mlp_cte_single_shard(
     output_stored_add_tensor_hbm: nl.NkiTensor,
     sbm: SbufManager,
 ):
-    if constants.sharded_dim == ShardedDim.BATCH_X_SEQUENCE_LENGTH:
+    # The I/O tensors are viewed as [1, B*S, ...] under BxS and intermediate sharding, see _reshape_io_tensor.
+    if constants.sharded_dim in (ShardedDim.BATCH_X_SEQUENCE_LENGTH, ShardedDim.INTERMEDIATE):
         batch_range = 1
     else:
         batch_range = mlp_params.batch_size
@@ -182,32 +189,32 @@ def _mlp_cte_single_shard(
     if preload_w_scales:
         if not mlp_params.skip_gate_proj:
             gate_proj_weight_scales_sbuf = allocate_src_projection_scales(
-                mlp_params,
-                tile_info,
-                constants,
-                f"gate_proj_weight_scales__shard{shard_idx}__prog{program_id}",
-                sbm.alloc_heap,
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                name=f"gate_proj_weight_scales__shard{shard_idx}__prog{program_id}",
+                alloc=sbm.alloc_heap,
             )
             load_source_projection_weight_scales(
-                mlp_params,
-                tile_info,
-                constants,
-                mlp_params.quant_params.gate_w_scale,
-                gate_proj_weight_scales_sbuf,
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                src_proj_scales_hbm=mlp_params.quant_params.gate_w_scale,
+                src_proj_scales_sbuf=gate_proj_weight_scales_sbuf,
             )
         up_proj_weight_scales_sbuf = allocate_src_projection_scales(
-            mlp_params,
-            tile_info,
-            constants,
-            f"up_proj_weight_scales__shard{shard_idx}__prog{program_id}",
-            sbm.alloc_heap,
+            mlp_params=mlp_params,
+            tile_info=tile_info,
+            constants=constants,
+            name=f"up_proj_weight_scales__shard{shard_idx}__prog{program_id}",
+            alloc=sbm.alloc_heap,
         )
         load_source_projection_weight_scales(
-            mlp_params,
-            tile_info,
-            constants,
-            mlp_params.quant_params.up_w_scale,
-            up_proj_weight_scales_sbuf,
+            mlp_params=mlp_params,
+            tile_info=tile_info,
+            constants=constants,
+            src_proj_scales_hbm=mlp_params.quant_params.up_w_scale,
+            src_proj_scales_sbuf=up_proj_weight_scales_sbuf,
         )
 
     gate_up_proj_static_input_scales_sbuf = None
@@ -243,13 +250,13 @@ def _mlp_cte_single_shard(
             name=f'down_proj_static_weight_scales__shard{shard_idx}__prog{program_id}',
         )
         prepare_static_scales(
-            mlp_params,
-            constants,
-            gate_up_proj_static_input_scales_sbuf,
-            down_proj_static_input_scales_sbuf,
-            gate_proj_static_weight_scales_sbuf,
-            up_proj_static_weight_scales_sbuf,
-            down_proj_static_weight_scales_sbuf,
+            mlp_params=mlp_params,
+            constants=constants,
+            gate_up_proj_static_input_scales_sbuf=gate_up_proj_static_input_scales_sbuf,
+            down_proj_static_input_scales_sbuf=down_proj_static_input_scales_sbuf,
+            gate_proj_static_weight_scales_sbuf=gate_proj_static_weight_scales_sbuf,
+            up_proj_static_weight_scales_sbuf=up_proj_static_weight_scales_sbuf,
+            down_proj_static_weight_scales_sbuf=down_proj_static_weight_scales_sbuf,
         )
 
     for batch_idx in range(batch_range):
@@ -260,14 +267,14 @@ def _mlp_cte_single_shard(
 
             src_proj_res_sbuf_list = []
             allocate_intermediate_tensor_tile(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                "src_proj_res_sbuf",
-                constants.compute_data_type,
-                src_proj_res_sbuf_list,
-                sbm.alloc_stack,
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                indices=indices,
+                name="src_proj_res_sbuf",
+                dtype=constants.compute_data_type,
+                intermediate_tensor_sbuf_list=src_proj_res_sbuf_list,
+                alloc=sbm.alloc_stack,
             )
 
             sbm.open_scope(name='gate_up_projection')
@@ -275,89 +282,89 @@ def _mlp_cte_single_shard(
             hidden_tile_sbuf_list = []
             hidden_tile_scales_sbuf_list = []
             allocate_hidden_tensor_tile(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                hidden_tile_sbuf_list,
-                hidden_tile_scales_sbuf_list,
-                sbm.alloc_stack,
-                sbm.alloc_stack,
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                indices=indices,
+                hidden_tile_sbuf_list=hidden_tile_sbuf_list,
+                hidden_tile_scales_sbuf_list=hidden_tile_scales_sbuf_list,
+                alloc_tile=sbm.alloc_stack,
+                alloc_scale=sbm.alloc_stack,
             )
 
             load_hidden_tensor_tile_and_scales(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                hidden_tile_sbuf_list,
-                hidden_tile_scales_sbuf_list,
-                sbm,
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                indices=indices,
+                output_tile_sbuf_list=hidden_tile_sbuf_list,
+                output_tile_scales_sbuf_list=hidden_tile_scales_sbuf_list,
+                sbm=sbm,
             )
 
             src_proj_weights_sbuf_list = []
             allocate_src_projection_weights(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                src_proj_weights_sbuf_list,
-                sbm.alloc_stack,
-                sbm,
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                indices=indices,
+                src_proj_weights_sbuf_list=src_proj_weights_sbuf_list,
+                alloc=sbm.alloc_stack,
+                sbm=sbm,
             )
 
             if not mlpp_has_dma_xpose(mlp_params):
                 transpose_source_tensor_tile(
-                    mlp_params,
-                    tile_info,
-                    constants,
-                    indices,
-                    hidden_tile_sbuf_list,
-                    hidden_tile_sbuf_list,
-                    sbm,
+                    mlp_params=mlp_params,
+                    tile_info=tile_info,
+                    constants=constants,
+                    indices=indices,
+                    source_tile_sbuf_list=hidden_tile_sbuf_list,
+                    output_tile_sbuf_list=hidden_tile_sbuf_list,
+                    sbm=sbm,
                 )
 
             if not mlp_params.skip_gate_proj:
                 perform_gate_up_projection(
-                    mlp_params,
-                    tile_info,
-                    constants,
-                    indices,
-                    GateUpDim.GATE,
-                    hidden_tile_sbuf_list,
-                    src_proj_weights_sbuf_list,
-                    gate_proj_static_weight_scales_sbuf,
-                    gate_proj_weight_scales_sbuf,
-                    hidden_tile_scales_sbuf_list,
-                    src_proj_res_sbuf_list,
-                    sbm,
+                    mlp_params=mlp_params,
+                    tile_info=tile_info,
+                    constants=constants,
+                    indices=indices,
+                    gate_or_up=GateUpDim.GATE,
+                    source_tile_sbuf_list=hidden_tile_sbuf_list,
+                    weights_sbuf_list=src_proj_weights_sbuf_list,
+                    static_scales_sbuf=gate_proj_static_weight_scales_sbuf,
+                    weight_scales_sbuf=gate_proj_weight_scales_sbuf,
+                    hidden_scales_sbuf_list=hidden_tile_scales_sbuf_list,
+                    proj_results_sbuf_list=src_proj_res_sbuf_list,
+                    sbm=sbm,
                 )
 
             perform_gate_up_projection(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                GateUpDim.UP,
-                hidden_tile_sbuf_list,
-                src_proj_weights_sbuf_list,
-                up_proj_static_weight_scales_sbuf,
-                up_proj_weight_scales_sbuf,
-                hidden_tile_scales_sbuf_list,
-                src_proj_res_sbuf_list,
-                sbm,
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                indices=indices,
+                gate_or_up=GateUpDim.UP,
+                source_tile_sbuf_list=hidden_tile_sbuf_list,
+                weights_sbuf_list=src_proj_weights_sbuf_list,
+                static_scales_sbuf=up_proj_static_weight_scales_sbuf,
+                weight_scales_sbuf=up_proj_weight_scales_sbuf,
+                hidden_scales_sbuf_list=hidden_tile_scales_sbuf_list,
+                proj_results_sbuf_list=src_proj_res_sbuf_list,
+                sbm=sbm,
             )
 
             sbm.close_scope()  # gate_up_projection (free hidden_tile_scales_sbuf)
 
             output_tile_sbuf_list = []
             allocate_output_tensor_tile(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                output_tile_sbuf_list,
-                sbm.alloc_heap,
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                indices=indices,
+                output_tile_sbuf_list=output_tile_sbuf_list,
+                alloc=sbm.alloc_heap,
             )
 
             intermediate_dequant_scales_sbuf_list = []
@@ -376,65 +383,65 @@ def _mlp_cte_single_shard(
 
             intermediate_tensor_sbuf_list = []
             allocate_intermediate_tensor_tile(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                'intermediate_tensor',
-                constants.down_proj_quant_data_type,
-                intermediate_tensor_sbuf_list,
-                sbm.alloc_heap,
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                indices=indices,
+                name='intermediate_tensor',
+                dtype=constants.down_proj_quant_data_type,
+                intermediate_tensor_sbuf_list=intermediate_tensor_sbuf_list,
+                alloc=sbm.alloc_heap,
             )
 
             perform_intermediate_quantization(
-                mlp_params,
-                tile_info,
-                constants,
-                bxs_tile_idx,
-                src_proj_res_sbuf_list,
-                intermediate_tensor_sbuf_list,
-                intermediate_dequant_scales_sbuf_list,
-                down_proj_static_input_scales_sbuf,
-                sbm,
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                bxs_tile_idx=bxs_tile_idx,
+                src_proj_res_sbuf_list=src_proj_res_sbuf_list,
+                quantized_output_sbuf_list=intermediate_tensor_sbuf_list,
+                dequant_scales_output_sbuf_list=intermediate_dequant_scales_sbuf_list,
+                static_input_quant_scale_sbuf=down_proj_static_input_scales_sbuf,
+                sbm=sbm,
             )
 
             sbm.close_scope()  # intermediate_alive
 
             down_proj_weights_sbuf_list = []
             allocate_down_projection_weights(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                down_proj_weights_sbuf_list,
-                sbm.alloc_heap,
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                indices=indices,
+                down_proj_weights_sbuf=down_proj_weights_sbuf_list,
+                alloc=sbm.alloc_heap,
             )
 
             down_proj_scales_sbuf_list = []
             if preload_w_scales:
                 allocate_down_projection_scales(
-                    mlp_params,
-                    tile_info,
-                    constants,
-                    indices,
-                    down_proj_scales_sbuf_list,
-                    sbm.alloc_heap,
+                    mlp_params=mlp_params,
+                    tile_info=tile_info,
+                    constants=constants,
+                    indices=indices,
+                    down_proj_scales_sbuf_list=down_proj_scales_sbuf_list,
+                    alloc=sbm.alloc_heap,
                 )
 
             perform_down_projection(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                intermediate_tensor_sbuf_list,
-                mlp_params.down_proj_weights_tensor,
-                down_proj_weights_sbuf_list,
-                None,
-                down_proj_static_weight_scales_sbuf,
-                intermediate_dequant_scales_sbuf_list,
-                down_proj_scales_sbuf_list,
-                output_tile_sbuf_list,
-                sbm,
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                indices=indices,
+                source_tile_sbuf_list=intermediate_tensor_sbuf_list,
+                weights_tensor_hbm=mlp_params.down_proj_weights_tensor,
+                weights_sbuf_list=down_proj_weights_sbuf_list,
+                bias_tensor_sbuf=None,
+                static_scales_sbuf=down_proj_static_weight_scales_sbuf,
+                source_dequant_scales_sbuf_list=intermediate_dequant_scales_sbuf_list,
+                weight_dequant_scales_sbuf_list=down_proj_scales_sbuf_list,
+                output_tile_sbuf_list=output_tile_sbuf_list,
+                sbm=sbm,
             )
 
             if preload_w_scales:
@@ -450,29 +457,29 @@ def _mlp_cte_single_shard(
 
             if constants.sharded_dim == ShardedDim.INTERMEDIATE:
                 sync_down_proj_results_across_int_dim(
-                    mlp_params,
-                    tile_info,
-                    constants,
-                    indices,
-                    output_tile_sbuf_list,
-                    sbm,
+                    mlp_params=mlp_params,
+                    tile_info=tile_info,
+                    constants=constants,
+                    indices=indices,
+                    output_tile_sbuf_list=output_tile_sbuf_list,
+                    sbm=sbm,
                 )
                 store_half_hidden_tensor_tile(
-                    mlp_params,
-                    tile_info,
-                    constants,
-                    indices,
-                    output_tile_sbuf_list,
-                    output_tensor_hbm,
+                    mlp_params=mlp_params,
+                    tile_info=tile_info,
+                    constants=constants,
+                    indices=indices,
+                    hidden_tile_sbuf=output_tile_sbuf_list,
+                    output_tensor_hbm=output_tensor_hbm,
                 )
             else:
                 store_hidden_tensor_tile(
-                    mlp_params,
-                    tile_info,
-                    constants,
-                    indices,
-                    output_tile_sbuf_list,
-                    output_tensor_hbm,
+                    mlp_params=mlp_params,
+                    tile_info=tile_info,
+                    constants=constants,
+                    indices=indices,
+                    hidden_tile_sbuf=output_tile_sbuf_list,
+                    output_tensor_hbm=output_tensor_hbm,
                 )
 
             for bxs_subtile_idx in range(len(output_tile_sbuf_list)):

@@ -18,8 +18,8 @@ from typing import final
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.subkernels.build_all_to_all_v_metadata import build_all_to_all_v_metadata
-from nkilib_src.nkilib.experimental.subkernels.build_all_to_all_v_metadata_torch import (
+from nkilib.experimental.subkernels.build_all_to_all_v_metadata import build_all_to_all_v_metadata
+from nkilib.experimental.subkernels.build_all_to_all_v_metadata_torch import (
     build_all_to_all_v_metadata_torch_ref,
 )
 
@@ -35,12 +35,12 @@ PARAMS = [
     (2, 1,  8, 256, 128),
     (2, 4,  4, 128, 128),
     (2, 8,  2, 16,  16),
-    (2, 16, 2, 8,   8),
+    pytest.param(2, 16, 2, 8,   8, marks=pytest.mark.fast),
     (2, 32, 4, 16,  16),
     (2, 32, 4, 128, 128),
     (2, 512, 8, 1024, 1024),
     # RG size < E
-    (2, 1,  8, 256, 16),
+    pytest.param(2, 1,  8, 256, 16, marks=pytest.mark.fast),
     (2, 32, 4, 128, 16),
     (2, 512, 8, 1024, 256),
 ]
@@ -55,7 +55,6 @@ PARAMS = [
 class TestBuildAllToAllVMetadataKernel:
     """Test class for build_all_to_all_v_metadata subkernel."""
 
-    @pytest.mark.fast
     @pytest.mark.parametrize(PARAM_NAMES, PARAMS)
     def test_build_all_to_all_v_metadata(
         self,

@@ -19,13 +19,13 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.core.rmsnorm.rmsnorm_quant import (
+from nkilib.core.rmsnorm.rmsnorm_quant import (
     RmsNormQuantKernelArgs,
     rmsnorm_quant_kernel,
 )
-from nkilib_src.nkilib.core.rmsnorm.rmsnorm_quant_torch import rmsnorm_quant_torch_ref
-from nkilib_src.nkilib.core.utils.common_types import DtypeMode, NormType, QuantizationType
-from nkilib_src.nkilib.core.utils.kernel_assert import kernel_assert
+from nkilib.core.rmsnorm.rmsnorm_quant_torch import rmsnorm_quant_torch_ref
+from nkilib.core.utils.common_types import DtypeMode, NormType, QuantizationType
+from nkilib.core.utils.kernel_assert import kernel_assert
 from typing_extensions import override
 
 try:

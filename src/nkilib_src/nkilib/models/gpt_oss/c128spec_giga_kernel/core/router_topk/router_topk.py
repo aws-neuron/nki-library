@@ -594,6 +594,10 @@ def router_topk(
     router_indexes_topk_truek_sb_fp32 = nl.ndarray((t_p_dim, num_t_tiles, k), dtype=nl.float32, buffer=nl.sbuf)
 
     tmp_buffer = nl.ndarray((t_p_dim, 8), dtype=router_indexes_topk_sb.dtype, buffer=nl.sbuf)
+    # Without stored indices, the top-k one-hot mask is one comparison of the logits against the k-th largest value
+    # per token instead of find_index8, an index cast and k (equal, add) pairs. An exact tie between the k-th and the
+    # (k+1)-th logit selects both experts.
+    _thresh_mask = skip_store_expert_index and not use_indirect_dma_scatter
 
     for t_tile in tiled_range.TiledRange(T_local, ST_F_MAX):
         t_tile_size_actual = t_tile.size
@@ -608,6 +612,8 @@ def router_topk(
             src=router_logits_top8_sb[:t_tile_size_actual, :k],
         )  # Take the topK values from the 8 --> [t_tile_size:k]
 
+        if _thresh_mask:
+            continue  # the one-hot mask is a threshold compare on the values; no indices needed
         # Now get the indexes (locations) of those top-8 values.
         # returns [t_tile_size,8], take [t_tile_size,K] slice
 
@@ -871,21 +877,32 @@ def router_topk(
 
                 # mask_sbuf = nisa.memset((t_p_dim, E), 0.0, dtype=router_logits_sb.dtype, engine=nisa.engine.gpsimd)
                 mask_sbuf = nl.ndarray(shape=(t_tile_size, E), dtype=router_logits_sb.dtype, buffer=nl.sbuf)
+                if _thresh_mask:
+                    # 1.0 where the logit is at least the k-th largest value of its token: the top-k one-hot mask in one op.
+                    nisa.tensor_scalar(
+                        dst=mask_sbuf[:t_tile_size, :],
+                        data=topk_input_sb[:t_tile_size, t_tile_idx, :],
+                        op0=nl.greater_equal,
+                        operand0=router_logits_topk_sb[:t_tile_size, t_tile_idx, k - 1 : k],
+                    )
                 mask_sbuf_u32 = mask_sbuf.view(nl.uint32)
                 # Keep GpSimd and Vector free while zeroing through an integer view so
                 # NaN/Inf bit patterns cannot survive multiplication by zero.
-                nisa.tensor_scalar(
-                    dst=mask_sbuf_u32,
-                    data=mask_sbuf_u32,
-                    op0=nl.multiply,
-                    operand0=0,
-                    op1=None,
-                    engine=nisa.engine.scalar,
-                )
+                if not _thresh_mask:
+                    nisa.tensor_scalar(
+                        dst=mask_sbuf_u32,
+                        data=mask_sbuf_u32,
+                        op0=nl.multiply,
+                        operand0=0,
+                        op1=None,
+                        engine=nisa.engine.scalar,
+                    )
 
-                # [1,E] tensor of incrementing ints
-                expert_num_idx_arr_sbuf = nl.ndarray((t_p_dim, E), dtype=router_indexes_topk_sb.dtype, buffer=nl.sbuf)
-                nisa.iota(dst=expert_num_idx_arr_sbuf, pattern=[[1, E]], offset=0, channel_multiplier=0)
+                    # [1,E] tensor of incrementing ints
+                    expert_num_idx_arr_sbuf = nl.ndarray(
+                        (t_p_dim, E), dtype=router_indexes_topk_sb.dtype, buffer=nl.sbuf
+                    )
+                    nisa.iota(dst=expert_num_idx_arr_sbuf, pattern=[[1, E]], offset=0, channel_multiplier=0)
 
                 """
                 nl.equal is a tensor_scalar where a broadcastable vector is compared against a tensor.
@@ -893,7 +910,7 @@ def router_topk(
                 So one side of the equals must be a vector, hence we iterate through the 'k' column-vectors
                 of router_indexes_topk_truek_sb_fp32.
                 """
-                for expert_idx in range(k):
+                for expert_idx in range(0 if _thresh_mask else k):
                     # router_indexes_topk_truek_sb_fp32 is [t_p_dim, num_t_tiles,k].
                     # We take [T,1] column slices and compare against the [1,E] expert_num_idx_arr_sbuf tensor.
                     # Broadcast rules mean that this becomes a [t_p_dim,E] vs [t_p_dim,E] comparison.

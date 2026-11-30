@@ -78,12 +78,17 @@ def adam_kernel(
         - Uses L2 regularization: grad = grad + lambda * param
         - For decoupled weight decay (AdamW), use adamw_kernel instead
         - FP16 tensors compute in FP32 SBUF and store back in FP16.
-          BF16 and FP32 arithmetic is unchanged.
+          BF16 and FP32 tensors compute in SBUF tiles of their own dtype.
+        - FP32 parameters and gradients also support BF16 moment tensors.
+          All active moments, including AMSGrad when enabled, must share one dtype.
+          Moments compute in FP32 and retain their input dtype on output.
 
     Pseudocode:
         # Adam with L2 regularization
         grad = grad + wd_factor * param
-        exp_avg = beta1 * exp_avg + (1 - beta1) * grad
+        exp_avg = lerp(exp_avg, grad, 1 - beta1)
+        # lerp as in torch.lerp: exp_avg + w * (grad - exp_avg) if w < 0.5,
+        # else grad - (1 - w) * (grad - exp_avg)
         exp_avg_sq = beta2 * exp_avg_sq + (1 - beta2) * grad^2
         denom = sqrt(exp_avg_sq) * inv_bc2_sqrt + eps
         update = exp_avg / denom * step_size
@@ -176,11 +181,16 @@ def adamw_kernel(
         - Uses decoupled weight decay: param = param * wd_factor - update
         - For L2 regularization (Adam), use adam_kernel instead
         - FP16 tensors compute in FP32 SBUF and store back in FP16.
-          BF16 and FP32 arithmetic is unchanged.
+          BF16 and FP32 tensors compute in SBUF tiles of their own dtype.
+        - FP32 parameters and gradients also support BF16 moment tensors.
+          All active moments, including AMSGrad when enabled, must share one dtype.
+          Moments compute in FP32 and retain their input dtype on output.
 
     Pseudocode:
         # AdamW with decoupled weight decay
-        exp_avg = beta1 * exp_avg + (1 - beta1) * grad
+        exp_avg = lerp(exp_avg, grad, 1 - beta1)
+        # lerp as in torch.lerp: exp_avg + w * (grad - exp_avg) if w < 0.5,
+        # else grad - (1 - w) * (grad - exp_avg)
         exp_avg_sq = beta2 * exp_avg_sq + (1 - beta2) * grad^2
         denom = sqrt(exp_avg_sq) * inv_bc2_sqrt + eps
         update = exp_avg / denom * step_size
@@ -219,9 +229,9 @@ def adamw_kernel(
     )
 
 
-# Each step holds parameter, gradient, two moments, and a temporary SBUF tile;
-# AMSGrad adds a max-moment tile. FP16 inputs compute in FP32 SBUF and use the
-# FP32 tile width. BF16 keeps its existing SBUF dtype and wider tile.
+# Tile widths in elements per partition. The pipelined tile loop keeps three tiles in SBUF: the next tile's loads
+# (parameter, gradient, two moments), the current tile's front half (those and its temporaries) and the previous
+# tile's back half; AMSGrad adds a max-moment tile to each. FP16 inputs compute in FP32 SBUF and use the FP32 width.
 _F_SIZE_BF16 = 4096
 _F_SIZE_F32 = 2048
 
@@ -256,13 +266,21 @@ def _validate_adam_inputs(
         exp_avg_sq_ptr.shape == param_ptr.shape,
         f"exp_avg_sq_ptr shape {exp_avg_sq_ptr.shape} must equal {param_ptr.shape}",
     )
+    # TODO: Audit caller requirements before extending mixed-precision support to:
+    # - FP32 parameters/moments with BF16 or FP16 gradients.
+    # - BF16 or FP16 parameters/gradients with FP32 moments.
+    # Define master-weight ownership in the caller; select FP32 computation and
+    # matching tile sizes independently of storage dtype, and preserve output dtypes.
+    # Add multi-step numerical and storage-dtype tests, including AMSGrad and tiny
+    # gradients, and validate on hardware before relaxing these dtype checks.
     kernel_assert(grad_ptr.dtype == param_ptr.dtype, f"grad_ptr dtype {grad_ptr.dtype} must equal {param_ptr.dtype}")
     kernel_assert(
-        exp_avg_ptr.dtype == param_ptr.dtype, f"exp_avg_ptr dtype {exp_avg_ptr.dtype} must equal {param_ptr.dtype}"
+        exp_avg_ptr.dtype == param_ptr.dtype or (param_ptr.dtype == nl.float32 and exp_avg_ptr.dtype == nl.bfloat16),
+        f"exp_avg_ptr dtype {exp_avg_ptr.dtype} must equal {param_ptr.dtype}, or be bfloat16 for float32 parameters",
     )
     kernel_assert(
-        exp_avg_sq_ptr.dtype == param_ptr.dtype,
-        f"exp_avg_sq_ptr dtype {exp_avg_sq_ptr.dtype} must equal {param_ptr.dtype}",
+        exp_avg_sq_ptr.dtype == exp_avg_ptr.dtype,
+        f"exp_avg_sq_ptr dtype {exp_avg_sq_ptr.dtype} must equal exp_avg_ptr dtype {exp_avg_ptr.dtype}",
     )
     if amsgrad:
         kernel_assert(
@@ -270,8 +288,8 @@ def _validate_adam_inputs(
             f"max_exp_avg_sq_ptr shape {max_exp_avg_sq_ptr.shape} must equal {param_ptr.shape}",
         )
         kernel_assert(
-            max_exp_avg_sq_ptr.dtype == param_ptr.dtype,
-            f"max_exp_avg_sq_ptr dtype {max_exp_avg_sq_ptr.dtype} must equal {param_ptr.dtype}",
+            max_exp_avg_sq_ptr.dtype == exp_avg_ptr.dtype,
+            f"max_exp_avg_sq_ptr dtype {max_exp_avg_sq_ptr.dtype} must equal exp_avg_ptr dtype {exp_avg_ptr.dtype}",
         )
 
     scalar_shape = (nl.tile_size.pmax, 1)
@@ -298,13 +316,51 @@ def _validate_adam_inputs(
     kernel_assert(eps >= 0.0, f"eps must be nonnegative, got {eps}")
 
 
-def _adam_tile_compute(
-    param: nl.NkiTensor,
-    grad: nl.NkiTensor,
-    exp_avg: nl.NkiTensor,
-    exp_avg_sq: nl.NkiTensor,
-    max_exp_avg_sq: nl.NkiTensor | None,
-    step_size: nl.NkiTensor,
+def _scalar_rows(scalar: nl.NkiTensor, parts: int) -> nl.NkiTensor:
+    """The first `parts` partitions of a [P_MAX, 1] scalar tensor (all of it for a full tile)."""
+    return scalar if parts == nl.tile_size.pmax else scalar[0:parts, 0:1]
+
+
+def _adam_tile_load(
+    ptrs: tuple,
+    shape: tuple[int, int],
+    access_pattern: list[list[int]],
+    offset: int,
+    amsgrad: bool,
+) -> list[nl.NkiTensor]:
+    """
+    Load one tile of the parameter, gradient and moments from HBM into SBUF.
+
+    FP16 HBM tensors are loaded into FP32 SBUF tiles and rounded back to FP16 on store. BF16 and FP32 tiles keep
+    the parameter's dtype; BF16 moments of FP32 parameters are loaded into FP32 tiles.
+
+    Args:
+        ptrs (tuple): param_ptr, grad_ptr, exp_avg_ptr, exp_avg_sq_ptr and max_exp_avg_sq_ptr on HBM
+        shape (tuple[int, int]): SBUF tile shape
+        access_pattern (list[list[int]]): HBM access pattern of the tile
+        offset (int): HBM element offset of the tile
+        amsgrad (bool): If True, also load the max second moment
+
+    Returns:
+        list[nl.NkiTensor]: param, grad, exp_avg, exp_avg_sq (and max_exp_avg_sq) SBUF tiles
+    """
+    param_ptr = ptrs[0]
+    tile_dtype = nl.float32 if param_ptr.dtype == nl.float16 else param_ptr.dtype
+    tiles = []
+    for ptr in ptrs[:4] + (ptrs[4:5] if amsgrad else ()):
+        tile = nl.ndarray(shape, dtype=tile_dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=tile, src=ptr.ap(access_pattern, offset))
+        tiles.append(tile)
+    return tiles
+
+
+def _adam_tile_front(
+    tiles: list[nl.NkiTensor],
+    exp_avg_out: nl.NkiTensor,
+    exp_avg_sq_out: nl.NkiTensor,
+    max_exp_avg_sq_out: nl.NkiTensor,
+    access_pattern: list[list[int]],
+    offset: int,
     inv_bc2_sqrt: nl.NkiTensor,
     weight_decay: nl.NkiTensor,
     beta1: float,
@@ -316,70 +372,120 @@ def _adam_tile_compute(
     amsgrad: bool,
 ):
     """
-    Pure Adam compute for one tile.
+    First half of one tile's update: the moments, their stores, and the reciprocal of the denominator.
 
-    All inputs/outputs are SBUF tensors. Performs the core Adam/AdamW/AMSGrad
-    update computation including moment updates and parameter updates.
+    The lerp difference, beta2 * exp_avg_sq and the denominator each get a tile of their own, so that no instruction
+    waits for another engine to finish reading a tile it would overwrite.
 
     Args:
-        param (nl.NkiTensor): Parameter tensor in SBUF
-        grad (nl.NkiTensor): Gradient tensor in SBUF
-        exp_avg (nl.NkiTensor): First moment estimate in SBUF
-        exp_avg_sq (nl.NkiTensor): Second moment estimate in SBUF
-        max_exp_avg_sq (nl.NkiTensor): Max second moment (AMSGrad only) in SBUF
-        step_size (nl.NkiTensor): Bias-corrected learning rate in SBUF
-        inv_bc2_sqrt (nl.NkiTensor): Inverse bias correction sqrt in SBUF
-        weight_decay (nl.NkiTensor): Weight decay factor in SBUF
+        tiles (list[nl.NkiTensor]): SBUF tiles from _adam_tile_load
+        exp_avg_out (nl.NkiTensor): [...], Output first moment on HBM
+        exp_avg_sq_out (nl.NkiTensor): [...], Output second moment on HBM
+        max_exp_avg_sq_out (nl.NkiTensor): [...], Output max second moment on HBM (AMSGrad only)
+        access_pattern (list[list[int]]): HBM access pattern of the tile
+        offset (int): HBM element offset of the tile
+        inv_bc2_sqrt (nl.NkiTensor): [tile partitions, 1], Inverse bias correction sqrt in SBUF
+        weight_decay (nl.NkiTensor): [tile partitions, 1], Weight decay factor in SBUF
         beta1 (float): First moment decay factor
         beta2 (float): Second moment decay factor
         eps (float): Epsilon for numerical stability
         one_minus_beta1 (float): 1 - beta1
         one_minus_beta2 (float): 1 - beta2
-        decoupled_wd (bool): If True, use AdamW decoupled weight decay
+        decoupled_wd (bool): If True, AdamW (no L2 term)
         amsgrad (bool): If True, use AMSGrad variant
 
     Returns:
-        tuple: (param, exp_avg, exp_avg_sq, max_exp_avg_sq) updated tensors
+        tuple: param, grad, exp_avg and the reciprocal denominator, for _adam_tile_back
     """
-    temp0 = nl.ndarray(exp_avg.shape, dtype=exp_avg.dtype, buffer=nl.sbuf)
+    param, grad, exp_avg, exp_avg_sq = tiles[:4]
     if not decoupled_wd:
         nisa.scalar_tensor_tensor(
             dst=grad, data=param, op0=nl.multiply, operand0=weight_decay, op1=nl.add, operand1=grad
         )
 
-    # First moment: exp_avg = beta1 * exp_avg + (1 - beta1) * grad
-    nisa.tensor_scalar(dst=temp0, data=exp_avg, op0=nl.multiply, operand0=beta1, engine=nisa.scalar_engine)
-    nisa.scalar_tensor_tensor(
-        dst=exp_avg, data=grad, op0=nl.multiply, operand0=one_minus_beta1, op1=nl.add, operand1=temp0
-    )
-
-    # Second moment: exp_avg_sq = beta2 * exp_avg_sq + (1 - beta2) * grad^2
-    nisa.tensor_scalar(dst=temp0, data=exp_avg_sq, op0=nl.multiply, operand0=beta2, engine=nisa.scalar_engine)
-    nisa.tensor_tensor(dst=grad, data1=grad, data2=grad, op=nl.multiply)  # grad = grad^2
-    nisa.scalar_tensor_tensor(
-        dst=exp_avg_sq, data=grad, op0=nl.multiply, operand0=one_minus_beta2, op1=nl.add, operand1=temp0
-    )
-
-    # AMSGrad: denom_src = max(max_exp_avg_sq, exp_avg_sq)
-    if amsgrad:
-        nisa.tensor_tensor(dst=max_exp_avg_sq, data1=max_exp_avg_sq, data2=exp_avg_sq, op=nl.maximum)
-        denom_src = max_exp_avg_sq
+    # First moment as torch.lerp(exp_avg, grad, weight=1 - beta1), without the bias of fp32
+    # beta1 + (1 - beta1) != 1. Like torch.lerp, start from the endpoint nearer the result:
+    # with weight >= 0.5, exp_avg + weight * (grad - exp_avg) loses grad when |grad| << |exp_avg|.
+    diff = nl.ndarray(exp_avg.shape, dtype=exp_avg.dtype, buffer=nl.sbuf)
+    if one_minus_beta1 >= 0.5:
+        # exp_avg = grad + beta1 * (exp_avg - grad)
+        nisa.tensor_tensor(dst=diff, data1=exp_avg, data2=grad, op=nl.subtract)
+        nisa.scalar_tensor_tensor(dst=exp_avg, data=diff, op0=nl.multiply, operand0=beta1, op1=nl.add, operand1=grad)
     else:
-        denom_src = exp_avg_sq
+        # exp_avg = exp_avg + (1 - beta1) * (grad - exp_avg)
+        nisa.tensor_tensor(dst=diff, data1=grad, data2=exp_avg, op=nl.subtract)
+        nisa.scalar_tensor_tensor(
+            dst=exp_avg, data=diff, op0=nl.multiply, operand0=one_minus_beta1, op1=nl.add, operand1=exp_avg
+        )
+    nisa.dma_copy(dst=exp_avg_out.ap(access_pattern, offset), src=exp_avg)
 
-    # denom = sqrt(denom_src) * inv_bc2_sqrt + eps; update = exp_avg / denom * step_size
-    nisa.activation(dst=temp0, op=nl.sqrt, data=denom_src)
+    # Second moment: exp_avg_sq = beta2 * exp_avg_sq + (1 - beta2) * grad^2. grad^2 is a Scalar Engine square, so
+    # the Vector Engine, which bounds the kernel, has one instruction less per tile.
+    exp_avg_sq_scaled = nl.ndarray(exp_avg.shape, dtype=exp_avg.dtype, buffer=nl.sbuf)
     nisa.tensor_scalar(
-        dst=temp0,
-        data=temp0,
+        dst=exp_avg_sq_scaled, data=exp_avg_sq, op0=nl.multiply, operand0=beta2, engine=nisa.scalar_engine
+    )
+    grad_sq = nl.ndarray(exp_avg.shape, dtype=exp_avg.dtype, buffer=nl.sbuf)
+    nisa.activation(dst=grad_sq, op=nl.square, data=grad)
+    nisa.scalar_tensor_tensor(
+        dst=exp_avg_sq, data=grad_sq, op0=nl.multiply, operand0=one_minus_beta2, op1=nl.add, operand1=exp_avg_sq_scaled
+    )
+    nisa.dma_copy(dst=exp_avg_sq_out.ap(access_pattern, offset), src=exp_avg_sq)
+
+    denom_src = exp_avg_sq
+    if amsgrad:
+        max_exp_avg_sq = tiles[4]
+        nisa.tensor_tensor(dst=max_exp_avg_sq, data1=max_exp_avg_sq, data2=exp_avg_sq, op=nl.maximum)
+        nisa.dma_copy(dst=max_exp_avg_sq_out.ap(access_pattern, offset), src=max_exp_avg_sq)
+        denom_src = max_exp_avg_sq
+
+    # recip = 1 / (sqrt(denom_src) * inv_bc2_sqrt + eps)
+    # The Scalar Engine sqrt (activation table) is hundreds of fp32 ulp off over the range of
+    # exp_avg_sq, but rounds correctly to bf16 for 1e-24 <= v <= 1e24. FP32 tiles (FP32 and FP16
+    # state) use the correctly rounded GpSimd sqrt where it exists (NeuronCore-v4 and later).
+    recip = nl.ndarray(exp_avg.shape, dtype=exp_avg.dtype, buffer=nl.sbuf)
+    if recip.dtype == nl.float32 and nisa.get_nc_version() >= nisa.nc_version.gen4:
+        nisa.activation(dst=recip, op=nl.sqrt, data=denom_src, engine=nisa.engine.gpsimd)
+    else:
+        nisa.activation(dst=recip, op=nl.sqrt, data=denom_src)
+    nisa.tensor_scalar(
+        dst=recip,
+        data=recip,
         op0=nl.multiply,
         operand0=inv_bc2_sqrt,
         op1=nl.add,
         operand1=eps,
         engine=nisa.scalar_engine,
     )
-    nisa.activation(dst=temp0, data=temp0, op=nl.reciprocal)
-    nisa.tensor_tensor(dst=grad, data1=exp_avg, data2=temp0, op=nl.multiply)
+    # Vector Engine reciprocal: correctly rounded fp32 (the activation table is ~15-25 ulp off).
+    nisa.reciprocal(dst=recip, data=recip)
+    return param, grad, exp_avg, recip
+
+
+def _adam_tile_back(
+    front: tuple,
+    param_out: nl.NkiTensor,
+    access_pattern: list[list[int]],
+    offset: int,
+    step_size: nl.NkiTensor,
+    weight_decay: nl.NkiTensor,
+    decoupled_wd: bool,
+):
+    """
+    Second half of one tile's update: the parameter update and its store.
+
+    Args:
+        front (tuple): param, grad, exp_avg and the reciprocal denominator from _adam_tile_front
+        param_out (nl.NkiTensor): [...], Output parameter tensor on HBM
+        access_pattern (list[list[int]]): HBM access pattern of the tile
+        offset (int): HBM element offset of the tile
+        step_size (nl.NkiTensor): [tile partitions, 1], Bias-corrected step size in SBUF
+        weight_decay (nl.NkiTensor): [tile partitions, 1], Weight decay factor in SBUF
+        decoupled_wd (bool): If True, AdamW decoupled weight decay
+    """
+    param, grad, exp_avg, recip = front
+    # update = exp_avg * recip * step_size, into the gradient's tile
+    nisa.tensor_tensor(dst=grad, data1=exp_avg, data2=recip, op=nl.multiply)
     nisa.tensor_scalar(dst=grad, data=grad, op0=nl.multiply, operand0=step_size, engine=nisa.scalar_engine)
 
     # param_new: AdamW decoupled decay param = param * weight_decay - update; Adam: param = param - update
@@ -389,107 +495,7 @@ def _adam_tile_compute(
         )
     else:
         nisa.tensor_tensor(dst=param, data1=param, data2=grad, op=nl.subtract)
-
-    return param, exp_avg, exp_avg_sq, max_exp_avg_sq
-
-
-def _adam_tile_step(
-    param_ptr: nl.NkiTensor,
-    grad_ptr: nl.NkiTensor,
-    exp_avg_ptr: nl.NkiTensor,
-    exp_avg_sq_ptr: nl.NkiTensor,
-    max_exp_avg_sq_ptr: nl.NkiTensor | None,
-    param_out: nl.NkiTensor,
-    exp_avg_out: nl.NkiTensor,
-    exp_avg_sq_out: nl.NkiTensor,
-    max_exp_avg_sq_out: nl.NkiTensor,
-    shape: tuple[int, int],
-    access_pattern: list[list[int]],
-    offset: int,
-    step_size: nl.NkiTensor,
-    inv_bc2_sqrt: nl.NkiTensor,
-    weight_decay: nl.NkiTensor,
-    beta1: float,
-    beta2: float,
-    eps: float,
-    one_minus_beta1: float,
-    one_minus_beta2: float,
-    decoupled_wd: bool,
-    amsgrad: bool,
-):
-    """
-    Load inputs, call _adam_tile_compute, store outputs.
-
-    Shape/access_pattern/offset differ between main and tail tiles.
-    FP16 HBM tensors are loaded into FP32 SBUF tiles and converted back on
-    store, keeping epsilon and the moment update representable during compute.
-    BF16 and FP32 keep their existing SBUF arithmetic.
-
-    Args:
-        param_ptr (nl.NkiTensor): Parameter tensor pointer on HBM
-        grad_ptr (nl.NkiTensor): Gradient tensor pointer on HBM
-        exp_avg_ptr (nl.NkiTensor): First moment pointer on HBM
-        exp_avg_sq_ptr (nl.NkiTensor): Second moment pointer on HBM
-        max_exp_avg_sq_ptr (nl.NkiTensor): Max second moment pointer on HBM
-        param_out (nl.NkiTensor): Output parameter tensor on HBM
-        exp_avg_out (nl.NkiTensor): Output first moment on HBM
-        exp_avg_sq_out (nl.NkiTensor): Output second moment on HBM
-        max_exp_avg_sq_out (nl.NkiTensor): Output max second moment on HBM
-        shape (tuple): Shape of the tile
-        access_pattern (list): Access pattern for DMA
-        offset (int): Offset for DMA
-        step_size (nl.NkiTensor): Bias-corrected learning rate
-        inv_bc2_sqrt (nl.NkiTensor): Inverse bias correction sqrt
-        weight_decay (nl.NkiTensor): Weight decay factor
-        beta1 (float): First moment decay factor
-        beta2 (float): Second moment decay factor
-        eps (float): Epsilon for numerical stability
-        one_minus_beta1 (float): 1 - beta1
-        one_minus_beta2 (float): 1 - beta2
-        decoupled_wd (bool): If True, use AdamW decoupled weight decay
-        amsgrad (bool): If True, use AMSGrad variant
-    """
-    # DMA converts FP16 HBM values into FP32 SBUF and rounds results back to
-    # the caller's storage dtype on store.
-    tile_dtype = nl.float32 if param_ptr.dtype == nl.float16 else param_ptr.dtype
-    param = nl.ndarray(shape, dtype=tile_dtype, buffer=nl.sbuf)
-    grad = nl.ndarray(shape, dtype=tile_dtype, buffer=nl.sbuf)
-    exp_avg = nl.ndarray(shape, dtype=tile_dtype, buffer=nl.sbuf)
-    exp_avg_sq = nl.ndarray(shape, dtype=tile_dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=param, src=param_ptr.ap(access_pattern, offset))
-    nisa.dma_copy(dst=grad, src=grad_ptr.ap(access_pattern, offset))
-    nisa.dma_copy(dst=exp_avg, src=exp_avg_ptr.ap(access_pattern, offset))
-    nisa.dma_copy(dst=exp_avg_sq, src=exp_avg_sq_ptr.ap(access_pattern, offset))
-
-    if amsgrad:
-        max_exp_avg_sq = nl.ndarray(shape, dtype=tile_dtype, buffer=nl.sbuf)
-        nisa.dma_copy(dst=max_exp_avg_sq, src=max_exp_avg_sq_ptr.ap(access_pattern, offset))
-    else:
-        max_exp_avg_sq = None
-
-    param, exp_avg, exp_avg_sq, max_exp_avg_sq = _adam_tile_compute(
-        param,
-        grad,
-        exp_avg,
-        exp_avg_sq,
-        max_exp_avg_sq,
-        step_size,
-        inv_bc2_sqrt,
-        weight_decay,
-        beta1,
-        beta2,
-        eps,
-        one_minus_beta1,
-        one_minus_beta2,
-        decoupled_wd,
-        amsgrad,
-    )
-
     nisa.dma_copy(dst=param_out.ap(access_pattern, offset), src=param)
-    nisa.dma_copy(dst=exp_avg_out.ap(access_pattern, offset), src=exp_avg)
-    nisa.dma_copy(dst=exp_avg_sq_out.ap(access_pattern, offset), src=exp_avg_sq)
-    if amsgrad:
-        nisa.dma_copy(dst=max_exp_avg_sq_out.ap(access_pattern, offset), src=max_exp_avg_sq)
 
 
 def _adam_kernel_impl(
@@ -509,11 +515,14 @@ def _adam_kernel_impl(
     amsgrad: bool,
 ):
     """
-    Internal implementation for Adam/AdamW/AMSGrad optimizer kernel with SPMD tiling and Scalar Engine fusion.
+    Internal implementation for Adam/AdamW/AMSGrad optimizer kernel with SPMD tiling and a pipelined tile loop.
 
-    This kernel implements the Adam optimizer family (Adam, AdamW, AMSGrad) with efficient
-    SPMD parallelization across 2 cores and fused scalar operations. It uses flat memory
-    access patterns via .ap() for optimal performance.
+    This kernel implements the Adam optimizer family (Adam, AdamW, AMSGrad) with SPMD parallelization across
+    2 cores. It uses flat memory access patterns via .ap(). Each tile's update is split into a front half (moments,
+    their stores, reciprocal denominator) and a back half (parameter update and store), and the tile loop is
+    unrolled at trace time as loads of tile k + 1, front half of tile k, back half of tile k - 1, so that the
+    Scalar and Vector engines each have a neighbouring tile's independent work queued while they wait on each
+    other within a tile.
 
     TODO: Specify intended usage range (e.g., parameter count, batch size)
 
@@ -548,7 +557,7 @@ def _adam_kernel_impl(
         - SPMD parallelization splits work across num_programs cores
         - Scalar tensors (step_size, inv_bc2_sqrt, wd_factor) have shape [P_MAX, 1]
         - FP16 inputs use FP32 SBUF arithmetic; HBM parameters and optimizer
-          state remain FP16. BF16 and FP32 retain their existing arithmetic.
+          state remain FP16. BF16 and FP32 tiles keep the parameter's dtype.
         - For AdamW (decoupled_wd=True): param = param * wd_factor - update
         - For Adam (decoupled_wd=False): grad = grad + wd_factor * param, then param = param - update
         - AMSGrad uses max(max_exp_avg_sq, exp_avg_sq) as denominator
@@ -572,58 +581,46 @@ def _adam_kernel_impl(
         core_base = core_id * per_core
         core_n = min(per_core, numel - core_base)
 
-        # Process tiles
-        for tile_idx in range(num_tiles):
-            # Load tile from HBM to SBUF, promoting FP16 inputs to FP32
-            param_tile = load(param_ptr[tile_offset:tile_offset+tile_size])
-            grad_tile = load(grad_ptr[tile_offset:tile_offset+tile_size])
-            exp_avg_tile = load(exp_avg_ptr[tile_offset:tile_offset+tile_size])
-            exp_avg_sq_tile = load(exp_avg_sq_ptr[tile_offset:tile_offset+tile_size])
-
+        def front(tile):
             # Adam L2 regularization (if not decoupled)
             if not decoupled_wd:
-                grad_tile = grad_tile + wd_factor * param_tile
-
-            # Update first moment
-            exp_avg_tile = beta1 * exp_avg_tile + (1 - beta1) * grad_tile
-
-            # Update second moment
-            exp_avg_sq_tile = beta2 * exp_avg_sq_tile + (1 - beta2) * grad_tile^2
-
-            # Compute denominator
+                grad = grad + wd_factor * param
+            # torch.lerp(exp_avg, grad, 1 - beta1), starting from the endpoint nearer the result
+            # (beta1 is a trace-time constant)
+            if one_minus_beta1 >= 0.5:
+                exp_avg = grad + beta1 * (exp_avg - grad)
+            else:
+                exp_avg = exp_avg + one_minus_beta1 * (grad - exp_avg)
+            exp_avg_sq = beta2 * exp_avg_sq + one_minus_beta2 * grad^2
+            store(exp_avg, exp_avg_sq)
             if amsgrad:
-                max_exp_avg_sq_tile = max(max_exp_avg_sq_tile, exp_avg_sq_tile)
-                denom = sqrt(max_exp_avg_sq_tile) * inv_bc2_sqrt + eps
-            else:
-                denom = sqrt(exp_avg_sq_tile) * inv_bc2_sqrt + eps
+                max_exp_avg_sq = max(max_exp_avg_sq, exp_avg_sq)
+                store(max_exp_avg_sq)
+            recip = 1 / (sqrt(denom_src) * inv_bc2_sqrt + eps)   # denom_src: max_exp_avg_sq or exp_avg_sq
 
-            # Compute update
-            update = exp_avg_tile / denom * step_size
+        def back(tile):
+            update = exp_avg * recip * step_size
+            param = param * wd_factor - update if decoupled_wd else param - update
+            store(param)
 
-            # Update parameter
-            if decoupled_wd:
-                param_tile = param_tile * wd_factor - update
-            else:
-                param_tile = param_tile - update
-
-            # Store tile back to HBM in the caller's dtype
-            store(param_out[tile_offset:tile_offset+tile_size], param_tile)
-            store(exp_avg_out[tile_offset:tile_offset+tile_size], exp_avg_tile)
-            store(exp_avg_sq_out[tile_offset:tile_offset+tile_size], exp_avg_sq_tile)
-
-        # Handle tail (remainder elements)
-        if tail > 0:
-            # Process tail with adjusted tile size
-            ...
+        # Full tiles, then the tail as one [tail, 1] tile; loads promote FP16 inputs to FP32
+        load(tile 0)
+        for k in range(num_tiles):
+            load(tile k + 1)
+            front(tile k)
+            back(tile k - 1)
+        back(last tile)
     """
     P_MAX = nl.tile_size.pmax
     one_minus_beta1 = 1.0 - beta1
     one_minus_beta2 = 1.0 - beta2
 
     param_out = nl.ndarray(param_ptr.shape, dtype=param_ptr.dtype, buffer=nl.shared_hbm)
-    exp_avg_out = nl.ndarray(param_ptr.shape, dtype=param_ptr.dtype, buffer=nl.shared_hbm)
-    exp_avg_sq_out = nl.ndarray(param_ptr.shape, dtype=param_ptr.dtype, buffer=nl.shared_hbm)
-    max_exp_avg_sq_out = nl.ndarray(param_ptr.shape, dtype=param_ptr.dtype, buffer=nl.shared_hbm)
+    exp_avg_out = nl.ndarray(param_ptr.shape, dtype=exp_avg_ptr.dtype, buffer=nl.shared_hbm)
+    exp_avg_sq_out = nl.ndarray(param_ptr.shape, dtype=exp_avg_sq_ptr.dtype, buffer=nl.shared_hbm)
+    max_exp_avg_sq_out = nl.ndarray(
+        param_ptr.shape, dtype=max_exp_avg_sq_ptr.dtype if amsgrad else param_ptr.dtype, buffer=nl.shared_hbm
+    )
 
     # Load scalar tensors (shape [P_MAX, 1], same value across all partitions)
     step_size = nl.ndarray(step_size_ptr.shape, dtype=step_size_ptr.dtype, buffer=nl.sbuf)
@@ -646,52 +643,39 @@ def _adam_kernel_impl(
     core_n_aligned = core_n_partitions * P_MAX
     num_tiles = div_ceil(core_n_aligned, tile_size)
 
-    for tile_idx in nl.affine_range(num_tiles):
-        offset = core_base + tile_idx * tile_size
+    # (shape, access pattern, HBM offset, partitions) of each tile of this program: full tiles, then the tail
+    tile_specs = []
+    for tile_idx in range(num_tiles):
         masked_f = min(f_size, (core_n_aligned - tile_idx * tile_size) // P_MAX)
-        _adam_tile_step(
-            param_ptr,
-            grad_ptr,
-            exp_avg_ptr,
-            exp_avg_sq_ptr,
-            max_exp_avg_sq_ptr,
-            param_out,
-            exp_avg_out,
-            exp_avg_sq_out,
-            max_exp_avg_sq_out,
-            (P_MAX, masked_f),
-            [[masked_f, P_MAX], [1, masked_f]],
-            offset,
-            step_size,
-            inv_bc2_sqrt,
-            weight_decay,
-            beta1,
-            beta2,
-            eps,
-            one_minus_beta1,
-            one_minus_beta2,
-            decoupled_wd,
-            amsgrad,
+        tile_specs.append(
+            ((P_MAX, masked_f), [[masked_f, P_MAX], [1, masked_f]], core_base + tile_idx * tile_size, P_MAX)
         )
-
     if tail > 0:
-        tail_offset = core_base + core_n_aligned
-        _adam_tile_step(
-            param_ptr,
-            grad_ptr,
-            exp_avg_ptr,
-            exp_avg_sq_ptr,
-            max_exp_avg_sq_ptr,
-            param_out,
+        tile_specs.append(((tail, 1), [[1, tail], [1, 1]], core_base + core_n_aligned, tail))
+
+    ptrs = (param_ptr, grad_ptr, exp_avg_ptr, exp_avg_sq_ptr, max_exp_avg_sq_ptr)
+
+    # Software-pipelined tile loop, unrolled at trace time (see the docstring)
+    loaded = None
+    if tile_specs:
+        first_shape, first_ap, first_offset, _ = tile_specs[0]
+        loaded = _adam_tile_load(ptrs, first_shape, first_ap, first_offset, amsgrad)
+    pending = None
+    for spec_idx in range(len(tile_specs)):
+        shape, access_pattern, offset, parts = tile_specs[spec_idx]
+        next_loaded = None
+        if spec_idx + 1 < len(tile_specs):
+            next_shape, next_ap, next_offset, _ = tile_specs[spec_idx + 1]
+            next_loaded = _adam_tile_load(ptrs, next_shape, next_ap, next_offset, amsgrad)
+        front = _adam_tile_front(
+            loaded,
             exp_avg_out,
             exp_avg_sq_out,
             max_exp_avg_sq_out,
-            (tail, 1),
-            [[1, tail], [1, 1]],
-            tail_offset,
-            step_size[0:tail, 0:1],
-            inv_bc2_sqrt[0:tail, 0:1],
-            weight_decay[0:tail, 0:1],
+            access_pattern,
+            offset,
+            _scalar_rows(inv_bc2_sqrt, parts),
+            _scalar_rows(weight_decay, parts),
             beta1,
             beta2,
             eps,
@@ -700,6 +684,20 @@ def _adam_kernel_impl(
             decoupled_wd,
             amsgrad,
         )
+        if pending is not None:
+            _adam_tile_back(*pending)
+        pending = (
+            front,
+            param_out,
+            access_pattern,
+            offset,
+            _scalar_rows(step_size, parts),
+            _scalar_rows(weight_decay, parts),
+            decoupled_wd,
+        )
+        loaded = next_loaded
+    if pending is not None:
+        _adam_tile_back(*pending)
 
     if amsgrad:
         return param_out, exp_avg_out, exp_avg_sq_out, max_exp_avg_sq_out

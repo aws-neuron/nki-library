@@ -24,27 +24,32 @@ import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.core.attention.attention_tkg import AttnTKGConfig, TileConstants, _compute_tile_params
-from nkilib_src.nkilib.core.attention.attention_tkg_seq_packed import attention_tkg_seq_packed
-from nkilib_src.nkilib.core.attention.attention_tkg_seq_packed_torch import (
+from nkilib.core.attention.attention_tkg import AttnTKGConfig, TileConstants, _compute_tile_params
+from nkilib.core.attention.attention_tkg_seq_packed import attention_tkg_seq_packed
+from nkilib.core.attention.attention_tkg_seq_packed_torch import (
     build_packed_accumulator_route_tables,
 )
-from nkilib_src.nkilib.core.attention.attention_tkg_torch import attention_tkg_torch_ref
-from nkilib_src.nkilib.core.attention.attention_tkg_utils import (
+from nkilib.core.attention.attention_tkg_torch import attention_tkg_torch_ref
+from nkilib.core.attention.attention_tkg_utils import (
     resize_cache_block_len_for_attention_tkg_kernel,
 )
-from nkilib_src.nkilib.core.utils.allocator import SbufManager, create_auto_alloc_manager
-from nkilib_src.nkilib.core.utils.common_types import DtypeMode
-from nkilib_src.nkilib.core.utils.kernel_helpers import resolve_fp8_e4m3_dtype
-from nkilib_src.nkilib.core.utils.logging import Logger
+from nkilib.core.utils.allocator import SbufManager, create_auto_alloc_manager
+from nkilib.core.utils.common_types import DtypeMode
+from nkilib.core.utils.kernel_helpers import resolve_fp8_e4m3_dtype
+from nkilib.core.utils.logging import Logger
 
 from test.integration.nkilib.core.attention.test_attention_tkg_utils import (
     build_active_attention_mask,
     gen_deterministic_active_block_table,
+    get_debug_tensor_shapes,
 )
 from test.integration.nkilib.utils.tensor_generators import np_random_sample, np_random_sample_fp8
 from test.integration.nkilib.utils.test_kernel_common import resolve_dtype_mode_for_torch_ref
-from test.utils.common_dataclasses import TKG_INFERENCE_ARGS, CompilerArgs, Platforms
+from test.utils.common_dataclasses import (
+    TKG_INFERENCE_ARGS,
+    CompilerArgs,
+    Platforms,
+)
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
 from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
 
@@ -987,6 +992,24 @@ CASES = [
         "lnc": 1,
     },
     {
+        # bs * q_head * s_active = 128 fills exactly one BSQ tile, so the sink is staged
+        # through the full-tile transpose with no remainder tile.
+        "name": "fp8_kv_sink_full_bsq_tile",
+        "lengths": [16384, 16384, 8192, 8192],
+        "schedule": [
+            [(0, 0), (0, 1)],
+            [(1, 0), (1, 1)],
+            [(2, 0), (3, 0)],
+        ],
+        "q_head": 32,
+        "s_active": 1,
+        "d_head": 64,
+        "sink_values": [20.0, -20.0, 2.0, 8.0] * 8,
+        "fp8_kv_range": 1.0,
+        "fp8_kv": True,
+        "lnc": 1,
+    },
+    {
         "name": "fp8_packed_grouped_duplicates",
         "lengths": [16384] * 8,
         # Each row has two sequence groups and two unused group IDs. This
@@ -1046,19 +1069,55 @@ CASES = [
     },
 ]
 
+# Fast marks that keep only one allocator's test of a CASES entry fast.
+_FAST_AUTO_ALLOC_ONLY = pytest.mark.fast(cases=[{"use_auto_alloc": True}])
+_FAST_MANUAL_ALLOC_ONLY = pytest.mark.fast(cases=[{"use_auto_alloc": False}])
+# Marks of the CASES entries in the fast set, keyed by case name.
+_FAST_CASE_MARKS = {
+    "permute_two_tiles": _FAST_AUTO_ALLOC_ONLY,
+    "blocklen256_resize4_b4_d64_sprior16k_multitile": _FAST_AUTO_ALLOC_ONLY,
+    "blocklen16_resize8_b8_lnc2_sprior16640": [
+        _FAST_MANUAL_ALLOC_ONLY,
+        pytest.mark.keep_fast(
+            reason="only fast manual-allocation row whose SBUF stack nears the budget (~92%), "
+            "with 160 query lanes per slot row",
+            cases=[{"use_auto_alloc": False}],
+        ),
+    ],
+    "blocklen16_resize16_b4_lnc2_sprior16640": _FAST_AUTO_ALLOC_ONLY,
+    "blocklen16_resize2_b4_lnc2_sprior10240": pytest.mark.fast,
+    "sink_late_sequence_and_multi_tile": _FAST_MANUAL_ALLOC_ONLY,
+    "sink_lnc2_late_sequences": _FAST_AUTO_ALLOC_ONLY,
+    "fp8_kv_d64_mixed_lengths": _FAST_MANUAL_ALLOC_ONLY,
+    "fp8_kv_sink_full_bsq_tile": _FAST_AUTO_ALLOC_ONLY,
+    "fp8_packed_grouped_duplicates": _FAST_AUTO_ALLOC_ONLY,
+    "fp8_packed_grouped_sink": [
+        _FAST_MANUAL_ALLOC_ONLY,
+        pytest.mark.keep_fast(
+            reason="only fast fp8_packed row under manual allocation, "
+            "compiling the K transpose and QK matmul without row tiling",
+            cases=[{"use_auto_alloc": False}],
+        ),
+    ],
+}
+assert _FAST_CASE_MARKS.keys() <= {case["name"] for case in CASES}, "stale name in _FAST_CASE_MARKS"
+
 
 @pytest_test_metadata(name="Attention TKG Sequence Packed")
 @pytest_marks(["attention", "tkg"])
 @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
 @final
 class TestAttentionTkgSeqPackedKernel:
-    @pytest.mark.fast
     @pytest.mark.parametrize(
         "use_auto_alloc",
         [False, True],
         ids=["manualalloc", "autoalloc"],
     )
-    @pytest.mark.parametrize("case", CASES, ids=[str(case["name"]) for case in CASES])
+    @pytest.mark.parametrize(
+        "case",
+        [pytest.param(case, marks=_FAST_CASE_MARKS.get(str(case["name"]), [])) for case in CASES],
+        ids=[str(case["name"]) for case in CASES],
+    )
     def test_attn_tkg_seq_packed_schedule_contract(self, test_manager, platform_target, case, use_auto_alloc):
         """Validate packed schedules across allocators and accumulator lowerings."""
         if "trn3" not in str(platform_target).lower():
@@ -1578,10 +1637,6 @@ class TestAttentionTkgSeqPackedFp8PackedAB:
         [False, True],
         ids=["manualalloc", "autoalloc"],
     )
-    # In the gate at 10.6 CPU-s median, 77.4 max against its --cpu-timeout 240; the
-    # sibling sweep class is unmarked but nothing automated runs non-fast tests, and
-    # compile-only alone fails these on a wrong K cache shape.
-    @pytest.mark.fast
     @pytest.mark.parametrize(
         "case",
         _FP8_PACKED_AB_PARAMS,
@@ -1593,4 +1648,1354 @@ class TestAttentionTkgSeqPackedFp8PackedAB:
             platform_target,
             case,
             use_auto_alloc=use_auto_alloc,
+        )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Optional-feature tests: kernel options the schedule-contract sweep does not
+# set (DBG_TENSORS, fuse_rope, optional position IDs, HBM outputs, DMA slot
+# batching).
+# ──────────────────────────────────────────────────────────────────────────────
+
+# Small LNC1 block-KV geometry shared by the optional-feature tests.
+_COV_LENGTHS = [16384] * 4
+_COV_SCHEDULE = [
+    [(2, 0), (0, 0), (3, 0), (1, 0)],
+    [(1, 1), (3, 1), (0, 1), (2, 1)],
+]
+_COV_BS = len(_COV_LENGTHS)  # 4
+_COV_Q_HEAD = 1
+_COV_D_HEAD = 128
+_COV_S_ACTIVE = 5
+_COV_BLOCK_LEN = DEFAULT_BLOCK_LEN  # 16
+_COV_S_PRIOR = max(_COV_LENGTHS)  # 16384
+_COV_LNC = 1
+
+
+def _make_cov_cfg(**overrides):
+    """Return an AttnTKGConfig for the shared optional-feature geometry."""
+    cfg = AttnTKGConfig(
+        bs=_COV_BS,
+        q_head=_COV_Q_HEAD,
+        d_head=_COV_D_HEAD,
+        s_active=_COV_S_ACTIVE,
+        curr_sprior=_COV_S_PRIOR,
+        full_sprior=_COV_S_PRIOR,
+        block_len=_COV_BLOCK_LEN,
+        tp_k_prior=True,
+        strided_mm1=False,
+        use_pos_id=False,
+        enable_fa_s_prior_tiling=True,
+        qk_in_sb=True,
+        k_out_in_sb=True,
+        out_in_sb=True,
+    )
+    return replace(cfg, **overrides)
+
+
+def _cov_rope_pos_ids(bs, s_active, s_prior):
+    """Positions of the active tokens: every sequence ends at s_prior."""
+    start = np.full((bs, 1), s_prior - s_active, dtype=np.float32)
+    return start + np.arange(s_active, dtype=np.float32)[None, :]
+
+
+def _make_cov_inputs(cfg, schedule=_COV_SCHEDULE, s_prior=_COV_S_PRIOR, block_len=_COV_BLOCK_LEN):
+    """Build all numpy inputs for the shared optional-feature geometry."""
+    np.random.seed(42)
+    bs = cfg.bs
+    q_head = cfg.q_head
+    d_head = cfg.d_head
+    s_active = cfg.s_active
+    s_active_qh = q_head * s_active
+    lnc = _COV_LNC
+    num_slots = len(schedule[0])
+
+    q_shape = (d_head, bs * s_active_qh)
+    k_active_shape = (d_head, bs * s_active)
+    n_d_tiles = math.ceil(d_head / P_MAX)
+    d_tile_size = min(d_head, P_MAX)
+    attn_out_shape = (d_head, bs * s_active_qh)
+    attn_out_sb_shape = (d_tile_size, n_d_tiles * bs * s_active_qh)
+    num_cache_blocks = bs * s_prior // block_len
+    cache_shape = (num_cache_blocks, block_len, d_head)
+
+    random_gen = np_random_sample()
+    q = random_gen(shape=q_shape, dtype="bfloat16", name="q")
+    k_active = random_gen(shape=k_active_shape, dtype="bfloat16", name="k_active")
+    v_active = random_gen(shape=(bs, 1, s_active, d_head), dtype="bfloat16", name="v_active")
+    k_prior = random_gen(shape=cache_shape, dtype="bfloat16", name="k_prior")
+    v_prior = random_gen(shape=cache_shape, dtype="bfloat16", name="v_prior")
+
+    pos_id = np.asarray([s_prior] * bs, dtype=np.int32)[:, None] - s_active
+    rope_pos_ids = _cov_rope_pos_ids(bs, s_active, s_prior)
+
+    resized_block_len, _ = resize_cache_block_len_for_attention_tkg_kernel(
+        num_blocks_per_batch=s_prior // block_len,
+        block_len=block_len,
+        lnc=lnc,
+        p_max=P_MAX,
+        bs=bs,
+        q_head=q_head,
+        s_active=s_active,
+        full_sprior=s_prior,
+        enable_fa_s_prior_tiling=True,
+    )
+    packed_mask = _build_packed_mask(_COV_LENGTHS, schedule, q_head, s_active, num_slots, resized_block_len)
+
+    q_index_table = _build_ti_table(schedule, d_head, s_active_qh)
+    seq_id_table = _build_seq_id_table(schedule)
+    (
+        accumulator_partial_route_table,
+        accumulator_group_state_route_table,
+    ) = _build_packed_accumulator_ti_tables(
+        schedule,
+        d_head,
+        s_active_qh,
+        rows_per_nc=len(schedule) // lnc,
+        bs_per_nc=bs // lnc,
+    )
+    per_sequence_table = gen_deterministic_active_block_table(
+        bs, s_prior, s_active, pos_id, block_len, num_cache_blocks
+    ).astype(np.int32)
+    active_blocks_table = _build_packed_blocks(per_sequence_table, schedule, num_slots, block_len)
+
+    return {
+        "q": q,
+        "k_active": k_active,
+        "v_active": v_active,
+        "k_prior": k_prior,
+        "v_prior": v_prior,
+        "mask": packed_mask,
+        "rope_pos_ids": rope_pos_ids,
+        "sink": None,
+        "active_blocks_table": active_blocks_table,
+        "active_blocks_table_orig": per_sequence_table,
+        "q_index_table": q_index_table,
+        "seq_id_table": seq_id_table,
+        "accumulator_partial_route_table": accumulator_partial_route_table,
+        "accumulator_group_state_route_table": accumulator_group_state_route_table,
+        "attn_out_shape": attn_out_shape,
+        "attn_out_sb_shape": attn_out_sb_shape,
+        "cfg": cfg,
+        "dtype": "bfloat16",
+        "use_auto_alloc": True,
+    }
+
+
+def _cov_torch_ref_impl(
+    q,
+    k_active,
+    v_active,
+    k_prior,
+    v_prior,
+    active_blocks_table_orig,
+    rope_pos_ids,
+    attn_out_shape,
+    cfg,
+    dtype,
+    inv_freqs=None,
+):
+    """Shared torch reference for the optional-feature tests."""
+    active_mask = build_active_attention_mask(
+        batch=cfg.bs, num_heads=cfg.q_head, s_active=cfg.s_active, transposed=True
+    ).to(torch.uint8)
+    out = torch.zeros(attn_out_shape, dtype=torch.float32)
+    ref_cfg = replace(cfg, use_pos_id=True)
+    attn_out, _ = attention_tkg_torch_ref[_COV_LNC](
+        q=q,
+        k_active=k_active,
+        v_active=v_active,
+        k_prior=k_prior,
+        v_prior=v_prior,
+        mask=active_mask,
+        out=out,
+        cfg=ref_cfg,
+        sbm=None,
+        inv_freqs=inv_freqs,
+        rope_pos_ids=rope_pos_ids,
+        sink=None,
+        active_blocks_table=active_blocks_table_orig,
+    )
+    return {"golden_out": dt.static_cast(attn_out.numpy(), dtype)}
+
+
+def _cov_torch_ref_dbg(
+    q,
+    k_active,
+    v_active,
+    k_prior,
+    v_prior,
+    mask,
+    rope_pos_ids,
+    sink,
+    active_blocks_table,
+    active_blocks_table_orig,
+    q_index_table,
+    seq_id_table,
+    accumulator_partial_route_table,
+    accumulator_group_state_route_table,
+    attn_out_shape,
+    attn_out_sb_shape,
+    cfg,
+    dtype,
+    use_auto_alloc,
+):
+    """Torch reference for wrappers without inv_freqs."""
+    return _cov_torch_ref_impl(
+        q, k_active, v_active, k_prior, v_prior, active_blocks_table_orig, rope_pos_ids, attn_out_shape, cfg, dtype
+    )
+
+
+def _cov_torch_ref_rope(
+    q,
+    k_active,
+    v_active,
+    k_prior,
+    v_prior,
+    mask,
+    rope_pos_ids,
+    inv_freqs,
+    sink,
+    active_blocks_table,
+    active_blocks_table_orig,
+    q_index_table,
+    seq_id_table,
+    accumulator_partial_route_table,
+    accumulator_group_state_route_table,
+    attn_out_shape,
+    attn_out_sb_shape,
+    cfg,
+    dtype,
+    use_auto_alloc,
+):
+    """Torch reference for the fuse_rope wrappers."""
+    return _cov_torch_ref_impl(
+        q,
+        k_active,
+        v_active,
+        k_prior,
+        v_prior,
+        active_blocks_table_orig,
+        rope_pos_ids,
+        attn_out_shape,
+        cfg,
+        dtype,
+        inv_freqs=inv_freqs,
+    )
+
+
+# ── DBG_TENSORS wrapper ──────────────────────────────────────────────────────
+
+
+@nki.jit
+def attn_tkg_packed_wrapper_dbg(
+    q,
+    k_active,
+    v_active,
+    k_prior,
+    v_prior,
+    mask,
+    rope_pos_ids,
+    sink,
+    active_blocks_table,
+    active_blocks_table_orig,
+    q_index_table,
+    seq_id_table,
+    accumulator_partial_route_table,
+    accumulator_group_state_route_table,
+    attn_out_shape,
+    attn_out_sb_shape,
+    cfg: AttnTKGConfig,
+    dtype,
+    use_auto_alloc,
+):
+    """Packed-attention wrapper that allocates and passes DBG_TENSORS."""
+    TC = TileConstants.get_tile_constants()
+    _compute_tile_params(cfg, TC, q, k_prior, v_prior, k_active, v_active, active_blocks_table)
+
+    sbm = create_auto_alloc_manager(Logger("SBM"))
+    sbm.open_scope()
+
+    d_tile_size = min(cfg.d_head, P_MAX)
+    n_d_tiles = math.ceil(cfg.d_head / P_MAX)
+    out = sbm.alloc_stack(attn_out_sb_shape, dtype=dtype, buffer=nl.sbuf)
+
+    q_free = cfg.bs * cfg.q_head * cfg.s_active
+    q_input = sbm.alloc_stack((d_tile_size, n_d_tiles * q_free), dtype=q.dtype, buffer=nl.sbuf)
+    k_free = cfg.bs * cfg.s_active
+    k_active_input = sbm.alloc_stack((d_tile_size, n_d_tiles * k_free), dtype=k_active.dtype, buffer=nl.sbuf)
+    for d_tile in range(n_d_tiles):
+        d_start = d_tile * d_tile_size
+        nisa.dma_copy(
+            q_input[:, d_tile * q_free : (d_tile + 1) * q_free],
+            q[d_start : d_start + d_tile_size, :],
+        )
+        nisa.dma_copy(
+            k_active_input[:, d_tile * k_free : (d_tile + 1) * k_free],
+            k_active[d_start : d_start + d_tile_size, :],
+        )
+
+    qk_shape, reduced_shape = get_debug_tensor_shapes(TC.p_max, cfg, _COV_LNC)
+    dbg_qk = nl.ndarray(qk_shape, dtype=nl.float32, buffer=nl.shared_hbm)
+    dbg_qk_max = nl.ndarray(reduced_shape, dtype=nl.float32, buffer=nl.shared_hbm)
+    dbg_qk_exp = nl.ndarray(qk_shape, dtype=dtype, buffer=nl.shared_hbm)
+    dbg_exp_sum = nl.ndarray(reduced_shape, dtype=nl.float32, buffer=nl.shared_hbm)
+    # Block-KV active-table debug tensor (p_max, full_folds, bs); assumes no block_len
+    # resize and LNC1.
+    full_num_folds = cfg.full_sprior // (cfg.block_len * TC.p_max)
+    dbg_active_table = nl.ndarray(
+        (TC.p_max, full_num_folds, cfg.bs),
+        dtype=nl.int32,
+        buffer=nl.shared_hbm,
+    )
+    dbg_tensors = (dbg_qk, dbg_qk_max, dbg_qk_exp, dbg_exp_sum, dbg_active_table)
+
+    attn_out, _ = attention_tkg_seq_packed(
+        q_input,
+        k_active_input,
+        v_active,
+        k_prior,
+        v_prior,
+        mask,
+        out,
+        cfg,
+        sbm,
+        rope_pos_ids=rope_pos_ids,
+        sink=sink,
+        active_blocks_table=active_blocks_table,
+        q_index_table=q_index_table,
+        seq_id_table=seq_id_table,
+        accumulator_partial_route_table=accumulator_partial_route_table,
+        accumulator_group_state_route_table=accumulator_group_state_route_table,
+        DBG_TENSORS=dbg_tensors,
+    )
+
+    output = nl.ndarray(attn_out_shape, dtype=attn_out.dtype, buffer=nl.shared_hbm)
+    for d_tile in range(n_d_tiles):
+        d_start = d_tile * d_tile_size
+        src_offset = d_tile * q_free
+        nisa.dma_copy(
+            dst=output[d_start : d_start + d_tile_size, :],
+            src=attn_out[:, src_offset : src_offset + q_free],
+        )
+    sbm.close_scope()
+    return output
+
+
+@pytest_marks(["attention", "tkg"])
+@pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+@final
+class TestAttentionTkgSeqPackedDbgCoverage:
+    """DBG_TENSORS set: debug-tensor setup and the per-iteration debug stores."""
+
+    @pytest.mark.fast
+    def test_attn_tkg_seq_packed_dbg_tensors(self, test_manager, platform_target):
+        """DBG_TENSORS with a single partial BSQ tile (bs*q_head*s_active=20)."""
+        if "trn3" not in str(platform_target).lower():
+            pytest.skip("Tensor-indirection packed attention requires NeuronCore-v4 (Trn3).")
+        np.random.seed(42)
+        cfg = _make_cov_cfg()
+        inputs = _make_cov_inputs(cfg)
+        attn_out_shape = inputs["attn_out_shape"]
+
+        compiler_args = CompilerArgs(
+            platform_target=platform_target,
+            logical_nc_config=_COV_LNC,
+        )
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=attn_tkg_packed_wrapper_dbg,
+            torch_ref=torch_ref_wrapper(_cov_torch_ref_dbg),
+            kernel_input_generator=lambda _: inputs,
+            output_tensor_descriptor=lambda _: {"golden_out": np.zeros(attn_out_shape, "bfloat16")},
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=compiler_args,
+            inference_args=TKG_INFERENCE_ARGS,
+            rtol=1e-2,
+            atol=1e-5,
+        )
+
+    @pytest.mark.fast
+    def test_attn_tkg_seq_packed_dbg_tensors_partial_bsq_tile(self, test_manager, platform_target):
+        """DBG_TENSORS with q_head=8: bs*q_head*s_active=160 spans one full and one partial BSQ tile,
+        so the debug max/sum stores zero-fill the partial tile's unused columns."""
+        if "trn3" not in str(platform_target).lower():
+            pytest.skip("Tensor-indirection packed attention requires NeuronCore-v4 (Trn3).")
+        np.random.seed(42)
+        cfg = _make_cov_cfg(q_head=8)
+        inputs = _make_cov_inputs(cfg)
+        attn_out_shape = inputs["attn_out_shape"]
+
+        compiler_args = CompilerArgs(
+            platform_target=platform_target,
+            logical_nc_config=_COV_LNC,
+        )
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=attn_tkg_packed_wrapper_dbg,
+            torch_ref=torch_ref_wrapper(_cov_torch_ref_dbg),
+            kernel_input_generator=lambda _: inputs,
+            output_tensor_descriptor=lambda _: {"golden_out": np.zeros(attn_out_shape, "bfloat16")},
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=compiler_args,
+            inference_args=TKG_INFERENCE_ARGS,
+            rtol=1e-2,
+            atol=1e-5,
+        )
+
+
+# ── fuse_rope wrapper ────────────────────────────────────────────────────────
+
+
+@nki.jit
+def attn_tkg_packed_wrapper_rope(
+    q,
+    k_active,
+    v_active,
+    k_prior,
+    v_prior,
+    mask,
+    rope_pos_ids,
+    inv_freqs,
+    sink,
+    active_blocks_table,
+    active_blocks_table_orig,
+    q_index_table,
+    seq_id_table,
+    accumulator_partial_route_table,
+    accumulator_group_state_route_table,
+    attn_out_shape,
+    attn_out_sb_shape,
+    cfg: AttnTKGConfig,
+    dtype,
+    use_auto_alloc,
+):
+    """Packed-attention wrapper for fuse_rope=True with k_out in SBUF."""
+    TC = TileConstants.get_tile_constants()
+    _compute_tile_params(cfg, TC, q, k_prior, v_prior, k_active, v_active, active_blocks_table)
+
+    sbm = create_auto_alloc_manager(Logger("SBM"))
+    sbm.open_scope()
+
+    d_tile_size = min(cfg.d_head, P_MAX)
+    n_d_tiles = math.ceil(cfg.d_head / P_MAX)
+    out = sbm.alloc_stack(attn_out_sb_shape, dtype=dtype, buffer=nl.sbuf)
+
+    q_free = cfg.bs * cfg.q_head * cfg.s_active
+    q_input = sbm.alloc_stack((d_tile_size, n_d_tiles * q_free), dtype=q.dtype, buffer=nl.sbuf)
+    k_free = cfg.bs * cfg.s_active
+    k_active_input = sbm.alloc_stack((d_tile_size, n_d_tiles * k_free), dtype=k_active.dtype, buffer=nl.sbuf)
+    for d_tile in range(n_d_tiles):
+        d_start = d_tile * d_tile_size
+        nisa.dma_copy(
+            q_input[:, d_tile * q_free : (d_tile + 1) * q_free],
+            q[d_start : d_start + d_tile_size, :],
+        )
+        nisa.dma_copy(
+            k_active_input[:, d_tile * k_free : (d_tile + 1) * k_free],
+            k_active[d_start : d_start + d_tile_size, :],
+        )
+
+    k_out = sbm.alloc_stack((cfg.d_head, cfg.bs * cfg.s_active), dtype=dtype, buffer=nl.sbuf)
+
+    attn_out, _ = attention_tkg_seq_packed(
+        q_input,
+        k_active_input,
+        v_active,
+        k_prior,
+        v_prior,
+        mask,
+        out,
+        cfg,
+        sbm,
+        inv_freqs=inv_freqs,
+        rope_pos_ids=rope_pos_ids,
+        sink=sink,
+        k_out=k_out,
+        active_blocks_table=active_blocks_table,
+        q_index_table=q_index_table,
+        seq_id_table=seq_id_table,
+        accumulator_partial_route_table=accumulator_partial_route_table,
+        accumulator_group_state_route_table=accumulator_group_state_route_table,
+    )
+
+    output = nl.ndarray(attn_out_shape, dtype=attn_out.dtype, buffer=nl.shared_hbm)
+    for d_tile in range(n_d_tiles):
+        d_start = d_tile * d_tile_size
+        src_offset = d_tile * q_free
+        nisa.dma_copy(
+            dst=output[d_start : d_start + d_tile_size, :],
+            src=attn_out[:, src_offset : src_offset + q_free],
+        )
+    sbm.close_scope()
+    return output
+
+
+@pytest_marks(["attention", "tkg"])
+@pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+@final
+class TestAttentionTkgSeqPackedRopeCoverage:
+    """fuse_rope=True: RoPE applied to Q and K_active inside the kernel."""
+
+    @pytest.mark.fast
+    def test_attn_tkg_seq_packed_fuse_rope(self, test_manager, platform_target):
+        """fuse_rope=True with k_out kept in SBUF."""
+        if "trn3" not in str(platform_target).lower():
+            pytest.skip("Tensor-indirection packed attention requires NeuronCore-v4 (Trn3).")
+        np.random.seed(42)
+        cfg = _make_cov_cfg(fuse_rope=True)
+        base_inputs = _make_cov_inputs(cfg)
+        attn_out_shape = base_inputs["attn_out_shape"]
+
+        inv_freqs = np.random.random(size=(_COV_D_HEAD // 2, 1)).astype(np.float32)
+
+        def input_generator(_):
+            return {**base_inputs, "inv_freqs": inv_freqs}
+
+        compiler_args = CompilerArgs(
+            platform_target=platform_target,
+            logical_nc_config=_COV_LNC,
+        )
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=attn_tkg_packed_wrapper_rope,
+            torch_ref=torch_ref_wrapper(_cov_torch_ref_rope),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=lambda _: {"golden_out": np.zeros(attn_out_shape, "bfloat16")},
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=compiler_args,
+            inference_args=TKG_INFERENCE_ARGS,
+            rtol=1e-2,
+            atol=1e-5,
+        )
+
+
+# ── rope_pos_ids=None wrapper and torch ref ───────────────────────────────────
+
+
+@nki.jit
+def attn_tkg_packed_wrapper_no_rope_pos(
+    q,
+    k_active,
+    v_active,
+    k_prior,
+    v_prior,
+    mask,
+    sink,
+    active_blocks_table,
+    active_blocks_table_orig,
+    q_index_table,
+    seq_id_table,
+    accumulator_partial_route_table,
+    accumulator_group_state_route_table,
+    attn_out_shape,
+    attn_out_sb_shape,
+    cfg: AttnTKGConfig,
+    dtype,
+    use_auto_alloc,
+):
+    """Packed-attention wrapper that passes rope_pos_ids=None.
+
+    Valid only when cfg.use_pos_id=False and cfg.fuse_rope=False.
+    """
+    TC = TileConstants.get_tile_constants()
+    _compute_tile_params(cfg, TC, q, k_prior, v_prior, k_active, v_active, active_blocks_table)
+
+    sbm = create_auto_alloc_manager(Logger("SBM"))
+    sbm.open_scope()
+
+    d_tile_size = min(cfg.d_head, P_MAX)
+    n_d_tiles = math.ceil(cfg.d_head / P_MAX)
+    out = sbm.alloc_stack(attn_out_sb_shape, dtype=dtype, buffer=nl.sbuf)
+
+    q_free = cfg.bs * cfg.q_head * cfg.s_active
+    q_input = sbm.alloc_stack((d_tile_size, n_d_tiles * q_free), dtype=q.dtype, buffer=nl.sbuf)
+    k_free = cfg.bs * cfg.s_active
+    k_active_input = sbm.alloc_stack((d_tile_size, n_d_tiles * k_free), dtype=k_active.dtype, buffer=nl.sbuf)
+    for d_tile in range(n_d_tiles):
+        d_start = d_tile * d_tile_size
+        nisa.dma_copy(
+            q_input[:, d_tile * q_free : (d_tile + 1) * q_free],
+            q[d_start : d_start + d_tile_size, :],
+        )
+        nisa.dma_copy(
+            k_active_input[:, d_tile * k_free : (d_tile + 1) * k_free],
+            k_active[d_start : d_start + d_tile_size, :],
+        )
+
+    attn_out, _ = attention_tkg_seq_packed(
+        q_input,
+        k_active_input,
+        v_active,
+        k_prior,
+        v_prior,
+        mask,
+        out,
+        cfg,
+        sbm,
+        rope_pos_ids=None,
+        start_pos_ids=None,
+        sink=sink,
+        active_blocks_table=active_blocks_table,
+        q_index_table=q_index_table,
+        seq_id_table=seq_id_table,
+        accumulator_partial_route_table=accumulator_partial_route_table,
+        accumulator_group_state_route_table=accumulator_group_state_route_table,
+    )
+
+    output = nl.ndarray(attn_out_shape, dtype=attn_out.dtype, buffer=nl.shared_hbm)
+    for d_tile in range(n_d_tiles):
+        d_start = d_tile * d_tile_size
+        src_offset = d_tile * q_free
+        nisa.dma_copy(
+            dst=output[d_start : d_start + d_tile_size, :],
+            src=attn_out[:, src_offset : src_offset + q_free],
+        )
+    sbm.close_scope()
+    return output
+
+
+def _cov_torch_ref_no_rope_pos(
+    q,
+    k_active,
+    v_active,
+    k_prior,
+    v_prior,
+    mask,
+    sink,
+    active_blocks_table,
+    active_blocks_table_orig,
+    q_index_table,
+    seq_id_table,
+    accumulator_partial_route_table,
+    accumulator_group_state_route_table,
+    attn_out_shape,
+    attn_out_sb_shape,
+    cfg,
+    dtype,
+    use_auto_alloc,
+):
+    """Torch reference for the rope_pos_ids=None wrapper; without RoPE the positions only shape the mask."""
+    rope_pos_ids = torch.from_numpy(_cov_rope_pos_ids(cfg.bs, cfg.s_active, cfg.curr_sprior))
+    return _cov_torch_ref_impl(
+        q, k_active, v_active, k_prior, v_prior, active_blocks_table_orig, rope_pos_ids, attn_out_shape, cfg, dtype
+    )
+
+
+@pytest_marks(["attention", "tkg"])
+@pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+@final
+class TestAttentionTkgSeqPackedNoRopePosCoverage:
+    """rope_pos_ids=None: allowed when neither the mask nor RoPE needs position IDs."""
+
+    @pytest.mark.fast
+    def test_attn_tkg_seq_packed_no_rope_pos(self, test_manager, platform_target):
+        """rope_pos_ids=None with use_pos_id=False, fuse_rope=False."""
+        if "trn3" not in str(platform_target).lower():
+            pytest.skip("Tensor-indirection packed attention requires NeuronCore-v4 (Trn3).")
+        np.random.seed(42)
+        cfg = _make_cov_cfg()
+        base_inputs = _make_cov_inputs(cfg)
+        attn_out_shape = base_inputs["attn_out_shape"]
+
+        inputs = {k: v for k, v in base_inputs.items() if k != "rope_pos_ids"}
+
+        compiler_args = CompilerArgs(
+            platform_target=platform_target,
+            logical_nc_config=_COV_LNC,
+        )
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=attn_tkg_packed_wrapper_no_rope_pos,
+            torch_ref=torch_ref_wrapper(_cov_torch_ref_no_rope_pos),
+            kernel_input_generator=lambda _: inputs,
+            output_tensor_descriptor=lambda _: {"golden_out": np.zeros(attn_out_shape, "bfloat16")},
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=compiler_args,
+            rtol=1e-2,
+            atol=1e-5,
+            inference_args=TKG_INFERENCE_ARGS,
+        )
+
+
+# ── start_pos_ids wrapper and torch ref ──────────────────────────────────────
+
+
+@nki.jit
+def attn_tkg_packed_wrapper_start_pos(
+    q,
+    k_active,
+    v_active,
+    k_prior,
+    v_prior,
+    mask,
+    rope_pos_ids,
+    start_pos_ids,
+    sink,
+    active_blocks_table,
+    active_blocks_table_orig,
+    q_index_table,
+    seq_id_table,
+    accumulator_partial_route_table,
+    accumulator_group_state_route_table,
+    attn_out_shape,
+    attn_out_sb_shape,
+    cfg: AttnTKGConfig,
+    dtype,
+    use_auto_alloc,
+):
+    """Packed-attention wrapper that passes a non-None start_pos_ids."""
+    TC = TileConstants.get_tile_constants()
+    _compute_tile_params(cfg, TC, q, k_prior, v_prior, k_active, v_active, active_blocks_table)
+
+    sbm = create_auto_alloc_manager(Logger("SBM"))
+    sbm.open_scope()
+
+    d_tile_size = min(cfg.d_head, P_MAX)
+    n_d_tiles = math.ceil(cfg.d_head / P_MAX)
+    out = sbm.alloc_stack(attn_out_sb_shape, dtype=dtype, buffer=nl.sbuf)
+
+    q_free = cfg.bs * cfg.q_head * cfg.s_active
+    q_input = sbm.alloc_stack((d_tile_size, n_d_tiles * q_free), dtype=q.dtype, buffer=nl.sbuf)
+    k_free = cfg.bs * cfg.s_active
+    k_active_input = sbm.alloc_stack((d_tile_size, n_d_tiles * k_free), dtype=k_active.dtype, buffer=nl.sbuf)
+    for d_tile in range(n_d_tiles):
+        d_start = d_tile * d_tile_size
+        nisa.dma_copy(
+            q_input[:, d_tile * q_free : (d_tile + 1) * q_free],
+            q[d_start : d_start + d_tile_size, :],
+        )
+        nisa.dma_copy(
+            k_active_input[:, d_tile * k_free : (d_tile + 1) * k_free],
+            k_active[d_start : d_start + d_tile_size, :],
+        )
+
+    attn_out, _ = attention_tkg_seq_packed(
+        q_input,
+        k_active_input,
+        v_active,
+        k_prior,
+        v_prior,
+        mask,
+        out,
+        cfg,
+        sbm,
+        rope_pos_ids=rope_pos_ids,
+        start_pos_ids=start_pos_ids,
+        sink=sink,
+        active_blocks_table=active_blocks_table,
+        q_index_table=q_index_table,
+        seq_id_table=seq_id_table,
+        accumulator_partial_route_table=accumulator_partial_route_table,
+        accumulator_group_state_route_table=accumulator_group_state_route_table,
+    )
+
+    output = nl.ndarray(attn_out_shape, dtype=attn_out.dtype, buffer=nl.shared_hbm)
+    for d_tile in range(n_d_tiles):
+        d_start = d_tile * d_tile_size
+        src_offset = d_tile * q_free
+        nisa.dma_copy(
+            dst=output[d_start : d_start + d_tile_size, :],
+            src=attn_out[:, src_offset : src_offset + q_free],
+        )
+    sbm.close_scope()
+    return output
+
+
+def _cov_torch_ref_start_pos(
+    q,
+    k_active,
+    v_active,
+    k_prior,
+    v_prior,
+    mask,
+    rope_pos_ids,
+    start_pos_ids,
+    sink,
+    active_blocks_table,
+    active_blocks_table_orig,
+    q_index_table,
+    seq_id_table,
+    accumulator_partial_route_table,
+    accumulator_group_state_route_table,
+    attn_out_shape,
+    attn_out_sb_shape,
+    cfg,
+    dtype,
+    use_auto_alloc,
+):
+    """Torch reference for the start_pos_ids test; the packed kernel loads start_pos_ids but never reads them."""
+    return _cov_torch_ref_impl(
+        q, k_active, v_active, k_prior, v_prior, active_blocks_table_orig, rope_pos_ids, attn_out_shape, cfg, dtype
+    )
+
+
+@pytest_marks(["attention", "tkg"])
+@pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+@final
+class TestAttentionTkgSeqPackedStartPosCoverage:
+    """start_pos_ids set: the kernel loads them; the output matches the standard reference."""
+
+    @pytest.mark.fast
+    def test_attn_tkg_seq_packed_start_pos_ids(self, test_manager, platform_target):
+        """start_pos_ids non-None."""
+        if "trn3" not in str(platform_target).lower():
+            pytest.skip("Tensor-indirection packed attention requires NeuronCore-v4 (Trn3).")
+        np.random.seed(42)
+        cfg = _make_cov_cfg()
+        base_inputs = _make_cov_inputs(cfg)
+        attn_out_shape = base_inputs["attn_out_shape"]
+
+        # start_pos_ids shape [B, s_active]; zeros = start-of-context = full attention window.
+        start_pos_ids = np.zeros((_COV_BS, _COV_S_ACTIVE), dtype=np.float32)
+
+        def input_generator(_):
+            return {**base_inputs, "start_pos_ids": start_pos_ids}
+
+        compiler_args = CompilerArgs(
+            platform_target=platform_target,
+            logical_nc_config=_COV_LNC,
+        )
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=attn_tkg_packed_wrapper_start_pos,
+            torch_ref=torch_ref_wrapper(_cov_torch_ref_start_pos),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=lambda _: {"golden_out": np.zeros(attn_out_shape, "bfloat16")},
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=compiler_args,
+            inference_args=TKG_INFERENCE_ARGS,
+            rtol=1e-2,
+            atol=1e-5,
+        )
+
+
+# ── DMA slot-batching tests ───────────────────────────────────────────────────
+
+
+def _build_packed_blocks_tile(per_sequence_table, schedule, num_slots, block_len, tile_s_prior):
+    """Like _build_packed_blocks, for an FA tile of tile_s_prior tokens (s_prior < FA_TILE_SIZE)."""
+    blocks_per_tile = tile_s_prior // block_len
+    packed = np.full((len(schedule), num_slots * blocks_per_tile), INVALID, dtype=np.int32)
+    for row_idx, row in enumerate(schedule):
+        for slot, (seq_id, tile_idx) in enumerate(row):
+            if seq_id < 0:
+                continue
+            source_start = tile_idx * blocks_per_tile
+            source_end = min(source_start + blocks_per_tile, per_sequence_table.shape[1])
+            source = per_sequence_table[seq_id, source_start:source_end]
+            valid_source = source[source != INVALID]
+            destination_start = slot * blocks_per_tile + blocks_per_tile - valid_source.size
+            packed[row_idx, destination_start : destination_start + valid_source.size] = valid_source
+    return packed
+
+
+def _build_packed_mask_tile(lengths, schedule, q_head, s_active, num_slots, block_len, tile_s_prior):
+    """Like _build_packed_mask, for an FA tile of tile_s_prior tokens (s_prior < FA_TILE_SIZE)."""
+    n_sprior_tiles = tile_s_prior // P_MAX
+    num_folds = tile_s_prior // (P_MAX * block_len)
+    masks = np.zeros(
+        (len(schedule), P_MAX, n_sprior_tiles, num_slots, q_head, s_active),
+        dtype=np.uint8,
+    )
+    for row_idx, row in enumerate(schedule):
+        for slot, (seq_id, tile_idx) in enumerate(row):
+            if seq_id < 0:
+                continue
+            cache_len = lengths[seq_id] - s_active
+            tile_start = tile_idx * tile_s_prior
+            is_active_slot = tile_start <= cache_len < tile_start + tile_s_prior
+            tile_token_count = max(0, min(lengths[seq_id], tile_start + tile_s_prior) - tile_start)
+            terminal_offset = tile_s_prior - tile_token_count if is_active_slot else 0
+            for fold in range(num_folds):
+                for partition in range(P_MAX):
+                    for block_offset in range(block_len):
+                        free_idx = fold * block_len + block_offset
+                        physical_idx = fold * P_MAX * block_len + partition * block_len + block_offset
+                        logical_idx = physical_idx - terminal_offset
+                        if logical_idx < 0 or logical_idx >= tile_s_prior:
+                            continue
+                        token_idx = tile_start + logical_idx
+                        if token_idx < cache_len:
+                            masks[row_idx, partition, free_idx, slot, :, :] = 1
+    return masks.reshape((len(schedule), P_MAX, n_sprior_tiles * num_slots * q_head * s_active))
+
+
+# s_prior=2048 < FA_TILE_SIZE, so each slot holds a single fold (2048 / (16 x 128)).
+# With one fold per slot, the K load (cap 32, 16-token blocks) batches 2 slots per DMA
+# and the V load (cap 64) batches all 4.
+_DMASB_S_PRIOR = 2048
+_DMASB_BS = 4
+_DMASB_Q_HEAD = 1
+_DMASB_D_HEAD = 64
+_DMASB_S_ACTIVE = 1
+_DMASB_BLOCK_LEN = DEFAULT_BLOCK_LEN  # 16
+_DMASB_LNC = 1
+_DMASB_LENGTHS = [_DMASB_S_PRIOR] * _DMASB_BS
+# One row of four slots: sequences 0-3 each contribute tile 0
+_DMASB_SCHEDULE = [[(i, 0) for i in range(_DMASB_BS)]]
+
+
+def _make_dmasb_cfg(**overrides):
+    """AttnTKGConfig for the DMA slot-batching geometry."""
+    cfg = AttnTKGConfig(
+        bs=_DMASB_BS,
+        q_head=_DMASB_Q_HEAD,
+        d_head=_DMASB_D_HEAD,
+        s_active=_DMASB_S_ACTIVE,
+        curr_sprior=_DMASB_S_PRIOR,
+        full_sprior=_DMASB_S_PRIOR,
+        block_len=_DMASB_BLOCK_LEN,
+        tp_k_prior=True,
+        strided_mm1=False,
+        use_pos_id=False,
+        enable_fa_s_prior_tiling=True,
+        qk_in_sb=True,
+        k_out_in_sb=True,
+        out_in_sb=True,
+    )
+    return replace(cfg, **overrides)
+
+
+def _make_dmasb_inputs(cfg):
+    """Build inputs for the DMA slot-batching test."""
+    np.random.seed(42)
+    bs = cfg.bs
+    q_head = cfg.q_head
+    d_head = cfg.d_head
+    s_active = cfg.s_active
+    s_active_qh = q_head * s_active
+    lnc = _DMASB_LNC
+    num_slots = len(_DMASB_SCHEDULE[0])
+    s_prior = _DMASB_S_PRIOR
+    block_len = _DMASB_BLOCK_LEN
+
+    n_d_tiles = math.ceil(d_head / P_MAX)
+    d_tile_size = min(d_head, P_MAX)
+    q_shape = (d_head, bs * s_active_qh)
+    k_active_shape = (d_head, bs * s_active)
+    attn_out_shape = (d_head, bs * s_active_qh)
+    attn_out_sb_shape = (d_tile_size, n_d_tiles * bs * s_active_qh)
+    num_cache_blocks = bs * s_prior // block_len
+    cache_shape = (num_cache_blocks, block_len, d_head)
+
+    random_gen = np_random_sample()
+    q = random_gen(shape=q_shape, dtype="bfloat16", name="q")
+    k_active = random_gen(shape=k_active_shape, dtype="bfloat16", name="k_active")
+    v_active = random_gen(shape=(bs, 1, s_active, d_head), dtype="bfloat16", name="v_active")
+    k_prior = random_gen(shape=cache_shape, dtype="bfloat16", name="k_prior")
+    v_prior = random_gen(shape=cache_shape, dtype="bfloat16", name="v_prior")
+
+    pos_id = np.full((bs, 1), s_prior - s_active, dtype=np.int32)
+    rope_pos_ids = (
+        np.broadcast_to(pos_id, (bs, s_active)).astype(np.float32) + np.arange(s_active, dtype=np.float32)[None, :]
+    )
+
+    resized_block_len, _ = resize_cache_block_len_for_attention_tkg_kernel(
+        num_blocks_per_batch=s_prior // block_len,
+        block_len=block_len,
+        lnc=lnc,
+        p_max=P_MAX,
+        bs=bs,
+        q_head=q_head,
+        s_active=s_active,
+        full_sprior=s_prior,
+        enable_fa_s_prior_tiling=True,
+    )
+
+    per_sequence_table = gen_deterministic_active_block_table(
+        bs, s_prior, s_active, pos_id, block_len, num_cache_blocks
+    ).astype(np.int32)
+    active_blocks_table = _build_packed_blocks_tile(
+        per_sequence_table, _DMASB_SCHEDULE, num_slots, resized_block_len, s_prior
+    )
+    packed_mask = _build_packed_mask_tile(
+        _DMASB_LENGTHS, _DMASB_SCHEDULE, q_head, s_active, num_slots, resized_block_len, s_prior
+    )
+    q_index_table = _build_ti_table(_DMASB_SCHEDULE, d_head, s_active_qh)
+    seq_id_table = _build_seq_id_table(_DMASB_SCHEDULE)
+    (
+        accumulator_partial_route_table,
+        accumulator_group_state_route_table,
+    ) = _build_packed_accumulator_ti_tables(
+        _DMASB_SCHEDULE,
+        d_head,
+        s_active_qh,
+        rows_per_nc=len(_DMASB_SCHEDULE) // lnc,
+        bs_per_nc=bs // lnc,
+    )
+
+    return {
+        "q": q,
+        "k_active": k_active,
+        "v_active": v_active,
+        "k_prior": k_prior,
+        "v_prior": v_prior,
+        "mask": packed_mask,
+        "rope_pos_ids": rope_pos_ids,
+        "sink": None,
+        "active_blocks_table": active_blocks_table,
+        "active_blocks_table_orig": per_sequence_table,
+        "q_index_table": q_index_table,
+        "seq_id_table": seq_id_table,
+        "accumulator_partial_route_table": accumulator_partial_route_table,
+        "accumulator_group_state_route_table": accumulator_group_state_route_table,
+        "attn_out_shape": attn_out_shape,
+        "attn_out_sb_shape": attn_out_sb_shape,
+        "cfg": cfg,
+        "dtype": "bfloat16",
+        "use_auto_alloc": True,
+    }
+
+
+def _dmasb_torch_ref(
+    q,
+    k_active,
+    v_active,
+    k_prior,
+    v_prior,
+    mask,
+    rope_pos_ids,
+    sink,
+    active_blocks_table,
+    active_blocks_table_orig,
+    q_index_table,
+    seq_id_table,
+    accumulator_partial_route_table,
+    accumulator_group_state_route_table,
+    attn_out_shape,
+    attn_out_sb_shape,
+    cfg,
+    dtype,
+    use_auto_alloc,
+):
+    """Torch reference matching the attn_tkg_packed_wrapper signature."""
+    return _cov_torch_ref_impl(
+        q,
+        k_active,
+        v_active,
+        k_prior,
+        v_prior,
+        active_blocks_table_orig,
+        rope_pos_ids,
+        attn_out_shape,
+        cfg,
+        dtype,
+    )
+
+
+@pytest_marks(["attention", "tkg"])
+@pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+@final
+class TestAttentionTkgSeqPackedDmaSlotBatching:
+    """K and V prior loads that batch several slots into one DMA."""
+
+    @pytest.mark.fast
+    def test_attn_tkg_seq_packed_dma_slot_batching(self, test_manager, platform_target):
+        """One fold per slot: K batches 2 slots per DMA, V batches 4."""
+        if "trn3" not in str(platform_target).lower():
+            pytest.skip("Tensor-indirection packed attention requires NeuronCore-v4 (Trn3).")
+        cfg = _make_dmasb_cfg()
+        inputs = _make_dmasb_inputs(cfg)
+        attn_out_shape = inputs["attn_out_shape"]
+
+        compiler_args = CompilerArgs(
+            platform_target=platform_target,
+            logical_nc_config=_DMASB_LNC,
+        )
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=attn_tkg_packed_wrapper,
+            torch_ref=torch_ref_wrapper(_dmasb_torch_ref),
+            kernel_input_generator=lambda _: inputs,
+            output_tensor_descriptor=lambda _: {"golden_out": np.zeros(attn_out_shape, "bfloat16")},
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=compiler_args,
+            inference_args=TKG_INFERENCE_ARGS,
+            rtol=1e-2,
+            atol=1e-5,
+        )
+
+
+# ── HBM output placement (k_out_in_sb=False, out_in_sb=False) ─────────────────
+
+
+@nki.jit
+def attn_tkg_packed_wrapper_rope_k_out_hbm(
+    q,
+    k_active,
+    v_active,
+    k_prior,
+    v_prior,
+    mask,
+    rope_pos_ids,
+    inv_freqs,
+    sink,
+    active_blocks_table,
+    active_blocks_table_orig,
+    q_index_table,
+    seq_id_table,
+    accumulator_partial_route_table,
+    accumulator_group_state_route_table,
+    attn_out_shape,
+    attn_out_sb_shape,
+    cfg: AttnTKGConfig,
+    dtype,
+    use_auto_alloc,
+):
+    """Packed-attention rope wrapper with k_out in HBM [B, 1, d_head, s_active] (k_out_in_sb=False)."""
+    TC = TileConstants.get_tile_constants()
+    _compute_tile_params(cfg, TC, q, k_prior, v_prior, k_active, v_active, active_blocks_table)
+
+    sbm = create_auto_alloc_manager(Logger("SBM"))
+    sbm.open_scope()
+
+    d_tile_size = min(cfg.d_head, P_MAX)
+    n_d_tiles = math.ceil(cfg.d_head / P_MAX)
+    out = sbm.alloc_stack(attn_out_sb_shape, dtype=dtype, buffer=nl.sbuf)
+
+    q_free = cfg.bs * cfg.q_head * cfg.s_active
+    q_input = sbm.alloc_stack((d_tile_size, n_d_tiles * q_free), dtype=q.dtype, buffer=nl.sbuf)
+    k_free = cfg.bs * cfg.s_active
+    k_active_input = sbm.alloc_stack((d_tile_size, n_d_tiles * k_free), dtype=k_active.dtype, buffer=nl.sbuf)
+    for d_tile in range(n_d_tiles):
+        d_start = d_tile * d_tile_size
+        nisa.dma_copy(
+            q_input[:, d_tile * q_free : (d_tile + 1) * q_free],
+            q[d_start : d_start + d_tile_size, :],
+        )
+        nisa.dma_copy(
+            k_active_input[:, d_tile * k_free : (d_tile + 1) * k_free],
+            k_active[d_start : d_start + d_tile_size, :],
+        )
+
+    k_out = nl.ndarray((cfg.bs, 1, cfg.d_head, cfg.s_active), dtype=dtype, buffer=nl.shared_hbm)
+
+    attn_out, _ = attention_tkg_seq_packed(
+        q_input,
+        k_active_input,
+        v_active,
+        k_prior,
+        v_prior,
+        mask,
+        out,
+        cfg,
+        sbm,
+        inv_freqs=inv_freqs,
+        rope_pos_ids=rope_pos_ids,
+        sink=sink,
+        k_out=k_out,
+        active_blocks_table=active_blocks_table,
+        q_index_table=q_index_table,
+        seq_id_table=seq_id_table,
+        accumulator_partial_route_table=accumulator_partial_route_table,
+        accumulator_group_state_route_table=accumulator_group_state_route_table,
+    )
+
+    output = nl.ndarray(attn_out_shape, dtype=attn_out.dtype, buffer=nl.shared_hbm)
+    for d_tile in range(n_d_tiles):
+        d_start = d_tile * d_tile_size
+        src_offset = d_tile * q_free
+        nisa.dma_copy(
+            dst=output[d_start : d_start + d_tile_size, :],
+            src=attn_out[:, src_offset : src_offset + q_free],
+        )
+    sbm.close_scope()
+    return output
+
+
+@pytest_marks(["attention", "tkg"])
+@pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+@final
+class TestAttentionTkgSeqPackedRopeKOutHBM:
+    """fuse_rope=True with k_out_in_sb=False: the rotated K_active is stored to an HBM k_out."""
+
+    @pytest.mark.fast
+    def test_attn_tkg_seq_packed_rope_k_out_hbm(self, test_manager, platform_target):
+        """fuse_rope=True, k_out_in_sb=False."""
+        if "trn3" not in str(platform_target).lower():
+            pytest.skip("Tensor-indirection packed attention requires NeuronCore-v4 (Trn3).")
+        np.random.seed(42)
+        cfg = _make_cov_cfg(fuse_rope=True, k_out_in_sb=False)
+        base_inputs = _make_cov_inputs(cfg)
+        attn_out_shape = base_inputs["attn_out_shape"]
+
+        inv_freqs = np.random.random(size=(_COV_D_HEAD // 2, 1)).astype(np.float32)
+
+        def input_generator(_):
+            return {**base_inputs, "inv_freqs": inv_freqs}
+
+        compiler_args = CompilerArgs(
+            platform_target=platform_target,
+            logical_nc_config=_COV_LNC,
+        )
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=attn_tkg_packed_wrapper_rope_k_out_hbm,
+            torch_ref=torch_ref_wrapper(_cov_torch_ref_rope),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=lambda _: {"golden_out": np.zeros(attn_out_shape, "bfloat16")},
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=compiler_args,
+            inference_args=TKG_INFERENCE_ARGS,
+            rtol=1e-2,
+            atol=1e-5,
+        )
+
+
+@nki.jit
+def attn_tkg_packed_wrapper_out_hbm(
+    q,
+    k_active,
+    v_active,
+    k_prior,
+    v_prior,
+    mask,
+    rope_pos_ids,
+    sink,
+    active_blocks_table,
+    active_blocks_table_orig,
+    q_index_table,
+    seq_id_table,
+    accumulator_partial_route_table,
+    accumulator_group_state_route_table,
+    attn_out_shape,
+    attn_out_sb_shape,
+    cfg: AttnTKGConfig,
+    dtype,
+    use_auto_alloc,
+):
+    """Packed-attention wrapper with the output in HBM [B, H, d_head, s_active] (out_in_sb=False)."""
+    TC = TileConstants.get_tile_constants()
+    _compute_tile_params(cfg, TC, q, k_prior, v_prior, k_active, v_active, active_blocks_table)
+
+    sbm = create_auto_alloc_manager(Logger("SBM"))
+    sbm.open_scope()
+
+    d_tile_size = min(cfg.d_head, P_MAX)
+    n_d_tiles = math.ceil(cfg.d_head / P_MAX)
+
+    q_free = cfg.bs * cfg.q_head * cfg.s_active
+    q_input = sbm.alloc_stack((d_tile_size, n_d_tiles * q_free), dtype=q.dtype, buffer=nl.sbuf)
+    k_free = cfg.bs * cfg.s_active
+    k_active_input = sbm.alloc_stack((d_tile_size, n_d_tiles * k_free), dtype=k_active.dtype, buffer=nl.sbuf)
+    for d_tile in range(n_d_tiles):
+        d_start = d_tile * d_tile_size
+        nisa.dma_copy(
+            q_input[:, d_tile * q_free : (d_tile + 1) * q_free],
+            q[d_start : d_start + d_tile_size, :],
+        )
+        nisa.dma_copy(
+            k_active_input[:, d_tile * k_free : (d_tile + 1) * k_free],
+            k_active[d_start : d_start + d_tile_size, :],
+        )
+
+    out_hbm = nl.ndarray((cfg.bs, cfg.q_head, cfg.d_head, cfg.s_active), dtype=dtype, buffer=nl.shared_hbm)
+
+    _, _ = attention_tkg_seq_packed(
+        q_input,
+        k_active_input,
+        v_active,
+        k_prior,
+        v_prior,
+        mask,
+        out_hbm,
+        cfg,
+        sbm,
+        rope_pos_ids=rope_pos_ids,
+        sink=sink,
+        active_blocks_table=active_blocks_table,
+        q_index_table=q_index_table,
+        seq_id_table=seq_id_table,
+        accumulator_partial_route_table=accumulator_partial_route_table,
+        accumulator_group_state_route_table=accumulator_group_state_route_table,
+    )
+
+    sbm.close_scope()
+    return (out_hbm,)
+
+
+def _cov_torch_ref_out_hbm(
+    q,
+    k_active,
+    v_active,
+    k_prior,
+    v_prior,
+    mask,
+    rope_pos_ids,
+    sink,
+    active_blocks_table,
+    active_blocks_table_orig,
+    q_index_table,
+    seq_id_table,
+    accumulator_partial_route_table,
+    accumulator_group_state_route_table,
+    attn_out_shape,
+    attn_out_sb_shape,
+    cfg,
+    dtype,
+    use_auto_alloc,
+):
+    """Torch reference for the out_in_sb=False wrapper ([B, H, d_head, s_active] output)."""
+    out_shape = (cfg.bs, cfg.q_head, cfg.d_head, cfg.s_active)
+    return _cov_torch_ref_impl(
+        q, k_active, v_active, k_prior, v_prior, active_blocks_table_orig, rope_pos_ids, out_shape, cfg, dtype
+    )
+
+
+@pytest_marks(["attention", "tkg"])
+@pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+@final
+class TestAttentionTkgSeqPackedOutHBM:
+    """out_in_sb=False: the attention result is stored to HBM [B, H, d_head, s_active]."""
+
+    @pytest.mark.fast
+    def test_attn_tkg_seq_packed_out_hbm(self, test_manager, platform_target):
+        """out_in_sb=False."""
+        if "trn3" not in str(platform_target).lower():
+            pytest.skip("Tensor-indirection packed attention requires NeuronCore-v4 (Trn3).")
+        np.random.seed(42)
+        cfg = _make_cov_cfg(out_in_sb=False)
+        base_inputs = _make_cov_inputs(cfg)
+        attn_out_hbm_shape = (cfg.bs, cfg.q_head, cfg.d_head, cfg.s_active)
+
+        compiler_args = CompilerArgs(
+            platform_target=platform_target,
+            logical_nc_config=_COV_LNC,
+        )
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=attn_tkg_packed_wrapper_out_hbm,
+            torch_ref=torch_ref_wrapper(_cov_torch_ref_out_hbm),
+            kernel_input_generator=lambda _: base_inputs,
+            output_tensor_descriptor=lambda _: {"golden_out": np.zeros(attn_out_hbm_shape, "bfloat16")},
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=compiler_args,
+            rtol=1e-2,
+            atol=1e-5,
+            inference_args=TKG_INFERENCE_ARGS,
         )

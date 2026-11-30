@@ -45,6 +45,28 @@ import textwrap
 from pathlib import Path
 from typing import final
 
+import pytest
+
+# A fixture subprocess only imports a few small modules; this bound turns an import-lock hang into a failure.
+_SUBPROCESS_TIMEOUT_SECONDS = 120
+
+# The swap as a compiler bundles it before the late-import finder existed: replace the module and
+# alias the submodules loaded at that moment, nothing else.
+_LEGACY_BUNDLED_SWAP = (
+    '"""Bundled nkilib from a compiler that predates the late-import finder."""\n'
+    "import sys\n"
+    "import nkilib_src.nkilib as _impl\n"
+    "sys.modules[__name__] = _impl\n"
+    "for _key in list(sys.modules):\n"
+    "    if _key.startswith('nkilib_src.nkilib.'):\n"
+    "        sys.modules['nkilib.' + _key[len('nkilib_src.nkilib.') :]] = sys.modules[_key]\n"
+)
+
+
+def _late_module_source(source: str) -> str:
+    """Return a submodule that no package __init__.py imports, so it loads only on request."""
+    return f'"""Loaded only when a test imports it."""\n\n\nclass Config:\n    SOURCE = "{source}"\n'
+
 
 @final
 class BundledSimulator:
@@ -70,6 +92,10 @@ class BundledSimulator:
         env_force_bundled: bool = False,
         circular_imports: bool = False,
         standalone_reimports_nkilib: bool = False,
+        lazy_submodule: bool = False,
+        standalone_uses_real_init: bool = False,
+        bundled_predates_late_import_finder: bool = False,
+        reexporting_package: bool = False,
     ):
         """Initialize bundled simulator.
 
@@ -84,6 +110,14 @@ class BundledSimulator:
             standalone_reimports_nkilib: Whether standalone's __init__.py imports 'nkilib',
                                          simulating a circular import back to bundled
             circular_imports: Whether to create circular import test modules
+            lazy_submodule: Whether to create core/late.py in both packages, which nothing
+                            imports until a test does
+            standalone_uses_real_init: Whether standalone's __init__.py is the real one
+                                       instead of a stub
+            bundled_predates_late_import_finder: Whether bundled's __init__.py is the swap of a
+                                                 compiler released before the late-import finder
+            reexporting_package: Whether standalone has core/kern, a package whose __init__.py
+                                 re-exports a function named like its kern.py submodule
         """
         self.standalone_available = standalone_available
         self.standalone_broken = standalone_broken
@@ -94,6 +128,10 @@ class BundledSimulator:
         self.env_force_bundled = env_force_bundled
         self.standalone_reimports_nkilib = standalone_reimports_nkilib
         self.circular_imports = circular_imports
+        self.lazy_submodule = lazy_submodule
+        self.standalone_uses_real_init = standalone_uses_real_init
+        self.bundled_predates_late_import_finder = bundled_predates_late_import_finder
+        self.reexporting_package = reexporting_package
         self.tmpdir = None
 
     def __enter__(self):
@@ -108,11 +146,14 @@ class BundledSimulator:
         # Create bundled nkilib package
         bundled_nkilib = root / "nkilib"
         bundled_nkilib.mkdir()
-        (bundled_nkilib / "__init__.py").write_text(init_content)
+        bundled_init = _LEGACY_BUNDLED_SWAP if self.bundled_predates_late_import_finder else init_content
+        (bundled_nkilib / "__init__.py").write_text(bundled_init)
 
         # Create bundled core submodule
         bundled_core = bundled_nkilib / "core"
         bundled_core.mkdir()
+        if self.lazy_submodule:
+            (bundled_core / "late.py").write_text(_late_module_source("bundled"))
 
         if self.deep_hierarchy:
             (bundled_core / "__init__.py").write_text('"""Bundled core module."""\nBUNDLED = True\nfrom . import mlp\n')
@@ -191,14 +232,24 @@ class BundledSimulator:
                         'REIMPORT_WORKED = True\n'
                     )
                 else:
-                    (src_nkilib / "__init__.py").write_text(
-                        '"""Standalone nkilib."""\nSTANDALONE = True\n__standalone_marker__ = "standalone_active"\n'
+                    standalone_init = (
+                        init_content
+                        if self.standalone_uses_real_init
+                        else '"""Standalone nkilib."""\nSTANDALONE = True\n__standalone_marker__ = "standalone_active"\n'
                     )
+                    (src_nkilib / "__init__.py").write_text(standalone_init)
 
                 # Create core submodule only if not missing submodules
                 if not self.standalone_missing_submodules:
                     standalone_core = src_nkilib / "core"
                     standalone_core.mkdir()
+                    if self.lazy_submodule:
+                        (standalone_core / "late.py").write_text(_late_module_source("standalone"))
+                    if self.reexporting_package:
+                        standalone_kern = standalone_core / "kern"
+                        standalone_kern.mkdir()
+                        (standalone_kern / "__init__.py").write_text("from .kern import kern\n")
+                        (standalone_kern / "kern.py").write_text('def kern():\n    return "standalone"\n')
 
                     if self.deep_hierarchy:
                         (standalone_core / "__init__.py").write_text(
@@ -251,10 +302,16 @@ class BundledSimulator:
         self.tmpdir.cleanup()
 
     def run_python(self, code: str, root: Path) -> subprocess.CompletedProcess:
-        """Run Python code in a subprocess with the simulated environment."""
+        """Run Python code in a subprocess with the simulated environment.
+
+        Set NKILIB_SIMULATOR_PYTHON to an interpreter path to run the fixtures with another Python
+        version; the bundled copy of nkilib/__init__.py runs on every version neuronx-cc supports.
+        """
         env = os.environ.copy()
         if self.env_force_bundled:
             env['NKILIB_FORCE_BUNDLED_LIBRARY'] = '1'
+        else:
+            env.pop('NKILIB_FORCE_BUNDLED_LIBRARY', None)
 
         setup_code = textwrap.dedent(f"""
             import sys
@@ -268,12 +325,20 @@ class BundledSimulator:
         """)
         # Fixtures need only the standard library. Ignore inherited Python paths
         # and skip site initialization, including editable-install import hooks.
-        return subprocess.run(
-            [sys.executable, "-I", "-S", "-c", setup_code + code],
-            capture_output=True,
-            text=True,
-            env=env,
-        )
+        python = os.environ.get("NKILIB_SIMULATOR_PYTHON") or sys.executable
+        try:
+            return subprocess.run(
+                [python, "-I", "-S", "-c", setup_code + code],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as timeout:
+            raise AssertionError(
+                f"the fixture subprocess ran past {_SUBPROCESS_TIMEOUT_SECONDS}s, for example on an import lock\n"
+                f"stdout: {timeout.stdout}\nstderr: {timeout.stderr}"
+            ) from None
 
 
 # =============================================================================
@@ -1233,3 +1298,587 @@ class TestCircularImportsE2E:
                 f"Failed (possible infinite recursion): {result.stderr}\\nstdout: {result.stdout}"
             )
             assert "PASS" in result.stdout
+
+
+# =============================================================================
+# Late-Import Identity Tests
+# =============================================================================
+
+_FINDER_MARKER = "_nkilib_late_import_finder_version"
+
+# What a downstream project installs where only the compiler is: an alias of nkilib_src.nkilib.* onto
+# nkilib.*. It makes sys.modules["nkilib_src.nkilib"] the bundled nkilib module.
+_REVERSE_ALIAS = textwrap.dedent("""
+    import importlib
+    import importlib.machinery
+
+    class _ReverseAlias:
+        def find_spec(self, name, path=None, target=None):
+            if name == "nkilib_src.nkilib" or name.startswith("nkilib_src.nkilib."):
+                return importlib.machinery.ModuleSpec(name, self, is_package=True)
+            return None
+
+        def create_module(self, spec):
+            return importlib.import_module("nkilib" + spec.name[len("nkilib_src.nkilib"):])
+
+        def exec_module(self, module):
+            pass
+
+    sys.meta_path.insert(0, _ReverseAlias())
+""")
+
+# What coverage tools such as slipcover install: a finder that asks every other finder on sys.meta_path,
+# this package's finder included, and returns the first spec with a loader.
+_ASKS_EVERY_FINDER = textwrap.dedent("""
+    import sys
+
+    class _AsksEveryFinder:
+        found = []
+
+        def find_spec(self, name, path=None, target=None):
+            for finder in sys.meta_path:
+                if isinstance(finder, _AsksEveryFinder) or not hasattr(finder, "find_spec"):
+                    continue
+                spec = finder.find_spec(name, path, target)
+                if spec is not None and spec.loader is not None:
+                    _AsksEveryFinder.found.append(name)
+                    return spec
+            return None
+""")
+
+
+def _write_lazily_re_exporting_package(root: Path) -> None:
+    """Add core/lazy, whose load() imports its kern submodule and then binds the name kern to the
+    function kern.py defines, and core/lazy/broken.py, which fails to load."""
+    package = root / "nkilib_src" / "nkilib" / "core" / "lazy"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "def load():\n    from .kern import kern as _kern\n\n    globals()['kern'] = _kern\n"
+    )
+    (package / "kern.py").write_text('def kern():\n    return "standalone"\n')
+    (package / "broken.py").write_text('raise RuntimeError("broken submodule")\n')
+
+
+def _run(sim: BundledSimulator, root: Path, code: str) -> None:
+    result = sim.run_python(textwrap.dedent(code), root)
+    assert result.returncode == 0, f"Failed: {result.stderr}\nstdout: {result.stdout}"
+    assert "PASS" in result.stdout
+
+
+class TestLateImportIdentity:
+    """A submodule first imported after the swap is one module under both of its names.
+
+    The swap aliases only the submodules loaded when it runs. The late-import finder
+    covers the rest, so that ``nkilib.X`` never becomes a second copy of ``nkilib_src.nkilib.X``.
+    """
+
+    @staticmethod
+    def _shared_module_check(import_standalone_first: bool) -> str:
+        first = "import nkilib_src.nkilib\n" if import_standalone_first else ""
+        return first + textwrap.dedent("""
+            import pickle
+            import sys
+            import warnings
+
+            warnings.simplefilter("error")
+            import nkilib
+            assert nkilib is sys.modules["nkilib_src.nkilib"], "should have swapped"
+            assert "nkilib.core.late" not in sys.modules, "the late submodule must not load at swap time"
+
+            import nkilib.core.late as late
+            import nkilib_src.nkilib.core.late as canonical
+            assert late is canonical, f"two modules: {late!r} and {canonical!r}"
+            assert late.Config is canonical.Config
+            assert late.Config.SOURCE == "standalone"
+            assert late.__spec__.name == "nkilib_src.nkilib.core.late", late.__spec__.name
+            assert type(pickle.loads(pickle.dumps(late.Config()))) is canonical.Config
+            # A relative import run in the shared package warns when its spec and package disagree.
+            exec("from . import late as _again", vars(sys.modules["nkilib.core"]))
+            print("PASS")
+        """)
+
+    @pytest.mark.parametrize("import_standalone_first", [False, True])
+    def test_late_import_is_shared_when_the_bundled_copy_installs_the_finder(self, import_standalone_first):
+        """The bundled copy installs the finder when it swaps."""
+        sim = BundledSimulator(standalone_available=True, lazy_submodule=True)
+        with sim as root:
+            _run(sim, root, self._shared_module_check(import_standalone_first))
+
+    @pytest.mark.parametrize("import_standalone_first", [False, True])
+    def test_late_import_is_shared_when_only_the_standalone_copy_installs_the_finder(self, import_standalone_first):
+        """The standalone copy installs the finder too, for a compiler bundled before it existed."""
+        sim = BundledSimulator(
+            standalone_available=True,
+            lazy_submodule=True,
+            standalone_uses_real_init=True,
+            bundled_predates_late_import_finder=True,
+        )
+        with sim as root:
+            _run(sim, root, self._shared_module_check(import_standalone_first))
+
+    def test_late_import_without_the_finder_builds_a_second_module(self):
+        """Control: with neither copy installing the finder, the late import is a second module.
+
+        This proves the fixture reproduces the split that the two tests above rule out.
+        """
+        sim = BundledSimulator(standalone_available=True, lazy_submodule=True, bundled_predates_late_import_finder=True)
+        with sim as root:
+            _run(
+                sim,
+                root,
+                """
+                import nkilib
+                import nkilib.core.late as late
+                import nkilib_src.nkilib.core.late as canonical
+                assert late is not canonical
+                assert late.Config is not canonical.Config
+                print("PASS")
+            """,
+            )
+
+    @pytest.mark.parametrize("installed", ["before-nkilib", "after-nkilib"])
+    @pytest.mark.parametrize("finder_copy", ["bundled", "standalone"])
+    def test_late_import_under_a_finder_that_asks_every_finder(self, finder_copy, installed):
+        """A finder that asks every other finder on sys.meta_path, as coverage tools do, gets its answer.
+
+        The late-import finder asks the other finders too, so without a guard each would ask the other
+        again until the stack ran out. Such a finder may be installed before nkilib is imported or after.
+        """
+        sim = BundledSimulator(
+            standalone_available=True,
+            lazy_submodule=True,
+            standalone_uses_real_init=finder_copy == "standalone",
+            bundled_predates_late_import_finder=finder_copy == "standalone",
+        )
+        install = "sys.meta_path.insert(0, _AsksEveryFinder())\n"
+        imports = (install + "import nkilib\n") if installed == "before-nkilib" else ("import nkilib\n" + install)
+        with sim as root:
+            _run(
+                sim,
+                root,
+                _ASKS_EVERY_FINDER
+                + imports
+                + textwrap.dedent("""
+                import nkilib.core.late as late
+                import nkilib_src.nkilib.core.late as canonical
+                assert late is canonical, f"two modules: {late!r} and {canonical!r}"
+                assert "nkilib_src.nkilib.core.late" in _AsksEveryFinder.found, _AsksEveryFinder.found
+                print("PASS")
+            """),
+            )
+
+    def test_finder_stays_inactive_when_the_bundled_library_is_forced(self):
+        """Forcing the bundled library keeps the two libraries apart, even with the finder installed."""
+        sim = BundledSimulator(
+            standalone_available=True,
+            lazy_submodule=True,
+            standalone_uses_real_init=True,
+            env_force_bundled=True,
+        )
+        with sim as root:
+            _run(
+                sim,
+                root,
+                f"""
+                import sys
+                import nkilib
+                import nkilib_src.nkilib
+                assert any(getattr(f, "{_FINDER_MARKER}", None) for f in sys.meta_path)
+                import nkilib.core.late as late
+                import nkilib_src.nkilib.core.late as canonical
+                assert late.Config.SOURCE == "bundled", late.Config.SOURCE
+                assert canonical.Config.SOURCE == "standalone", canonical.Config.SOURCE
+                print("PASS")
+            """,
+            )
+
+    def test_an_alias_onto_the_bundled_library_is_not_a_swap(self):
+        """An alias of nkilib_src.nkilib onto nkilib, with only the compiler installed, leaves nkilib bundled.
+
+        The alias makes the two sys.modules entries one module. The shim must not take that for a
+        swap, or the finder would send each import back and forth between the two names.
+        """
+        sim = BundledSimulator(standalone_available=False)
+        with sim as root:
+            _run(
+                sim,
+                root,
+                _REVERSE_ALIAS
+                + textwrap.dedent(f"""
+                import nkilib
+                assert nkilib.__name__ == "nkilib", nkilib.__name__
+                assert not any(getattr(f, "{_FINDER_MARKER}", None) for f in sys.meta_path)
+                assert "nkilib.core" in sys.modules, "the bundled copy must import its subpackages"
+                import nkilib.core
+                assert nkilib.core.BUNDLED is True
+                print("PASS")
+            """),
+            )
+
+    def test_late_import_of_a_missing_module_names_the_requested_module(self):
+        """A missing submodule reports the name the caller asked for."""
+        sim = BundledSimulator(standalone_available=True)
+        with sim as root:
+            _run(
+                sim,
+                root,
+                """
+                import nkilib
+                try:
+                    import nkilib.core.does_not_exist
+                except ModuleNotFoundError as error:
+                    assert error.name == "nkilib.core.does_not_exist", error.name
+                    print("PASS")
+            """,
+            )
+
+    @pytest.mark.parametrize(
+        "imports",
+        [
+            "import nkilib.core.kern\nimport nkilib.core.kern.kern",
+            "import nkilib.core.kern.kern",
+            # As a kernel's relative import would: the package loads by its source-tree name, under the
+            # existing alias of its parent, and its __init__ loads the submodule it re-exports.
+            "import nkilib.core\nimportlib.import_module('nkilib_src.nkilib.core.kern')\nimport nkilib.core.kern.kern",
+        ],
+        ids=["package-first", "submodule-first", "package-loaded-by-its-source-tree-name"],
+    )
+    def test_first_import_of_a_submodule_keeps_the_object_its_package_re_exports(self, imports):
+        """A package that re-exports a function named like its submodule keeps the function.
+
+        The first import of a submodule by a new name sets it as an attribute of its package. For
+        core/kern that attribute is the re-exported kern function, which must survive.
+        """
+        sim = BundledSimulator(standalone_available=True, reexporting_package=True)
+        with sim as root:
+            _run(
+                sim,
+                root,
+                "import types\nimport nkilib\n"
+                + imports
+                + textwrap.dedent("""
+                from nkilib.core.kern import kern
+                assert not isinstance(kern, types.ModuleType), kern
+                assert kern() == "standalone"
+                print("PASS")
+            """),
+            )
+
+    def test_a_late_re_export_survives_the_first_import_by_the_public_name(self):
+        """A package may bind a submodule's name to something else after its own alias exists.
+
+        core/lazy imports its kern submodule only in load(), after nkilib.core.lazy exists, and then
+        binds kern to a function. The first import of nkilib.core.lazy.kern must return the
+        submodule without replacing that function.
+        """
+        sim = BundledSimulator(standalone_available=True)
+        with sim as root:
+            _write_lazily_re_exporting_package(root)
+            _run(
+                sim,
+                root,
+                """
+                import sys
+                import types
+                import nkilib
+                import nkilib.core.lazy as lazy
+                lazy.load()
+                assert sys.modules.get("nkilib.core.lazy.kern") is sys.modules["nkilib_src.nkilib.core.lazy.kern"]
+                import nkilib.core.lazy.kern
+                from nkilib.core.lazy import kern
+                assert not isinstance(kern, types.ModuleType), kern
+                assert kern() == "standalone"
+                print("PASS")
+            """,
+            )
+
+    def test_an_import_that_would_replace_a_re_export_is_refused(self):
+        """Without the alias, the first import by the public name would replace a re-exported name: refuse it."""
+        sim = BundledSimulator(standalone_available=True)
+        with sim as root:
+            _write_lazily_re_exporting_package(root)
+            _run(
+                sim,
+                root,
+                """
+                import sys
+                import types
+                import nkilib
+                import nkilib.core.lazy as lazy
+                lazy.load()
+                sys.modules.pop("nkilib.core.lazy.kern", None)  # an alias that was never registered
+                try:
+                    import nkilib.core.lazy.kern
+                except ImportError as error:
+                    assert "would replace" in str(error), error
+                    assert "nkilib.core.lazy.kern" not in sys.modules
+                    assert not isinstance(lazy.kern, types.ModuleType), lazy.kern
+                    print("PASS")
+            """,
+            )
+
+    def test_a_submodule_loaded_under_an_aliased_package_keeps_its_own_loader(self):
+        """Registering the alias as the submodule loads leaves its loader and spec as they would be."""
+        sim = BundledSimulator(standalone_available=True)
+        with sim as root:
+            _write_lazily_re_exporting_package(root)
+            _run(
+                sim,
+                root,
+                """
+                import sys
+                import nkilib
+                import nkilib.core.lazy as lazy
+                lazy.load()
+                kern = sys.modules["nkilib_src.nkilib.core.lazy.kern"]
+                assert type(kern.__loader__).__name__ == "SourceFileLoader", kern.__loader__
+                assert kern.__spec__.loader is kern.__loader__
+                assert kern.__spec__.name == "nkilib_src.nkilib.core.lazy.kern"
+                print("PASS")
+            """,
+            )
+
+    def test_a_submodule_that_fails_to_load_under_an_aliased_package_leaves_no_alias(self):
+        sim = BundledSimulator(standalone_available=True)
+        with sim as root:
+            _write_lazily_re_exporting_package(root)
+            _run(
+                sim,
+                root,
+                """
+                import importlib
+                import sys
+                import nkilib
+                import nkilib.core.lazy
+                try:
+                    importlib.import_module("nkilib_src.nkilib.core.lazy.broken")
+                except RuntimeError:
+                    assert "nkilib_src.nkilib.core.lazy.broken" not in sys.modules
+                    assert "nkilib.core.lazy.broken" not in sys.modules
+                    print("PASS")
+            """,
+            )
+
+    @pytest.mark.parametrize(
+        "parent_first", [True, False], ids=["parent-aliased-first", "parent-aliased-by-the-import"]
+    )
+    def test_a_blocked_standalone_name_blocks_the_public_name(self, parent_first):
+        """``sys.modules[name] = None`` blocks an import; the public name must not load a copy instead."""
+        sim = BundledSimulator(standalone_available=True, lazy_submodule=True)
+        block = 'sys.modules["nkilib_src.nkilib.core.late"] = None\n'
+        # Without the parent first, importing the submodule aliases the parent inside the same import.
+        alias_parent = "import nkilib.core\n" if parent_first else ""
+        with sim as root:
+            _run(
+                sim,
+                root,
+                "import sys\nimport nkilib\n"
+                + alias_parent
+                + block
+                + textwrap.dedent("""
+                try:
+                    import nkilib.core.late
+                except ModuleNotFoundError as error:
+                    assert "halted" in str(error), error
+                    assert sys.modules.get("nkilib.core.late") is None
+                    print("PASS")
+            """),
+            )
+
+    def test_a_module_without_a_spec_under_the_standalone_name_is_shared(self):
+        """A stand-in placed in sys.modules under the standalone name serves the public name as well."""
+        sim = BundledSimulator(standalone_available=True, lazy_submodule=True)
+        with sim as root:
+            _run(
+                sim,
+                root,
+                """
+                import sys
+                import types
+                import nkilib
+                import nkilib.core
+                stub = types.ModuleType("nkilib_src.nkilib.core.late")
+                sys.modules["nkilib_src.nkilib.core.late"] = stub
+                import nkilib.core.late as late
+                assert late is stub
+                print("PASS")
+            """,
+            )
+
+    def test_a_spec_probe_reports_the_standalone_search_path(self):
+        """Tools that probe a package before importing it see its real search path."""
+        sim = BundledSimulator(standalone_available=True, reexporting_package=True)
+        with sim as root:
+            _run(
+                sim,
+                root,
+                """
+                import importlib.util
+                import nkilib
+                alias = importlib.util.find_spec("nkilib.core.kern")
+                standalone = importlib.util.find_spec("nkilib_src.nkilib.core.kern")
+                assert alias.submodule_search_locations, alias
+                assert list(alias.submodule_search_locations) == list(standalone.submodule_search_locations)
+                assert alias.origin == standalone.origin
+                print("PASS")
+            """,
+            )
+
+    def test_run_module_by_public_name(self):
+        """``python -m nkilib.X`` runs the standalone module's code."""
+        sim = BundledSimulator(standalone_available=True, lazy_submodule=True)
+        with sim as root:
+            _run(
+                sim,
+                root,
+                """
+                import runpy
+                import nkilib
+                namespace = runpy.run_module("nkilib.core.late")
+                assert namespace["Config"].SOURCE == "standalone"
+                print("PASS")
+            """,
+            )
+
+    def test_a_circular_import_through_both_names_is_refused_and_leaves_no_alias(self):
+        """A module that imports itself by the public name while it initializes fails, without a stale alias."""
+        sim = BundledSimulator(standalone_available=True)
+        with sim as root:
+            (root / "nkilib_src" / "nkilib" / "core" / "cycle.py").write_text("import nkilib.core.cycle\nVALUE = 1\n")
+            _run(
+                sim,
+                root,
+                """
+                import sys
+                import nkilib
+                try:
+                    import nkilib_src.nkilib.core.cycle
+                except ImportError as error:
+                    assert "is initializing" in str(error), error
+                    assert "nkilib.core.cycle" not in sys.modules
+                    assert "nkilib_src.nkilib.core.cycle" not in sys.modules
+                    print("PASS")
+            """,
+            )
+
+    def test_the_sweep_skips_a_module_that_is_still_initializing(self):
+        """Aliasing a package does not publish a submodule of it that has not finished initializing."""
+        sim = BundledSimulator(standalone_available=True)
+        with sim as root:
+            package = root / "nkilib_src" / "nkilib" / "core" / "pp"
+            package.mkdir()
+            (package / "__init__.py").write_text("")
+            (package / "m.py").write_text(
+                "import sys\nimport nkilib.core.pp\nALIASED_DURING_INIT = 'nkilib.core.pp.m' in sys.modules\n"
+            )
+            _run(
+                sim,
+                root,
+                """
+                import nkilib
+                import nkilib_src.nkilib.core.pp.m as canonical
+                assert canonical.ALIASED_DURING_INIT is False
+                import nkilib.core.pp.m as late
+                assert late is canonical
+                print("PASS")
+            """,
+            )
+
+    @pytest.mark.parametrize("other_is_newer", [False, True], ids=["older", "newer"])
+    def test_only_the_newest_finder_stays_installed(self, other_is_newer):
+        """A finder from the other copy of the file is replaced when it is older, and kept otherwise."""
+        import nkilib_src.nkilib as real
+
+        version = real._LATE_IMPORT_FINDER_VERSION
+        other_version = version + 1 if other_is_newer else version - 1
+        expected_version = other_version if other_is_newer else version
+        sim = BundledSimulator(standalone_available=True)
+        with sim as root:
+            _run(
+                sim,
+                root,
+                f"""
+                import sys
+
+                class _OtherCopy:
+                    {_FINDER_MARKER} = {other_version}
+
+                    def find_spec(self, name, path=None, target=None):
+                        return None
+
+                sys.meta_path.insert(0, _OtherCopy())
+                import nkilib
+                versions = [getattr(f, "{_FINDER_MARKER}") for f in sys.meta_path if hasattr(f, "{_FINDER_MARKER}")]
+                assert versions == [{expected_version}], versions
+                print("PASS")
+            """,
+            )
+
+    def test_the_finder_replaces_a_copy_that_asks_the_other_finders_without_a_guard(self):
+        """Version 2 of the finder asks the other finders without a guard against being asked back.
+
+        With a finder that asks every finder, that copy loops. The other copy of this file may have
+        installed it first, so this one must be newer and replace it.
+        """
+        sim = BundledSimulator(standalone_available=True, lazy_submodule=True)
+        with sim as root:
+            _run(
+                sim,
+                root,
+                _ASKS_EVERY_FINDER
+                + textwrap.dedent(f"""
+                class _UnguardedCopy:
+                    {_FINDER_MARKER} = 2
+
+                    def find_spec(self, name, path=None, target=None):
+                        if not name.startswith("nkilib_src.nkilib."):
+                            return None
+                        for finder in sys.meta_path:
+                            if finder is self or getattr(finder, "{_FINDER_MARKER}", None) is not None:
+                                continue
+                            spec = finder.find_spec(name, path, target)
+                            if spec is not None:
+                                return spec
+                        return None
+
+                sys.meta_path.insert(0, _AsksEveryFinder())
+                sys.meta_path.insert(0, _UnguardedCopy())
+                import nkilib
+                assert not any(isinstance(f, _UnguardedCopy) for f in sys.meta_path), sys.meta_path
+                import nkilib_src.nkilib.core.late
+                print("PASS")
+            """),
+            )
+
+    def test_finder_is_installed_once_when_both_copies_have_it(self):
+        """The bundled and standalone copies define distinct classes, yet install one finder."""
+        sim = BundledSimulator(standalone_available=True, standalone_uses_real_init=True)
+        with sim as root:
+            _run(
+                sim,
+                root,
+                f"""
+                import sys
+                import nkilib
+                assert nkilib.__name__ == "nkilib_src.nkilib", nkilib.__name__
+                finders = [f for f in sys.meta_path if getattr(f, "{_FINDER_MARKER}", None)]
+                assert len(finders) == 1, finders
+                print("PASS")
+            """,
+            )
+
+    def test_finder_is_not_installed_without_the_standalone(self):
+        """With only the bundled library there is no swap and no finder."""
+        sim = BundledSimulator(standalone_available=False)
+        with sim as root:
+            _run(
+                sim,
+                root,
+                f"""
+                import sys
+                import nkilib.core
+                assert not any(getattr(f, "{_FINDER_MARKER}", None) for f in sys.meta_path)
+                assert nkilib.core.BUNDLED is True
+                print("PASS")
+            """,
+            )

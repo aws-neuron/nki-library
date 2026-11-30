@@ -2827,10 +2827,14 @@ def _update_block_cache_vectorized(
     """Update block KV cache with new tokens using vectorized scatter DMA.
 
     When fp8_packed=False, K and V are both scattered directly.
-    When fp8_packed=True, K uses parity-split load-modify-store: two sequential
-    passes (even then odd) are required because each pass does gather-modify-scatter
-    on full packed rows. The odd pass must gather rows after the even pass has
-    scattered them back, otherwise it would overwrite the even byte that was just updated.
+    When fp8_packed=True, K does load-modify-store on full packed rows (two fp8 slots per row):
+      - S_tkg == 1: parity-split, even then odd pass (_k_update_fp8_packed). A sequence's
+        blocks are private to it, so with one new token per sequence no packed row is written
+        by two tokens of the call and the passes never touch the same row.
+      - S_tkg > 1: one pass that writes both bytes of every row it touches
+        (_k_update_fp8_packed_merged). Two tokens of a sequence can share a packed row, and
+        hardware does not order a gather after an earlier scatter to the same row, so a second
+        pass over that row could read it stale and drop the first pass's byte.
 
     Args:
         K_cache: [num_blocks, block_len, d_head] or [num_blocks, block_len//2, d_head, 2] fp8 when fp8_packed
@@ -2935,7 +2939,20 @@ def _update_block_cache_vectorized(
             K_tile_sb = nl.ndarray((tile_B, d_head), dtype=K_tkg.dtype, buffer=nl.sbuf)
             _transpose_sbuf(K_tkg[:, nl.ds(b_start, tile_B)], K_tile_sb)
 
-            if fp8_packed:
+            if fp8_packed and S_tkg > 1:
+                _k_update_fp8_packed_merged(
+                    K_cache_bf16,
+                    K_tile_sb,
+                    idx_tile,
+                    tile_B,
+                    b_start,
+                    K_tkg,
+                    kv_cache_update_idx,
+                    BxS,
+                    d_head,
+                    name_tag=f"b{b_start}",
+                )
+            elif fp8_packed:
                 _k_update_fp8_packed(K_cache_bf16, K_tile_sb, idx_tile, tile_B, d_head, name_tag=f"b{b_start}")
             else:
                 nisa.dma_copy(
@@ -3063,6 +3080,151 @@ def _k_update_fp8_packed(
         src=row_buf_odd,
         oob_mode=oob_mode.skip,
         name=dma_name(f"kv_k_packed_scatter_odd_{name_tag}"),
+    )
+
+
+def _k_update_fp8_packed_merged(
+    K_cache_bf16: nl.NkiTensor,
+    K_tile_sb: nl.NkiTensor,
+    idx_tile: nl.NkiTensor,
+    tile_B: int,
+    tile_start: int,
+    K_tkg: nl.NkiTensor,
+    kv_cache_update_idx: nl.NkiTensor,
+    BxS: int,
+    d_head: int,
+    name_tag: str = "",
+) -> None:
+    """Single-pass load-modify-store for fp8_packed K when one call writes several tokens per sequence.
+
+    Each token of the tile gathers its packed row, writes its own fp8 K into its byte (slot & 1),
+    and, when the other slot of the row (slot ^ 1) is written by any token of the call, that
+    token's fp8 K into the other byte. Tokens that share a row therefore scatter identical rows,
+    so the order of their scatters, and which tile or core issues them, does not matter, and no
+    gather depends on a scatter of this call. Rows with one token in the call keep the other
+    byte from the gather.
+
+    The partner's K is selected with a one-hot matmul over all BxS tokens of the call:
+    M[j, i] = ((slot[j] ^ slot[i]) == 1), and M.T @ [bytes(K) | 1] gives each token i its
+    partner's fp8 K bytes and a partner count (0 or 1). Slots are compared with integer
+    bitwise ops, and the bytes travel as integers 0..255, so the selection is exact. The
+    partner can be any token of the call, in any order and on either core.
+
+    Args:
+        K_cache_bf16: [num_packed_rows, d_head] bf16 view of the packed fp8 K cache @ HBM
+        K_tile_sb: [tile_B, d_head] new K of the tile's tokens @ SBUF
+        idx_tile: [tile_B, 1] slot indices of the tile's tokens @ SBUF (uint32 max = skip)
+        tile_B: number of tokens in the tile
+        tile_start: index of the tile's first token among the BxS tokens
+        K_tkg: [d_head, BxS] new K of all tokens of the call @ SBUF
+        kv_cache_update_idx: [B, S_tkg] slot indices of all tokens of the call @ HBM
+        BxS: number of tokens in the call
+        d_head: head dimension
+        name_tag: suffix of the DMA instruction names
+    """
+    kernel_assert(
+        kv_cache_update_idx.buffer != nl.sbuf and kv_cache_update_idx.buffer != nl.psum,
+        "fp8_packed multi-token K update requires kv_cache_update_idx in HBM",
+    )
+    tile_sz = nl.tile_size.pmax
+    idx_col_hbm = kv_cache_update_idx.reshape((BxS, 1)).view(nl.int32)
+    idx_row_hbm = kv_cache_update_idx.reshape((1, BxS)).view(nl.int32)
+    idx_tile_i32 = idx_tile.view(nl.int32)
+
+    # Partner K and partner count of every tile token: psum[i, :d_head] = K of the token in slot
+    # (slot[i] ^ 1), psum[i, d_head] = 1 if that token is in the call, else 0.
+    partner_psum = nl.ndarray((tile_B, d_head + 1), dtype=nl.float32, buffer=nl.psum)
+    # Slots of the tile tokens, replicated on every partition: one row per contraction token j.
+    idx_i_rows = nl.ndarray((tile_sz, tile_B), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(
+        dst=idx_i_rows,
+        src=idx_row_hbm[:, nl.ds(tile_start, tile_B)].broadcast(dim=0, size=tile_sz),
+        name=dma_name(f"kv_k_packed_merged_idx_rows_{name_tag}"),
+    )
+    for j_tile, j_start in enumerate(range(0, BxS, tile_sz)):
+        tile_j = min(tile_sz, BxS - j_start)
+        idx_j = nl.ndarray((tile_j, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(
+            dst=idx_j,
+            src=idx_col_hbm[nl.ds(j_start, tile_j)],
+            name=dma_name(f"kv_k_packed_merged_idx_j{j_start}_{name_tag}"),
+        )
+        slot_xor = nl.ndarray((tile_j, tile_B), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.tensor_tensor(slot_xor, idx_i_rows[nl.ds(0, tile_j), :], idx_j.broadcast(1, tile_B), nl.bitwise_xor)
+        is_partner = nl.ndarray((tile_j, tile_B), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_scalar(is_partner, slot_xor, nl.equal, 1)
+
+        # [bytes(K_j) | 1] in bf16: K_j rounded to fp8 as the token's own write rounds it, then
+        # its raw bytes as integers 0..255, which bf16 and fp32 hold exactly. Selecting bytes
+        # rather than fp8 values keeps -0.0 (a sum of -0.0 and +0.0 is +0.0) and NaN encodings.
+        k_j = nl.ndarray((tile_j, d_head), dtype=K_tkg.dtype, buffer=nl.sbuf)
+        _transpose_sbuf(K_tkg[:, nl.ds(j_start, tile_j)], k_j)
+        k_j_bytes = nl.ndarray((tile_j, d_head), dtype=nl.uint8, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=k_j_bytes.view(nl.float8_e4m3), src=k_j)
+        k_j_ext = nl.ndarray((tile_j, d_head + 1), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=k_j_ext[:, nl.ds(0, d_head)], src=k_j_bytes)
+        nisa.memset(dst=k_j_ext[:, nl.ds(d_head, 1)], value=1.0)
+        nisa.nc_matmul(partner_psum, stationary=is_partner, moving=k_j_ext, accumulate=j_tile > 0)
+
+    partner_bytes = nl.ndarray((tile_B, d_head), dtype=nl.uint8, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=partner_bytes, src=partner_psum[:, nl.ds(0, d_head)])
+    partner_fp8 = partner_bytes.view(nl.float8_e4m3)
+    has_partner = nl.ndarray((tile_B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=has_partner, src=partner_psum[:, nl.ds(d_head, 1)])
+
+    # Per-token byte masks as float32 columns: own byte low (even slot) or high (odd slot), and
+    # the partner byte opposite to the own byte when a partner is present.
+    parity_i32 = nl.ndarray((tile_B, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(parity_i32, idx_tile_i32, nl.bitwise_and, 1)
+    is_odd = nl.ndarray((tile_B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=is_odd, src=parity_i32)
+    is_even = nl.ndarray((tile_B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(is_even, is_odd, nl.subtract, 1.0, reverse0=True)
+    partner_high = nl.ndarray((tile_B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_tensor(partner_high, is_even, has_partner, nl.multiply)
+    partner_low = nl.ndarray((tile_B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_tensor(partner_low, is_odd, has_partner, nl.multiply)
+
+    # Predicates must match the destination's elements per partition: broadcast each column
+    # across d_head with a float32 add (the per-partition operand of tensor_scalar is float32).
+    zeros = nl.ndarray((tile_B, d_head), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(dst=zeros, value=0.0)
+
+    def _byte_predicate(mask_col):
+        pred = nl.ndarray((tile_B, d_head), dtype=nl.uint32, buffer=nl.sbuf)
+        nisa.tensor_scalar(pred, zeros, nl.add, mask_col)
+        return pred
+
+    own_low, own_high = _byte_predicate(is_even), _byte_predicate(is_odd)
+    other_high, other_low = _byte_predicate(partner_high), _byte_predicate(partner_low)
+
+    own_fp8 = nl.ndarray((tile_B, d_head), dtype=nl.uint8, buffer=nl.sbuf).view(nl.float8_e4m3)
+    nisa.tensor_copy(dst=own_fp8, src=K_tile_sb)
+
+    # Pad tokens (slot uint32 max -> -1) shift to row -1, which the OOB-skip DMAs drop.
+    packed_row_idx = nl.ndarray((tile_B, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(packed_row_idx, idx_tile_i32, nl.right_shift, 1)
+    row_pattern = [[d_head, tile_B], [1, d_head]]
+    row_buf = nl.ndarray((tile_B, d_head), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.memset(dst=row_buf, value=0.0)
+    nisa.dma_copy(
+        dst=row_buf,
+        src=K_cache_bf16.ap(pattern=row_pattern, offset=0, vector_offset=packed_row_idx, indirect_dim=0),
+        oob_mode=oob_mode.skip,
+        name=dma_name(f"kv_k_packed_gather_merged_{name_tag}"),
+    )
+    row_fp8 = row_buf.view(nl.float8_e4m3)
+    low_bytes = row_fp8.slice(1, start=0, end=d_head * 2, step=2)
+    high_bytes = row_fp8.slice(1, start=1, end=d_head * 2, step=2)
+    nisa.tensor_copy_predicated(dst=low_bytes, src=own_fp8, predicate=own_low)
+    nisa.tensor_copy_predicated(dst=high_bytes, src=own_fp8, predicate=own_high)
+    nisa.tensor_copy_predicated(dst=high_bytes, src=partner_fp8, predicate=other_high)
+    nisa.tensor_copy_predicated(dst=low_bytes, src=partner_fp8, predicate=other_low)
+    nisa.dma_copy(
+        dst=K_cache_bf16.ap(pattern=row_pattern, offset=0, vector_offset=packed_row_idx, indirect_dim=0),
+        src=row_buf,
+        oob_mode=oob_mode.skip,
+        name=dma_name(f"kv_k_packed_scatter_merged_{name_tag}"),
     )
 
 

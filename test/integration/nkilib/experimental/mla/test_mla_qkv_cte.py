@@ -23,9 +23,9 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.mla.deepseek.mla_common_cte import MlaPrecision
-from nkilib_src.nkilib.experimental.mla.deepseek.mla_qkv_cte import mla_qkv_cte_kernel
-from nkilib_src.nkilib.experimental.mla.deepseek.mla_qkv_cte_torch import mla_qkv_cte_torch_ref
+from nkilib.experimental.mla.deepseek.mla_common_cte import MlaPrecision
+from nkilib.experimental.mla.deepseek.mla_qkv_cte import mla_qkv_cte_kernel
+from nkilib.experimental.mla.deepseek.mla_qkv_cte_torch import mla_qkv_cte_torch_ref
 from typing_extensions import override
 
 from test.integration.nkilib.core.moe.moe_cte.test_utils import build_prequantized_hidden_concat
@@ -489,7 +489,7 @@ class TestMlaQkvCteKernel:
         [2, 1, 256, 7168,  64, 1536, 512, 64, 128, 1e-6],
         [2, 1, 4096, 7168,  4, 1536, 512, 64, 128, 1e-6],
         # ---- GLM-MoE-DSA (GLM 5.2 / 5.3). qk_nope_head_dim=192 -> absorption tiles 128 + 64. ----
-        pytest.param(2, 1, 256, 2048, 64, 2048, 512, 64, 192, 1e-5, marks=pytest.mark.fast),
+        [2, 1, 256, 2048,  64, 2048, 512, 64, 192, 1e-5],
         [2, 1,    2, 6144,  64, 2048, 512, 64, 192, 1e-5],
         [2, 1,   16, 6144,  64, 2048, 512, 64, 192, 1e-5],
         [2, 1,   32, 6144,  64, 2048, 512, 64, 192, 1e-5],
@@ -604,7 +604,7 @@ class TestMlaQkvCteKernel:
     qkv_mla_bf16_paged_test_perms = [
         # ---- SPARSE regime: S_local per CP64 rank for each global context length. ----
         # seqlen == S_local; global = S_local * 64.
-        pytest.param(2, 1, 128, 6144, 64, 2048, 512, 64, 192, 1e-5, marks=pytest.mark.fast),  # 8k
+        [2, 1, 128, 6144, 64, 2048, 512, 64, 192, 1e-5],   # 8k
         [2, 1, 256, 6144, 64, 2048, 512, 64, 192, 1e-5],   # 16k
         [2, 1, 512, 6144, 64, 2048, 512, 64, 192, 1e-5],   # 32k
         [2, 1, 1024, 6144, 64, 2048, 512, 64, 192, 1e-5],  # 64k

@@ -14,6 +14,8 @@
 
 """Utility functions for MoE token generation kernels including expert affinity gathering and broadcasting."""
 
+from typing import Callable
+
 import nki.isa as nisa
 import nki.language as nl
 
@@ -88,7 +90,7 @@ def gather_expert_affinities(
     else:
         # Path for larger token counts (T > 16)
         # Use DMA_copy to avoid partition alignment problems
-        active_channels = (dims.T + PARTITIONS_PER_GPSIMD_CORE - 1) // PARTITIONS_PER_GPSIMD_CORE
+        active_channels = div_ceil(dims.T, PARTITIONS_PER_GPSIMD_CORE)
 
         # Convert expert indices to uint16 for local_gather operation
         expert_idx_u16 = sbm.alloc_stack((128, PARTITIONS_PER_GPSIMD_CORE), dtype=nl.uint16, buffer=nl.sbuf)
@@ -181,8 +183,8 @@ def broadcast_token_affinity(
 
     # Calculate partition and quadrant positions for the current token
     current_partition_channel = token_index % PARTITIONS_PER_GPSIMD_CORE  # Active Partition Channel 0..15
-    current_quadrant_group = token_index // PARTITIONS_PER_QUADRANT  # Partition groups of 32
-    current_quadrant_channel = token_index % PARTITIONS_PER_QUADRANT  # Active Quadrant Channel 0..31
+    # Partition group of 32, and the active quadrant channel 0..31 within it
+    current_quadrant_group, current_quadrant_channel = divmod(token_index, PARTITIONS_PER_QUADRANT)
 
     # Select token affinities from gathered data [T, PARTITIONS_PER_GPSIMD_CORE]
     token_affinities = gathered_affinities_sb[:, current_partition_channel, :]
@@ -221,7 +223,13 @@ def reshape_scale_for_mlp(scale_tensor: nl.NkiTensor):
     return scale_tensor.expand_dim(dim=0).broadcast(dim=0, size=128)
 
 
-def load_all_expert_affinities(expert_affinities, expert_affinities_in_sbuf, T_total, dims, allocator):
+def load_all_expert_affinities(
+    expert_affinities: nl.NkiTensor,
+    expert_affinities_in_sbuf: bool,
+    T_total: int,
+    dims: MLPTKGConstantsDimensionSizes,
+    allocator: Callable,
+):
     """Load all-expert affinities into SBUF, tiling along T in pmax-sized chunks.
 
     Args:
@@ -256,7 +264,14 @@ def load_all_expert_affinities(expert_affinities, expert_affinities_in_sbuf, T_t
     return expert_affinities_sb, aff_num_tiles
 
 
-def get_all_expert_tile_affinities(expert_affinities_sb, aff_num_tiles, t_offset, current_tile_T, dims, allocator):
+def get_all_expert_tile_affinities(
+    expert_affinities_sb: nl.NkiTensor,
+    aff_num_tiles: int,
+    t_offset: int,
+    current_tile_T: int,
+    dims: MLPTKGConstantsDimensionSizes,
+    allocator: Callable,
+):
     """Get all-expert affinities for a T-tile, gathering from pmax-sized chunks if needed.
 
     Args:
@@ -293,16 +308,16 @@ def get_all_expert_tile_affinities(expert_affinities_sb, aff_num_tiles, t_offset
 
 
 def broadcast_all_expert_affinity(
-    expert_affinities_sb,
-    aff_num_tiles,
-    expertIdx,
-    t_offset,
-    current_tile_T,
-    io_dtype,
-    identity_sb,
-    dims,
-    allocator,
-    use_auto_alloc,
+    expert_affinities_sb: nl.NkiTensor,
+    aff_num_tiles: int,
+    expertIdx: int,
+    t_offset: int,
+    current_tile_T: int,
+    io_dtype: nl.DType,
+    identity_sb: nl.NkiTensor | None,
+    dims: MLPTKGConstantsDimensionSizes,
+    allocator: Callable,
+    use_auto_alloc: bool,
 ):
     """Broadcast per-token all-expert affinity to (pmax, T) for POST_SCALE element-wise scaling.
 

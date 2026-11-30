@@ -14,12 +14,12 @@
 
 """MLP CTE MX tiling information for MX, STATIC_MX, and ROW_MX quantization types."""
 
-import math
 from dataclasses import dataclass
 
 import nki.language as nl
 
 from ....utils.allocator import sizeinbytes
+from ....utils.kernel_helpers import div_ceil
 from ....utils.tile_info import TiledDimInfo
 from ...mlp_parameters import MLPParameters
 from ..mlp_cte_constants import MLPCTEConstants
@@ -65,7 +65,7 @@ def get_gate_up_scales_tensor_info(
         NUM_SLOTS = 4
         return (
             src_proj_hidden_dim_tile.subtile_dim_info.tile_count,
-            math.ceil(src_proj_hidden_dim_tile.tile_count / NUM_SLOTS),
+            div_ceil(src_proj_hidden_dim_tile.tile_count, NUM_SLOTS),
             mlp_params.intermediate_size,
         ), nl.uint8
 
@@ -151,7 +151,7 @@ def get_output_tile_tensor_info(
 ##########################################
 
 
-def footprint_B(shape, dtype):
+def footprint_B(shape: tuple[int, ...], dtype: nl.DType):
     """Calculate the size of a tensor along the free dimension in bytes.
 
     Args:
@@ -179,38 +179,38 @@ def calc_up_proj_footprint(
 
     # weights buffers
     weights_shape, weights_dtype = get_gate_up_weights_tensor_info(
-        mlp_params,
-        constants,
-        src_proj_hidden_dim_tile,
-        intermediate_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        src_proj_hidden_dim_tile=src_proj_hidden_dim_tile,
+        intermediate_dim_tile=intermediate_dim_tile,
     )
     footprint += footprint_B(weights_shape, weights_dtype) * constants.src_proj_weights_max_buffer_count
 
     # src proj scales buffers
     if mlp_params.quant_params.is_quant_row_mx() or mlp_params.quant_params.is_quant_mx():
         scales_shape, scales_dtype = get_gate_up_scales_tensor_info(
-            mlp_params,
-            constants,
-            src_proj_hidden_dim_tile,
-            intermediate_dim_tile,
+            mlp_params=mlp_params,
+            constants=constants,
+            src_proj_hidden_dim_tile=src_proj_hidden_dim_tile,
+            intermediate_dim_tile=intermediate_dim_tile,
         )
         num_scales_buffers = 1 if mlp_params.skip_gate_proj else 2
         footprint += footprint_B(scales_shape, scales_dtype) * num_scales_buffers
 
     # hidden tensor tile
     hiddens_shape, hiddens_dtype = get_hidden_tile_tensor_info(
-        mlp_params,
-        constants,
-        src_proj_hidden_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        src_proj_hidden_dim_tile=src_proj_hidden_dim_tile,
     )
     footprint += footprint_B(hiddens_shape, hiddens_dtype) * src_proj_bxs_dim_tile.subtile_dim_info.tile_count
 
     # intermediate tensor tile
     intermediates_shape, intermediates_dtype = get_intermediate_tile_tensor_info(
-        mlp_params,
-        constants,
-        down_proj_bxs_dim_tile,
-        intermediate_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        down_proj_bxs_dim_tile=down_proj_bxs_dim_tile,
+        intermediate_dim_tile=intermediate_dim_tile,
     )
     footprint += (
         footprint_B(intermediates_shape, intermediates_dtype) * down_proj_bxs_dim_tile.subtile_dim_info.tile_count
@@ -231,45 +231,45 @@ def calc_down_proj_footprint(
 
     # weights buffers
     weights_shape, weights_dtype = get_down_weights_tensor_info(
-        mlp_params,
-        constants,
-        down_proj_hidden_dim_tile,
-        intermediate_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        down_proj_hidden_dim_tile=down_proj_hidden_dim_tile,
+        intermediate_dim_tile=intermediate_dim_tile,
     )
     footprint += footprint_B(weights_shape, weights_dtype) * constants.down_proj_weights_buffer_count
 
     # scales buffers
     if mlp_params.quant_params.is_quant_row_mx() or mlp_params.quant_params.is_quant_mx():
         scales_shape, scales_dtype = get_gate_up_scales_tensor_info(
-            mlp_params,
-            constants,
-            src_proj_hidden_dim_tile,
-            intermediate_dim_tile,
+            mlp_params=mlp_params,
+            constants=constants,
+            src_proj_hidden_dim_tile=src_proj_hidden_dim_tile,
+            intermediate_dim_tile=intermediate_dim_tile,
         )
         num_scales_buffers = 1 if mlp_params.skip_gate_proj else 2
         footprint += footprint_B(scales_shape, scales_dtype) * num_scales_buffers
         scales_shape, scales_dtype = get_down_scales_tensor_info(
-            mlp_params,
-            constants,
-            down_proj_hidden_dim_tile,
-            intermediate_dim_tile,
+            mlp_params=mlp_params,
+            constants=constants,
+            down_proj_hidden_dim_tile=down_proj_hidden_dim_tile,
+            intermediate_dim_tile=intermediate_dim_tile,
         )
         footprint += footprint_B(scales_shape, scales_dtype) * constants.down_proj_weights_scales_buffer_count
 
     # intermediate tensor tile (with quantized dtype)
     intermediates_shape, _ = get_intermediate_tile_tensor_info(
-        mlp_params,
-        constants,
-        down_proj_bxs_dim_tile,
-        intermediate_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        down_proj_bxs_dim_tile=down_proj_bxs_dim_tile,
+        intermediate_dim_tile=intermediate_dim_tile,
     )
     footprint += footprint_B(intermediates_shape, weights_dtype) * down_proj_bxs_dim_tile.subtile_dim_info.tile_count
 
     # output tensor tile
     outputs_shape, outputs_dtype = get_output_tile_tensor_info(
-        mlp_params,
-        constants,
-        down_proj_bxs_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        down_proj_bxs_dim_tile=down_proj_bxs_dim_tile,
     )
     footprint += footprint_B(outputs_shape, outputs_dtype) * down_proj_bxs_dim_tile.subtile_dim_info.tile_count
 
@@ -286,10 +286,10 @@ def calc_sendrecv_footprint(
 
     # intermediate tensor tile (with quantized dtype)
     intermediates_shape, _ = get_intermediate_tile_tensor_info(
-        mlp_params,
-        constants,
-        down_proj_bxs_dim_tile,
-        intermediate_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        down_proj_bxs_dim_tile=down_proj_bxs_dim_tile,
+        intermediate_dim_tile=intermediate_dim_tile,
     )
     footprint += (
         footprint_B(intermediates_shape, constants.down_proj_quant_data_type)
@@ -298,9 +298,9 @@ def calc_sendrecv_footprint(
 
     # output tensor tile
     outputs_shape, outputs_dtype = get_output_tile_tensor_info(
-        mlp_params,
-        constants,
-        down_proj_bxs_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        down_proj_bxs_dim_tile=down_proj_bxs_dim_tile,
     )
     footprint += footprint_B(outputs_shape, outputs_dtype) * down_proj_bxs_dim_tile.subtile_dim_info.tile_count
 
@@ -341,30 +341,30 @@ def calc_sbuf_bound_bxs_tile_size(
         )
 
         up_proj_footprint = calc_up_proj_footprint(
-            mlp_params,
-            constants,
-            src_proj_bxs_dim_tile,
-            down_proj_bxs_dim_tile,
-            src_proj_hidden_dim_tile,
-            intermediate_dim_tile,
+            mlp_params=mlp_params,
+            constants=constants,
+            src_proj_bxs_dim_tile=src_proj_bxs_dim_tile,
+            down_proj_bxs_dim_tile=down_proj_bxs_dim_tile,
+            src_proj_hidden_dim_tile=src_proj_hidden_dim_tile,
+            intermediate_dim_tile=intermediate_dim_tile,
         )
         within_sbuf_bounds = within_sbuf_bounds and sbuf_free_space - up_proj_footprint > 0
 
         down_proj_footprint = calc_down_proj_footprint(
-            mlp_params,
-            constants,
-            down_proj_bxs_dim_tile,
-            src_proj_hidden_dim_tile,
-            down_proj_hidden_dim_tile,
-            intermediate_dim_tile,
+            mlp_params=mlp_params,
+            constants=constants,
+            down_proj_bxs_dim_tile=down_proj_bxs_dim_tile,
+            src_proj_hidden_dim_tile=src_proj_hidden_dim_tile,
+            down_proj_hidden_dim_tile=down_proj_hidden_dim_tile,
+            intermediate_dim_tile=intermediate_dim_tile,
         )
         within_sbuf_bounds = within_sbuf_bounds and sbuf_free_space - down_proj_footprint > 0
 
         sendrecv_footprint = calc_sendrecv_footprint(
-            mlp_params,
-            constants,
-            down_proj_bxs_dim_tile,
-            intermediate_dim_tile,
+            mlp_params=mlp_params,
+            constants=constants,
+            down_proj_bxs_dim_tile=down_proj_bxs_dim_tile,
+            intermediate_dim_tile=intermediate_dim_tile,
         )
         within_sbuf_bounds = within_sbuf_bounds and sbuf_free_space - sendrecv_footprint > 0
 
@@ -415,14 +415,14 @@ def build_mlp_cte_mx_tile_info(
     # Gate/Up projection uses a wider BxS subtile (2*pmax); pad tile size to fit at least one full subtile
     src_proj_bxs_subtile_size = 2 * nl.tile_size.pmax
     bxs_dim_tile_size = calc_sbuf_bound_bxs_tile_size(
-        mlp_params,
-        constants,
-        sbuf_free_space,
-        bxs_dim_size,
-        src_proj_bxs_subtile_size,
-        src_proj_hidden_dim_tile,
-        intermediate_dim_tile,
-        down_proj_hidden_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        sbuf_free_space=sbuf_free_space,
+        bxs_dim_size=bxs_dim_size,
+        src_proj_bxs_subtile_size=src_proj_bxs_subtile_size,
+        src_proj_hidden_dim_tile=src_proj_hidden_dim_tile,
+        intermediate_dim_tile=intermediate_dim_tile,
+        down_proj_hidden_dim_tile=down_proj_hidden_dim_tile,
     )
     src_proj_bxs_dim_tile = TiledDimInfo.build_with_subtiling(
         bxs_dim_size, bxs_dim_tile_size, src_proj_bxs_subtile_size

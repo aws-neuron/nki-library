@@ -27,8 +27,8 @@ from typing import Any, final
 
 import nki.language as nl
 import pytest
-from nkilib_src.nkilib.core.mlp.mlp_parameters import TKG_BS_SEQLEN_THRESHOLD
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.mlp.mlp_parameters import TKG_BS_SEQLEN_THRESHOLD
+from nkilib.core.utils.common_types import (
     ActFnType,
     ComputationMode,
     MLPGateUpWeightLayout,
@@ -186,6 +186,13 @@ MLP_CTE_UNIT_TEST_CASES_GATE_BIAS_FALSE = [
     [2, 1, 257, 1280, 5120, None, 2e-2, NormType.NO_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, True, ActFnType.GELU, False, True, True, False],
     [2, 1, 2048, 1024, 4096, None, 2e-2, NormType.NO_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, True, ActFnType.GELU, False, True, True, False],
     [2, 1, 257, 1024, 4096, None, 2e-2, NormType.LAYER_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, True, True, True, ActFnType.GELU, False, True, True, True],
+    # RMS normalization with a normalization bias, i.e. norm(x) * gamma + beta. Used to fold an
+    # AdaLN modulation (scale/shift) into the kernel instead of running it in the framework.
+    pytest.param(1, 1, 578, 1408, 352, None, 2e-2, NormType.RMS_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, False, ActFnType.GELU, False, False, False, True, marks=pytest.mark.fast),
+    [2, 1, 578, 1408, 352, None, 2e-2, NormType.RMS_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, True, True, True, ActFnType.GELU_Tanh_Approx, False, True, True, True],
+    [1, 1, 126, 2048, 2048, None, 2e-2, NormType.RMS_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, True, ActFnType.GELU_Tanh_Approx, False, True, False, True],
+    # LNC=2 at I > 4096 shards on I, with the up and down projection biases (the LTX-2 audio FeedForward).
+    [2, 1, 126, 2048, 8192, None, 2e-2, NormType.RMS_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, True, ActFnType.GELU_Tanh_Approx, False, True, True, True],
 ]
 
 MLP_CTE_UNIT_TEST_CASES_GATE_BIAS_TRUE = [
@@ -248,6 +255,16 @@ MLP_CTE_UNIT_TEST_CASES_GATE_BIAS_TRUE = [
 
 def ceilalign(n, a):
     return math.ceil(n / a) * a
+
+# Batch > 1 with intermediate sharding: LNC 2 shards I when I >= 4096, or when B*S <= 256 with H >= 7168 and I >= 1024.
+MLP_CTE_UNIT_TEST_CASES_BATCHED_I_SHARD = [
+    [2, 2, 128, 7168, 1024, None, 2e-2, NormType.RMS_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, False, ActFnType.SiLU, False, False, False, False],
+    [2, 2, 128, 7168, 1024, None, 2e-2, NormType.NO_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, False, ActFnType.SiLU, False, False, False, False],
+    [2, 2, 128, 7168, 1024, None, 2e-2, NormType.RMS_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, True, True, False, ActFnType.SiLU, False, False, False, False],
+    [2, 3, 64, 7168, 1024, None, 2e-2, NormType.RMS_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, False, ActFnType.SiLU, False, False, False, False],
+    [2, 2, 257, 1024, 4096, None, 2e-2, NormType.NO_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, True, ActFnType.GELU, False, True, True, False],
+    [2, 2, 257, 1024, 4096, None, 2e-2, NormType.LAYER_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, True, True, True, ActFnType.GELU, False, True, True, True],
+]
 
 MLP_CTE_UNIT_TEST_CASES_ROW_QUANT = [
     [2, 1, 1024, 16384, ceilalign(896, 128), 5.42e8, 4e-2, NormType.NO_NORM, QuantizationType.ROW, MLPGateUpWeightLayout.CONTIGUOUS, False, False, False, ActFnType.SiLU, False, False, False, False],
@@ -331,6 +348,7 @@ MLP_CTE_UNIT_TEST_CASES_MX_QUANT = [
     [2, 1, 4096, 8192, 2048, None, 5e-2, NormType.NO_NORM, QuantizationType.MX, MLPGateUpWeightLayout.H_X4_INNERMOST, False, False, False, ActFnType.SiLU, False, False, False, False],
     # shard on I
     [2, 1, 1024, 8192, 4096, None, 5e-2, NormType.NO_NORM, QuantizationType.MX, MLPGateUpWeightLayout.H_X4_INNERMOST, False, False, False, ActFnType.SiLU, False, False, False, False],
+    [2, 2, 512, 8192, 4096, None, 5e-2, NormType.NO_NORM, QuantizationType.MX, MLPGateUpWeightLayout.H_X4_INNERMOST, False, False, False, ActFnType.SiLU, False, False, False, False],
     [2, 1, 1024, 8192, 5120, None, 5e-2, NormType.NO_NORM, QuantizationType.MX, MLPGateUpWeightLayout.H_X4_INNERMOST, False, False, False, ActFnType.SiLU, False, False, False, False],
     [2, 1, 256, 8192, 2048, None, 5e-2, NormType.NO_NORM, QuantizationType.MX, MLPGateUpWeightLayout.H_X4_INNERMOST, False, False, False, ActFnType.SiLU, False, False, False, False],
     # H_X4_MIDDLE
@@ -378,6 +396,7 @@ _CTE_ABBREVS = {
 _ALL_CTE_UNIT_RAW_VECTORS = (
     MLP_CTE_UNIT_TEST_CASES_GATE_BIAS_FALSE
     + MLP_CTE_UNIT_TEST_CASES_GATE_BIAS_TRUE
+    + MLP_CTE_UNIT_TEST_CASES_BATCHED_I_SHARD
     + MLP_CTE_UNIT_TEST_CASES_ROW_QUANT
     + MLP_CTE_UNIT_TEST_CASES_STATIC_QUANT
 )

@@ -15,8 +15,8 @@
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.collectives.a2av_train.build_packed_routing import build_packed_routing
-from nkilib_src.nkilib.experimental.collectives.a2av_train.build_packed_routing_torch import (
+from nkilib.experimental.collectives.a2av_train.build_packed_routing import build_packed_routing
+from nkilib.experimental.collectives.a2av_train.build_packed_routing_torch import (
     build_packed_routing_torch_ref,
 )
 

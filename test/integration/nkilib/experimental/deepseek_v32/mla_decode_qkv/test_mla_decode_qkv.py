@@ -23,7 +23,7 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.experimental.deepseek_v32.mla_decode_qkv import (
+from nkilib.experimental.deepseek_v32.mla_decode_qkv import (
     P_MAX,
     get_mla_decode_qkv_shape,
     mla_decode_qkv,
@@ -44,9 +44,7 @@ TEST_PARAMS = [
     pytest.param(
         1, 512, 256, 1, 128, 64, 16, 8, ml_dtypes.bfloat16, id="ds32_mla_qkv_t1_h512_nh1_bf16", marks=pytest.mark.fast
     ),
-    pytest.param(
-        4, 512, 256, 2, 128, 64, 16, 8, ml_dtypes.bfloat16, id="ds32_mla_qkv_t4_h512_nh2_bf16", marks=pytest.mark.fast
-    ),
+    pytest.param(4, 512, 256, 2, 128, 64, 16, 8, ml_dtypes.bfloat16, id="ds32_mla_qkv_t4_h512_nh2_bf16"),
     pytest.param(
         2, 1024, 512, 4, 128, 64, 32, 16, np.float32, id="ds32_mla_qkv_t2_h1024_nh4_f32", marks=pytest.mark.fast
     ),

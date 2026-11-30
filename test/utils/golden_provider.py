@@ -33,8 +33,9 @@ import numpy.typing as npt
 
 from .metrics_collector import IMetricsCollector
 from .s3_utils import get_s3_client_and_session
-from .torch_ref_cache import GoldenCache
-from .torch_ref_invalidation import ref_dependency_hash
+from .torch_ref_cache import GoldenCache, fingerprintable
+from .torch_ref_invalidation import ref_dependency_hash, ref_partial_bindings
+from .torch_ref_invalidation import ref_qualname as reference_qualname
 
 GoldenDict = dict[str, npt.NDArray[Any]]
 
@@ -119,14 +120,25 @@ class GoldenProvider:
         if dep_hash is None:
             # Uncacheable reference (source unobtainable): run uncached.
             return compute
-        ref_qualname = getattr(reference, "__qualname__", "torch_ref")
+        # Arguments a functools.partial binds change the golden but are not in its kwargs, so
+        # they go into the key; ones the key can't fingerprint could let two bindings share a
+        # golden, so such a reference always recomputes.
+        bindings = ref_partial_bindings(reference)
+        if bindings and not fingerprintable(bindings):
+            return compute
         cache = GoldenCache(self._cache_path, self._collector, get_s3_client_and_session()[0])
 
         # Fold a wrapper's golden-affecting options into the key so variants over the
         # same ref don't collide. An unfingerprintable option makes the input hash
         # None -> load/store no-op (recompute): fail closed, never a wrong hit.
         options = reference._torch_ref_cache_options if isinstance(reference, CachedTorchRef) else None
-        key_inputs = {**inputs, "__torch_ref_cache_options__": options} if options else inputs
+        folded: dict[str, Any] = {}
+        if options:
+            folded["__torch_ref_cache_options__"] = options
+        if bindings:
+            folded["__torch_ref_partial_bindings__"] = bindings
+        key_inputs = {**inputs, **folded} if folded else inputs
+        ref_qualname = reference_qualname(reference)
 
         def cached() -> GoldenDict:
             hit = cache.load(ref_qualname, dep_hash, key_inputs)

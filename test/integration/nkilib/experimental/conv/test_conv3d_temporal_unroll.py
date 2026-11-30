@@ -19,8 +19,9 @@ from typing import final
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.conv.conv3d_temporal_unroll import conv3d_temporal_unroll
-from nkilib_src.nkilib.experimental.conv.conv3d_temporal_unroll_torch import conv3d_temporal_unroll_torch_ref
+from nkilib.core.utils.common_types import ActFnType
+from nkilib.experimental.conv.conv3d_temporal_unroll import conv3d_temporal_unroll
+from nkilib.experimental.conv.conv3d_temporal_unroll_torch import conv3d_temporal_unroll_torch_ref
 
 from test.integration.nkilib.utils.tensor_generators import gaussian_tensor_generator
 from test.utils.common_dataclasses import CompilerArgs, Platforms
@@ -83,15 +84,53 @@ PARAM_NAMES = (
 )
 
 # fmt: off
-TEMPORAL_UNROLL_FAST_PARAMS = [
+TEMPORAL_UNROLL_SMALL_PARAMS = [
     # No padding
-    (1, 96, 3, 3, 4, 4, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16),
+    pytest.param(
+        1, 96, 3, 3, 4, 4, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16,
+        marks=pytest.mark.fast,
+    ),
     (1, 96, 3, 3, 4, 4, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16),
     # With padding (the target case pattern)
     (1, 96, 3, 3, 8, 8, 3, 3, 3, 1, 1, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1, False, None, False, nl.bfloat16),
     (1, 96, 3, 3, 8, 8, 3, 3, 3, 1, 1, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16),
     # Larger D (D_out=4, max for single PSUM bank with COL_TILE=32: 4*32=128=P_MAX)
-    (1, 96, 3, 4, 8, 8, 3, 3, 3, 1, 1, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16),
+    pytest.param(
+        1, 96, 3, 4, 8, 8, 3, 3, 3, 1, 1, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16,
+        marks=[
+            pytest.mark.fast,
+            pytest.mark.keep_fast(reason="only fast row at D_out * 32 == P_MAX (D_out=4, fourth column tile)"),
+        ],
+    ),
+    # Depth dilation (D_out=4)
+    (1, 96, 3, 6, 4, 4, 2, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 2, 1, 1, True, None, False, nl.float32),
+    # Depth dilation with depth stride and padding (D_out=4)
+    pytest.param(
+        1, 96, 3, 8, 4, 4, 2, 3, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, True, None, False, nl.float32,
+        marks=pytest.mark.fast,
+    ),
+    # H/W dilation with H/W padding (D_out=2)
+    (1, 96, 3, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 2, 2, 2, 2, 1, 2, 2, True, None, False, nl.float32),
+    # Dilation on all axes with H/W stride 2 (D_out=4)
+    pytest.param(
+        1, 96, 3, 6, 9, 9, 2, 3, 3, 1, 2, 2, 0, 0, 1, 1, 1, 1, 2, 2, 2, True, None, False, nl.float32,
+        marks=[
+            pytest.mark.fast,
+            pytest.mark.keep_fast(reason="only fast row with H/W dilation; dilation is index arithmetic, not a branch"),
+        ],
+    ),
+    # Activation with bias
+    pytest.param(
+        1, 96, 3, 3, 4, 4, 3, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.SiLU, False, nl.float32,
+        marks=pytest.mark.fast,
+    ),
+    # Activation without bias
+    pytest.param(
+        1, 96, 3, 3, 4, 4, 3, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, False, nl.float32,
+        marks=pytest.mark.fast,
+    ),
+    # Dilation on all axes across two W tiles (W_out=600 > F_MAX)
+    (1, 96, 3, 4, 6, 600, 2, 3, 3, 1, 1, 1, 0, 0, 2, 2, 2, 2, 2, 2, 2, True, None, False, nl.float32),
 ]
 
 # Excluded from fast suite: compilation exceeds memory limit or takes too long
@@ -102,9 +141,7 @@ TEMPORAL_UNROLL_SLOW_PARAMS = [
     (1, 96, 3, 3, 720, 1280, 3, 3, 3, 1, 1, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1, True, None, True, nl.bfloat16),
 ]
 
-TEMPORAL_UNROLL_ALL_PARAMS = [
-    pytest.param(*c, marks=pytest.mark.fast) for c in TEMPORAL_UNROLL_FAST_PARAMS
-] + TEMPORAL_UNROLL_SLOW_PARAMS
+TEMPORAL_UNROLL_ALL_PARAMS = TEMPORAL_UNROLL_SMALL_PARAMS + TEMPORAL_UNROLL_SLOW_PARAMS
 # fmt: on
 
 

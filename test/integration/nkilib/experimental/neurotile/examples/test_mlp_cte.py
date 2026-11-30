@@ -16,10 +16,10 @@
 import ml_dtypes
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.neurotile.examples.kernels.mlp_cte import (
+from nkilib.experimental.neurotile.examples.kernels.mlp_cte import (
     mlp_cte_nt as kernel_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples.kernels.mlp_cte import (
+from nkilib.experimental.neurotile.examples.kernels.mlp_cte import (
     mlp_cte_nt_torch as refs,
 )
 

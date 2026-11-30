@@ -79,11 +79,12 @@ from ...core.utils.common_types import (
     QuantizationType,
     RouterActFnType,
 )
-from ...core.utils.dma_names import dma_name, inst_name
+from ...core.utils.dma_names import dma_name, inst_name, set_dma_name_scope
 from ...core.utils.kernel_assert import kernel_assert
 from ...core.utils.kernel_helpers import mega_flag_default_on as _mega_flag_default_on
 from ..trace_caches import reset_trace_state
 from ..transformer.attention_block_tkg import attention_block_tkg
+from . import spec_schedule as _spec_schedule
 
 # Buffer class for every HBM tensor that is an OPERAND of a collective: private HBM. At LNC=1 the nki
 # collectives reject a shared_hbm SOURCE and accept private srcs and dsts alike, so every collective
@@ -251,6 +252,18 @@ def _token_rows_to_hidden_sbuf(rows_sb, T, H):
     return hidden_sb
 
 
+def _aux_layer_ids_tuple(aux_layer_ids, num_layers):
+    """``aux_layer_ids`` as a tuple of distinct layer indices in ``[0, num_layers)``; None or empty gives ``()``."""
+    if not aux_layer_ids:
+        return ()
+    ids = tuple(int(a) for a in aux_layer_ids)
+    kernel_assert(
+        len(set(ids)) == len(ids) and all(0 <= a < num_layers for a in ids),
+        f"aux_layer_ids {ids} must be distinct layer indices in [0, {num_layers})",
+    )
+    return ids
+
+
 def _spec_decode_layer_body(
     x_shard,
     input_layernorm_weight,
@@ -331,9 +344,9 @@ def _spec_decode_layer_body(
     AllGather, since those inputs arrive SP-sharded from the prior layer's RS.
     """
     _t = str(layer_tag)
-    # Scope every DMA name emitted while tracing this layer, so the subkernels inlined below
-    # (attention, qkv, moe, ...) produce stable per-layer instruction names for the DMA-order
-    # constraint file instead of positional I-<n> ones. See core/utils/dma_names.py.
+    # Per-layer DMA name scope: stable U-L<i>_... instruction names for profiles and the scheduling API
+    # (core/utils/dma_names.py).
+    set_dma_name_scope(f"{_t.lstrip('_')}_")
     # The previous layer may hand its output over as the [128, T_shard * H / 128] wide SBUF view
     # (RESID_P128 below), so take H from the layer's norm gamma and T_shard from the attention token count.
     H = input_layernorm_weight.shape[-1]
@@ -422,8 +435,8 @@ def _spec_decode_layer_body(
     _sbm.set_name_prefix(f"attn{_t}_")
 
     # No cross-layer weight prefetch: the MoE is the c512 weight-split implementation (CR-302598650),
-    # which loads the gate weight up front and the up/down weights at the compute sites (HW-DGE inside
-    # the DLoC dynamic loop), and its loaders assert the prefetch FIFOs are empty. Prefetch off is also
+    # which loads the gate weight up front and the up/down weights once per layer just before the DLoC
+    # dynamic loop (static DMA), and its loaders assert the prefetch FIFOs are empty. Prefetch off is also
     # the measured optimum on this kernel (2026-09-19, steering_private/gptoss_c128spec_json/README.md).
 
     # MoE output buffer, allocated and zero-filled HERE, before attention (from c512 CR-306569240, A/B'd on
@@ -439,6 +452,7 @@ def _spec_decode_layer_body(
     moe_out_buf = nl.ndarray((T_ep, H), dtype=_moe_out_dtype, buffer=nl.private_hbm, name="moe_out" + _t)
     _pz_tile_T = min(T_ep, nl.tile_size.pmax)
     _pz_H_u32 = H * _moe_out_esize // 4
+
     _pz_zero_sb = nl.ndarray((_pz_tile_T, _pz_H_u32), dtype=nl.uint32, buffer=nl.sbuf)
     nisa.memset(_pz_zero_sb, 0, engine=nisa.vector_engine, name=inst_name("prezero_output_memset"))
     for _pz_t in range(T_ep // _pz_tile_T):
@@ -452,6 +466,7 @@ def _spec_decode_layer_body(
             dge_mode=nisa.dge_mode.none,
             name=dma_name(f"prezero_output_t{_pz_t}"),
         )
+    # Measured: issuing these four DMAs later in program order costs 80-100 us per step; keep them here.
 
     # ════════════════ Attention (input RMSNorm fused inside) ════════════════
     # Reconstruct this replica's full [T_attn, H] for QKV. Layer 0 passes the
@@ -561,7 +576,11 @@ def _spec_decode_layer_body(
         # Residual add #1 then runs fully in SBUF. The experiment can extend its lifetime.
         attn_shard_sb = nl.ndarray((T_shard, H), dtype=attn_out.dtype, buffer=nl.sbuf)
         ncc.reduce_scatter(
-            dsts=[attn_shard_sb], srcs=[attn_out], op=nl.add, replica_group=tp_replica_group, collective_dim=0
+            dsts=[attn_shard_sb],
+            srcs=[attn_out],
+            op=nl.add,
+            replica_group=tp_replica_group,
+            collective_dim=0,
         )
         if _x_p128:
             # the [T_shard, H] copy of this layer's input, from the AllGather source just stored above
@@ -582,7 +601,11 @@ def _spec_decode_layer_body(
         attn_shard = nl.ndarray((T_shard, H), dtype=attn_out.dtype, buffer=_COLLECTIVE_HBM, name="attn_shard" + _t)
         nisa.dma_copy(dst=ars_src, src=attn_out, name=dma_name("attn_rs_src_store"))
         ncc.reduce_scatter(
-            dsts=[attn_shard], srcs=[ars_src], op=nl.add, replica_group=tp_replica_group, collective_dim=0
+            dsts=[attn_shard],
+            srcs=[ars_src],
+            op=nl.add,
+            replica_group=tp_replica_group,
+            collective_dim=0,
         )
 
         # ── residual add #1 (token-SP, B/(DP*TP) shard) ──
@@ -605,7 +628,9 @@ def _spec_decode_layer_body(
     # [T_ep, H] shared_hbm tile per layer.
 
     if _prequant_moe:
-        pq_input = resid1_sb.reshape((T_shard, 1, H)) if _keep_resid1_in_sbuf else resid1.reshape((1, T_shard, H))
+        # With the SBUF ReduceScatter, resid1 enters the prequant from SBUF (PE transposes) instead of an HBM round
+        # trip that idled every engine; the HBM store stays for residual add #2.
+        pq_input = resid1_sb.reshape((T_shard, 1, H)) if _sbuf_attn_rs else resid1.reshape((1, T_shard, H))
         H_pack = H + H // 4
         E_total = router_weights.shape[-1]
         # Dense buffers on BOTH ends: a collective cannot read/write a sub-range of a wider
@@ -685,24 +710,32 @@ def _spec_decode_layer_body(
             nisa.nc_transpose(dst=_aff_em_ps, data=_aff_em_sb, name=inst_name("aff_em_xpose"))
             _aff_emT_sb = nl.ndarray((E_total, T_shard), dtype=_aff_dt, buffer=nl.sbuf)
             nisa.tensor_copy(dst=_aff_emT_sb, src=_aff_em_ps, name=inst_name("aff_em_xpose_copy"))
+            # Static-descriptor store: on the Sync HWDGE queue its completion queued behind bulk DMAs and the
+            # affinity AllGather trigger waited for it.
             nisa.dma_copy(
                 dst=_aff_pk.reshape((E_total, T_shard)),
                 src=_aff_emT_sb,
-                dge_mode=nisa.dge_mode.hwdge,
-                engine=nisa.engine.sync,
+                dge_mode=nisa.dge_mode.none,
                 name=dma_name("aff_em_store"),
             )
             _aff_ag_src = _aff_pk
         # fp8 AllGather is unsupported (runtime error 1202) -> bitcast to bf16, identical bytes.
         # Two separate gathers: ncc's coalesced list-form is correct but pathologically slow for
         # these mismatched widths (490 us vs 13.7 us, +235% e2e).
+        # Affinity gather (1 KB/rank) before the quant gather (1.5 MB/rank): collectives run in issue order,
+        # so the routing chain does not wait behind the quant gather.
+        ncc.all_gather(
+            dsts=[aff_dst],
+            srcs=[_aff_ag_src],
+            replica_group=ep_replica_group,
+            collective_dim=0,
+        )
         ncc.all_gather(
             dsts=[quant_dst.view(nl.bfloat16)],
             srcs=[pq_src.view(nl.bfloat16)],
             replica_group=ep_replica_group,
             collective_dim=0,
         )
-        ncc.all_gather(dsts=[aff_dst], srcs=[_aff_ag_src], replica_group=ep_replica_group, collective_dim=0)
     # DLoC (dynamic on-chip routing) all-expert MoE. The gathered tensors are fed in directly,
     # with no packed [T, H_concat] intermediate. quant_dst is the packed [T_ep, H_pack] fp8
     # (hidden_quant | hidden_scale): moe_tkg reads H from the down weights and T from
@@ -759,7 +792,13 @@ def _spec_decode_layer_body(
     # Combine: ReduceScatter[EP] sum per-expert partials + re-shard -> [B/(DP*TP), H].
     moe_shard = nl.ndarray((T_shard, H), dtype=moe_out.dtype, buffer=_COLLECTIVE_HBM, name="moe_shard" + _t)
     # moe_out is the private-HBM buffer allocated at layer start: reduce-scatter it directly.
-    ncc.reduce_scatter(dsts=[moe_shard], srcs=[moe_out], op=nl.add, replica_group=ep_replica_group, collective_dim=0)
+    ncc.reduce_scatter(
+        dsts=[moe_shard],
+        srcs=[moe_out],
+        op=nl.add,
+        replica_group=ep_replica_group,
+        collective_dim=0,
+    )
 
     # ── residual add #2 -> layer output [B/(DP*TP), H] ──
     # Reuse resid1 from SBUF when available; otherwise load it from HBM.
@@ -859,6 +898,10 @@ def gpt_oss_spec_decode_mega_kernel(
     # Layer-0 pre-gathered (TP-replicated) attention input, letting layer 0 skip
     # its redundant input AllGather. None => layer 0 AllGathers x_shard (golden).
     x_first_full: nl.NkiTensor = None,
+    # EAGLE3 auxiliary hidden states: static layer indices. For each index ``a`` the
+    # kernel writes the residual stream that enters layer ``a`` (the output of layer
+    # ``a - 1``, or x_shard for ``a = 0``) to ``aux_out[j]``. None => no aux output.
+    aux_layer_ids: tuple[int, ...] | None = None,
 ):
     """Multi-layer GPT-OSS decode "mega kernel": stack ``num_layers`` fused
     DP x TP attention + EP MoE decoder layers in one NEFF.
@@ -901,9 +944,22 @@ def gpt_oss_spec_decode_mega_kernel(
     runtime tensor branch, and NOT a nested traced call — both of which the NKI
     tracer rejects).
 
-    Returns the final post-layer SP token shard ``[B/(DP*TP), H]``.
+    **EAGLE3 aux hidden states.** With ``aux_layer_ids`` the kernel also returns
+    ``aux_out`` ``[len(aux_layer_ids), B/(DP*TP), H]``: slot ``j`` is the residual
+    stream entering layer ``aux_layer_ids[j]``, in the same SP shard layout as
+    ``x_shard``. The draft model consumes it; without ``aux_layer_ids`` nothing is
+    stored and the return values are unchanged.
+
+    **Schedule moves.** ``spec_schedule.py`` adds compiler-only ordering edges, which
+    need an nki with ``nisa.dependency`` (nki 0.8 or later). With an older nki the
+    kernel traces without them and prints that the moves were skipped.
+
+    Returns the final post-layer SP token shard ``[B/(DP*TP), H]``, then ``aux_out``
+    when ``aux_layer_ids`` is set, then the updated ``K_cache`` / ``V_cache`` when
+    ``VLLM_NEURON_MEGA_KV_UPDATE`` is on.
     """
     reset_trace_state()
+    _spec_schedule.install()  # records the named DMA / collective handles for the schedule moves
     # Name the prologue's DMAs (mask hoist, block tables) under their own scope; each layer
     # re-scopes on entry. Cleared before returning so a kernel traced later in this process
     # is unaffected. See core/utils/dma_names.py.
@@ -998,8 +1054,26 @@ def gpt_oss_spec_decode_mega_kernel(
             name_prefix="megamask_swa_",
         )
 
+    # EAGLE3 aux outputs: one HBM slab, filled at the start of each listed layer.
+    aux_ids = _aux_layer_ids_tuple(aux_layer_ids, num_layers)
+    aux_out = None
+    if aux_ids:
+        aux_out = nl.ndarray(
+            (len(aux_ids),) + tuple(x_shard.shape), dtype=x_shard.dtype, buffer=nl.shared_hbm, name="mega_aux_out"
+        )
+
     x = x_shard
     for i in range(num_layers):
+        if aux_out is not None and i in aux_ids:
+            # The residual stream entering layer i: x_shard for layer 0, else the previous layer's output. That
+            # output stays in SBUF between layers (VLLM_NEURON_MEGA_SBUF_INTERLAYER) and may arrive as the
+            # [128, T_shard * H / 128] view of the same row-major bytes (RESID_P128); store it through the same
+            # view of its aux slot, so aux_out keeps the [n_aux, T_shard, H] layout.
+            aux_slot = aux_ids.index(i)
+            aux_dst = aux_out[aux_slot]
+            if tuple(x.shape) != tuple(x_shard.shape):
+                aux_dst = aux_out.reshape((len(aux_ids),) + tuple(x.shape))[aux_slot]
+            nisa.dma_copy(dst=aux_dst, src=x, name=f"mega_aux_store_L{i}")
         # Real GPT-OSS: even layers slide (trimmed table + window-frame positions),
         # odd layers are full attention (full table + absolute positions). Selecting
         # the trimmed table for sliding layers is what makes them cheaper on device,
@@ -1103,6 +1177,12 @@ def gpt_oss_spec_decode_mega_kernel(
     # (views of these input tensors), so the full input caches now hold all updates. Returning
     # them makes the compiler emit input<->output aliases (test passes *.must_alias_input), so
     # the golden can compare the post-update caches. Caches MUST be stacked per-layer here.
+    # Scheduling-API moves, applied once every layer's handles exist (spec_schedule.py).
+    _spec_schedule.apply(num_layers)
     if _mega_flag_default_on("VLLM_NEURON_MEGA_KV_UPDATE"):
+        if aux_out is not None:
+            return x, aux_out, K_cache, V_cache
         return x, K_cache, V_cache
+    if aux_out is not None:
+        return x, aux_out
     return x

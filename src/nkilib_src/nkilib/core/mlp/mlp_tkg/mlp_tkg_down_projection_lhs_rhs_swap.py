@@ -122,8 +122,7 @@ def down_projection_lhs_rhs_swap(
             """
             if params.use_tkg_down_proj_optimized_layout:
                 for h1_tile in TiledRange(hidden_tiles.size, H0):
-                    psum_idx = (h1_offset + h1_tile.index) // perBankT
-                    psum_offset = (h1_offset + h1_tile.index) % perBankT
+                    psum_idx, psum_offset = divmod(h1_offset + h1_tile.index, perBankT)
                     nisa.nc_matmul(
                         dst=result_psums[psum_idx][0:H0, nl.ds(psum_offset * T, T)],
                         stationary=weight_sb_tile_slice.slice(
@@ -137,8 +136,7 @@ def down_projection_lhs_rhs_swap(
                     dims=(0, 2, 1)
                 )
                 for h1_tile in TiledRange(hidden_tiles.size, H0):
-                    psum_idx = (h1_offset + h1_tile.index) // perBankT
-                    psum_offset = (h1_offset + h1_tile.index) % perBankT
+                    psum_idx, psum_offset = divmod(h1_offset + h1_tile.index, perBankT)
                     nisa.nc_matmul(
                         dst=result_psums[psum_idx][0:H0, nl.ds(psum_offset * T, T)],
                         stationary=weight_reshaped.select(dim=1, index=h1_tile.index),

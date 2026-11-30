@@ -20,16 +20,16 @@ tutorial's `kernel[2](...)` invocation. Single-core kernels run at LNC=1.
 import ml_dtypes
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.neurotile.examples._06_multicore import (
+from nkilib.experimental.neurotile.examples._06_multicore import (
     _01_tensor_add as add_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._06_multicore import (
+from nkilib.experimental.neurotile.examples._06_multicore import (
     _01_tensor_add_torch as add_refs,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._06_multicore import (
+from nkilib.experimental.neurotile.examples._06_multicore import (
     _02_matmul as matmul_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._06_multicore import (
+from nkilib.experimental.neurotile.examples._06_multicore import (
     _02_matmul_torch as matmul_refs,
 )
 

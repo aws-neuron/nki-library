@@ -21,16 +21,16 @@ import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.output_projection.output_projection_tkg import (
+from nkilib.core.output_projection.output_projection_tkg import (
     output_projection_tkg,
 )
-from nkilib_src.nkilib.core.output_projection.output_projection_tkg_torch import (
+from nkilib.core.output_projection.output_projection_tkg_torch import (
     output_projection_tkg_torch_ref,
 )
-from nkilib_src.nkilib.core.utils.allocator import BufferManager, Logger
-from nkilib_src.nkilib.core.utils.common_types import DtypeMode, QuantizationType
-from nkilib_src.nkilib.core.utils.kernel_assert import kernel_assert
-from nkilib_src.nkilib.core.utils.kernel_helpers import get_program_sharding_info
+from nkilib.core.utils.allocator import BufferManager, Logger
+from nkilib.core.utils.common_types import DtypeMode, QuantizationType
+from nkilib.core.utils.kernel_assert import kernel_assert
+from nkilib.core.utils.kernel_helpers import get_program_sharding_info
 
 from test.integration.nkilib.utils.tensor_generators import (
     FP8_E4M3_MAX,
@@ -90,6 +90,10 @@ def output_proj_tkg_wrapper(
     # Placeholder param to match torch-ref/kernel signature
     sbm: Optional[BufferManager] = None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
+    # LoRA (unused, accepted for signature match with output_projection_tkg_torch_ref)
+    lora_o_A: Optional[nl.NkiTensor] = None,
+    lora_o_B: Optional[nl.NkiTensor] = None,
+    adapter_ids: Optional[nl.NkiTensor] = None,
 ) -> nl.NkiTensor:
     sbm = BufferManager(
         0,
@@ -129,6 +133,10 @@ def output_proj_tkg_small_budget_wrapper(
     OUT_IN_SB: bool = False,
     sbm: Optional[BufferManager] = None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
+    # LoRA (unused, accepted for signature match with output_projection_tkg_torch_ref)
+    lora_o_A: Optional[nl.NkiTensor] = None,
+    lora_o_B: Optional[nl.NkiTensor] = None,
+    adapter_ids: Optional[nl.NkiTensor] = None,
 ) -> nl.NkiTensor:
     """Constrain the SBUF budget so a SMALL (non-sim-skipped) H still forces the
     manual weight-budget loop to halve the block size and use circular buffering.
@@ -173,6 +181,10 @@ def output_proj_tkg_sbuf_input_wrapper(
     OUT_IN_SB: bool = False,
     sbm: Optional[BufferManager] = None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
+    # LoRA (unused, accepted for signature match with output_projection_tkg_torch_ref)
+    lora_o_A: Optional[nl.NkiTensor] = None,
+    lora_o_B: Optional[nl.NkiTensor] = None,
+    adapter_ids: Optional[nl.NkiTensor] = None,
 ) -> nl.NkiTensor:
     """Exercise the attention-in-SBUF path (attention.buffer == nl.sbuf).
 
@@ -220,6 +232,10 @@ def output_proj_tkg_out_in_sb_wrapper(
     OUT_IN_SB: bool = True,
     sbm: Optional[BufferManager] = None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
+    # LoRA (unused, accepted for signature match with output_projection_tkg_torch_ref)
+    lora_o_A: Optional[nl.NkiTensor] = None,
+    lora_o_B: Optional[nl.NkiTensor] = None,
+    adapter_ids: Optional[nl.NkiTensor] = None,
 ) -> nl.NkiTensor:
     """Exercise the OUT_IN_SB=True path (output kept in SBUF).
 
@@ -409,9 +425,7 @@ OUTPUT_PROJ_TKG_TEST_CASES = (
     # double_row + transpose_out=True coverage
     [64, 8, 5, 128, 8192, QuantizationType.STATIC, False, True],  # no bias
     pytest.param(32, 6, 3, 128, 3072, QuantizationType.STATIC, False, True, marks=pytest.mark.fast),  # n_heads=6
-    pytest.param(
-        128, 6, 1, 128, 3072, QuantizationType.STATIC, True, True, marks=pytest.mark.fast
-    ),  # larger B, n_heads=6
+    [128, 6, 1, 128, 3072, QuantizationType.STATIC, True, True],  # larger B, n_heads=6
     [16, 8, 1, 128, 3072, QuantizationType.ROW, True, False],
     [16, 8, 1, 128, 3072, QuantizationType.ROW, False, False],
     [16, 8, 1, 128, 3072, QuantizationType.ROW, True, True],
@@ -442,7 +456,7 @@ OUTPUT_PROJ_TKG_TEST_CASES = (
     # Small-H (2048, not a large-shape sim-skip pattern) mirrors to exercise the
     # STATIC_MX no-bias path (mx_impl L385/L532) and the BxS % 4 != 0 pad path
     # (mx_impl L439) under the plain sim run.
-    pytest.param(64, 2, 1, 128, 2048, QuantizationType.STATIC_MX, False, False, marks=pytest.mark.fast),
+    [64, 2, 1, 128, 2048, QuantizationType.STATIC_MX, False, False],
     pytest.param(3, 2, 1, 128, 2048, QuantizationType.STATIC_MX, False, False, marks=pytest.mark.fast),
 )
 
@@ -451,7 +465,7 @@ OUTPUT_PROJ_TKG_TEST_CASES = (
 # with test_bias=True (default) and quantization_type=NONE (default)
 MANUAL_PARAM_NAMES = "B, n_heads, S_tkg, d_head, H, quantization_type, test_bias, transpose_out"
 MANUAL_TEST_CASES = [
-    pytest.param(4, 10, 8, 128, 602, QuantizationType.NONE, True, False, marks=pytest.mark.fast),
+    (4, 10, 8, 128, 602, QuantizationType.NONE, True, False),
     (4, 10, 8, 128, 602, QuantizationType.NONE, True, True),
 ]
 
@@ -794,7 +808,7 @@ class TestOutputProjTkgKernel:
             # Small-H (2048, not a large-shape sim-skip pattern) no-bias mirror to
             # exercise the MX no-bias tensor_copy path (mx_impl L540) and the
             # BxS % 4 != 0 pad path (L439) under the plain sim run.
-            pytest.param(64, 2, 1, 128, 2048, False, False, QuantizationType.MX, marks=pytest.mark.fast),
+            [64, 2, 1, 128, 2048, False, False, QuantizationType.MX],
             pytest.param(3, 2, 1, 128, 2048, False, False, QuantizationType.MX, marks=pytest.mark.fast),
         ],
     )
@@ -889,8 +903,14 @@ class TestOutputProjTkgKernel:
         "transpose_out": False,
     }
 
-    @pytest.mark.fast
-    @pytest.mark.parametrize("dtype_mode", [DtypeMode.NON_OCP, DtypeMode.OCP, DtypeMode.AUTO])
+    @pytest.mark.parametrize(
+        "dtype_mode",
+        [
+            pytest.param(DtypeMode.NON_OCP, marks=pytest.mark.fast),
+            pytest.param(DtypeMode.OCP, marks=pytest.mark.fast),
+            DtypeMode.AUTO,
+        ],
+    )
     @pytest.mark.parametrize("quantization_type", [QuantizationType.STATIC, QuantizationType.ROW])
     def test_output_proj_tkg_by_dtype_mode(
         self,
@@ -1028,9 +1048,18 @@ class TestOutputProjTkgKernel:
     # OUT_IN_SB=True coverage: output stays in SBUF. The wrapper spills the
     # per-core SBUF shard to HBM so it validates against the stock torch ref.
     # Small non-large-shape H (=384) so the sim doesn't skip it; B*S<=128 for
-    # the non-transpose OUT_IN_SB constraint.
+    # the non-transpose OUT_IN_SB constraint. Fast: every test_bias/transpose_out
+    # pair but both True on trn2, and both False and both True on trn3_a0.
     # ------------------------------------------------------------------
-    @pytest.mark.fast
+    @pytest.mark.fast(
+        cases=[
+            {"platform_target": Platforms.TRN2, "test_bias": True, "transpose_out": False},
+            {"platform_target": Platforms.TRN2, "test_bias": False, "transpose_out": False},
+            {"platform_target": Platforms.TRN2, "test_bias": False, "transpose_out": True},
+            {"platform_target": Platforms.TRN3_A0, "test_bias": False, "transpose_out": False},
+            {"platform_target": Platforms.TRN3_A0, "test_bias": True, "transpose_out": True},
+        ]
+    )
     @pytest.mark.parametrize("transpose_out", [False, True])
     @pytest.mark.parametrize("test_bias", [True, False])
     def test_output_proj_tkg_out_in_sb(
@@ -1086,8 +1115,7 @@ class TestOutputProjTkgKernel:
     # (skip the HBM->SBUF load in _load_attn_to_sbuf L1018, and the "don't
     # pop attn_sb heap" arc L284). Wrapper builds attention on-chip.
     # ------------------------------------------------------------------
-    @pytest.mark.fast
-    @pytest.mark.parametrize("transpose_out", [False, True])
+    @pytest.mark.parametrize("transpose_out", [False, pytest.param(True, marks=pytest.mark.fast)])
     def test_output_proj_tkg_sbuf_input(
         self,
         test_manager: Orchestrator,

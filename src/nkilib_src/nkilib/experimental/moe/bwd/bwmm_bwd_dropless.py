@@ -409,6 +409,8 @@ def _compute_down_proj_bias_grad(
     expert_affinities_masked=None,
     E=None,
     accumulation_dtype=None,
+    first_block=None,
+    rows_gathered=False,
 ):
     """
     Compute down projection bias gradient with H-dimension sharding.
@@ -438,11 +440,18 @@ def _compute_down_proj_bias_grad(
         expert_affinities_masked (nl.ndarray, optional): [(T+1) * E, 1], Per-token expert affinities. When
             provided (AFFINITY_ON_I), used to affinity-weight the down-bias gradient before reducing over tokens.
         E (int, optional): Number of experts, used to index expert_affinities_masked (AFFINITY_ON_I only).
+        first_block (bool, optional): Whether this block overwrites instead of accumulating;
+            None means block_idx == 0. A runtime-indexed block passes False.
+        rows_gathered (bool): down_proj_output_grad_hbm already holds this block's token rows
+            ([B, H]), so they load directly; block_token_pos_to_id_full then only indexes the
+            affinities. A dynamic loop body needs this: it cannot DMA-transpose a kernel input.
 
     Returns:
         None: Bias gradient accumulated in-place into down_proj_bias_grad.
     """
     TILE_SIZE = nl.tile_size.gemm_stationary_fmax
+    if first_block is None:
+        first_block = block_idx == 0
 
     H_PER_SHARD = H_DIM // num_shards
     H_SHARD_OFFSET = H_PER_SHARD * shard_id
@@ -450,7 +459,8 @@ def _compute_down_proj_bias_grad(
     NUM_B_TILES = div_ceil(B_DIM, B_TILE_SIZE)
     H_TILE_SIZE = min(TILE_SIZE, H_PER_SHARD)
     NUM_H_TILES = div_ceil(H_PER_SHARD, H_TILE_SIZE)
-    is_indirect = block_token_pos_to_id_full != None
+    has_token_indices = block_token_pos_to_id_full != None
+    is_indirect = has_token_indices and not rows_gathered
 
     if manage_scope:
         sbm.open_scope(name="down_proj_bias_grad")
@@ -533,7 +543,7 @@ def _compute_down_proj_bias_grad(
                     ),
                 )
 
-        if is_indirect and expert_affinities_masked != None:
+        if has_token_indices and expert_affinities_masked != None:
             """
             Affinity-weight the down-bias gradient on the AFFINITY_ON_I path.
 
@@ -602,7 +612,7 @@ def _compute_down_proj_bias_grad(
     #   expert_base_vec = broadcast to [H_TILE_SIZE, 1]   (all lanes = expert_base)
     #   iota_vec        = [0, 1, 2, ..., H_TILE_SIZE-1]   (sequential lane offsets)
     #   vec_off         = expert_base_vec + iota_vec       (per-lane flat address)
-    if block_idx > 0:
+    if not first_block:
         flat_size = down_proj_bias_grad.shape[0] * H_DIM
         bias_grad_flat = down_proj_bias_grad.reshape((flat_size, 1))  # [E*H, 1]
         # vec_off[i] = expert_idx * H_DIM + i
@@ -620,7 +630,7 @@ def _compute_down_proj_bias_grad(
         h_offset = H_SHARD_OFFSET + h_tile_idx * H_TILE_SIZE
         valid_h = min(H_TILE_SIZE, H_PER_SHARD - h_tile_idx * H_TILE_SIZE)
 
-        if block_idx == 0:
+        if first_block:
             # First block: overwrite (bias_grad is zero-initialized)
             nisa.dma_copy(
                 dst=down_proj_bias_grad.ap(
@@ -670,12 +680,14 @@ def _compute_gate_up_proj_bias_grad(
     expert_idx_broadcast=None,
     manage_scope=True,
     accumulation_dtype=None,
+    first_block=None,
 ):
     """
     Compute gate and up projection bias gradient.
 
     Reduces gate_up_proj_output_grad [B, 2, I_TP] over B dimension.
-    With LNC2, shard_id determines gate (0) or up (1).
+    With LNC2, shard_id determines gate (0) or up (1). At LNC1 the caller passes
+    0 and then 1 (only 1 with skip_gate_proj).
 
     Uses dma_compute for atomic read-modify-write accumulation.
     Block 0 overwrites (bias_grad is zero-initialized); subsequent blocks
@@ -691,11 +703,15 @@ def _compute_gate_up_proj_bias_grad(
         dtype: Data type.
         sbm (SbufManager): SBUF memory manager.
         block_idx (int): Current block index.
+        first_block (bool, optional): Whether this block overwrites instead of accumulating;
+            None means block_idx == 0. A runtime-indexed block passes False.
 
     Returns:
         None: Bias gradient accumulated in-place into gate_and_up_proj_bias_grad.
     """
     TILE_SIZE = nl.tile_size.gemm_stationary_fmax
+    if first_block is None:
+        first_block = block_idx == 0
     GATE_UP_WEIGHT_COUNT = 2
 
     B_TILE_SIZE = min(TILE_SIZE, B)
@@ -759,7 +775,7 @@ def _compute_gate_up_proj_bias_grad(
     #   expert_base_vec = broadcast to [I_TILE_SIZE, 1]   (all lanes = expert_base)
     #   iota_vec        = [0, 1, 2, ..., I_TILE_SIZE-1]   (sequential lane offsets)
     #   vec_off         = expert_base_vec + iota_vec       (per-lane flat address)
-    if block_idx > 0:
+    if not first_block:
         flat_size = gate_and_up_proj_bias_grad.shape[0] * GATE_UP_WEIGHT_COUNT * I_TP
         bias_grad_flat = gate_and_up_proj_bias_grad.reshape((flat_size, 1))  # [E*2*I_TP, 1]
         # vec_off[i] = expert_idx * (2 * I_TP) + i
@@ -777,7 +793,7 @@ def _compute_gate_up_proj_bias_grad(
         i_offset = i_tile_idx * I_TILE_SIZE
         valid_i = min(I_TILE_SIZE, I_TP - i_offset)
 
-        if block_idx == 0:
+        if first_block:
             # First block: overwrite (bias_grad is zero-initialized)
             nisa.dma_copy(
                 dst=gate_and_up_proj_bias_grad.ap(
@@ -837,7 +853,8 @@ def _compute_down_projection_output_grad(
     gradient with expert affinities. Also computes the expert affinity gradient by
     reducing the element-wise product of upstream gradient and checkpointed activations.
 
-    Sharding: Each core processes half the B tiles, reads full H, no send/recv needed.
+    Sharding: Each core processes half the B tiles at LNC2 (all of them at LNC1), reads full H,
+    no send/recv needed.
 
     Args:
         output_hidden_states_grad (nl.ndarray): [T, H], Upstream gradient from output.
@@ -1051,7 +1068,9 @@ def _compute_down_projection_output_grad(
     if manage_scope:
         sbm.close_scope()
 
-    nisa.core_barrier(down_proj_output_grad_hbm, (0, 1))
+    # One core needs no barrier, and nisa.core_barrier accepts only (0, 1).
+    if num_shards > 1:
+        nisa.core_barrier(down_proj_output_grad_hbm, (0, 1))
     return down_proj_output_grad_hbm
 
 
@@ -1142,10 +1161,11 @@ def _compute_gate_up_projection_output_grad(
     BUFFER_DEGREE=3,
 ):
     """
-    Compute gate and up projection output gradients with I-dimension sharding.
+    Compute gate and up projection output gradients, sharded on I (SHARD_ON_FREE) or H (SHARD_ON_HIDDEN).
 
     Performs backward pass through the activation function and computes gradients
-    for gate and up projections. Shards on I dimension to avoid send/recv after matmul.
+    for gate and up projections. SHARD_ON_FREE shards on I to avoid send/recv after matmul;
+    SHARD_ON_HIDDEN reduce-scatters B tiles with sendrecv. At LNC1 neither exchanges data.
 
     For Affinity I, additionally:
     - Scales gate_up_mult by EA before storing (for weight grad)
@@ -1346,11 +1366,17 @@ def _compute_gate_up_projection_output_grad(
             grad_load_temp.append(sbm.alloc_stack((B_TILE_SIZE, H_BLOCK_SIZE), dtype=compute_dtype, align=32))
 
         for b_tile in range(NUM_B_TILES_TOTAL):
-            recv_buf_list.append(
-                sbm.alloc_stack((B_TILE_SIZE, 1), dtype=nl.float32, name=f"ea_recv_{block_idx}_{b_tile}", align=32)
-            )
+            if num_shards > 1:
+                recv_buf_list.append(
+                    sbm.alloc_stack((B_TILE_SIZE, 1), dtype=nl.float32, name=f"ea_recv_{block_idx}_{b_tile}", align=32)
+                )
             ea_grad_reduced_list.append(
-                sbm.alloc_stack((B_TILE_SIZE, 1), dtype=compute_dtype, name=f"ea_gr_{block_idx}_{b_tile}", align=32)
+                sbm.alloc_stack(
+                    (B_TILE_SIZE, 1),
+                    dtype=expert_affinities_masked_grad.dtype,
+                    name=f"ea_gr_{block_idx}_{b_tile}",
+                    align=32,
+                )
             )
 
     # Shard-on-H: allocate recv buffer for sendrecv reduce-scatter
@@ -1359,9 +1385,10 @@ def _compute_gate_up_projection_output_grad(
         core_b_start = b_tiles_per_core * shard_id if NUM_B_TILES >= num_shards else 0
         peer_b_start = b_tiles_per_core * (1 - shard_id) if NUM_B_TILES >= num_shards else 0
         core_b_end = core_b_start + b_tiles_per_core
-        sendrecv_recv_buf = sbm.alloc_stack(
-            (B_TILE_SIZE, b_tiles_per_core, I_TP_BLOCK_SIZE), dtype=grad_accum_dtype, align=32
-        )
+        if num_shards > 1:
+            sendrecv_recv_buf = sbm.alloc_stack(
+                (B_TILE_SIZE, b_tiles_per_core, I_TP_BLOCK_SIZE), dtype=grad_accum_dtype, align=32
+            )
 
     # Affinity I: allocate EA grad accumulators and broadcast expert_idx
     if is_affinity_i:
@@ -1729,7 +1756,8 @@ def _compute_gate_up_projection_output_grad(
                 sbm.increment_section()
 
             # Shard-on-H: reduce-scatter on B tiles — each core reduces only its half
-            if is_shard_on_h:
+            # One core already covers every B tile, so there is no peer half to add.
+            if is_shard_on_h and num_shards > 1:
                 nisa.sendrecv(
                     src=partial_block_gate_up_mult_grad[result_buffer_idx][
                         :, peer_b_start : peer_b_start + b_tiles_per_core, 0:valid_i_block
@@ -1957,20 +1985,22 @@ def _compute_gate_up_projection_output_grad(
             else:
                 tiles_per_shard = NUM_B_TILES_TOTAL
                 shard_tile_start = 0
-            for b_tile in range(NUM_B_TILES_TOTAL):
-                nisa.sendrecv(
-                    src=ea_grad_accum_list[b_tile],
-                    dst=recv_buf_list[b_tile],
-                    send_to_rank=(1 - shard_id),
-                    recv_from_rank=(1 - shard_id),
-                    pipe_id=0,
-                )
-                nisa.tensor_tensor(
-                    dst=ea_grad_accum_list[b_tile],
-                    op=nl.add,
-                    data1=ea_grad_accum_list[b_tile],
-                    data2=recv_buf_list[b_tile],
-                )
+            # One core holds the complete I sum already.
+            if num_shards > 1:
+                for b_tile in range(NUM_B_TILES_TOTAL):
+                    nisa.sendrecv(
+                        src=ea_grad_accum_list[b_tile],
+                        dst=recv_buf_list[b_tile],
+                        send_to_rank=(1 - shard_id),
+                        recv_from_rank=(1 - shard_id),
+                        pipe_id=0,
+                    )
+                    nisa.tensor_tensor(
+                        dst=ea_grad_accum_list[b_tile],
+                        op=nl.add,
+                        data1=ea_grad_accum_list[b_tile],
+                        data2=recv_buf_list[b_tile],
+                    )
             for b_tile in range(tiles_per_shard):
                 tile_idx = shard_tile_start + b_tile
                 nisa.tensor_copy(
@@ -1991,8 +2021,9 @@ def _compute_gate_up_projection_output_grad(
 
     if manage_scope:
         sbm.close_scope()
-    nisa.core_barrier(gate_up_proj_output_grad_hbm, (0, 1))
-    nisa.core_barrier(gate_up_multipy_output_hbm, (0, 1))
+    if num_shards > 1:
+        nisa.core_barrier(gate_up_proj_output_grad_hbm, (0, 1))
+        nisa.core_barrier(gate_up_multipy_output_hbm, (0, 1))
 
     return gate_up_proj_output_grad_hbm, gate_up_multipy_output_hbm
 
@@ -2959,7 +2990,15 @@ def _compute_function_sbuf_budgets(params, num_shards):
     budgets = [0, 0, 0, 0, 0]
     if ao == AffinityOption.AFFINITY_ON_I:
         budgets[0] = bp.gate_up_output_grad.estimate_sbuf_usage(
-            B, H, I_TP, num_shards, dtype, shard_option=so, affinity_option=ao, grad_accum_dtype=hidden_grad_dtype
+            B,
+            H,
+            I_TP,
+            num_shards,
+            dtype,
+            shard_option=so,
+            affinity_option=ao,
+            grad_accum_dtype=hidden_grad_dtype,
+            affinity_grad_dtype=params.expert_affinities_masked_grad.dtype,
         )
     else:
         budgets[0] = bp.down_proj_output_grad.estimate_sbuf_usage(
@@ -3082,8 +3121,8 @@ def blockwise_mm_bwd_dropless(params: "MOEBwdParameters"):
     Backward pass for blockwise matrix multiplication in dropless Mixture of Experts.
 
     Computes gradients for hidden states, gate/up projection weights, down projection weights,
-    expert affinities, and optional biases. Uses LNC2 sharding to distribute computation across
-    cores. Processes tokens in blocks assigned to specific experts.
+    expert affinities, and optional biases. Runs at LNC1 or LNC2; at LNC2, sharding distributes
+    computation across cores. Processes tokens in blocks assigned to specific experts.
 
     Dimensions:
         T: Total number of input tokens (after linearizing across batch dimension)
@@ -3101,7 +3140,8 @@ def blockwise_mm_bwd_dropless(params: "MOEBwdParameters"):
 
     Notes:
         - Uses LNC2 sharding: H dimension sharded for hidden_states_grad, down_proj_weight_grad;
-          I dimension sharded for gate_up_proj_output_grad computation.
+          I dimension (H with SHARD_ON_HIDDEN) sharded for gate_up_proj_output_grad computation. At LNC1
+          one core does all of it.
         - block_size must be one of: 128, 256, 512, 1024.
         - All gradient tensors are initialized to zero before accumulation.
 
@@ -3170,6 +3210,12 @@ def blockwise_mm_bwd_dropless(params: "MOEBwdParameters"):
             expert_affinities_masked_grad=params.expert_affinities_masked_grad,
             sbm=sbm,
         )
+        # These two are zeroed with a different split than the one that writes them, so the
+        # other core's zero-fill must land before either core writes a gradient.
+        if num_shards > 1:
+            nisa.core_barrier(params.expert_affinities_masked_grad, (0, 1))
+            if params.gate_and_up_proj_bias_grad != None:
+                nisa.core_barrier(params.gate_and_up_proj_bias_grad, (0, 1))
 
     # Get blocking params
     bp = params.blocking_params
@@ -3481,19 +3527,24 @@ def blockwise_mm_bwd_dropless(params: "MOEBwdParameters"):
             )
 
         if params.gate_and_up_proj_bias_grad != None:
-            _compute_gate_up_proj_bias_grad(
-                gate_up_proj_output_grad_hbm=gate_up_proj_output_grad_hbm,
-                gate_and_up_proj_bias_grad=params.gate_and_up_proj_bias_grad,
-                expert_idx=expert_idx,
-                B=B,
-                I_TP=params.I_TP,
-                shard_id=shard_id,
-                dtype=params.compute_dtype,
-                sbm=sbm,
-                block_idx=block_idx,
-                iota_vec=iota_vec,
-                expert_idx_broadcast=expert_idx_broadcast,
-                accumulation_dtype=params.accumulation_dtype,
-            )
+            # The callee writes the gate (0) or up (1) half its shard_id names: one half per
+            # core at LNC2, both at LNC1. skip_gate_proj leaves the gate half as initialized.
+            for half in (0, 1) if num_shards == 1 else (shard_id,):
+                if params.skip_gate_proj and half == 0:
+                    continue
+                _compute_gate_up_proj_bias_grad(
+                    gate_up_proj_output_grad_hbm=gate_up_proj_output_grad_hbm,
+                    gate_and_up_proj_bias_grad=params.gate_and_up_proj_bias_grad,
+                    expert_idx=expert_idx,
+                    B=B,
+                    I_TP=params.I_TP,
+                    shard_id=half,
+                    dtype=params.compute_dtype,
+                    sbm=sbm,
+                    block_idx=block_idx,
+                    iota_vec=iota_vec,
+                    expert_idx_broadcast=expert_idx_broadcast,
+                    accumulation_dtype=params.accumulation_dtype,
+                )
 
         sbm.close_scope()

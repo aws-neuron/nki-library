@@ -21,6 +21,7 @@ import nki.language as nl
 from ...subkernels.norm_tkg_utils import _CONTIGUOUS_LOAD_H_THRESHOLD, contiguous_load_transpose
 from ...utils.allocator import SbufManager
 from ...utils.common_types import HiddenLayout, NormType
+from ...utils.dma_names import dma_name, inst_name
 from ...utils.interleave_copy import interleave_copy
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import div_ceil
@@ -189,7 +190,7 @@ def _layout_adapter_hbm(src: nl.NkiTensor, n_prgs: int, prg_id: int):
     src = src.reshape((T, _q_width, H_div_512 * n_prgs, 16 * 8))
     # [4_T * 4_H (P), T/4, H/512, 16_H * 8_H]
     src_sbuf = nl.ndarray((4 * _q_width, T_div_4, H_div_512, 16 * 8), dtype=src.dtype, buffer=nl.sbuf)
-    nisa.memset(dst=src_sbuf, value=0.0)
+    nisa.memset(dst=src_sbuf, value=0.0, name=inst_name("layout_adapter_hbm_memset"))
 
     """
     Load [4_T * 4_H (P), T/4, H/512, 16_H * 8_H]@SBUF
@@ -213,6 +214,7 @@ def _layout_adapter_hbm(src: nl.NkiTensor, n_prgs: int, prg_id: int):
                             prg_id * H_div_512 : (prg_id + 1) * H_div_512,
                             0 : 16 * 8,
                         ],
+                        name=dma_name(f"layout_adapter_hbm_t{T_div_4_idx}_h{H_4_idx}_g{token_grp_idx}"),
                     )
 
     for T_div_4_idx in range(T_div_4):
@@ -220,9 +222,15 @@ def _layout_adapter_hbm(src: nl.NkiTensor, n_prgs: int, prg_id: int):
             # transpose [4_T * 4_H, 16_H*8_H] -> [16_H*8_H, 4_T * 4_H]
             tile_transposed = nl.ndarray((_pmax, 4 * _q_width), buffer=nl.psum, dtype=src_sbuf.dtype)
             nisa.nc_transpose(
-                dst=tile_transposed, data=src_sbuf[0 : (4 * _q_width), T_div_4_idx, H_div_512_idx, 0:_pmax]
+                dst=tile_transposed,
+                data=src_sbuf[0 : (4 * _q_width), T_div_4_idx, H_div_512_idx, 0:_pmax],
+                name=inst_name(f"layout_adapter_hbm_transpose_t{T_div_4_idx}_h{H_div_512_idx}"),
             )
-            nisa.tensor_copy(dst=result[0:_pmax, H_div_512_idx, T_div_4_idx, 0 : (4 * _q_width)], src=tile_transposed)
+            nisa.tensor_copy(
+                dst=result[0:_pmax, H_div_512_idx, T_div_4_idx, 0 : (4 * _q_width)],
+                src=tile_transposed,
+                name=inst_name(f"layout_adapter_hbm_copy_t{T_div_4_idx}_h{H_div_512_idx}"),
+            )
 
     T_padded = T_div_4 * 4
     return result.reshape((_pmax, H_div_512, T_padded, _q_width))
@@ -262,7 +270,7 @@ def _layout_adapter_sb(src: nl.NkiTensor, n_prgs: int, prg_id: int):
     T_padded = div_ceil(T, 4) * 4
 
     shfl_sb = nl.ndarray((P, n_H512_tile_sharded, T_padded, _q_width), dtype=src.dtype, buffer=nl.sbuf)
-    nisa.memset(dst=shfl_sb, value=0.0)
+    nisa.memset(dst=shfl_sb, value=0.0, name=inst_name("layout_adapter_sb_memset"))
 
     src_view = (
         src.slice(dim=3, start=prg_id * n_H512_tile_sharded, end=(prg_id + 1) * n_H512_tile_sharded).permute(
@@ -275,6 +283,7 @@ def _layout_adapter_sb(src: nl.NkiTensor, n_prgs: int, prg_id: int):
     nisa.tensor_copy(
         dst=dst_view,
         src=src_view,
+        name=inst_name("layout_adapter_sb_copy"),
     )
 
     return shfl_sb
@@ -328,10 +337,11 @@ def input_fused_add(
         srcs=[input_nd, fused_add_nd],
         scales=[1.0, 1.0],
         reduce_op=nl.add,
+        name=inst_name("input_fused_add_compute"),
     )
 
     if num_shards > 1 and normtype.value != NormType.NO_NORM.value:
-        nisa.core_barrier(fused_output, cores=[0, 1])
+        nisa.core_barrier(fused_output, cores=[0, 1], name=inst_name("input_fused_add_barrier"))
 
     return fused_output
 
@@ -396,11 +406,13 @@ def input_norm_load(
             nisa.dma_copy(
                 dst=input_raw_sb.reshape((H0, nc_size)),
                 src=input.reshape((H0, flat_size))[:, nc_offset : nc_offset + nc_size],
+                name=dma_name(f"input_transposed_raw_t{T_offset}"),
             )
             # Step 2: Permute in SBUF: [H0, H1_shard, T] -> [H0, T, H1_shard]
             nisa.tensor_copy(
                 dst=input_nc_sb,
                 src=input_raw_sb.permute(dims=[0, 2, 1]),
+                name=inst_name(f"input_transposed_perm_t{T_offset}"),
             )
             norm_input = input_nc_sb
             sbm.pop_heap()  # deallocate input_raw_sb
@@ -451,6 +463,7 @@ def input_norm_load(
             nisa.dma_copy(
                 dst=output.reshape((H0, nc_size)),
                 src=input.reshape((H0, flat_size))[:, nc_offset : nc_offset + nc_size],
+                name=dma_name(f"input_transposed_nonorm_t{T_offset}"),
             )
             output = output.reshape_dim(dim=1, shape=[H1_shard, T])
         else:
@@ -502,6 +515,7 @@ def input_norm_load(
                     src=input_view,
                     dst=output,
                     dge_mode=_DGE_MODE_NONE,
+                    name=dma_name(f"input_nonorm_t{T_offset}"),
                 )
 
     return output
@@ -544,6 +558,7 @@ def _load_transposed_tile(
                 src=src_view,
                 dst=dst_tile.slice(dim=1, start=0, end=num_full_tiles).expand_dim(1).expand_dim(1),
                 dge_mode=_DGE_MODE_NONE,
+                name=dma_name(f"{sbm.get_name_prefix()}{op_name}_ldt_transpose"),
             )
         else:
             # Workaround for dynamic access not supported by dma_transpose (NKI-415)
@@ -561,9 +576,16 @@ def _load_transposed_tile(
                     offset=0,
                 ),
                 dge_mode=adaptive_dge_mode(src_view),
+                name=dma_name(f"{sbm.get_name_prefix()}{op_name}_ldt_copy"),
             )
-            nisa.nc_transpose(dst=tmp_psum, data=tmp_sbuf)
-            nisa.tensor_copy(dst=dst_tile.slice(dim=1, start=0, end=num_full_tiles), src=tmp_psum)
+            nisa.nc_transpose(
+                dst=tmp_psum, data=tmp_sbuf, name=inst_name(f"{sbm.get_name_prefix()}{op_name}_ldt_nctranspose")
+            )
+            nisa.tensor_copy(
+                dst=dst_tile.slice(dim=1, start=0, end=num_full_tiles),
+                src=tmp_psum,
+                name=inst_name(f"{sbm.get_name_prefix()}{op_name}_ldt_tpcopy"),
+            )
 
     if res_elements > 0:
         src_view = src_tensor.slice(dim=src_dim, start=total_size - res_elements, end=total_size).expand_dim(1)
@@ -573,15 +595,20 @@ def _load_transposed_tile(
                 dim=1, start=num_full_tiles, end=num_full_tiles + 1
             ),
             dge_mode=adaptive_dge_mode(src_view),
+            name=dma_name(f"{sbm.get_name_prefix()}{op_name}_ldt_res"),
         )
 
 
-def _clamp_lower_upper_limit(tensor: nl.NkiTensor, lower_limit, upper_limit) -> None:
+def _clamp_lower_upper_limit(tensor: nl.NkiTensor, lower_limit, upper_limit, name_tag: str | None = None) -> None:
     """Apply optional lower and upper clamping to a tensor in-place."""
     if upper_limit is not None:
-        nisa.tensor_scalar(data=tensor, dst=tensor, op0=nl.minimum, operand0=upper_limit)
+        nisa.tensor_scalar(
+            data=tensor, dst=tensor, op0=nl.minimum, operand0=upper_limit, name=inst_name(f"{name_tag}_clamp_upper")
+        )
     if lower_limit is not None:
-        nisa.tensor_scalar(data=tensor, dst=tensor, op0=nl.maximum, operand0=lower_limit)
+        nisa.tensor_scalar(
+            data=tensor, dst=tensor, op0=nl.maximum, operand0=lower_limit, name=inst_name(f"{name_tag}_clamp_lower")
+        )
 
 
 def transpose_store(
@@ -625,7 +652,11 @@ def transpose_store(
             buffer=nl.psum,
             address=None if sbm.is_auto_alloc() else (0, psum_idx * dims._psum_fmax * 4),
         )
-        nisa.nc_transpose(dst=tp_psum[0:T, 0:H0], data=output_temp[0:H0, h1_tile_idx, 0:T])
+        nisa.nc_transpose(
+            dst=tp_psum[0:T, 0:H0],
+            data=output_temp[0:H0, h1_tile_idx, 0:T],
+            name=inst_name(f"transpose_store_tp_t{T_offset}_h{h1_tile_idx}"),
+        )
         interleave_copy(
             dst=output_sb.ap(
                 pattern=[[dims.H_per_shard, T], [H1, H0]],
@@ -638,6 +669,7 @@ def transpose_store(
     nisa.dma_copy(
         dst=output[nl.ds(T_offset, T), nl.ds(dims.H1_offset * dims.H0, dims.H_per_shard)],
         src=output_sb[:, 0 : dims.H_per_shard],
+        name=dma_name(f"transpose_store_t{T_offset}"),
     )
 
 
@@ -682,9 +714,19 @@ def transpose_store_sbuf_copy(
         src_ap = output_temp.ap(pattern=src_copy_pat, offset=token)
         dst_ap = output_reshape.ap(pattern=dst_copy_pat, offset=token * H1_shard)
         if token % 2 == 0:
-            nisa.tensor_copy(dst=dst_ap, src=src_ap, engine=nisa.scalar_engine)
+            nisa.tensor_copy(
+                dst=dst_ap,
+                src=src_ap,
+                engine=nisa.scalar_engine,
+                name=inst_name(f"transpose_store_sbuf_copy_t{T_offset}_tok{token}"),
+            )
         else:
-            nisa.tensor_copy(dst=dst_ap, src=src_ap, engine=nisa.vector_engine)
+            nisa.tensor_copy(
+                dst=dst_ap,
+                src=src_ap,
+                engine=nisa.vector_engine,
+                name=inst_name(f"transpose_store_sbuf_copy_t{T_offset}_tok{token}"),
+            )
 
     # Store [H0, T, H1_shard] -> HBM [T, H] via AP-based transpose
     store_src_pat = [[T * H1_shard, H0], [H1_shard, T], [1, H1_shard]]
@@ -693,6 +735,7 @@ def transpose_store_sbuf_copy(
     nisa.dma_copy(
         dst=output.ap(pattern=store_dst_pat, offset=store_dst_offset),
         src=output_reshape.ap(pattern=store_src_pat, offset=0),
+        name=dma_name(f"transpose_store_sbuf_t{T_offset}"),
     )
 
 

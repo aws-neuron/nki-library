@@ -20,7 +20,6 @@ The class is implemented to run in a NKI enviornment.
 """
 
 from dataclasses import dataclass
-from typing import Optional
 
 import nki.language as nl
 
@@ -166,7 +165,7 @@ class BufferManager(nl.NKIObject):
         self,
         sb_lower_bound: int,
         sb_upper_bound: int,
-        logger: Optional[Logger] = None,
+        logger: Logger | None = None,
         use_auto_alloc: bool = False,
         default_stack_alloc: bool = True,
     ):
@@ -560,7 +559,7 @@ class BufferManager(nl.NKIObject):
         self.tree_logger.flush()
 
 
-def create_auto_alloc_manager(logger: Optional[Logger] = None):
+def create_auto_alloc_manager(logger: Logger | None = None):
     """create a default auto allocated SBM initialized with total SBUF space"""
     return BufferManager(0, nl.tile_size.total_available_sbuf_size, logger, use_auto_alloc=True)
 

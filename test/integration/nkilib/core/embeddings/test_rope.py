@@ -15,10 +15,10 @@
 from typing import final
 
 import nki.language as nl
-import nkilib_src.nkilib.core.embeddings.rope as rope
+import nkilib.core.embeddings.rope as rope
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.embeddings.rope_torch import RoPE_torch_ref
+from nkilib.core.embeddings.rope_torch import RoPE_torch_ref
 
 from test.integration.nkilib.utils.tensor_generators import gaussian_tensor_generator
 from test.utils.common_dataclasses import CompilerArgs, Platforms

@@ -23,7 +23,7 @@ Config format: [vnc, tokens, h, i, expert, top_k, act_fn, scaling_mode, is_all_e
 """
 
 import nki.language as nl
-from nkilib_src.nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, QuantizationType
+from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, QuantizationType
 
 # fmt: off
 moe_tkg_model_configs = [

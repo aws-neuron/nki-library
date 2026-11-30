@@ -46,7 +46,7 @@ class TorchTitanModelConfig:
         return cfg
 
 
-def generate_attention_shapes(config_path: str, TP=1, CP=1, UBS=1):
+def generate_attention_shapes(config_path: str, TP=1, CP=1, UBS=1, sequence_length=None):
     """
     Generate attention matmul shapes for one transformer block.
 
@@ -74,7 +74,7 @@ def generate_attention_shapes(config_path: str, TP=1, CP=1, UBS=1):
     """
     cfg = TorchTitanModelConfig.from_json(config_path)
 
-    S = cfg["max_seq_len"]
+    S = cfg["max_seq_len"] if sequence_length is None else sequence_length
     H = cfg["dim"]
     Q = cfg["n_heads"]
     KV = cfg["n_kv_heads"]
@@ -148,7 +148,7 @@ def generate_attention_shapes(config_path: str, TP=1, CP=1, UBS=1):
     return all_shapes
 
 
-def generate_dense_mlp_shapes(config_path: str, TP=1, CP=1, UBS=1, fuse_gate_up=True):
+def generate_dense_mlp_shapes(config_path: str, TP=1, CP=1, UBS=1, fuse_gate_up=True, sequence_length=None):
     """
     Generate dense MLP matmul shapes (SwiGLU gate+up and down projections).
 
@@ -168,7 +168,7 @@ def generate_dense_mlp_shapes(config_path: str, TP=1, CP=1, UBS=1, fuse_gate_up=
     """
     cfg = TorchTitanModelConfig.from_json(config_path)
 
-    S = cfg["max_seq_len"]
+    S = cfg["max_seq_len"] if sequence_length is None else sequence_length
     H = cfg["dim"]
     FFN = cfg["hidden_dim"]
 
@@ -215,7 +215,7 @@ def generate_dense_mlp_shapes(config_path: str, TP=1, CP=1, UBS=1, fuse_gate_up=
     return all_shapes
 
 
-def generate_transformer_block_shapes(config_path: str, TP=1, CP=1):
+def generate_transformer_block_shapes(config_path: str, TP=1, CP=1, UBS=1, sequence_length=None):
     """
     Generate all matmul shapes for one dense transformer block (attention + MLP).
 
@@ -229,7 +229,9 @@ def generate_transformer_block_shapes(config_path: str, TP=1, CP=1):
     Returns:
         list: List of [name, M, K, N] shape tuples.
     """
-    return generate_attention_shapes(config_path, TP, CP) + generate_dense_mlp_shapes(config_path, TP, CP)
+    return generate_attention_shapes(config_path, TP, CP, UBS, sequence_length) + generate_dense_mlp_shapes(
+        config_path, TP, CP, UBS, sequence_length=sequence_length
+    )
 
 
 def generate_moe_expert_mlp_shapes(config_path: str, TP=1, moe_block_sizes=None):
@@ -325,6 +327,42 @@ def shapes_to_test_configs(shapes: List, model_name: str = "") -> List[TestConfi
         config = TestConfig(M=M, K=K, N=N, description=description)
         configs.append(config)
     return configs
+
+
+def load_dense_performance_recipes(config_dir: str | None = None) -> list[dict]:
+    """Load the scheduled dense recipes; FSDP and AC are metadata, not shape axes."""
+    if config_dir is None:
+        config_dir = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(config_dir, "model_perf_recipes.json")) as file:
+        roster = json.load(file)
+    seen = set()
+    recipes = []
+    for entry in roster["recipes"]:
+        recipe = dict(entry)
+        if recipe["id"] in seen:
+            raise ValueError(f"Duplicate performance recipe: {recipe['id']}")
+        seen.add(recipe["id"])
+        recipe["sequence_length"] = roster["sequence_length"]
+        recipe["cp"] = roster["context_parallel_degree"]
+        if min(recipe["tp"], recipe["cp"], recipe["microbatch"], recipe["sequence_length"]) <= 0:
+            raise ValueError(f"Performance recipe dimensions must be positive: {recipe['id']}")
+        if recipe["sequence_length"] % recipe["cp"]:
+            raise ValueError(f"Sequence length must divide evenly across CP: {recipe['id']}")
+        recipe["tokens"] = recipe["sequence_length"] * recipe["microbatch"] // recipe["cp"]
+        recipe["display_model"] = f"{recipe['model']}-TP{recipe['tp']}-MB{recipe['microbatch']}"
+        shape_list = generate_transformer_block_shapes(
+            os.path.join(config_dir, recipe["config"]),
+            TP=recipe["tp"],
+            CP=recipe["cp"],
+            UBS=recipe["microbatch"],
+            sequence_length=recipe["sequence_length"],
+        )
+        recipe["shapes"] = shapes_to_test_configs(
+            [shape for shape in shape_list if "Attn-" not in shape[0]], recipe["display_model"]
+        )
+        recipe["fused_mlp"] = recipe["id"] in roster["fused_mlp_recipe_ids"]
+        recipes.append(recipe)
+    return recipes
 
 
 def load_model_configs(config_dir: str | None = None) -> dict:

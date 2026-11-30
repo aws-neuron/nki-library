@@ -46,9 +46,9 @@ def allocate_hidden_tensor_tile(
     alloc_scale: Callable,
 ):
     hidden_tile_shape, hidden_tile_dtype = get_hidden_tile_tensor_info(
-        mlp_params,
-        constants,
-        tile_info.bxs_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        bxs_dim_tile=tile_info.bxs_dim_tile,
     )
 
     for bxs_subtile_idx in range(tile_info.bxs_dim_tile.subtile_dim_info.tile_count):
@@ -76,14 +76,14 @@ def allocate_intermediate_tensor_tile(
     constants: MLPCTEConstants,
     indices: MlpBxsIndices,
     name: str,
-    dtype,
+    dtype: nl.DType,
     intermediate_tensor_sbuf_list: list,
     alloc: Callable,
 ):
     intermediate_tensor_shape, _ = get_intermediate_tile_tensor_info(
-        mlp_params,
-        constants,
-        tile_info.bxs_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        bxs_dim_tile=tile_info.bxs_dim_tile,
     )
 
     for bxs_subtile_idx in range(tile_info.bxs_dim_tile.subtile_dim_info.tile_count):
@@ -104,9 +104,9 @@ def allocate_output_tensor_tile(
     alloc: Callable,
 ):
     output_tile_shape, output_tile_dtype = get_output_tile_tensor_info(
-        mlp_params,
-        constants,
-        tile_info.bxs_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        bxs_dim_tile=tile_info.bxs_dim_tile,
     )
 
     for bxs_subtile_idx in range(tile_info.bxs_dim_tile.subtile_dim_info.tile_count):
@@ -128,10 +128,10 @@ def allocate_src_projection_weights(
     sbm: SbufManager,
 ):
     weights_tensor_shape, weights_tensor_dtype = get_gate_up_weights_tensor_info(
-        mlp_params,
-        constants,
-        tile_info.src_proj_hidden_dim_tile,
-        tile_info.src_proj_weights_int_dma_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        src_proj_hidden_dim_tile=tile_info.src_proj_hidden_dim_tile,
+        src_proj_weights_int_dma_tile=tile_info.src_proj_weights_int_dma_tile,
     )
     weights_tensor_size = sizeinbytes(weights_tensor_dtype)
     for dim_size in weights_tensor_shape[1:]:
@@ -140,10 +140,10 @@ def allocate_src_projection_weights(
     # Gate/up is allocated before (and greedier than) the down-proj ring, so reserve down-proj's
     # planned footprint here to avoid starving that later allocation on SBUF-tight configs.
     down_weights_shape, down_weights_dtype = get_down_weights_tensor_info(
-        mlp_params,
-        constants,
-        tile_info.down_proj_weights_hidden_dma_tile,
-        tile_info.down_proj_intermediate_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        down_proj_weights_hidden_dma_tile=tile_info.down_proj_weights_hidden_dma_tile,
+        down_proj_intermediate_dim_tile=tile_info.down_proj_intermediate_dim_tile,
     )
     down_weights_size = sizeinbytes(down_weights_dtype)
     for dim_size in down_weights_shape[1:]:
@@ -185,10 +185,10 @@ def allocate_down_projection_weights(
     sbm: SbufManager,
 ):
     weights_tensor_shape, weights_tensor_dtype = get_down_weights_tensor_info(
-        mlp_params,
-        constants,
-        tile_info.down_proj_weights_hidden_dma_tile,
-        tile_info.down_proj_intermediate_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        down_proj_weights_hidden_dma_tile=tile_info.down_proj_weights_hidden_dma_tile,
+        down_proj_intermediate_dim_tile=tile_info.down_proj_intermediate_dim_tile,
     )
 
     weights_tensor_size = sizeinbytes(weights_tensor_dtype)

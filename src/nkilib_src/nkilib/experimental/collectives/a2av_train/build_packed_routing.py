@@ -31,6 +31,12 @@ def build_packed_routing(ids, counts):
     Each tile scans at most 128 rows in SBUF;
     per-peer cursors carry the prefix across tiles. Float32 prefix arithmetic is
     exact up to 2**24 rows. Run with LNC=2, with core zero owning the cursors.
+
+    ``counts`` is not checked against ``ids``: a count that differs from the histogram
+    gives overlapping or unwritten output rows. A caller that passes a router's
+    per-expert token counts as ``counts`` and the flattened top-k expert ids as
+    ``ids`` relies on those counts counting every routed row, which holds when each
+    token's top-k expert ids are distinct (a token counted once per expert).
     """
     n = ids.shape[0]
     ep = counts.shape[1]

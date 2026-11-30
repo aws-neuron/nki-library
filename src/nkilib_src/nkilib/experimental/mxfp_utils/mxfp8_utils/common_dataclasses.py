@@ -158,6 +158,7 @@ _P_MAX = 128  # Hardware partition dimension size
 _TRANSPOSE_CHUNK_SIZE = 32  # Element count per nc_transpose chunk
 _NUM_TRANSPOSE_CHUNKS = 4  # Number of chunks in one partition (_P_MAX // _TRANSPOSE_CHUNK_SIZE)
 from ._dense_scales import assert_dense_scale_shape
+from ._prequant_logical_layout import _logical_layout_of
 from ._quantize_mxfp8_utils import INTERLEAVE_FACTOR, L_TILE_K
 
 
@@ -230,6 +231,14 @@ class TensorDescriptor(nl.NKIObject):
         skip_dma (Optional[SkipMode]): Currently unsupported. Controls OOB handling for
             DMA operations. When skip_dma.skip_token is True, out-of-bounds indices are
             skipped via oob_mode.skip.
+        k_scalar_offset (Optional[nl.NkiTensor]): (1, 1) int32 runtime K-row offset on
+            dim 0 of an unswizzled 1x32 K-by-F tensor (e.g. a per-expert weight slice).
+        is_prequant_logical_layout (bool): Derived, like is_quantized. True for 2D pre-quantized 1x32
+            MXFP8 in the logical layout (see _prequant_logical_layout.py) -- data [F, K] with scales
+            [F, K // 32] (orientation F_BY_K), or data [K, F] with scales [K // 32, F] (K_BY_F) --
+            rather than swizzled [K // 4, F * 4] data with dense [K // 32, F] scales. The scale shape
+            tells the layouts apart. Loaded into the same SBUF layout, so shapes are reported as for
+            swizzled data.
 
     Notes:
         - Layout flags track cumulative transformations
@@ -323,8 +332,18 @@ class TensorDescriptor(nl.NKIObject):
     # pre-zeroed before the DMA so skipped partitions read as zero.
     skip_dma: SkipMode = None
 
+    # K-axis analog of f_scalar_offset: a runtime K-row offset for block-major K-by-F
+    # tensors, which the 1x32 K-by-F loaders add on dim 0. Pair with effective_k_dim to
+    # clamp the slice.
+    k_scalar_offset: Optional[nl.NkiTensor] = None
+    is_prequant_logical_layout: bool = False
+
     def _get_physical_shape(self, data, is_quantized, is_x4, is_swizzled):
         """Compute physical (K, second_dim) shape from raw tensor data and layout flags."""
+        if is_quantized and self.is_prequant_logical_layout:
+            # Logical-layout data has the tensor's own shape; report the swizzled (K // 4, F) it loads as.
+            K, F = (data.shape[1], data.shape[0]) if self.is_f_by_k else (data.shape[0], data.shape[1])
+            return (K // INTERLEAVE_FACTOR, F)
         if is_quantized:
             if is_x4:
                 return (data.shape[0], data.shape[1])
@@ -355,11 +374,32 @@ class TensorDescriptor(nl.NKIObject):
         if self.is_quantized and not self.is_x4 and self.data != None:
             self.is_x4 = 'x4' in str(self.data.dtype)
         # Quantized inputs are always swizzled
+        self.is_prequant_logical_layout = False
         if self.is_quantized:
             self.is_swizzled = True
-            # A 2D quantized tensor lives on HBM, where scales are always dense.
+            # A 2D quantized tensor lives on HBM: swizzled data with dense scales, or 1x32 data in
+            # the logical layout, which the scale shape identifies.
             if self.data != None and len(self.data.shape) == 2 and len(self.scales.shape) == 2:
-                assert_dense_scale_shape(self.data.shape, self.scales.shape)
+                if not self.is_x4:
+                    self.is_prequant_logical_layout, is_k_by_f = _logical_layout_of(self.data.shape, self.scales.shape)
+                if self.is_prequant_logical_layout:
+                    kernel_assert(
+                        self.quant_scheme == QuantScheme._1x32,
+                        f"Logical-layout MXFP8 (data {tuple(self.data.shape)}, scales {tuple(self.scales.shape)}) "
+                        "is 1x32 only.",
+                    )
+                    orientation = TensorOrientation.K_BY_F if is_k_by_f else TensorOrientation.F_BY_K
+                    kernel_assert(
+                        self.orientation in (None, orientation),
+                        f"Logical-layout MXFP8 data {tuple(self.data.shape)} with scales "
+                        f"{tuple(self.scales.shape)} is {orientation}, but orientation={self.orientation}.",
+                    )
+                    self.orientation = orientation
+                    # Loaded into the swizzled SBUF layout, so it loads (and keys tuned configs)
+                    # like swizzled data.
+                    self.swizzle_mode = SwizzleMode.DGT
+                else:
+                    assert_dense_scale_shape(self.data.shape, self.scales.shape)
         self.is_unswizzled_bf16 = not self.is_quantized and not self.is_swizzled
         # Resolve orientation. K is the contraction dim; orientation says whether the
         # data is stored F-by-K or K-by-F. When the caller leaves it None, default it
@@ -673,11 +713,17 @@ class _TileLocation(nl.NKIObject):
 
         Skipped when fast_dma_transpose=True, since the fast path uses a direct
         access pattern on the source tensor without vector offsets.
+
+        Skipped for QuantScheme._1x32, since load_tile sends unswizzled 1x32 tiles to
+        the 1x32 loaders whatever the swizzle_mode, and they read neither.
         """
         if self.tensor.uses_pe_swizzle:
             return
 
         if self.tensor.fast_dma_transpose:
+            return
+
+        if self.tensor.quant_scheme == QuantScheme._1x32:
             return
 
         if not self.tensor.is_swizzled and self.tensor.is_f_by_k:

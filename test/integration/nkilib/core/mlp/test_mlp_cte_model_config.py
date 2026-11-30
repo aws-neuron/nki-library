@@ -28,7 +28,7 @@ import math
 from typing import TypedDict
 
 from test.utils.common_dataclasses import ModelTestType
-from nkilib_src.nkilib.core.utils.common_types import ActFnType, MLPGateUpWeightLayout, NormType, QuantizationType
+from nkilib.core.utils.common_types import ActFnType, MLPGateUpWeightLayout, NormType, QuantizationType
 
 
 class MlpModelConfig(TypedDict, total=False):

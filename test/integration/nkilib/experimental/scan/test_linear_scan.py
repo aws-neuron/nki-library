@@ -19,8 +19,8 @@ from typing import final
 import ml_dtypes
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.scan import linear_scan
-from nkilib_src.nkilib.experimental.scan.linear_scan_torch import linear_scan_torch_ref
+from nkilib.experimental.scan import linear_scan
+from nkilib.experimental.scan.linear_scan_torch import linear_scan_torch_ref
 
 from test.integration.nkilib.utils.tensor_generators import gaussian_tensor_generator
 from test.utils.common_dataclasses import CompilerArgs, Platforms
@@ -59,7 +59,7 @@ def generate_kernel_inputs(batch, P, L, dtype, use_initial):
 class TestLinearScanKernel:
     """Test class for linear_scan kernel."""
 
-    @pytest.mark.fast
+    @pytest.mark.fast(cases=[{"L": 128}, {"L": 512}])
     @pytest.mark.coverage_parametrize(
         batch=[1, 4],
         P=[64, 128, 256],

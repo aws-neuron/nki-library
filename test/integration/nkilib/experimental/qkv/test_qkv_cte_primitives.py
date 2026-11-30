@@ -32,7 +32,7 @@ except ImportError:
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.utils.common_types import (
     NormType,
     QKVOutputLayout,
     QuantizationType,

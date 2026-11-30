@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "sequence_length": 4096,
+  "context_parallel_degree": 1,
+  "paths": ["wrapx_bf16_inputs", "1x32_prequant_weight"],
+  "recipes": [
+    {"id": "qwen3_0_6b_tp1_mb1", "model": "Qwen3-0.6B", "config": "qwen3_0_6B.json", "tp": 1, "microbatch": 1, "fsdp": 64, "activation_checkpointing": "Full AC"},
+    {"id": "qwen3_1_7b_tp1_mb1", "model": "Qwen3-1.7B", "config": "qwen3_1_7B.json", "tp": 1, "microbatch": 1, "fsdp": 64, "activation_checkpointing": "Full AC"},
+    {"id": "qwen3_4b_tp4_mb2", "model": "Qwen3-4B", "config": "qwen3_4B.json", "tp": 4, "microbatch": 2, "fsdp": 16, "activation_checkpointing": "Selective AC"},
+    {"id": "qwen3_8b_tp1_mb1", "model": "Qwen3-8B", "config": "qwen3_8B.json", "tp": 1, "microbatch": 1, "fsdp": 64, "activation_checkpointing": "Full AC"},
+    {"id": "qwen3_14b_tp4_mb1", "model": "Qwen3-14B", "config": "qwen3_14B.json", "tp": 4, "microbatch": 1, "fsdp": 16, "activation_checkpointing": "Full AC"},
+    {"id": "qwen3_32b_tp4_mb1", "model": "Qwen3-32B", "config": "qwen3_32B.json", "tp": 4, "microbatch": 1, "fsdp": 16, "activation_checkpointing": "Full AC"},
+    {"id": "qwen3_32b_tp4_mb2", "model": "Qwen3-32B", "config": "qwen3_32B.json", "tp": 4, "microbatch": 2, "fsdp": 16, "activation_checkpointing": "Selective AC"},
+    {"id": "llama3_8b_tp4_mb1", "model": "Llama3-8B", "config": "llama3_8B.json", "tp": 4, "microbatch": 1, "fsdp": 16, "activation_checkpointing": "Selective AC"}
+  ],
+  "fused_mlp_recipe_ids": ["qwen3_32b_tp4_mb1"]
+}

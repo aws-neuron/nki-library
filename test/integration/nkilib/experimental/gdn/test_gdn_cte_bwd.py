@@ -27,13 +27,13 @@ All pure torch on CPU -- these validate math, not a kernel, so they need no Trai
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.gdn.gdn_cte_bwd_torch import (
+from nkilib.experimental.gdn.gdn_cte_bwd_torch import (
     gdn_cte_bwd_chunked,
     gdn_cte_bwd_torch_ref,
     gdn_cte_fwd_chunked,
 )
-from nkilib_src.nkilib.experimental.gdn.gdn_cte_torch import gdn_cte_torch_ref
-from nkilib_src.nkilib.experimental.gdn.gdn_cte_utils import ALGORITHM_NEUMANN
+from nkilib.experimental.gdn.gdn_cte_torch import gdn_cte_torch_ref
+from nkilib.experimental.gdn.gdn_cte_utils import ALGORITHM_NEUMANN
 
 
 def _make_inputs(batch, n_k_heads, n_v_heads, seqlen, key_head_dim, value_head_dim, with_state, seed=42):

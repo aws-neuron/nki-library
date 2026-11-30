@@ -33,7 +33,7 @@ import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.core.utils.lnc_sendrecv import lnc_sendrecv
+from nkilib.core.utils.lnc_sendrecv import lnc_sendrecv
 
 from test.utils.common_dataclasses import CompilerArgs
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata

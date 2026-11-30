@@ -22,7 +22,7 @@ fp32 so the torch math reproduces the same MX-weight rounding noise).
 import neuron_dtypes as dt
 import nki.language as nl
 import numpy as np
-from nkilib_src.nkilib.experimental.mla.deepseek.mla_common_cte import MlaPrecision
+from nkilib.experimental.mla.deepseek.mla_common_cte import MlaPrecision
 
 from test.integration.nkilib.core.qkv.test_qkv_common import _reduce_mx_scale_to_compact_block128
 from test.utils.mx_utils import dequantize_mx_golden, quantize_mx_golden

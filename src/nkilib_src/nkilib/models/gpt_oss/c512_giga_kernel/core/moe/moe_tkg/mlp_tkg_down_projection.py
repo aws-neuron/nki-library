@@ -18,6 +18,7 @@ import nki.isa as nisa
 import nki.language as nl
 
 from ...utils.allocator import SbufManager
+from ...utils.dma_names import dma_name, inst_name
 from ...utils.interleave_copy import interleave_copy
 from ...utils.kernel_helpers import div_ceil, resolve_fp8_e4m3_dtype
 from ...utils.tiled_range import TiledRange
@@ -141,6 +142,7 @@ def down_projection(
                 dst=weight_sb_tile_slice,
                 src=weight_view,
                 dge_mode=_DGE_MODE_NONE,
+                name=dma_name(f"down_col_{sbm.get_name_prefix()}_w_h{hidden_tiles.index}_i{i_tile.index}"),
             )
 
             # Matmul with column tiling: distribute tiles across columns and PSUM banks
@@ -158,6 +160,10 @@ def down_projection(
                     ),
                     tile_position=(0, dims.column_tiling_dim * column_tile_index),
                     tile_size=(I0, dims.column_tiling_dim),
+                    name=inst_name(
+                        f"down_col_{sbm.get_name_prefix()}_mm_h{hidden_tiles.index}"
+                        f"_i{i_tile.index}_ct{compute_tile.index}"
+                    ),
                 )
 
         # ---------- Copy PSUM output to SBUF, optionally applying dequant scale ----------
@@ -186,6 +192,7 @@ def down_projection(
             data1=output_tile,
             data2=bias_tile,
             op=nl.add,
+            name=inst_name(f"down_col_{sbm.get_name_prefix()}_bias_add"),
         )
 
 
@@ -250,6 +257,7 @@ def process_down_projection(
             dst=bias_tile,
             src=down_b,
             dge_mode=nisa.dge_mode.hwdge if use_dge else adaptive_dge_mode(down_b),
+            name=dma_name(f"down_{sbm.get_name_prefix()}_bias"),
         )
 
     dequant_tile = None
@@ -265,6 +273,7 @@ def process_down_projection(
             dst=dequant_tile,
             src=down_w_scale,
             dge_mode=nisa.dge_mode.hwdge if use_dge else adaptive_dge_mode(down_w_scale),
+            name=dma_name(f"down_{sbm.get_name_prefix()}_w_scale"),
         )
 
     # ---------------- Allocate Weight Tiles ----------------

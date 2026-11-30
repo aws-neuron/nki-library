@@ -22,8 +22,6 @@ Note: x4 packed numpy arrays are the only numpy outputs — they are numpy becau
 torch has no equivalent dtype. All other outputs are torch tensors.
 """
 
-from typing import Optional
-
 import neuron_dtypes as dt
 import nki.language as nl
 import numpy as np
@@ -41,8 +39,8 @@ _MX_UNPACKED_PACKED_MAP = {
 def _rmsnorm_mx_quantize_impl(
     inp: torch.Tensor,
     gamma: torch.Tensor,
-    residual: Optional[torch.Tensor] = None,
-    hidden_actual: Optional[int] = None,
+    residual: torch.Tensor | None = None,
+    hidden_actual: int | None = None,
     output_quant_packed: bool = False,
     _out_quant_dtype=nl.float8_e4m3fn_x4,
     eps: float = 1e-6,
@@ -147,17 +145,17 @@ def rmsnorm_mx_quantize_tkg_torch_ref(
     gamma: torch.Tensor,
     output: torch.Tensor,  # noqa: ARG001 — kernel signature parity (output tensor)
     output_quant: torch.Tensor,
-    output_scale: Optional[torch.Tensor] = None,
-    residual: Optional[torch.Tensor] = None,
-    output_residual: Optional[torch.Tensor] = None,  # noqa: ARG001 — kernel signature parity
+    output_scale: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+    output_residual: torch.Tensor | None = None,  # noqa: ARG001 — kernel signature parity
     eps: float = 1e-6,
-    hidden_actual: Optional[int] = None,
+    hidden_actual: int | None = None,
     hidden_dim_tp: bool = True,  # noqa: ARG001 — kernel signature parity
-    gate_up_in_scale: Optional[torch.Tensor] = None,  # noqa: ARG001 — kernel signature parity
-    output_input_dequant_scale: Optional[torch.Tensor] = None,  # noqa: ARG001 — kernel signature parity
+    gate_up_in_scale: torch.Tensor | None = None,  # noqa: ARG001 — kernel signature parity
+    output_input_dequant_scale: torch.Tensor | None = None,  # noqa: ARG001 — kernel signature parity
     is_row_quant: bool = False,  # noqa: ARG001 — kernel signature parity
     is_static_mx: bool = False,  # noqa: ARG001 — kernel signature parity
-    output_row_dequant_scale: Optional[torch.Tensor] = None,  # noqa: ARG001 — kernel signature parity
+    output_row_dequant_scale: torch.Tensor | None = None,  # noqa: ARG001 — kernel signature parity
     skip_output_gather: bool = False,  # noqa: ARG001 — kernel signature parity
 ) -> dict:
     """PyTorch reference for rmsnorm_mx_quantize_tkg kernel. Signature matches the kernel."""
@@ -186,8 +184,8 @@ def rmsnorm_mx_quantize_tkg_torch_ref(
 def rmsnorm_mx_quantize_tkg_wrapper_torch_ref(
     inp: torch.Tensor,
     gamma: torch.Tensor,
-    residual: Optional[torch.Tensor] = None,
-    hidden_actual: Optional[int] = None,
+    residual: torch.Tensor | None = None,
+    hidden_actual: int | None = None,
     output_quant_in_sbuf: bool = True,  # noqa: ARG001 — wrapper signature parity
     output_quant_packed: bool = False,
     _out_quant_dtype=nl.float8_e4m3fn_x4,

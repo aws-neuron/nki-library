@@ -576,8 +576,6 @@ def w_projection_mx_batch(
         s_tile_sz = min(P_TILE, S_total - s_start)
         """
         8 PSUM banks for parallel accumulate; reduced after the loop.
-        Allocate explicitly (parser frontend rejects list-comp NDArray
-        creation inside sequential_range bodies).
         """
         w_psum_b0 = nl.ndarray((P_MAX, n_heads), dtype=nl.float32, buffer=nl.psum)
         w_psum_b1 = nl.ndarray((P_MAX, n_heads), dtype=nl.float32, buffer=nl.psum)

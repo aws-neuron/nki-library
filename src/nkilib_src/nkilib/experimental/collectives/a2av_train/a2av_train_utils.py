@@ -37,6 +37,7 @@ import nki.language as nl
 from nki.collectives import ReplicaGroup
 
 from ....core.utils.kernel_assert import kernel_assert
+from ....core.utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 
 _UINT32_MAX = (1 << 32) - 1
 _TRN3_LNC2_RANKS_PER_DEVICE = 4
@@ -164,25 +165,35 @@ def _exclusive_cumsum_u32(
     return counts_sb, sdispls_sb
 
 
+def _prefixed_name(name_prefix: str, name: str) -> dict:
+    """``name=`` keyword for a buffer that is unnamed without a prefix.
+
+    Naming a shared-HBM buffer can change its HBM placement on some compilers, so a buffer that
+    the unprefixed kernel leaves unnamed is named only when ``name_prefix`` is set.
+    """
+    return {"name": f"{name_prefix}{name}"} if name_prefix else {}
+
+
 def _start_count_exchange(
     send_counts_hbm: nl.NkiTensor,
     EP: int,
     replica_group: ReplicaGroup,
     counts_per_peer: int = 1,
+    name_prefix: str = "",
 ) -> nl.NkiTensor:
-    """Exchange one fixed-width count row per peer."""
+    """Exchange one fixed-width count row per peer; ``name_prefix`` prefixes the buffer names."""
     exchange_shape = (EP, counts_per_peer)
     counts_send_hbm = nl.ndarray(
         exchange_shape,
         dtype=nl.uint32,
         buffer=nl.shared_hbm,
-        name="packed_count_send",
+        name=f"{name_prefix}packed_count_send",
     )
     counts_recv_hbm = nl.ndarray(
         exchange_shape,
         dtype=nl.uint32,
         buffer=nl.shared_hbm,
-        name="packed_count_recv",
+        name=f"{name_prefix}packed_count_recv",
     )
     nisa.dma_copy(
         dst=counts_send_hbm,
@@ -297,3 +308,60 @@ def _validate_packed_indices_counts(
     kernel_assert(packed_source_indices.dtype == nl.int32, "packed_source_indices must be int32")
     kernel_assert(tuple(counts.shape) == (1, EP), "send_counts must have shape [1, EP]")
     kernel_assert(counts.dtype in (nl.int32, nl.uint32), "send_counts must be int32/uint32")
+
+
+def _received_tile_loop_bounds(total_rows_sb, capacity, num_programs, tile_size=128):
+    """Runtime bounds of a loop over the received 128-row tiles of a ``capacity``-row buffer.
+
+    Every program must run the same number of iterations: with LNC=2 the cores' control
+    flow and semaphore counts must match. The loop runs ``row = 0, S, 2S, ...`` below the
+    returned bound with ``S = num_programs * tile_size``, and program ``p`` takes the tile
+    at ``row + p * tile_size``. The bound is the received row count, capped at the
+    capacity's whole tiles and rounded up to a whole step, so a program past the received
+    rows runs a padding iteration whose rows the caller skips.
+
+    Returns ``(bound_reg, in_fragment_reg)``. ``in_fragment_reg`` is 1 when the received
+    rows reach the final fragment of a capacity that is not a multiple of ``tile_size``,
+    0 otherwise, and None when there is no fragment.
+    """
+    step = num_programs * tile_size
+    shift = step.bit_length() - 1
+    kernel_assert(step == 1 << shift, f"tile step {step} must be a power of two")
+    capacity_full_rows = capacity // tile_size * tile_size
+
+    bound_sb = nl.ndarray((1, 1), dtype=nl.uint32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=bound_sb, data=total_rows_sb, op0=nl.minimum, operand0=capacity_full_rows)
+    nisa.tensor_scalar(dst=bound_sb, data=bound_sb, op0=nl.add, operand0=step - 1)
+    nisa.tensor_scalar(dst=bound_sb, data=bound_sb, op0=nl.right_shift, operand0=shift)
+    nisa.tensor_scalar(dst=bound_sb, data=bound_sb, op0=nl.left_shift, operand0=shift)
+    bound_reg = nisa.register_alloc()
+    nisa.register_load(bound_reg, bound_sb)
+
+    in_fragment_reg = None
+    if capacity != capacity_full_rows:
+        in_fragment_sb = nl.ndarray((1, 1), dtype=nl.uint32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=in_fragment_sb, data=total_rows_sb, op0=nl.greater, operand0=capacity_full_rows)
+        in_fragment_reg = nisa.register_alloc()
+        nisa.register_load(in_fragment_reg, in_fragment_sb)
+    return bound_reg, in_fragment_reg
+
+
+def _mask_indices_past_count(indices_sb, total_rows_sb, out_of_bounds_index, tile_size=128):
+    """Point the entries of a ``[tile_size, 1]`` regroup-index tile at or past the received
+    count out of bounds.
+
+    A received expert-major row maps to a source-major position below the received count,
+    and the unused tail of the permutation is the identity, so an entry at or past the
+    count belongs to a row past it.
+    """
+    indices_i32 = nl.ndarray((tile_size, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=indices_i32, src=indices_sb)
+    total_i32 = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=total_i32, src=total_rows_sb)
+    total_bcast = nl.ndarray((tile_size, 1), dtype=nl.int32, buffer=nl.sbuf)
+    stream_shuffle_broadcast(total_i32, total_bcast)
+    past_count = nl.ndarray((tile_size, 1), dtype=nl.uint8, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=past_count, data1=indices_i32, data2=total_bcast, op=nl.greater_equal)
+    out_of_bounds = nl.ndarray((tile_size, 1), dtype=nl.uint32, buffer=nl.sbuf)
+    nisa.memset(dst=out_of_bounds, value=out_of_bounds_index)
+    nisa.tensor_copy_predicated(dst=indices_sb, src=out_of_bounds, predicate=past_count)

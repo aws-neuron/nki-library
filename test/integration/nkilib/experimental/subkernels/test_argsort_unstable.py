@@ -18,8 +18,8 @@ from typing import final
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.subkernels.argsort_unstable import argsort_unstable
-from nkilib_src.nkilib.experimental.subkernels.argsort_unstable_torch import argsort_unstable_torch_ref
+from nkilib.experimental.subkernels.argsort_unstable import argsort_unstable
+from nkilib.experimental.subkernels.argsort_unstable_torch import argsort_unstable_torch_ref
 
 from test.utils.common_dataclasses import CompilerArgs, InferenceArgs, Platforms
 from test.utils.pytest_test_metadata import pytest_test_metadata
@@ -31,7 +31,12 @@ ARGSORT_PARAM_NAMES = "lnc_degree, N, descending, num_unique"
 ARGSORT_PARAMS = [
     # Descending
     (2, 8, True, 8),
-    (2, 16, True, 4),
+    pytest.param(2, 16, True, 4, marks=[
+        pytest.mark.fast,
+        pytest.mark.keep_fast(
+            reason="only fast row compiling the descending dst_idx access pattern and its pass-dependent offset"
+        ),
+    ]),
     # Ascending
     (2, 8, False, 4),
     (2, 8, False, 8),
@@ -58,7 +63,6 @@ ARGSORT_PARAMS = [
 class TestArgsortUnstableKernel:
     """Test class for argsort_unstable subkernel."""
 
-    @pytest.mark.fast
     @pytest.mark.parametrize(ARGSORT_PARAM_NAMES, ARGSORT_PARAMS)
     def test_argsort_unstable(
         self,
@@ -95,8 +99,7 @@ class TestArgsortUnstableKernel:
             atol=0,
         )
 
-    @pytest.mark.fast
-    @pytest.mark.parametrize("N", [16, 64])
+    @pytest.mark.parametrize("N", [pytest.param(16, marks=pytest.mark.fast), 64])
     def test_argsort_unstable_1d(
         self,
         test_manager: Orchestrator,

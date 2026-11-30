@@ -27,7 +27,7 @@ Config format: {ModelTestType: [[vnc_degree, batch, seqlen, hidden, intermediate
 """
 
 import nki.language as nl
-from nkilib_src.nkilib.core.utils.common_types import ActFnType, NormType, QuantizationType
+from nkilib.core.utils.common_types import ActFnType, NormType, QuantizationType
 from test.utils.common_dataclasses import ModelTestType, Platforms
 
 _TRN2_ONLY = {Platforms.TRN2}

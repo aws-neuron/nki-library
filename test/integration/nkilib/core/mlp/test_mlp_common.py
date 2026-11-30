@@ -21,16 +21,16 @@ import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import torch
-from nkilib_src.nkilib.core.mlp.mlp import mlp
-from nkilib_src.nkilib.core.mlp.mlp_parameters import TKG_BS_SEQLEN_THRESHOLD
-from nkilib_src.nkilib.core.mlp.mlp_tkg.projection_mx_constants import (
+from nkilib.core.mlp.mlp import mlp
+from nkilib.core.mlp.mlp_parameters import TKG_BS_SEQLEN_THRESHOLD
+from nkilib.core.mlp.mlp_tkg.projection_mx_constants import (
+    _Q_WIDTH,
     _pmax,
     _psum_fmax,
-    _q_width,
 )
-from nkilib_src.nkilib.core.mlp.mlp_torch import mlp_torch_ref
-from nkilib_src.nkilib.core.utils.allocator import SbufManager
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.mlp.mlp_torch import mlp_torch_ref
+from nkilib.core.utils.allocator import SbufManager
+from nkilib.core.utils.common_types import (
     ActFnType,
     ComputationMode,
     DtypeMode,
@@ -38,12 +38,12 @@ from nkilib_src.nkilib.core.utils.common_types import (
     NormType,
     QuantizationType,
 )
-from nkilib_src.nkilib.core.utils.kernel_assert import kernel_assert
-from nkilib_src.nkilib.core.utils.kernel_helpers import (
+from nkilib.core.utils.kernel_assert import kernel_assert
+from nkilib.core.utils.kernel_helpers import (
     get_max_positive_value_for_dtype,
     get_verified_program_sharding_info,
 )
-from nkilib_src.nkilib.core.utils.logging import Logger
+from nkilib.core.utils.logging import Logger
 
 from test.integration.nkilib.utils.tensor_generators import (
     TensorTemplate,
@@ -268,21 +268,21 @@ def build_fused_norm_mlp(
     if quantization_type == QuantizationType.MX and is_tkg_mode:
         tokens = batch * seqlen
         n_H512_tile = hidden // _psum_fmax
-        n_I512_tile = math.ceil(intermediate / (_pmax * _q_width))
+        n_I512_tile = math.ceil(intermediate / (_pmax * _Q_WIDTH))
 
         # Generate hidden_input as stabilized MX data
         hidden_states, _, _ = generate_stabilized_mx_data(
-            mx_dtype=nl.float8_e4m3fn_x4, shape=(tokens * n_H512_tile * _pmax, _q_width), val_range=1.0
+            mx_dtype=nl.float8_e4m3fn_x4, shape=(tokens * n_H512_tile * _pmax, _Q_WIDTH), val_range=1.0
         )
         hidden_states = (
-            hidden_states.reshape(tokens, n_H512_tile, _pmax, _q_width).transpose(0, 3, 1, 2).reshape(tokens, hidden)
+            hidden_states.reshape(tokens, n_H512_tile, _pmax, _Q_WIDTH).transpose(0, 3, 1, 2).reshape(tokens, hidden)
         )
         hidden_input = dt.static_cast(hidden_states, dtype).reshape(batch, seqlen, hidden)
     elif is_input_quantized and use_mx_block_scale_input:
         from test.integration.nkilib.core.moe.moe_cte.test_utils import build_prequantized_hidden_concat
 
         tokens = batch * seqlen
-        n_H512_tile = hidden // (_pmax * _q_width)
+        n_H512_tile = hidden // (_pmax * _Q_WIDTH)
         hidden_concat, _mx_block_hidden_fp32 = build_prequantized_hidden_concat(tokens, n_H512_tile, hidden)
         hidden_input = dt.static_cast(hidden_concat.reshape(batch, seqlen, -1), quant_dtype)
     elif is_input_quantized:
@@ -301,7 +301,7 @@ def build_fused_norm_mlp(
         gamma = dt.static_cast(rng.uniform(low=-0.1, high=0.1, size=(1, hidden)), dtype)
         if quantization_type == QuantizationType.MX:
             gamma = (
-                gamma.reshape(1, hidden // (_pmax * _q_width), _pmax, _q_width).transpose(0, 3, 1, 2).reshape(1, hidden)
+                gamma.reshape(1, hidden // (_pmax * _Q_WIDTH), _pmax, _Q_WIDTH).transpose(0, 3, 1, 2).reshape(1, hidden)
             )
         if norm_bias:
             norm_b = tensor_generator(shape=(1, hidden), dtype=dtype, name="norm_b")
@@ -420,17 +420,17 @@ def build_fused_norm_mlp(
     # Generate Bias
     # Ensure n_I512_tile is defined for STATIC_MX TKG (already defined for MX above)
     if quantization_type == QuantizationType.STATIC_MX:
-        n_I512_tile = math.ceil(intermediate / (_pmax * _q_width))
+        n_I512_tile = math.ceil(intermediate / (_pmax * _Q_WIDTH))
     if quantization_type == QuantizationType.ROW_MX:
-        n_I512_tile = math.ceil(intermediate / (_pmax * _q_width))
+        n_I512_tile = math.ceil(intermediate / (_pmax * _Q_WIDTH))
     if (
         quantization_type == QuantizationType.MX
         or (quantization_type == QuantizationType.STATIC_MX and is_tkg_mode)
         or quantization_type == QuantizationType.ROW_MX
     ):
         i_p = intermediate // 4 if intermediate <= 512 else _pmax
-        gate_b = tensor_generator(shape=(i_p, n_I512_tile, _q_width), dtype=dtype, name="gate_b") if gate_bias else None
-        up_b = tensor_generator(shape=(i_p, n_I512_tile, _q_width), dtype=dtype, name="up_b") if up_bias else None
+        gate_b = tensor_generator(shape=(i_p, n_I512_tile, _Q_WIDTH), dtype=dtype, name="gate_b") if gate_bias else None
+        up_b = tensor_generator(shape=(i_p, n_I512_tile, _Q_WIDTH), dtype=dtype, name="up_b") if up_bias else None
         down_b = tensor_generator(shape=(1, hidden), dtype=dtype, name="down_b") if down_bias else None
     else:
         gate_b = tensor_generator(shape=(1, intermediate), dtype=dtype, name="gate_b") if gate_bias else None
@@ -446,11 +446,11 @@ def build_fused_norm_mlp(
             # CTE expects gate/up scales pre-transposed to match the 6D weight layout's
             # physical I order: [16, H/512, I/512, 4, 128] (within each 512-tile, logical
             # order (128, 4) is transposed to physical order (4, 128)).
-            n_I512_tile = math.ceil(intermediate / (_pmax * _q_width))
-            gate_w_scale = mx_weights.gate_w_scale.reshape(16, hidden // 512, n_I512_tile, _pmax, _q_width).transpose(
+            n_I512_tile = math.ceil(intermediate / (_pmax * _Q_WIDTH))
+            gate_w_scale = mx_weights.gate_w_scale.reshape(16, hidden // 512, n_I512_tile, _pmax, _Q_WIDTH).transpose(
                 0, 1, 2, 4, 3
             )
-            up_w_scale = mx_weights.up_w_scale.reshape(16, hidden // 512, n_I512_tile, _pmax, _q_width).transpose(
+            up_w_scale = mx_weights.up_w_scale.reshape(16, hidden // 512, n_I512_tile, _pmax, _Q_WIDTH).transpose(
                 0, 1, 2, 4, 3
             )
             if use_folded_mx_scales:
@@ -983,14 +983,14 @@ def _fp8_to_gate_up_x4(fp8_2d, H, I, contiguous_x4=False):
     if not contiguous_x4:
         # default: [H, I] → [n_H512, 4, 128, I] → transpose → [128, n_H512, I, 4] → pack x4
         # H index at (h512, q, p, i) = p + 128*(h512*4 + q)
-        arr = fp8_2d.reshape(n_H512, _q_width, _pmax, I)  # [n_H512, 4, 128, I]
+        arr = fp8_2d.reshape(n_H512, _Q_WIDTH, _pmax, I)  # [n_H512, 4, 128, I]
         arr = arr.transpose(2, 0, 3, 1)  # [128, n_H512, I, 4]
     else:
         # contiguous_x4: [H, I] → [n_H512, 128, 4, I] → transpose → [128, n_H512, I, 4] → pack x4
         # H index at (h512, p, q, i) = 512*h512 + 4*p + q
-        arr = fp8_2d.reshape(n_H512, _pmax, _q_width, I)  # [n_H512, 128, 4, I]
+        arr = fp8_2d.reshape(n_H512, _pmax, _Q_WIDTH, I)  # [n_H512, 128, 4, I]
         arr = arr.transpose(1, 0, 3, 2)  # [128, n_H512, I, 4]
-    arr = arr.reshape(_pmax, n_H512, I * _q_width)  # [128, n_H512, I*4]
+    arr = arr.reshape(_pmax, n_H512, I * _Q_WIDTH)  # [128, n_H512, I*4]
     packed = dt.static_cast(arr.astype(np.float32), nl.float8_e4m3fn_x4)  # [128, n_H512, I]
     return packed
 
@@ -1017,7 +1017,7 @@ def _fp8_to_down_x4(fp8_2d, I, H):
     share the same pre-packed weights.
     """
     n_I512 = math.ceil(I / _psum_fmax)
-    p_I = I // _q_width if I < _psum_fmax else _pmax
+    p_I = I // _Q_WIDTH if I < _psum_fmax else _pmax
     result = np.zeros((p_I, n_I512, H), dtype=nl.float8_e4m3fn_x4)
     for i_tile in range(n_I512):
         start = i_tile * _psum_fmax
@@ -1028,10 +1028,10 @@ def _fp8_to_down_x4(fp8_2d, I, H):
         # [tile_rows, H] → [tile_rows//4, 4, H] → transpose → [tile_rows//4, H, 4]
         # → cast to x4 collapses the inner 4 into a single packed element.
         # static_cast preserves rank (trailing dim becomes size 1), so squeeze it.
-        tile_i_contig = tile.reshape(tile_rows // _q_width, _q_width, H).transpose(0, 2, 1)
+        tile_i_contig = tile.reshape(tile_rows // _Q_WIDTH, _Q_WIDTH, H).transpose(0, 2, 1)
         tile_packed = dt.static_cast(np.ascontiguousarray(tile_i_contig).astype(np.float32), nl.float8_e4m3fn_x4)
-        tile_packed = tile_packed.reshape(tile_rows // _q_width, H)
-        result[: tile_rows // _q_width, i_tile, :] = tile_packed
+        tile_packed = tile_packed.reshape(tile_rows // _Q_WIDTH, H)
+        result[: tile_rows // _Q_WIDTH, i_tile, :] = tile_packed
     return result
 
 
@@ -1084,16 +1084,16 @@ def _fp8_to_down_4d(fp8_2d, I, H):
         [128_I, I/512, H, 4] in scalar fp8
     """
     n_I512 = math.ceil(I / _psum_fmax)
-    p_I = I // _q_width if I < _psum_fmax else _pmax
-    result = np.zeros((p_I, n_I512, H, _q_width), dtype=fp8_2d.dtype)
+    p_I = I // _Q_WIDTH if I < _psum_fmax else _pmax
+    result = np.zeros((p_I, n_I512, H, _Q_WIDTH), dtype=fp8_2d.dtype)
     for i_tile in range(n_I512):
         start = i_tile * _psum_fmax
         end = min(start + _psum_fmax, I)
         tile_rows = end - start
         tile = fp8_2d[start:end, :]  # [tile_rows, H]
         # Group 4 consecutive I rows: [tile_rows, H] → [tile_rows//4, 4, H] → [tile_rows//4, H, 4]
-        tile_grouped = tile.reshape(tile_rows // _q_width, _q_width, H).transpose(0, 2, 1)
-        result[: tile_rows // _q_width, i_tile, :, :] = tile_grouped
+        tile_grouped = tile.reshape(tile_rows // _Q_WIDTH, _Q_WIDTH, H).transpose(0, 2, 1)
+        result[: tile_rows // _Q_WIDTH, i_tile, :, :] = tile_grouped
     return result.astype(nl.float8_e4m3fn)
 
 
@@ -1144,13 +1144,13 @@ def _shuffle_gate_up_w_scale_for_row_mx_h_x4_middle(original_scale, I):
 
     shuffled[p, i_tile*4 + q] = original[0, i_tile*512 + p*4 + q]
     """
-    n_I512 = math.ceil(I / (_pmax * _q_width))
-    shuffled = np.zeros((_pmax, n_I512 * _q_width), dtype=original_scale.dtype)
+    n_I512 = math.ceil(I / (_pmax * _Q_WIDTH))
+    shuffled = np.zeros((_pmax, n_I512 * _Q_WIDTH), dtype=original_scale.dtype)
     for i_tile in range(n_I512):
-        for q in range(_q_width):
-            out_col = i_tile * _q_width + q
+        for q in range(_Q_WIDTH):
+            out_col = i_tile * _Q_WIDTH + q
             for p in range(_pmax):
-                i_pos = i_tile * _psum_fmax + p * _q_width + q
+                i_pos = i_tile * _psum_fmax + p * _Q_WIDTH + q
                 if i_pos < I:
                     shuffled[p, out_col] = original_scale[0, i_pos]
     return shuffled

@@ -24,8 +24,8 @@ import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.loss import cross_entropy_backward
-from nkilib_src.nkilib.experimental.loss.cross_entropy_torch import (
+from nkilib.experimental.loss import cross_entropy_backward
+from nkilib.experimental.loss.cross_entropy_torch import (
     cross_entropy_backward_torch_ref,
     cross_entropy_forward_torch_ref,
 )
@@ -219,11 +219,7 @@ class TestCrossEntropyBackwardSweep:
             logits_torch = torch.from_numpy(logits).to(torch_dtype)
         targets_torch = torch.from_numpy(targets).long()
         fwd_result = cross_entropy_forward_torch_ref(logits_torch, targets_torch)
-        lse_torch = fwd_result["lse_state_hbm"]
-        if dtype_str == "float32":
-            lse_state = lse_torch.float().numpy().astype(np.float32)
-        else:
-            lse_state = lse_torch.float().numpy().astype(ml_dtypes.bfloat16)
+        lse_state = fwd_result["lse_state_hbm"].float().numpy().astype(np.float32)
 
         return {
             "logits_hbm": logits,
@@ -273,4 +269,86 @@ class TestCrossEntropyBackwardSweep:
             compiler_args=CompilerArgs(platform_target=platform_target),
             rtol=1e-2 if dtype_str == "bfloat16" else 1e-5,
             atol=1e-2 if dtype_str == "bfloat16" else 1e-5,
+        )
+
+
+# Margins (target logit minus log-sum-exp of the others) cycled over positions. 6 and 8 are past the bf16
+# cliff, 20 past the fp32 cliff: there the naive target gradient exp(z_t - lse) - 1 rounds to exactly 0.
+MARGINS = [-4.0, 0.0, 4.0, 6.0, 8.0, 12.0, 20.0]
+
+
+# Common offset of all logits: keeps the log-sum-exp over the non-target logits at 1.5 rather than 0, so that
+# lse_state_hbm can be compared relatively.
+LOGIT_BASE = 1.5
+
+
+def generate_margin_inputs(num_positions: int, V: int, numpy_dtype):
+    """Non-target logits all equal LOGIT_BASE - log(V - 1), so their lse is LOGIT_BASE; target = LOGIT_BASE + margin."""
+    logits = np.full((num_positions, V), LOGIT_BASE - np.log(V - 1), dtype=np.float32)
+    targets = ((np.arange(num_positions) * 37) % V).astype(np.int32)
+    margins = np.array([MARGINS[p % len(MARGINS)] for p in range(num_positions)], dtype=np.float32)
+    logits[np.arange(num_positions), targets] = LOGIT_BASE + margins
+    logits = logits.astype(numpy_dtype)
+    fwd_result = cross_entropy_forward_torch_ref(
+        torch.from_numpy(logits.astype(np.float32)), torch.from_numpy(targets).long()
+    )
+    lse_state = fwd_result["lse_state_hbm"].float().numpy().astype(np.float32)
+    return {"logits_hbm": logits, "targets_hbm": targets, "lse_state_hbm": lse_state}
+
+
+@pytest_marks(["loss", "cross_entropy", "backward", "numerics"])
+class TestCrossEntropyBackwardMargin:
+    """Target gradient must stay -grad_scale * sigmoid(-margin) when the target dominates; see MARGINS."""
+
+    @pytest_parametrize(
+        "V, dtype_str, PB, CS, reduction",
+        [
+            pytest.param(4000, "bfloat16", 64, 4000, "sum", marks=pytest.mark.fast),
+            pytest.param(4000, "float32", 64, 4000, "mean", marks=pytest.mark.fast),
+            pytest.param(
+                4000, "bfloat16", 64, 2048, "mean", marks=pytest.mark.fast
+            ),  # targets land in both chunks; second chunk is partial
+        ],
+        abbrevs={"dtype_str": "dt", "reduction": "red"},
+    )
+    def test_cross_entropy_backward_margin(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        V: int,
+        dtype_str: str,
+        PB: int,
+        CS: int,
+        reduction: str,
+    ):
+        numpy_dtype = _NUMPY_DTYPE.get(dtype_str, np.float32)
+        nki_dtype = _NKI_DTYPE.get(dtype_str, nl.bfloat16)
+        num_positions = 64
+
+        def input_generator(test_config):
+            inputs = generate_margin_inputs(num_positions, V, numpy_dtype)
+            inputs["logits_hbm.must_alias_input"] = inputs.pop("logits_hbm")
+            inputs["reduction"] = reduction
+            inputs["positions_per_batch"] = PB
+            inputs["chunk_size"] = CS
+            inputs["dtype"] = nki_dtype
+            return inputs
+
+        def output_tensors(kernel_input):
+            return {"logits_hbm": kernel_input["logits_hbm.must_alias_input"].copy()}
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=cross_entropy_backward,
+            torch_ref=torch_ref_wrapper(cross_entropy_backward_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensors,
+        )
+        # atol is tiny on purpose: at margin 20 the target gradient is -2e-9 * grad_scale and must be compared
+        # relatively; a kernel that rounds it to 0 must fail here.
+        framework.run_test(
+            test_config=None,
+            compiler_args=CompilerArgs(platform_target=platform_target),
+            rtol=2e-2,
+            atol=1e-12,
         )

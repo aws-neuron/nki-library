@@ -15,9 +15,7 @@
 """MLP CTE constants and configuration parameters for data types, buffer counts, and sharding."""
 
 from dataclasses import dataclass
-from typing import Optional
 
-import nki
 import nki.isa as nisa
 import nki.language as nl
 
@@ -31,6 +29,9 @@ from ..mlp_parameters import (
     mlpp_has_quantized_weights,
 )
 from .mlp_cte_sharding import DimShard, ShardedDim, is_sharded_dim_bxs
+
+# PSUM free size (elements) used when accumulating in bfloat16 (MX): twice the fp32 element count of one PSUM bank.
+_PSUM_F_MAX_BF16 = 2 * nl.tile_size.psum_bank_fmax
 
 #
 # Public constants
@@ -46,7 +47,7 @@ class MlpBxsIndices(nl.NKIObject):
     batch_idx: int
     bxs_tile_idx: int
 
-    def get_tensor_name(self, object_name: str, suffix: Optional[str] = None) -> str:
+    def get_tensor_name(self, object_name: str, suffix: str | None = None) -> str:
         base_name = (
             f"{object_name}__shard{self.shard_idx}__prog{self.program_id}__"
             f"batch{self.batch_idx}__bxs{self.bxs_tile_idx}"
@@ -69,14 +70,14 @@ MAX_AVAILABLE_SBUF_SIZE = 224 * 1024 - 16384 - 8 - 256
 @dataclass
 class MLPCTEConstants(nl.NKIObject):
     # Compute data type used for matmuls, etc.
-    compute_data_type: nki.dtype
+    compute_data_type: nl.DType
     # Data type used for activations
-    activation_data_type: nki.dtype
-    hidden_tile_data_type: nki.dtype
-    src_proj_quant_data_type: nki.dtype
-    down_proj_quant_data_type: nki.dtype
+    activation_data_type: nl.DType
+    hidden_tile_data_type: nl.DType
+    src_proj_quant_data_type: nl.DType
+    down_proj_quant_data_type: nl.DType
     # Data type used for normalization weights and biases
-    norm_weights_bias_data_type: nki.dtype
+    norm_weights_bias_data_type: nl.DType
     # Bias vector of zeros used for activation functions
     bxs_dim_subtile_zero_bias_vector_sbuf: nl.NkiTensor
     # Bias vector of the epsilon value used for activation functions
@@ -85,7 +86,7 @@ class MLPCTEConstants(nl.NKIObject):
     mx_stationary_neutral_scale_sbuf: nl.NkiTensor
     mx_moving_neutral_scale_sbuf: nl.NkiTensor
     # PSUM accumulation parameters
-    psum_accumulation_data_type: nki.dtype
+    psum_accumulation_data_type: nl.DType
     psum_fmax: int
     # Constants for weights buffering to facilitate overlapped loads
     src_proj_weights_max_buffer_count: int
@@ -97,14 +98,12 @@ class MLPCTEConstants(nl.NKIObject):
     # True if PE transpose should be used
     use_pe_xpose_flag: bool
     # The data type to be used for writing to PSUM for transposes
-    xpose_data_type: nki.dtype
-    # The sharded dimension
+    xpose_data_type: nl.DType
     sharded_dim: ShardedDim
     # The size along the sharded dimension we are processing
-    shard_size: Optional[int]
+    shard_size: int | None
     # The global offset into the sharded dimension where our processing starts
-    shard_offset: Optional[int]
-    # Total number of programs
+    shard_offset: int | None
     total_programs: int
 
     def get_bxs_offset(self) -> int:
@@ -119,7 +118,7 @@ class MLPCTEConstants(nl.NKIObject):
         return self.shard_offset if self.sharded_dim == ShardedDim.INTERMEDIATE else 0
 
 
-def _get_compute_data_type(mlp_params: MLPParameters) -> nki.dtype:
+def _get_compute_data_type(mlp_params: MLPParameters) -> nl.DType:
     """Determine compute data type based on input tensor type.
 
     Selects appropriate compute data type for internal calculations.
@@ -147,8 +146,8 @@ def _get_compute_data_type(mlp_params: MLPParameters) -> nki.dtype:
 def _get_xpose_data_type(
     mlp_params: MLPParameters,
     use_pe_xpose_flag: bool,
-    compute_data_type: nki.dtype,
-    src_proj_quant_data_type: nki.dtype,
+    compute_data_type: nl.DType,
+    src_proj_quant_data_type: nl.DType,
 ):
     if (
         use_pe_xpose_flag and nisa.get_nc_version() >= nisa.nc_version.gen3
@@ -230,13 +229,18 @@ def build_mlp_cte_constants(
 
     if mlp_params.quant_params.is_dtype_mx():
         psum_accumulation_data_type = nl.bfloat16
-        psum_fmax = 1024
+        psum_fmax = _PSUM_F_MAX_BF16
     else:
         psum_accumulation_data_type = nl.float32
-        psum_fmax = 512
+        psum_fmax = nl.tile_size.psum_bank_fmax
     # Set up PE transpose info
     use_pe_xpose_flag = True
-    xpose_data_type = _get_xpose_data_type(mlp_params, use_pe_xpose_flag, compute_data_type, src_proj_quant_data_type)
+    xpose_data_type = _get_xpose_data_type(
+        mlp_params=mlp_params,
+        use_pe_xpose_flag=use_pe_xpose_flag,
+        compute_data_type=compute_data_type,
+        src_proj_quant_data_type=src_proj_quant_data_type,
+    )
 
     if mlp_params.quant_params.is_dtype_mx():
         mx_stationary_neutral_scale_sbuf = sbm.alloc_heap(

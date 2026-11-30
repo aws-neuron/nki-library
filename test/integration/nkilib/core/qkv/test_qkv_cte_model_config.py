@@ -29,7 +29,7 @@ import math
 
 from typing import TypedDict
 
-from nkilib_src.nkilib.core.utils.common_types import QuantizationType
+from nkilib.core.utils.common_types import QuantizationType
 from test.integration.nkilib.core.attention.model_config_utils import get_sharded_head_counts
 from test.integration.nkilib.core.qkv.qkv_model_metadata import MODELS
 
@@ -61,6 +61,12 @@ OPTIMAL_CONFIGS: dict[str, QkvModelConfig] = {
     "qwen3_235b": {
         "TP_CP_CONFIGS": [(64, 4, 16), (32, 4, 8), (16, 4, 4), (8, 4, 2), (64, 64, 1)],
         "SEQLENS": _DEFAULT_SEQLENS,
+    },
+    # TP1/TP2 give per-rank fused widths of 15360/7680, i.e. I-group tiled (I > 4096); TP4 is 3840.
+    "wan2_2_14b": {
+        "TP_CP_CONFIGS": [(1, 1, 1), (2, 2, 1), (4, 4, 1)],
+        "SEQLENS": [4096, 9452, 18900],
+        "QUANT_TYPES": [QuantizationType.NONE, QuantizationType.ROW_MX],
     },
 }
 

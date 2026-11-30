@@ -27,14 +27,14 @@ import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.mlp.mlp_tkg.down_projection_mx_shard_H import down_projection_mx_shard_H
-from nkilib_src.nkilib.core.mlp.mlp_tkg.gate_up_projection_mx_shard_H import gate_up_projection_mx_tp_shard_H
-from nkilib_src.nkilib.core.mlp.mlp_tkg.mlp_proj_mx_torch import (
+from nkilib.core.mlp.mlp_tkg.down_projection_mx_shard_H import down_projection_mx_shard_H
+from nkilib.core.mlp.mlp_tkg.gate_up_projection_mx_shard_H import gate_up_projection_mx_tp_shard_H
+from nkilib.core.mlp.mlp_tkg.mlp_proj_mx_torch import (
     down_proj_mx_torch_ref,
     gate_up_proj_mx_torch_ref,
 )
-from nkilib_src.nkilib.core.mlp.mlp_tkg.projection_mx_constants import ProjConfig, _pmax, _q_height, _q_width
-from nkilib_src.nkilib.core.utils.kernel_helpers import div_ceil
+from nkilib.core.mlp.mlp_tkg.projection_mx_constants import _Q_HEIGHT, _Q_WIDTH, ProjConfig, _pmax
+from nkilib.core.utils.kernel_helpers import div_ceil
 
 from test.integration.nkilib.utils.tensor_generators import generate_stabilized_mx_data
 from test.utils.common_dataclasses import CompilerArgs, Platforms
@@ -93,7 +93,7 @@ def build_down_proj_mxfp4_input(BxS: int, H: int, I: int, use_stream_shuffle_bro
     inter = inter.reshape(I // 4, BxS, 4)
     inter = dt.static_cast(inter, dtype=nl.bfloat16)
 
-    inter_kernel = np.full((128, n_I512_tiles, BxS, _q_width), 6767)
+    inter_kernel = np.full((128, n_I512_tiles, BxS, _Q_WIDTH), 6767)
     inter_kernel = dt.static_cast(inter_kernel, dtype=nl.bfloat16)
     for i_tile in range(n_I512_tiles):
         rows_filled = 128
@@ -104,9 +104,9 @@ def build_down_proj_mxfp4_input(BxS: int, H: int, I: int, use_stream_shuffle_bro
 
     _, weight_qtz, weight_scale = generate_stabilized_mx_data(nl.float4_e2m1fn_x4, (I // 4, H * 4))
 
-    p_size = _pmax if I >= 512 else I // _q_width
+    p_size = _pmax if I >= 512 else I // _Q_WIDTH
     tmp_qtz = np.zeros((p_size, n_I512_tiles, H), dtype=weight_qtz.dtype)
-    tmp_scale = np.zeros((p_size // _q_height, n_I512_tiles, H), dtype=np.uint8)
+    tmp_scale = np.zeros((p_size // _Q_HEIGHT, n_I512_tiles, H), dtype=np.uint8)
 
     for i_I512_tile in range(n_I512_tiles):
         n_rows_qtz = min(128, I // 4 - i_I512_tile * 128)
@@ -482,7 +482,7 @@ def gate_up_proj_mxfp4_biasshared_trace_wrapper(
     hidden_sb, hidden_scale_sb = _gate_up_stage_hidden_and_scale(
         hidden_qtz, hidden_scale, H, BxS, prg_id, n_H512_tile_sharded
     )
-    # 4D shared bias: [_pmax, 2 (gate/up), n_I512_tile, _q_width].
+    # 4D shared bias: [_pmax, 2 (gate/up), n_I512_tile, _Q_WIDTH].
     bias_sb = nl.ndarray((128, 2, div_ceil(I, 512), 4), dtype=nl.bfloat16, buffer=nl.sbuf)
     nisa.memset(dst=bias_sb, value=0.0)
     nisa.dma_copy(dst=bias_sb[:bias_par_dim, :, :, :], src=bias)
@@ -525,7 +525,7 @@ MXFP4_PROJ_LNC2_TEST_VECTORS = [
 GATE_UP_PARAM_NAMES = "BxS, H, I"
 _GATE_UP_ABBREVS = {"BxS": "bs"}
 
-_GATE_UP_FAST_KEYS = frozenset({(4, 3072, 192), (4, 3072, 1536)})
+_GATE_UP_FAST_KEYS = frozenset({(4, 3072, 1536)})
 GATE_UP_TEST_PARAMS = [
     pytest.param(*v, marks=pytest.mark.fast) if tuple(v) in _GATE_UP_FAST_KEYS else pytest.param(*v)
     for v in MXFP4_PROJ_LNC2_TEST_VECTORS
@@ -534,7 +534,7 @@ GATE_UP_TEST_PARAMS = [
 DOWN_PARAM_NAMES = "BxS, H, I, use_stream_shuffle_broadcast"
 _DOWN_ABBREVS = {"BxS": "bs", "use_stream_shuffle_broadcast": "ssb"}
 
-_DOWN_FAST_KEYS = frozenset({(256, 3072, 384, False), (4, 3072, 768, True)})
+_DOWN_FAST_KEYS = frozenset({(256, 3072, 384, False)})
 DOWN_TEST_PARAMS = [
     pytest.param(*p, marks=pytest.mark.fast) if p in _DOWN_FAST_KEYS else pytest.param(*p)
     for BxS, H, I in MXFP4_PROJ_LNC2_TEST_VECTORS

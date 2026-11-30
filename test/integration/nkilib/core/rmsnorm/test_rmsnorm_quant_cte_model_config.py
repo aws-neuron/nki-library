@@ -35,7 +35,7 @@ Mapping (original_seqlen -> effective seqlen per TP*CP config):
 import numpy as np
 
 from test.utils.common_dataclasses import ModelTestType
-from nkilib_src.nkilib.core.utils.common_types import QuantizationType
+from nkilib.core.utils.common_types import QuantizationType
 from test.integration.nkilib.utils.tensor_generators import gaussian_tensor_generator
 
 from typing import TypedDict

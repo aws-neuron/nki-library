@@ -19,8 +19,8 @@ import os
 import random
 from typing import Any, Dict, List, Optional, Tuple
 
-from nkilib_src.nkilib.core.utils.kernel_helpers import div_ceil
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import (
+from nkilib.core.utils.kernel_helpers import div_ceil
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import (
     MatmulMxfp8KernelConfig,
     _calc_sbuf_free_dim_size,
     _fits_in_sbuf,
@@ -31,7 +31,7 @@ from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import (
     auto_generate_default,
     calculate_sbuf_usage,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
     LncShardingMode,
     LoopOrder,
     QuantScheme,

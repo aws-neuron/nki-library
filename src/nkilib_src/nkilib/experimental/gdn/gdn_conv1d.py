@@ -49,6 +49,7 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
+from ...core.utils.kernel_assert import kernel_assert
 from ...core.utils.kernel_helpers import div_ceil
 from ...core.utils.logging import get_logger
 
@@ -98,6 +99,7 @@ def gdn_conv1d_prefill(
     """
     B, C, T = mixed.shape
     K = conv_weight.shape[1]
+    kernel_assert(T >= K, f"Prefill needs at least K={K} tokens to form the new conv_state, got T={T}")
 
     conv_out = nl.ndarray((B, C, T), dtype=mixed.dtype, buffer=nl.shared_hbm)
     new_conv_state = nl.ndarray((B, C, K), dtype=mixed.dtype, buffer=nl.shared_hbm)

@@ -33,8 +33,8 @@ import ml_dtypes
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.experimental.gpt_oss_tail.tail_chunked_megakernel import compose_hops
-from nkilib_src.nkilib.experimental.gpt_oss_tail.tail_chunked_megakernel_torch import rank_row_block
+from nkilib.experimental.gpt_oss_tail.tail_chunked_megakernel import compose_hops
+from nkilib.experimental.gpt_oss_tail.tail_chunked_megakernel_torch import rank_row_block
 from typing_extensions import override
 
 from test.utils.common_dataclasses import (
@@ -79,7 +79,7 @@ def _expected(vtp: int, gbs: int, rank: int, hops: tuple) -> npt.NDArray[Any]:
 class TestComposeHopsArithmetic:
     """Hardware-free gates on the hop-mesh construction the probes exercise on device."""
 
-    @pytest.mark.fast
+    @pytest.mark.fast(cases=[{"vtp": 16}])
     @pytest.mark.parametrize("vtp,hops", [(128, (8, 16)), (32, (4, 8)), (16, (16,))])
     def test_compose_hops_meshes_partition_ranks_in_order(self, vtp: int, hops: tuple):
         """Every hop's groups must partition the ranks, ascending within each group.
@@ -170,7 +170,7 @@ class TestCollectiveProbe:
             custom_comparator=comparator,
         )
 
-    @pytest.mark.skip_simulation  # class-B nccl collectives have no CPU-sim backend
+    @pytest.mark.skip_simulation
     @pytest.mark.skipif(
         os.environ.get("NKILIB_RESERVED_TRN3") != "1",
         reason=(

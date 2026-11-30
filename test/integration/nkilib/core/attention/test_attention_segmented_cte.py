@@ -20,8 +20,8 @@ import neuron_dtypes as dt
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.attention.attention_segmented_cte import attention_segmented_cte
-from nkilib_src.nkilib.core.attention.attention_segmented_cte_torch import attention_segmented_cte_torch_ref
+from nkilib.core.attention.attention_segmented_cte import attention_segmented_cte
+from nkilib.core.attention.attention_segmented_cte_torch import attention_segmented_cte_torch_ref
 
 try:
     from test.integration.nkilib.core.attention.test_attention_segmented_cte_model_config import (
@@ -39,6 +39,7 @@ from test.utils.common_dataclasses import (
     prepare_model_parametrize,
 )
 from test.utils.metrics_collector import IMetricsCollector, MetricName
+from test.utils.negative_test_helpers import assert_negative_test_case
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
 from test.utils.test_orchestrator import Orchestrator
 from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
@@ -376,16 +377,22 @@ def _swa_k_pre_transposed_min_set_is_fast(*, num_q_heads, num_kv_heads, head_dim
     return (num_q_heads, num_kv_heads) == (3, 1) and head_dim == 128 and q_active == 2048 and prior_tokens == 0
 
 
-def _tp_out_false_slice_min_set_is_fast(*, num_q_heads, num_kv_heads, q_active, prior_tokens, **_):
-    return (num_q_heads, num_kv_heads) == (2, 1) and q_active == 512 and prior_tokens == 0
+def _fp8_kv_min_set_is_fast(*, num_q_heads, num_kv_heads, prior_tokens, k_scale_val, v_scale_val, **_):
+    return (num_q_heads, num_kv_heads) == (3, 1) and prior_tokens == 0 and (k_scale_val, v_scale_val) == (1.5, 0.5)
 
 
-def _fp8_kv_min_set_is_fast(*, num_q_heads, num_kv_heads, k_scale_val, v_scale_val, **_):
-    return (num_q_heads, num_kv_heads) == (3, 1) and (k_scale_val, v_scale_val) == (1.5, 0.5)
+def _fp8_packed_min_set_is_fast(
+    *, num_q_heads, num_kv_heads, prior_seg_size, head_dim, prior_tokens, k_scale_val, v_scale_val, **_
+):
+    return (
+        (num_q_heads, num_kv_heads) == (4, 2)
+        and (prior_seg_size, head_dim, prior_tokens) == (640, 64, 640)
+        and (k_scale_val, v_scale_val) == (1.0, 1.0)
+    )
 
 
-def _swa_fp8_kv_min_set_is_fast(*, head_dim, k_scale_val, v_scale_val, **_):
-    return head_dim == 64 and (k_scale_val, v_scale_val) == (1.67, 1.67)
+def _swa_fp8_kv_min_set_is_fast(*, head_dim, prior_tokens, k_scale_val, v_scale_val, **_):
+    return head_dim == 64 and prior_tokens == 0 and (k_scale_val, v_scale_val) == (1.67, 1.67)
 
 
 def _large_d_min_set_is_fast(
@@ -922,6 +929,46 @@ class TestSegmentedAttentionCTE:
             lnc=2,
         )
 
+    @pytest.mark.fast(
+        cases=[
+            {"platform_target": Platforms.TRN2, "head_dim": 192, "tp_out": False, "sliding_window": None},
+            {"platform_target": Platforms.TRN3_A0, "head_dim": 320, "tp_out": True, "sliding_window": 128},
+        ]
+    )
+    @pytest.mark.parametrize("sliding_window", [None, 128])
+    @pytest.mark.parametrize("tp_out", [True, False])
+    @pytest.mark.parametrize("head_dim", [192, 320])
+    def test_attention_segmented_cte_partial_d_tile_rejected(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+        head_dim,
+        tp_out,
+        sliding_window,
+    ):
+        """Reject a head_dim above 128 that is not a multiple of 128, which would need a partial d-tile."""
+        with assert_negative_test_case(True, expected_validation_error=f"Got head_dim={head_dim}."):
+            self._run_matrix_test(
+                test_manager=test_manager,
+                platform_target=platform_target,
+                bs=1,
+                num_q_heads=2,
+                num_kv_heads=1,
+                block_size=128,
+                prior_seg_size=128,
+                head_dim=head_dim,
+                prior_tokens=128,
+                tp_q=True,
+                tp_out=tp_out,
+                dtype=nl.bfloat16,
+                q_active=256,
+                lnc=2,
+                sliding_window=sliding_window,
+                use_sink=sliding_window is not None,
+                sink_value=2.0 if sliding_window is not None else None,
+            )
+
     # --- #2. General matrix (non-model head ratios / dims) ----------------
 
     general_matrix_perms = _build_perms(
@@ -1369,7 +1416,6 @@ class TestSegmentedAttentionCTE:
         tp_out=False,
         dtype=nl.bfloat16,
         lnc=2,
-        is_fast=_tp_out_false_slice_min_set_is_fast,
     )
 
     @pytest.mark.parametrize(_MATRIX_PARAMS_BASE, tp_out_false_perms)
@@ -1572,8 +1618,7 @@ class TestSegmentedAttentionCTE:
     # Covers both identity-scale (must match non-scaled result) and non-
     # identity scales. Parametrized over (k_scale_val, v_scale_val) × base
     # config slice. ~14 tests.
-    # Compile-time-weighted minimum set: only the (3,1)-heads × (1.5, 0.5)-scales
-    # combo adds branch coverage.
+    # Fast row: (3,1) heads, prior_tokens=0, scales (1.5, 0.5).
     fp8_kv_perms = _build_perms(
         q_actives=[2048],
         prior_seg_sizes=[2048],
@@ -1641,7 +1686,7 @@ class TestSegmentedAttentionCTE:
     # --- #8b. True FP8 KV cache dtype (k_pre_transposed=True + fp8 dtype + scales) -
     # Exercises actual float8_e4m3 k_cache/v_cache tensors loaded into fp8 SBUF tiles.
     fp8_kv_dtype_perms = [
-        pytest.param(*base.values, k_scale_val, v_scale_val, marks=pytest.mark.fast)
+        pytest.param(*base.values, k_scale_val, v_scale_val)
         for base in _build_perms(
             q_actives=[2048],
             prior_seg_sizes=[2048],
@@ -1653,7 +1698,6 @@ class TestSegmentedAttentionCTE:
             tp_out=True,
             dtype=nl.bfloat16,
             lnc=2,
-            is_fast=lambda **_: True,
         )
         for k_scale_val, v_scale_val in [
             (1.0, 1.0),
@@ -1714,27 +1758,25 @@ class TestSegmentedAttentionCTE:
     # head_ratios includes GQA (8,2) and (4,2) so the head-major packed K addressing
     # (per-head row offset, block index scaled by num_kv_heads) is exercised with
     # num_kv_heads > 1 — (2,1) alone leaves that addressing a no-op.
-    fp8_packed_perms = [
-        pytest.param(*base.values, k_scale_val, v_scale_val, marks=pytest.mark.fast)
-        for base in _build_perms(
-            q_actives=[2048],
-            prior_seg_sizes=[2048, 1920, 640, 1408],
-            block_sizes=[128],
-            head_ratios=[(2, 1), (8, 2), (4, 2)],
-            head_dims=[64, 128],
-            prior_fn=lambda seg, q: [0, seg],
-            tp_q=True,
-            tp_out=True,
-            dtype=nl.bfloat16,
-            lnc=2,
-            is_fast=lambda **_: True,
-        )
-        for k_scale_val, v_scale_val in [
+    fp8_packed_perms = _build_perms(
+        q_actives=[2048],
+        prior_seg_sizes=[2048, 1920, 640, 1408],
+        block_sizes=[128],
+        head_ratios=[(2, 1), (8, 2), (4, 2)],
+        head_dims=[64, 128],
+        prior_fn=lambda seg, q: [0, seg],
+        tp_q=True,
+        tp_out=True,
+        dtype=nl.bfloat16,
+        lnc=2,
+        extra_col_variants=[
             (1.0, 1.0),
             (1.67, 1.67),
             (1.5, 0.5),
-        ]
-    ]
+        ],
+        extra_col_names=("k_scale_val", "v_scale_val"),
+        is_fast=_fp8_packed_min_set_is_fast,
+    )
 
     @pytest.mark.parametrize(
         _MATRIX_PARAMS_BASE + ", k_scale_val, v_scale_val",
@@ -1838,8 +1880,7 @@ class TestSegmentedAttentionCTE:
         )
 
     # --- #10. SWA + FP8 KV cache ------------------------------------------
-    # Compile-time-weighted minimum set: only head_dim=64 × (1.67, 1.67) scales
-    # adds branch coverage.
+    # Fast row: head_dim=64, prior_tokens=0, scales (1.67, 1.67).
     swa_fp8_kv_perms = _build_perms(
         q_actives=[2048],
         prior_seg_sizes=[2048],
@@ -2051,6 +2092,198 @@ class TestSegmentedAttentionCTE:
             sliding_window=128,
             force_no_sink=True,
             v_scale_val=1.5,
+        )
+
+    def test_attention_segmented_cte_swa_window_exceeds_block_table_span(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+    ):
+        """Reproduce the SWA block-table OOB.
+
+        The 64-entry table addresses 2048 tokens. The kernel pads it to 80
+        entries, but the 4096-token window requests 128 entries.
+        """
+        self._run_matrix_test(
+            test_manager=test_manager,
+            platform_target=platform_target,
+            bs=1,
+            num_q_heads=1,
+            num_kv_heads=1,
+            block_size=32,
+            prior_seg_size=512,
+            head_dim=128,
+            prior_tokens=1536,
+            tp_q=True,
+            tp_out=True,
+            dtype=nl.bfloat16,
+            q_active=512,
+            lnc=2,
+            sliding_window=4096,
+            force_no_sink=True,
+        )
+
+    # --- SWA window vs block-table width ------------------------------------
+    # The SWA path loads max(ceil((sliding_window - 1) / block_size), 512 / block_size)
+    # prior blocks. The block table holds M = prior_segs * blocks_per_seg + active_blocks
+    # entries and the kernel pads it to W = (M // blocks_per_seg + 1) * blocks_per_seg.
+    # Windows whose load fits in W stay on the SWA path; wider windows mask nothing
+    # and are computed as full attention. Comments give M / W / blocks the window needs.
+    # fmt: off
+    swa_window_vs_block_table_perms = [
+        # 64 / 80 / 64: window equals the table span, SWA path.
+        pytest.param(1, 1, 1, 32, 512, 128, 1536, True, True, nl.bfloat16, 512, 2048, 2, False, False, False, id="window_eq_table_span"),
+        # 64 / 80 / 80: largest window that fits the padded table, SWA path.
+        pytest.param(1, 1, 1, 32, 512, 128, 1536, True, True, nl.bfloat16, 512, 2560, 2, False, False, False, id="window_fills_padded_table"),
+        # 64 / 80 / 81: smallest window that overruns the padded table.
+        pytest.param(1, 1, 1, 32, 512, 128, 1536, True, True, nl.bfloat16, 512, 2592, 2, False, False, False, id="window_one_block_past_padded_table"),
+        # 64 / 80 / 128: sink, GQA, even bs_q (primary sharding only).
+        pytest.param(1, 2, 1, 32, 512, 64, 1536, True, True, nl.bfloat16, 512, 4096, 2, True, False, False, id="sink_gqa", marks=pytest.mark.fast),
+        # 16 / 32 / 128: no prior tokens.
+        pytest.param(1, 1, 1, 32, 512, 128, 0, True, True, nl.bfloat16, 512, 4096, 2, False, False, False, id="no_prior"),
+        # 64 / 96 / 256: block_size 16.
+        pytest.param(1, 1, 1, 16, 512, 64, 512, True, True, nl.bfloat16, 512, 4096, 2, False, False, False, id="block_size_16"),
+        # 1 / 4 / 32: table smaller than one K tile.
+        pytest.param(1, 2, 1, 128, 512, 128, 0, True, True, nl.bfloat16, 128, 4096, 2, False, False, False, id="small_table"),
+        # 9 / 10 / 32: prior_seg_size not a multiple of 512.
+        pytest.param(1, 1, 1, 128, 640, 128, 640, True, True, nl.bfloat16, 512, 4096, 2, False, False, False, id="seg_640"),
+        # 20 / 32 / 64: larger blocks and segments.
+        pytest.param(1, 1, 1, 128, 2048, 128, 2048, True, True, nl.bfloat16, 512, 8192, 2, False, False, False, id="block_size_128_seg_2048"),
+        # 64 / 80 / 128: LNC1.
+        pytest.param(1, 1, 1, 32, 512, 128, 1536, True, True, nl.bfloat16, 512, 4096, 1, False, False, False, id="lnc1"),
+        # 64 / 80 / 128: tp_q=False, tp_out=False.
+        pytest.param(1, 1, 1, 32, 512, 128, 1536, False, False, nl.bfloat16, 512, 4096, 2, False, False, False, id="tp_qout_false"),
+        # 32 / 48 / 64: transposed K cache.
+        pytest.param(1, 2, 1, 128, 2048, 128, 2048, True, True, nl.bfloat16, 2048, 8192, 2, False, True, False, id="k_pre_transposed"),
+        # 32 / 48 / 64: packed FP8 K cache.
+        pytest.param(1, 2, 1, 128, 2048, 64, 2048, True, True, nl.bfloat16, 2048, 8192, 2, False, False, True, id="fp8_packed"),
+        # 1024 / 1088 / 2048: long table, too slow for the CPU simulator.
+        pytest.param(1, 1, 1, 32, 2048, 128, 30720, True, True, nl.bfloat16, 2048, 65536, 2, False, False, False, id="long_table", marks=pytest.mark.slow_simulation),
+    ]
+    # fmt: on
+
+    @pytest.mark.parametrize(
+        _MATRIX_PARAMS_BASE + ", sliding_window, lnc, use_sink, k_pre_transposed, fp8_packed",
+        swa_window_vs_block_table_perms,
+    )
+    def test_attention_segmented_cte_swa_window_vs_block_table(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+        bs,
+        num_q_heads,
+        num_kv_heads,
+        block_size,
+        prior_seg_size,
+        head_dim,
+        prior_tokens,
+        tp_q,
+        tp_out,
+        dtype,
+        q_active,
+        sliding_window,
+        lnc,
+        use_sink,
+        k_pre_transposed,
+        fp8_packed,
+    ):
+        """SWA windows around and beyond the block-table width match the windowed reference."""
+        fp8_kwargs = {}
+        if fp8_packed:
+            # Mirrors test_attention_segmented_cte_fp8_packed.
+            fp8_kwargs = {
+                "k_scale_val": 1.0,
+                "v_scale_val": 1.0,
+                "kv_dtype": nl.float8_e4m3,
+                "rtol": 5e-2,
+                "atol": 5e-2,
+            }
+        self._run_matrix_test(
+            test_manager=test_manager,
+            platform_target=platform_target,
+            bs=bs,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            block_size=block_size,
+            prior_seg_size=prior_seg_size,
+            head_dim=head_dim,
+            prior_tokens=prior_tokens,
+            tp_q=tp_q,
+            tp_out=tp_out,
+            dtype=dtype,
+            q_active=q_active,
+            lnc=lnc,
+            sliding_window=sliding_window,
+            use_sink=use_sink,
+            sink_value=2.0 if use_sink else None,
+            force_no_sink=not use_sink,
+            k_pre_transposed=k_pre_transposed,
+            fp8_packed=fp8_packed,
+            **fp8_kwargs,
+        )
+
+    @pytest.mark.fast
+    def test_attention_segmented_cte_swa_table_below_one_k_tile_rejected(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+    ):
+        """Reject a masking window whose one-K-tile minimum load exceeds a padded table under 512 tokens.
+
+        M / W / blocks loaded = 4 / 8 / 16. The 64-token window masks, so it cannot be computed
+        as full attention.
+        """
+        with assert_negative_test_case(True, expected_validation_error="needs 16 prior KV blocks"):
+            self._run_matrix_test(
+                test_manager=test_manager,
+                platform_target=platform_target,
+                bs=1,
+                num_q_heads=1,
+                num_kv_heads=1,
+                block_size=32,
+                prior_seg_size=128,
+                head_dim=128,
+                prior_tokens=0,
+                tp_q=True,
+                tp_out=True,
+                dtype=nl.bfloat16,
+                q_active=128,
+                lnc=2,
+                sliding_window=64,
+                force_no_sink=True,
+            )
+
+    # --- >128 blocks per prior segment: load_kv_cache second chunk ---------
+    # load_kv_cache loads block indices in chunks of up to 128 blocks, so 160
+    # blocks per segment (2560 / 16) gives a second chunk with chunk_start=128.
+    # 160 is a whole number of 512-token K tiles (5 x 32 blocks); a partial K
+    # tile would be left uninitialised.
+    def test_attention_segmented_cte_large_prior_blocks_per_seg(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+    ):
+        """Non-SWA, block_size=16, prior_seg_size=2560: 160 blocks load in two chunks."""
+        np.random.seed(42)
+        self._run_matrix_test(
+            test_manager=test_manager,
+            platform_target=platform_target,
+            bs=1,
+            num_q_heads=1,
+            num_kv_heads=1,
+            block_size=16,
+            prior_seg_size=2560,
+            head_dim=128,
+            prior_tokens=2560,
+            tp_q=True,
+            tp_out=True,
+            dtype=nl.bfloat16,
+            q_active=128,
+            lnc=1,
         )
 
 

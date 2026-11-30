@@ -26,6 +26,8 @@ import logging
 import re
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, final
@@ -36,6 +38,7 @@ from typing_extensions import override
 
 from .exceptions import UnimplementedException
 from .metadata_loader import match_model_config_id
+from .profiler_tables import read_profile_summary
 
 
 class MetricName:
@@ -78,35 +81,115 @@ class MetricName:
     CORE_LOCK_DEPLOY_TIME = "CoreLockDeployTime"
     CORE_LOCK_ACQUIRE_TIME = "CoreLockAcquireTime"
     CORE_LOCK_VERSION_CHECK_TIME = "CoreLockVersionCheckTime"
+    # A release that left cores locked until their lease expires: it did not complete, even when sent again, or it did
+    # not unlock cores the attempt's lease still held, as under a lock an older lock helper wrote without an owner, and
+    # which the release then sent naming only their lock's expiry may still have unlocked. Also the release of a commit
+    # refused for reporting no lock expiry that left some of its cores locked.
     CORE_LOCK_RELEASE_FAILED_COUNT = "CoreLockReleaseFailedCount"
+    # A core allocation ended while the outcome of the capture it ran could not be
+    # confirmed; a remote host's cores are then left locked until their lease expires.
+    UNCONFIRMED_STOP_COUNT = "UnconfirmedExecutionStopCount"
+    # Seconds an inference request's cores are locked for once committed: the test's own
+    # hold budget when it declares one, else the default 60 s.
+    HOLD_BUDGET_EFFECTIVE_SECONDS = "HoldBudgetEffectiveSeconds"
+    # Seconds left on the core lease when an attempt's capture phase ended (on the lease
+    # that ends first, for a multi-host attempt), by the controller's count of the lease,
+    # which ends before the lock does on its host. A capture is cut to the lock itself, so
+    # after a slow commit one that legitimately uses its lock can record 0.
+    CAPTURE_LEASE_HEADROOM_TIME = "CaptureLeaseHeadroomTime"
+    # 1 when an attempt's capture counted as completed because, after its result was lost,
+    # every declared capture artifact was found; 0 otherwise.
+    ARTIFACT_PRESENCE_RECOVERY_COUNT = "ArtifactPresenceRecoveryCount"
+    # Members of an attempt whose capture neither reported success nor was recovered from
+    # its declared capture artifacts.
+    MEMBER_CAPTURE_FAILURE_COUNT = "MemberCaptureFailureCount"
     # Core lock contention metrics
     CORE_LOCK_NO_CORES_COUNT = "CoreLockNoCoresCount"
     CORE_LOCK_CONTENTION_WAIT_TIME = "CoreLockContentionWaitTime"
     CORE_LOCK_HOLD_TIME = "CoreLockHoldTime"
     FAILED_HOSTS_COUNT = "FailedHostsCount"
+    # An attempt completed, but removing its remote working directory failed: the directory is left on the host. The
+    # attempt's result stands and no host is counted as failed.
+    REMOTE_CLEANUP_FAILED_COUNT = "RemoteCleanupFailedCount"
+    # Seconds to make a run's virtual environment on its host and install the run's wheels into it, apart from the
+    # upload of the run's files. Recorded only for a run that installs wheels.
+    REMOTE_SETUP_TIME = "RemoteSetupTime"
+    # A multi-node deployment a request claimed and then found unable to run it. The
+    # request no longer claims it while its recorded facts are unchanged; its hosts
+    # are not counted as failed.
+    DEPLOYMENT_INCOMPATIBLE_COUNT = "DeploymentIncompatibleCount"
     RECOVERABLE_HOST_WAIT_TIME = "RecoverableHostWaitTime"
     FLEET_STARTUP_WAIT_TIME = "FleetStartupWaitTime"
     INSTANCE_TYPE = "InstanceType"
-    # Core lock FIFO-queue fairness metrics
+    # Core lock FIFO-queue fairness metrics. The queue wait, and the position and ETA at enqueue, are those of the
+    # acquisition's first poll that found the entry queued; none is recorded when the acquisition never queued.
     CORE_LOCK_QUEUE_WAIT_TIME = "CoreLockQueueWaitTime"
     CORE_LOCK_QUEUE_POSITION_AT_ENQUEUE = "CoreLockQueuePositionAtEnqueue"
     CORE_LOCK_ETA_AT_ENQUEUE = "CoreLockEtaAtEnqueue"
-    # How much longer the caller actually waited in the queue than the
-    # worst-case ETA it was first quoted at enqueue (clamped to >= 0). A
-    # non-zero value signals scheduling inefficiency: the optimistic ETA
-    # under-estimated the real wait.
+    # How much longer the acquisition waited in the queue, from its first queued poll, than the worst-case ETA that
+    # poll quoted (clamped to >= 0). A positive value means the quote under-estimated the wait.
     CORE_LOCK_ETA_OVERRUN_TIME = "CoreLockEtaOverrunTime"
+    # Times the acquisition's polls found the entry bumped to the tail of the queue.
     CORE_LOCK_BUMP_COUNT = "CoreLockBumpCount"
     CORE_LOCK_REENQUEUE_COUNT = "CoreLockReenqueueCount"
+    # Seconds an attempt's soft-joined queue slot was held before its acquisition began, or, when it never began,
+    # before the attempt was abandoned.
+    CORE_LOCK_SOFT_JOIN_HOLD_TIME = "CoreLockSoftJoinHoldTime"
+    # Refreshes of an attempt's soft-joined queue slot that the lock helper answered while the slot was held.
+    CORE_LOCK_SOFT_JOIN_HEARTBEAT_COUNT = "CoreLockSoftJoinHeartbeatCount"
+    # Times the soft-join or a refresh found an attempt's soft-joined queue slot bumped to the tail while the slot was
+    # held, as the lock helper bumps a slot that is not ready once its readiness grace lapses; not counted in
+    # CORE_LOCK_BUMP_COUNT.
+    CORE_LOCK_SOFT_JOIN_BUMP_COUNT = "CoreLockSoftJoinBumpCount"
+    # Seconds, within CORE_LOCK_SOFT_JOIN_HOLD_TIME, that the soft-joined slot was also refreshed as a held entry: a
+    # multi-node group member's, from the first held refresh the lock helper answered once the member's own upload had
+    # ended. A held entry has cores set aside for it only once the helper has placed it, which an entry behind one that
+    # holds the same cores waits for. Not recorded for a slot none of whose held refreshes was answered.
+    CORE_LOCK_SOFT_JOIN_CORES_HELD_TIME = "CoreLockSoftJoinCoresHeldTime"
     CORE_LOCK_HOST_ROTATION_COUNT = "CoreLockHostRotationCount"
+    # Rotations, also counted in CORE_LOCK_HOST_ROTATION_COUNT, of a single host whose worst-case wait grew past its
+    # patience while it acquired its cores, after its upload: unlike a rotation at the soft-join, before any upload,
+    # each throws a finished upload away.
+    CORE_LOCK_PATIENCE_ROTATION_AFTER_UPLOAD_COUNT = "CoreLockPatienceRotationAfterUploadCount"
+    # Rotations, also counted in CORE_LOCK_HOST_ROTATION_COUNT, of an attempt that held its cores and launched no
+    # capture: every capture refused to start; no rendezvous port was free on every member of a multi-node group; or
+    # the check that every member reaches the group's rendezvous could not tell. Unlike a busy queue, these can repeat
+    # until the acquisition deadline for one cause, so each is counted apart.
+    CAPTURE_START_REFUSED_ROTATION_COUNT = "CaptureStartRefusedRotationCount"
+    RENDEZVOUS_PORT_EXHAUSTED_ROTATION_COUNT = "RendezvousPortExhaustedRotationCount"
+    RENDEZVOUS_CHECK_INCONCLUSIVE_ROTATION_COUNT = "RendezvousCheckInconclusiveRotationCount"
     CORE_LOCK_DRAIN_WAIT_TIME = "CoreLockDrainWaitTime"
     # A multi-host commit round that did not lock every member and released the committed ones.
     GROUP_COMMIT_ROLLBACK_COUNT = "GroupCommitRollbackCount"
     # Highest per-member bump / re-enqueue count of a multi-host allocation that locked every member.
     GROUP_MEMBER_MAX_BUMP_COUNT = "GroupMemberMaxBumpCount"
     GROUP_MEMBER_MAX_REENQUEUE_COUNT = "GroupMemberMaxReenqueueCount"
+    # Longest CORE_LOCK_SOFT_JOIN_CORES_HELD_TIME of any member of a multi-host allocation that locked every member; not
+    # recorded when no member's held refresh was answered.
+    GROUP_MEMBER_MAX_CORES_HELD_TIME = "GroupMemberMaxCoresHeldTime"
+    # A multi-host allocation that withdrew every member's queue entry, to try again, because it stayed partially
+    # assembled while a lagging member waited on another queue entry for its stall budget: one datapoint per withdrawal.
+    # Each is also counted in CORE_LOCK_HOST_ROTATION_COUNT.
+    GROUP_STALL_WITHDRAWAL_COUNT = "GroupStallWithdrawalCount"
+    # Seconds a request waited, holding no claim, before claiming again after a multi-host allocation withdrew while a
+    # member waited behind another caller's lease and no other eligible unit was untried: until that lease was due to
+    # end, less the upload a retry takes, and never past the request's deadline. One datapoint per such wait.
+    GROUP_LEASE_BACKOFF_TIME = "GroupLeaseBackoffTime"
+    # Member lock helper calls of a multi-host allocation that were not answered within the answer wait of the cycle
+    # that sent them, each counted once however long it stayed unanswered: one datapoint per allocation, however it
+    # ended.
+    GROUP_UNANSWERED_POLL_COUNT = "GroupUnansweredPollCount"
     # Wall time to prepare every member of a multi-host target concurrently.
     GROUP_PREPARE_TIME = "GroupPrepareTime"
+    # Time from the first submission of a multi-host attempt's member captures until the last member's capture call
+    # began.
+    GROUP_LAUNCH_TIME = "GroupLaunchTime"
+    # Time from the first submission of a multi-host attempt's member captures until every member's capture call had
+    # ended, with a result or without one.
+    GROUP_CAPTURE_TIME = "GroupCaptureTime"
+    # Ranks of a multi-host attempt whose every expected output file was found, non-empty, in the
+    # member downloads being merged into one inference-artifact directory.
+    OUTPUT_COVERAGE_RANK_COUNT = "OutputCoverageRankCount"
 
     # ==========================================================================
     # File transfer metrics
@@ -154,10 +237,10 @@ class MetricName:
     # ==========================================================================
     NEURON_PROFILE_CAPTURE_TIME = "NeuronProfileCaptureTime"
     NEURON_PROFILE_SHOW_TIME = "NeuronProfileShowTime"
-    PROFILE_JSON_GENERATION_TIME = "ProfileJsonGenerationTime"
+    PROFILE_PARQUET_GENERATION_TIME = "ProfileParquetGenerationTime"
 
     # ==========================================================================
-    # Profiler performance metrics (parsed from ntff.json)
+    # Profiler performance metrics (parsed from the Parquet Summary table)
     # ==========================================================================
     INFERENCE_TIME = "InferenceTime"
     ACTIVE_INFERENCE_TIME = "ActiveInferenceTime"
@@ -224,9 +307,24 @@ class MetricName:
     # ==========================================================================
     EXPLORER_PROFILE_URL = "ExplorerProfileURL"
 
+    # ==========================================================================
+    # Fetched-weight metrics
+    # ==========================================================================
+    # Wall time to obtain a weight store's manifest from S3; near zero when the process already holds it.
+    FETCHED_WEIGHT_MANIFEST_TIME = "FetchedWeightManifestTime"
+    # Wall time of the checks that a test's weight files exist on the inference hosts, summed over the attempts.
+    FETCHED_WEIGHT_PRESENCE_CHECK_TIME = "FetchedWeightPresenceCheckTime"
+    # One data point of 1 each time a host that lacks the weight files is given up for another host.
+    FETCHED_WEIGHT_HOST_ROTATION_COUNT = "FetchedWeightHostRotationCount"
+    # Dimension: the id of the weight store the test ran against.
+    FETCHED_WEIGHT_ID = "FetchedWeightId"
+
 
 # Truncate the captured failure reason to keep it queryable as a doc field.
 MAX_FAILURE_REASON_LEN = 240
+
+# Written for a dimension whose value is empty, which EMF rejects (see _emittable_dimensions).
+EMPTY_DIMENSION_VALUE = "unknown"
 
 
 def sanitize_dimension_value(value: str) -> str:
@@ -308,6 +406,22 @@ class IMetricsCollector(ABC):
                 compile_kernel()
         """
         raise UnimplementedException()
+
+    def cumulative_timer(self, name: str) -> "CumulativeTimer":
+        """
+        Context manager for timing a code block that may run several times, recorded as one total.
+
+        Each ``segment()`` adds the time its block takes, whether or not the block raises. On exit the total is
+        recorded as a single data point, and nothing is recorded if no segment ran. A timer that has exited times
+        nothing more: a later segment raises ``RuntimeError``, as entering the timer again does.
+
+        Usage:
+            with collector.cumulative_timer(MetricName.FETCHED_WEIGHT_PRESENCE_CHECK_TIME) as check_timer:
+                for host in hosts:
+                    with check_timer.segment():
+                        check(host)
+        """
+        return CumulativeTimer(self, name)
 
     @abstractmethod
     def record_timer(self, name: str, duration_seconds: float) -> None:
@@ -523,6 +637,12 @@ class MetricsCollector(IMetricsCollector):
             unit: CloudWatch unit
         """
         assert self._metrics_context
+        # The EMF serializer is json.dumps, which rejects numpy scalars. NumPy 2 keeps
+        # float32 through `python_float / np.float32`, so an np.float32 here (e.g. the
+        # validation accuracy) made the whole record unemittable at emit time. .item() gives
+        # the matching python scalar (an int stays an int); other values pass through.
+        if isinstance(value, np.generic):
+            value = value.item()
         self._metrics_context.put_metric(name, value, unit)
 
     @override
@@ -590,7 +710,7 @@ class MetricsCollector(IMetricsCollector):
         assert self._metrics_context
         # Add dimensions
         if self.dimensions:
-            self._metrics_context.set_dimensions([self.dimensions])
+            self._metrics_context.set_dimensions([self._emittable_dimensions()])
 
         # Add kernel parameters as properties
         if self.kernel_params:
@@ -605,6 +725,21 @@ class MetricsCollector(IMetricsCollector):
             self._metrics_context.put_metric(MetricName.ELAPSED_ALL_SEC, elapsed, "Seconds")
 
         return self._metrics_context
+
+    def _emittable_dimensions(self) -> dict[str, str]:
+        """The dimensions with each empty value replaced by EMPTY_DIMENSION_VALUE.
+
+        EMF rejects a dimension set that holds an empty value (InvalidDimensionError), which
+        drops the whole record, so an empty value (e.g. an InstanceType a neuron-ls format did
+        not report) is written as EMPTY_DIMENSION_VALUE with a warning. The dimension set, and
+        with it the CloudWatch series, stays the same. Other values pass through unchanged."""
+        empty = sorted(name for name, value in self.dimensions.items() if not value or not str(value).strip())
+        if empty:
+            self.logger.warning(
+                f"Empty metric dimension(s) {empty} written as {EMPTY_DIMENSION_VALUE!r}: "
+                "EMF rejects empty dimension values"
+            )
+        return {name: EMPTY_DIMENSION_VALUE if name in empty else value for name, value in self.dimensions.items()}
 
     @override
     def parse_artifacts(self, artifact_dir: str, inference_artifact_dir: str, target: str) -> None:
@@ -627,25 +762,7 @@ class MetricsCollector(IMetricsCollector):
         # Parse show-session JSON files for cycle counts
         self._parse_show_session_json_files(artifact_path / inference_artifact_dir)
 
-        # Parse ntff*.json for profiler metrics (MBU, MFU, latency)
-        # Single run produces ntff.json; multiple profiled runs produce ntff_0.json, ntff_1.json, etc.
-        # Use the last file to match the profile_all_runs=False behavior (last execution).
-        inference_path = artifact_path / inference_artifact_dir
-        ntff_path = inference_path / "ntff.json"
-        if not ntff_path.exists():
-            # Multiple profiled runs: find ntff_N.json files and use the last one
-            ntff_numbered = sorted(inference_path.glob("ntff_[0-9]*.json"))
-            ntff_path = ntff_numbered[-1] if ntff_numbered else None
-        if ntff_path:
-            self._parse_ntff_json(ntff_path, target)
-        else:
-            self.logger.debug("No ntff*.json files found")
-            # Always record profiler metrics for consistency
-            self.record_metric(MetricName.MBU_ESTIMATED_PERCENT, -1.0, "Percent")
-            self.record_metric(MetricName.PROFILER_MFU, -1.0, "Percent")
-
-        # Parse total_exec_time from ntff*.json for ActiveInferenceTime
-        self._parse_active_inference_time_from_ntff(artifact_path / inference_artifact_dir)
+        self._parse_profile_summaries(artifact_path / inference_artifact_dir, target)
 
     @override
     def set_test_name(self, test_name: str) -> None:
@@ -704,7 +821,7 @@ class MetricsCollector(IMetricsCollector):
 
             # Parse timing metrics from neuron-explorer commands
             timing_metrics = [
-                (MetricName.PROFILE_JSON_GENERATION_TIME, "PROFILE_JSON_GENERATION_TIME"),
+                (MetricName.PROFILE_PARQUET_GENERATION_TIME, "PROFILE_PARQUET_GENERATION_TIME"),
                 (MetricName.NEURON_PROFILE_CAPTURE_TIME, "NEURON_PROFILE_CAPTURE_TIME"),
                 (MetricName.NEURON_PROFILE_SHOW_TIME, "NEURON_PROFILE_SHOW_TIME"),
             ]
@@ -800,101 +917,80 @@ class MetricsCollector(IMetricsCollector):
         else:
             raise ValueError(f"Unknown target instance family: {target_instance_family}")
 
-    def _parse_ntff_json(self, ntff_path, target: str) -> None:
-        """Parse ntff.json for profiler metrics (summary-json format)."""
+    def _record_profile_summary(self, summary: dict[str, Any], target: str) -> None:
+        """Record last-capture metrics without changing the MFU definition or units."""
+        infer_sec = mbu = mfu = -1.0
         try:
-            # Get hardware specs for the target platform
-            pe_freq, tensor_engine_size = self._get_hardware_specs(target)
+            total_time = summary.get("total_time")
+            if total_time is not None and np.isfinite(total_time) and total_time > 0:
+                infer_sec = float(total_time)
 
-            with open(ntff_path, "r") as f:
-                profiler_data = json.load(f)
+            mbu_estimated = summary.get("mbu_estimated_percent")
+            if mbu_estimated is not None and np.isfinite(mbu_estimated) and mbu_estimated >= 0:
+                mbu = float(mbu_estimated) * 100
 
-            # summary-json format: {"n_hash...": {...}} - get first value
-            profiler_summary = next(iter(profiler_data.values()), {})
-
-            infer_sec = profiler_summary.get("total_time")
-
-            # Record InferenceTime metric
-            if infer_sec is not None and infer_sec > 0:
-                self.record_metric(MetricName.INFERENCE_TIME, float(infer_sec), "Seconds")
-            else:
-                self.record_metric(MetricName.INFERENCE_TIME, -1.0, "Seconds")
-
-            # Getting the MBU from profiler directly
-            mbu_estimated = profiler_summary.get("mbu_estimated_percent")
-            mbu = mbu_estimated if mbu_estimated is not None and mbu_estimated >= 0 else -1
-            self.record_metric(MetricName.MBU_ESTIMATED_PERCENT, float(mbu * 100), "Percent")
-
-            # MFU Calculation
-            actual_flops = float(profiler_summary.get("adjusted_hardware_flops") or 0) - float(
-                profiler_summary.get("adjusted_transpose_flops") or 0
+            # Profiles without Tensor Engine instructions have null FLOP totals.
+            actual_flops = float(summary.get("adjusted_hardware_flops") or 0) - float(
+                summary.get("adjusted_transpose_flops") or 0
             )
-
-            if not infer_sec or infer_sec <= 0 or actual_flops < 0:
-                self.record_metric(MetricName.PROFILER_MFU, -1.0, "None")
-                self.logger.warning("Invalid data for MFU calculation")
-                return
-
-            num_lnc = int(self.dimensions["LNCCores"])
-
-            pe_ops_per_sec = (
-                2 * tensor_engine_size * tensor_engine_size * pe_freq  # 2 ops per PE cycle
-            )
-            max_flops_per_core = pe_ops_per_sec * infer_sec
-            mfu = actual_flops / (max_flops_per_core * num_lnc) if max_flops_per_core > 0 else -1
-
-            self.record_metric(MetricName.PROFILER_MFU, float(mfu * 100), "Percent")
-
+            if infer_sec > 0 and np.isfinite(actual_flops) and actual_flops >= 0:
+                pe_freq, tensor_engine_size = self._get_hardware_specs(target)
+                num_lnc = int(self.dimensions["LNCCores"])
+                max_flops = 2 * tensor_engine_size**2 * pe_freq * infer_sec * num_lnc
+                if max_flops > 0:
+                    mfu = actual_flops / max_flops * 100
         except Exception as e:
-            self.logger.warning(f"Failed to parse ntff.json: {e}")
-            self.record_metric(MetricName.MBU_ESTIMATED_PERCENT, -1.0, "Percent")
-            self.record_metric(MetricName.PROFILER_MFU, -1.0, "Percent")
+            self.logger.warning(f"Failed to calculate profiler summary metrics: {e}")
 
-    def _parse_active_inference_time_from_ntff(self, inference_path) -> None:
-        """Extract ActiveInferenceTime from total_exec_time in ntff summary-json files.
+        # Preserve the host timer when no usable profile duration is available.
+        if infer_sec > 0 or not self.has_metric(MetricName.INFERENCE_TIME):
+            self.record_metric(MetricName.INFERENCE_TIME, infer_sec, "Seconds")
+        self.record_metric(MetricName.MBU_ESTIMATED_PERCENT, mbu, "Percent")
+        self.record_metric(MetricName.PROFILER_MFU, mfu, "Percent")
 
-        Reads all ntff*.json files, extracts total_exec_time from each, applies
-        IQR filtering across samples, and records the filtered average.
-        Falls back to -1.0 with a warning if total_exec_time is not found.
+    def _parse_profile_summaries(self, inference_path: Path, target: str) -> None:
+        """Read each capture's Summary once: last-capture metrics and IQR-filtered active time.
+
+        Directory suffixes number captures, not table shards. Sort them numerically
+        so capture 10 follows 9. A failed last capture must not select an earlier
+        capture's MBU/MFU/latency as a substitute.
         """
-        active_inference_time = -1.0
-        outliers_count = None
-        qcd = None
-        num_samples = None
-        try:
-            inference_dir = Path(inference_path)
-            ntff_files = sorted(inference_dir.glob("ntff*.json"))
-            if not ntff_files:
-                return
+        single = inference_path / "profiler_db"
+        if single.is_dir():
+            profile_dirs = [single]
+        else:
+            profile_dirs = sorted(
+                (
+                    p
+                    for p in inference_path.glob("profiler_db_*")
+                    if p.is_dir() and re.fullmatch(r"profiler_db_\d+", p.name)
+                ),
+                key=lambda p: int(p.name.removeprefix("profiler_db_")),
+            )
 
-            active_times = []
-            for ntff_file in ntff_files:
-                with open(ntff_file, "r") as f:
-                    data = json.load(f)
-                summary = next(iter(data.values()), {})
-                total_exec = summary.get("total_exec_time")
-                if total_exec is not None and total_exec > 0:
+        last_summary: dict[str, Any] = {}
+        active_times = []
+        for profile_dir in profile_dirs:
+            last_summary = {}
+            try:
+                last_summary = read_profile_summary(profile_dir)
+                total_exec = last_summary.get("total_exec_time")
+                if total_exec is not None and np.isfinite(total_exec) and total_exec > 0:
                     active_times.append(float(total_exec))
+                else:
+                    self.logger.warning(f"Missing or invalid total_exec_time in {profile_dir}/Summary")
+            except Exception as e:
+                self.logger.warning(f"Failed to read profiler summary in {profile_dir}: {e}")
 
-            if not active_times:
-                self.logger.warning(
-                    "total_exec_time not found in ntff summary-json; "
-                    "ActiveInferenceTime requires neuron-explorer with summary-json v2+"
-                )
-                return
-
-            active_inference_time, outliers_count, qcd = self._iqr_filtered_average(active_times)
-            num_samples = len(active_times)
-        except Exception as e:
-            self.logger.warning(f"Failed to parse ntff json for ActiveInferenceTime: {e}")
-        finally:
-            self.record_metric(MetricName.ACTIVE_INFERENCE_TIME, active_inference_time, "Seconds")
-            if outliers_count is not None:
-                self.record_metric(MetricName.ACTIVE_INFERENCE_TIME_OUTLIERS, float(outliers_count), "Count")
-            if qcd is not None:
-                self.record_metric(MetricName.ACTIVE_INFERENCE_TIME_QCD, qcd, "None")
-            if num_samples is not None:
-                self.record_metric(MetricName.ACTIVE_INFERENCE_TIME_SAMPLES, num_samples, "Count")
+        self._record_profile_summary(last_summary, target)
+        if active_times:
+            active_time, outliers_count, qcd = self._iqr_filtered_average(active_times)
+            self.record_metric(MetricName.ACTIVE_INFERENCE_TIME, active_time, "Seconds")
+            self.record_metric(MetricName.ACTIVE_INFERENCE_TIME_OUTLIERS, float(outliers_count), "Count")
+            self.record_metric(MetricName.ACTIVE_INFERENCE_TIME_QCD, qcd, "None")
+            self.record_metric(MetricName.ACTIVE_INFERENCE_TIME_SAMPLES, len(active_times), "Count")
+        else:
+            self.record_metric(MetricName.ACTIVE_INFERENCE_TIME, -1.0, "Seconds")
 
     def _iqr_filtered_average(self, cycle_list, core_id: int | None = None) -> tuple[float, int, float]:
         """
@@ -962,6 +1058,38 @@ class _TimerContext:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.duration = time.time() - self.start_time
         self.collector.record_timer(self.name, self.duration)
+        return False  # Don't suppress exceptions
+
+
+@final
+class CumulativeTimer:
+    """Sums the time of its segments and records the total once, on exit, if any segment ran."""
+
+    def __init__(self, collector: IMetricsCollector, name: str):
+        self.collector = collector
+        self.name = name
+        self.total_seconds: float | None = None
+        self._closed = False
+
+    def __enter__(self):
+        if self._closed:
+            raise RuntimeError(f"Cumulative timer {self.name} has already recorded its total")
+        return self
+
+    @contextmanager
+    def segment(self) -> Iterator[None]:
+        if self._closed:
+            raise RuntimeError(f"Cumulative timer {self.name} has already recorded its total")
+        started = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.total_seconds = (self.total_seconds or 0.0) + (time.perf_counter() - started)
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._closed = True
+        if self.total_seconds is not None:
+            self.collector.record_timer(self.name, self.total_seconds)
         return False  # Don't suppress exceptions
 
 

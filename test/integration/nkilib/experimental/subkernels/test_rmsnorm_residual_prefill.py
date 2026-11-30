@@ -16,8 +16,8 @@ from typing import final
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.subkernels.rmsnorm_residual_prefill import rmsnorm_residual_prefill
-from nkilib_src.nkilib.experimental.subkernels.rmsnorm_residual_prefill_torch import (
+from nkilib.experimental.subkernels.rmsnorm_residual_prefill import rmsnorm_residual_prefill
+from nkilib.experimental.subkernels.rmsnorm_residual_prefill_torch import (
     rmsnorm_residual_prefill_torch_ref,
 )
 

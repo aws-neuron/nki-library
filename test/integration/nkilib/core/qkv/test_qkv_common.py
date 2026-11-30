@@ -16,9 +16,10 @@ from typing import Literal, Optional
 
 import nki.language as nl
 import numpy as np
-from nkilib_src.nkilib.core.qkv.qkv import qkv
-from nkilib_src.nkilib.core.qkv.qkv_torch import qkv_torch_ref
-from nkilib_src.nkilib.core.utils.common_types import (
+import torch
+from nkilib.core.qkv.qkv import qkv
+from nkilib.core.qkv.qkv_torch import qkv_torch_ref
+from nkilib.core.utils.common_types import (
     DtypeMode,
     NormType,
     QKNormConfig,
@@ -26,7 +27,7 @@ from nkilib_src.nkilib.core.utils.common_types import (
     QKVWeightLayout,
     QuantizationType,
 )
-from nkilib_src.nkilib.core.utils.kernel_helpers import get_max_positive_value_for_dtype
+from nkilib.core.utils.kernel_helpers import get_max_positive_value_for_dtype
 
 from test.integration.nkilib.utils.tensor_generators import (
     gaussian_tensor_generator,
@@ -118,6 +119,7 @@ def build_qkv_input(
     fp8_min: float = -240.0,
     use_block_kv: bool = False,
     fp8_packed: bool = False,
+    head_split_kv_cache: bool = False,
     num_blocks: Optional[int] = None,
     block_size: Optional[int] = None,
     slot_mapping: Optional[np.ndarray] = None,
@@ -278,11 +280,13 @@ def build_qkv_input(
             )
             if fp8_packed:
                 k_cache = np.zeros((num_blocks, num_kv_heads, block_size // 2, d_head, 2), dtype=cache_np_dtype)
+            elif head_split_kv_cache:
+                k_cache = np.zeros((num_blocks, num_kv_heads, block_size, d_head), dtype=cache_np_dtype)
             elif transpose_k_cache:
                 k_cache = np.zeros((num_blocks * num_kv_heads, d_head, block_size), dtype=cache_np_dtype)
             else:
                 k_cache = np.zeros((num_blocks, block_size, kv_dim), dtype=cache_np_dtype)
-            if fp8_packed:
+            if fp8_packed or head_split_kv_cache:
                 # Head-split V cache: [num_blocks, num_kv_heads, block_size, d_head].
                 v_cache = np.zeros((num_blocks, num_kv_heads, block_size, d_head), dtype=cache_np_dtype)
             else:
@@ -344,6 +348,8 @@ def build_qkv_input(
             result["use_block_kv"] = True
             result["block_size"] = block_size
             result["slot_mapping"] = slot_mapping
+            if head_split_kv_cache:
+                result["head_split_kv_cache"] = True
 
     if qk_norm_pre_rope_config is not None:
         result["qk_norm_pre_rope"] = QKNormConfig(
@@ -692,6 +698,7 @@ def run_qkv_test(
     fp8_min: float = -240.0,
     use_block_kv: bool = False,
     fp8_packed: bool = False,
+    head_split_kv_cache: bool = False,
     num_blocks: int | None = None,
     block_size: int | None = None,
     slot_mapping: np.ndarray | None = None,
@@ -778,6 +785,7 @@ def run_qkv_test(
             fp8_min=fp8_min,
             use_block_kv=use_block_kv,
             fp8_packed=fp8_packed,
+            head_split_kv_cache=head_split_kv_cache,
             num_blocks=num_blocks,
             block_size=block_size,
             transpose_k_cache=transpose_k_cache,
@@ -829,11 +837,13 @@ def run_qkv_test(
                 )
                 if fp8_packed:
                     k_cache = np.zeros((num_blocks, n_kv_heads, block_size // 2, d_head, 2), dtype=cache_dtype)
+                elif head_split_kv_cache:
+                    k_cache = np.zeros((num_blocks, n_kv_heads, block_size, d_head), dtype=cache_dtype)
                 elif not transpose_k_cache:
                     k_cache = np.zeros((num_blocks, block_size, kv_dim), dtype=cache_dtype)
                 else:
                     k_cache = np.zeros((num_blocks * n_kv_heads, d_head, block_size), dtype=cache_dtype)
-                if fp8_packed:
+                if fp8_packed or head_split_kv_cache:
                     v_cache = np.zeros((num_blocks, n_kv_heads, block_size, d_head), dtype=cache_dtype)
                 else:
                     v_cache = np.zeros((num_blocks, block_size, kv_dim), dtype=cache_dtype)
@@ -869,6 +879,8 @@ def run_qkv_test(
     @functools.wraps(qkv_torch_ref)
     def _qkv_torch_ref_with_resolved_dtype_mode(**kwargs):
         kwargs["dtype_mode"] = torch_ref_dtype_mode
+        if fp8_kv_cache and np.dtype(dtype) == np.dtype(np.float16):
+            kwargs["input"] = kwargs["input"].to(torch.float16)
         if _is_fp8_dtype and quantization_type == QuantizationType.STATIC:
             # FP8 input is already quantized. The torch ref will divide by in_scale,
             # so pre-multiply input to compensate: hidden * in_scale / in_scale = hidden.
@@ -876,7 +888,26 @@ def run_qkv_test(
             if in_scale is not None:
                 scale_scalar = float(in_scale.flatten()[0])
                 kwargs["input"] = kwargs["input"] * scale_scalar
-        result = qkv_torch_ref(**kwargs)
+        if head_split_kv_cache:
+            # The reference models only the default [num_blocks, block_size, kv_dim] block cache.
+            # The head-major layout is the same data with (block_size, num_kv_heads) transposed.
+            assert num_blocks is not None and block_size is not None, (
+                "block KV cache requires num_blocks and block_size"
+            )
+            assert n_kv_heads is not None and d_head is not None, "KV cache requires n_kv_heads and d_head"
+            kwargs["head_split_kv_cache"] = False
+            for name in ("k_cache", "v_cache"):
+                kwargs[name] = kwargs[name].new_zeros((num_blocks, block_size, n_kv_heads * d_head))
+            ref_out = qkv_torch_ref(**kwargs)
+            head_major = {
+                name: np.ascontiguousarray(
+                    np.asarray(ref_out[name]).reshape(num_blocks, block_size, n_kv_heads, d_head).transpose(0, 2, 1, 3)
+                )
+                for name in ("k_cache", "v_cache")
+            }
+            result = {**ref_out, **head_major}
+        else:
+            result = qkv_torch_ref(**kwargs)
         # KV-only projection (q_dim==0): the kernel emits no Q output, so drop the empty
         # q_tensor_hbm the ref produces so ref/descriptor output keys match.
         if _is_kv_only and isinstance(result, dict):

@@ -43,20 +43,20 @@ import ml_dtypes
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.experimental.gpt_oss_tail.tail_chunked_megakernel import (
+from nkilib.experimental.gpt_oss_tail.tail_chunked_megakernel import (
     compose_hops,
     gpt_oss_tail_chunked_megakernel,
     owned_row_block,
     owned_rows,
 )
-from nkilib_src.nkilib.experimental.gpt_oss_tail.tail_chunked_megakernel_torch import (
+from nkilib.experimental.gpt_oss_tail.tail_chunked_megakernel_torch import (
     _DETERMINISTIC_DRAW,
     gpt_oss_tail_chunked_ref,
     rank_row_block,
     rmsnorm_tail,
     sample_rows,
 )
-from nkilib_src.nkilib.experimental.topk.chunked_topk import _HW_SORT_AVAILABLE, pick_chunks
+from nkilib.experimental.topk.chunked_topk import _HW_SORT_AVAILABLE, pick_chunks
 from typing_extensions import override
 
 from test.utils.common_dataclasses import (
@@ -346,7 +346,6 @@ def _rank_view(full: dict, rank: int, vtp: int, gbs: int, hops=None, batch_group
 class TestTailChunkedOwnership:
     """Hardware-free gates on the sharding arithmetic itself."""
 
-    @pytest.mark.fast
     @pytest.mark.parametrize("vtp", [8, 16, 128])
     @pytest.mark.parametrize("gbs_mult", [1, 4, 8])
     def test_single_hop_row_ownership_is_identity_and_tiles(self, vtp: int, gbs_mult: int):
@@ -476,7 +475,6 @@ class TestTailChunkedOwnership:
                         assert got == list(range(start, start + rows))
                 assert (seen == 1).all(), "grouped ownership must tile the batch exactly once"
 
-    @pytest.mark.fast
     def test_oracle_ownership_only_permutes_rows(self):
         """Hops and batch groups change WHICH rows a rank owns and nothing else.
 
@@ -948,7 +946,7 @@ class TestTailChunkedMegakernel:
             custom_comparator=comparator,
         )
 
-    @pytest.mark.skip_simulation  # class-B nccl collectives have no CPU-sim backend
+    @pytest.mark.skip_simulation  # the LNC1 core_barrier reports sibling ranks writing different values to one shared_hbm element
     @pytest.mark.parametrize(
         "vtp,gbs,hidden,hidden_actual,v_s,k",
         [

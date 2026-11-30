@@ -31,6 +31,7 @@ import nki.language as nl
 from nki.isa.constants import oob_mode
 
 from ...quantization.fp8_quantize import pre_combine_dequant_scales
+from ...utils.dma_names import dma_name, inst_name
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import (
     PSUM_BANK_SIZE,
@@ -123,6 +124,7 @@ def gate_up_projection_mx_tp_shard_H(
             dst=weight_qtz_sb,
             src=weight_qtz[:, prg_id * cfg.n_H512_tile_sharded : (prg_id + 1) * cfg.n_H512_tile_sharded, :],
             dge_mode=nisa.dge_mode.hwdge,
+            name=dma_name(f"gu_w_shardH_{name_prefix or ''}p{prg_id}"),
         )
         weight_qtz_tv = weight_qtz_sb
 
@@ -159,6 +161,7 @@ def gate_up_projection_mx_tp_shard_H(
                 ],
                 dst=weight_scale_sb[i_quad * SBUF_QUADRANT_SIZE : i_quad * SBUF_QUADRANT_SIZE + 4, :, :],
                 dge_mode=nisa.dge_mode.hwdge,
+                name=dma_name(f"gu_scale_shardH_{name_prefix or ''}p{prg_id}_q{i_quad}"),
             )
         weight_scale_tv = weight_scale_sb
 
@@ -186,7 +189,11 @@ def gate_up_projection_mx_tp_shard_H(
     (ACT engine) to avoid contention with the matmul output copies that follow.
     """
     if cfg.r_I512_tile > 0 and cfg.zero_unused_partitions:
-        nisa.memset(dst=out_sb[:, cfg.n_total_I512_tile - 1, :, :], value=0.0)
+        nisa.memset(
+            dst=out_sb[:, cfg.n_total_I512_tile - 1, :, :],
+            value=0.0,
+            name=inst_name(f"gu_shardH_out_memset_{name_prefix or ''}p{prg_id}"),
+        )
 
     # Loop over BxS tiles (each of size 256)
     for i_BxS_tile in range(n_BxS_tile):
@@ -226,6 +233,9 @@ def gate_up_projection_mx_tp_shard_H(
                         moving_scale=hidden_scale_sb.slice(1, i_H512_tile, i_H512_tile + 1).slice(
                             2, cur_BxS_tile_offset, cur_BxS_tile_offset + cur_BxS_tile_sz
                         ),
+                        name=inst_name(
+                            f"gu_shardH_mm_{name_prefix or ''}t{i_BxS_tile}_h{i_H512_tile}_i{i_I512_tile}_q{i_I_mm_tile}_p{prg_id}"
+                        ),
                     )
 
         # Copy out psum to output sbuf NOTE: final tile may not use all partitions
@@ -264,6 +274,9 @@ def gate_up_projection_mx_tp_shard_H(
                         ),
                         data2=bias_tile_view,
                         op=nl.add,
+                        name=inst_name(
+                            f"gu_shardH_evict_bias_{name_prefix or ''}t{i_BxS_tile}_i{i_I512_tile}_p{prg_id}"
+                        ),
                     )
                 else:
                     nisa.tensor_copy(
@@ -277,6 +290,9 @@ def gate_up_projection_mx_tp_shard_H(
                                 [cur_BxS_tile_sz, _q_width],
                             ]
                         ),
+                        name=inst_name(
+                            f"gu_shardH_evict_copy_{name_prefix or ''}t{i_BxS_tile}_i{i_I512_tile}_p{prg_id}"
+                        ),
                     )
             else:
                 # ── Software quant path (STATIC_MX / ROW_MX): copy psum to sbuf first ──
@@ -287,6 +303,7 @@ def gate_up_projection_mx_tp_shard_H(
                     src=out_psum_lst[i_I512_tile].ap(
                         [[_q_width * cur_BxS_tile_sz, cur_I_pdim_sz], [1, cur_BxS_tile_sz], [cur_BxS_tile_sz, _q_width]]
                     ),
+                    name=inst_name(f"gu_shardH_evict_sq_{name_prefix or ''}t{i_BxS_tile}_i{i_I512_tile}_p{prg_id}"),
                 )
 
     # Receive projection output from the other NC when LNC > 1
@@ -299,8 +316,21 @@ def gate_up_projection_mx_tp_shard_H(
             name=f"{name_prefix}_recv" if name_prefix else None,
             align=SBUF_QUADRANT_SIZE,
         )
-        nisa.sendrecv(src=out_sb, dst=recv, send_to_rank=(1 - prg_id), recv_from_rank=(1 - prg_id), pipe_id=0)
-        nisa.tensor_tensor(dst=out_sb, data1=out_sb, data2=recv, op=nl.add)
+        nisa.sendrecv(
+            src=out_sb,
+            dst=recv,
+            send_to_rank=(1 - prg_id),
+            recv_from_rank=(1 - prg_id),
+            pipe_id=0,
+            name=inst_name(f"gu_shardH_sendrecv_{name_prefix or ''}p{prg_id}"),
+        )
+        nisa.tensor_tensor(
+            dst=out_sb,
+            data1=out_sb,
+            data2=recv,
+            op=nl.add,
+            name=inst_name(f"gu_shardH_reduce_add_{name_prefix or ''}p{prg_id}"),
+        )
 
     # ── Post-matmul dequant (STATIC_MX / ROW_MX): apply w_dequant_scale, input_dequant_scale, bias ──
     # Applied AFTER LNC reduce so bias is added once and scale is applied to the full sum.
@@ -325,6 +355,7 @@ def gate_up_projection_mx_tp_shard_H(
                             data=out_sb[:, i_tile, :, i_q],
                             scale=combined,
                             bias=bias_2d[:, col_idx],
+                            name=inst_name(f"gu_shardH_dq_static_bias_{name_prefix or ''}i{i_tile}_q{i_q}_p{prg_id}"),
                         )
             else:
                 nisa.activation(
@@ -332,6 +363,7 @@ def gate_up_projection_mx_tp_shard_H(
                     op=nl.copy,
                     data=out_sb,
                     scale=combined,
+                    name=inst_name(f"gu_shardH_dq_static_{name_prefix or ''}p{prg_id}"),
                 )
         else:
             # ── ROW_MX: per-row weight scale, then per-token input scale (+ optional bias) ──
@@ -349,6 +381,7 @@ def gate_up_projection_mx_tp_shard_H(
                             operand0=w_dequant_scale[:, i_col : i_col + 1],
                             op1=nl.multiply,
                             operand1=input_dequant_scale[:, :BxS, 0],
+                            name=inst_name(f"gu_shardH_dq_row_stt_{name_prefix or ''}i{i_tile}_q{i_q}_p{prg_id}"),
                         )
 
                         nisa.activation(
@@ -356,6 +389,7 @@ def gate_up_projection_mx_tp_shard_H(
                             op=nl.copy,
                             data=out_sb[:, i_tile, :, i_q],
                             bias=bias_2d[:, i_col],
+                            name=inst_name(f"gu_shardH_dq_row_bias_{name_prefix or ''}i{i_tile}_q{i_q}_p{prg_id}"),
                         )
             else:
                 for i_tile in nl.affine_range(cfg.n_total_I512_tile):
@@ -368,21 +402,35 @@ def gate_up_projection_mx_tp_shard_H(
                             operand0=w_dequant_scale[:, i_col : i_col + 1],
                             op1=nl.multiply,
                             operand1=input_dequant_scale[:, :BxS, 0],
+                            name=inst_name(
+                                f"gu_shardH_dq_row_stt_nobias_{name_prefix or ''}i{i_tile}_q{i_q}_p{prg_id}"
+                            ),
                         )
 
     return out_sb
 
 
-def _lnc_reduce_proj_out(cur_nc_proj_out: nl.NkiTensor, shard_id: int):
+def _lnc_reduce_proj_out(cur_nc_proj_out: nl.NkiTensor, shard_id: int, name_base: str = None):
     """In-place LNC2 reduction of projection output."""
     # SendRecv
     proj_out_recv = nl.ndarray(cur_nc_proj_out.shape, dtype=cur_nc_proj_out.dtype, buffer=nl.sbuf)
     nisa.sendrecv(
-        src=cur_nc_proj_out, dst=proj_out_recv, send_to_rank=(1 - shard_id), recv_from_rank=(1 - shard_id), pipe_id=0
+        src=cur_nc_proj_out,
+        dst=proj_out_recv,
+        send_to_rank=(1 - shard_id),
+        recv_from_rank=(1 - shard_id),
+        pipe_id=0,
+        name=inst_name(f"{name_base}_sendrecv") if name_base is not None else None,
     )
 
     # Reduction, because each NC handled half of contraction (H)
-    nisa.tensor_tensor(dst=cur_nc_proj_out, data1=cur_nc_proj_out, data2=proj_out_recv, op=nl.add)
+    nisa.tensor_tensor(
+        dst=cur_nc_proj_out,
+        data1=cur_nc_proj_out,
+        data2=proj_out_recv,
+        op=nl.add,
+        name=inst_name(f"{name_base}_reduce_add") if name_base is not None else None,
+    )
 
 
 def _alloc_gate_up_weights_sb(
@@ -422,17 +470,19 @@ def _load_gate_up_weights(
     :param gate_up_weights_E_offset: int32[1, 1] @ SB. When provided, gate_up_weights has a leading E dim.
     :return: weight_sb viewed as gate_up_weights.dtype.
     """
+    _dma_name = dma_name(f"gu_w_load_shardH_shard{shard_id}")
     if gate_up_weights_E_offset == None:
         nisa.dma_copy(
             dst=weight_sb,
             src=gate_up_weights[:, :, shard_id : (shard_id + 1) * n_H512_tile_sharded, :],
             dge_mode=nisa.dge_mode.swdge,
+            name=_dma_name,
         )
     else:
         gate_up_weights_view = gate_up_weights.select(dim=0, index=gate_up_weights_E_offset).slice(
             dim=2, start=shard_id * n_H512_tile_sharded, end=(shard_id + 1) * n_H512_tile_sharded
         )
-        nisa.dma_copy(dst=weight_sb, src=gate_up_weights_view, dge_mode=nisa.dge_mode.hwdge)
+        nisa.dma_copy(dst=weight_sb, src=gate_up_weights_view, dge_mode=nisa.dge_mode.hwdge, name=_dma_name)
     return weight_sb.view(gate_up_weights.dtype)
 
 
@@ -480,7 +530,9 @@ def _load_gate_up_scales(
     )  # [E * _pmax//_q_height, 2, n_H512_tiles, I]
 
     token_indices_on_p = nl.ndarray(p_idx_vector.shape, dtype=nl.int32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=token_indices_on_p, src=p_idx_vector)
+    nisa.tensor_copy(
+        dst=token_indices_on_p, src=p_idx_vector, name=inst_name(f"gu_scale_load_shardH_idxcopy_shard{shard_id}")
+    )
     nisa.dma_copy(
         dst=gate_up_scale_sb,
         src=gup_scale_view.ap(
@@ -495,6 +547,7 @@ def _load_gate_up_scales(
             indirect_dim=0,
         ),
         oob_mode=oob_mode.skip,
+        name=dma_name(f"gu_scale_load_shardH_shard{shard_id}"),
     )
 
 
@@ -536,10 +589,16 @@ def _load_gate_up_bias(
     :param gate_up_bias_E_offset: int32[1, 1] @ SB. Scalar offset for expert-indexed bias load.
     :return: bias_sb.
     """
+    _dma_name = dma_name("gu_bias_load_shardH")
     if I < 512:  # when I<512, gate/up bias HBM is not padded so pad it here
-        nisa.memset(dst=bias_sb[:, :, 0, :], value=0.0)
+        nisa.memset(dst=bias_sb[:, :, 0, :], value=0.0, name=inst_name("gu_bias_load_shardH_memset"))
         if gate_up_weights_E_offset == None:
-            nisa.dma_copy(dst=bias_sb[: I // 4, :, :, :], src=gate_up_bias, dge_mode=nisa.dge_mode.hwdge)
+            nisa.dma_copy(
+                dst=bias_sb[: I // 4, :, :, :],
+                src=gate_up_bias,
+                dge_mode=nisa.dge_mode.hwdge,
+                name=_dma_name,
+            )
         else:
             nisa.dma_copy(
                 dst=bias_sb[: I // 4, :, :, :],
@@ -554,10 +613,11 @@ def _load_gate_up_bias(
                     scalar_offset=gate_up_bias_E_offset,
                     indirect_dim=0,
                 ),
+                name=_dma_name,
             )
     else:
         if gate_up_weights_E_offset == None:
-            nisa.dma_copy(dst=bias_sb, src=gate_up_bias, dge_mode=nisa.dge_mode.hwdge)
+            nisa.dma_copy(dst=bias_sb, src=gate_up_bias, dge_mode=nisa.dge_mode.hwdge, name=_dma_name)
         else:
             nisa.dma_copy(
                 dst=bias_sb,
@@ -572,6 +632,7 @@ def _load_gate_up_bias(
                     scalar_offset=gate_up_bias_E_offset,
                     indirect_dim=0,
                 ),
+                name=_dma_name,
             )
     return bias_sb
 
@@ -588,6 +649,7 @@ def process_fused_gate_up_projection_mxfp4(
     gate_dequant_scale: Optional[nl.NkiTensor] = None,
     up_dequant_scale: Optional[nl.NkiTensor] = None,
     input_dequant_scale: Optional[nl.NkiTensor] = None,
+    name_base: str = None,
 ):
     """
     Process gate and up projection, including the activation of gate projection and the final elem-wise multiply:
@@ -691,7 +753,9 @@ def process_fused_gate_up_projection_mxfp4(
     # Perform SendRecv between two NCs to reduce/gather gate_proj results.
     # The SendRecv for up_proj results is postponed for ILP.
     if num_shards > 1:
-        _lnc_reduce_proj_out(gate_proj_out_sb, shard_id)
+        _lnc_reduce_proj_out(
+            gate_proj_out_sb, shard_id, name_base=f"{name_base}_gate_lnc" if name_base is not None else None
+        )
 
     # STATIC_MX: post-matmul dequant + bias (ROW_MX dequant handled inside projection kernel)
     # Fuse scale+bias: out = out * scale + bias in one nisa.activation per (i_tile, i_q) slice.
@@ -707,9 +771,18 @@ def process_fused_gate_up_projection_mxfp4(
                         data=gate_proj_out_sb[:, i_tile, :, i_q],
                         scale=gate_dequant_scale,
                         bias=bias_2d[:, col_idx],
+                        name=inst_name(f"{name_base}_gate_dq_static_bias_i{i_tile}_q{i_q}")
+                        if name_base is not None
+                        else None,
                     )
         else:
-            nisa.activation(dst=gate_proj_out_sb, op=nl.copy, data=gate_proj_out_sb, scale=gate_dequant_scale)
+            nisa.activation(
+                dst=gate_proj_out_sb,
+                op=nl.copy,
+                data=gate_proj_out_sb,
+                scale=gate_dequant_scale,
+                name=inst_name(f"{name_base}_gate_dq_static") if name_base is not None else None,
+            )
 
     # Optionally perform clamping on gate projection results
     if attrs.gate_clamp_upper_limit != None or attrs.gate_clamp_lower_limit != None:
@@ -720,14 +793,22 @@ def process_fused_gate_up_projection_mxfp4(
             operand0=attrs.gate_clamp_upper_limit,
             op1=nl.maximum if attrs.gate_clamp_lower_limit != None else None,
             operand1=attrs.gate_clamp_lower_limit,
+            name=inst_name(f"{name_base}_gate_clamp") if name_base is not None else None,
         )
 
     # Compute activation(gate): it is either silu(gate) or swish(gate), based on attrs.act_fnd
-    nisa.activation(dst=gate_proj_out_sb, op=get_nl_act_fn_from_type(attrs.activation_fn), data=gate_proj_out_sb)
+    nisa.activation(
+        dst=gate_proj_out_sb,
+        op=get_nl_act_fn_from_type(attrs.activation_fn),
+        data=gate_proj_out_sb,
+        name=inst_name(f"{name_base}_gate_act") if name_base is not None else None,
+    )
 
     # Perform SendRecv between two NCs to reduce/gather up_proj results.
     if num_shards > 1:
-        _lnc_reduce_proj_out(up_proj_out_sb, shard_id)
+        _lnc_reduce_proj_out(
+            up_proj_out_sb, shard_id, name_base=f"{name_base}_up_lnc" if name_base is not None else None
+        )
 
     # STATIC_MX: post-matmul dequant + bias (ROW_MX dequant handled inside projection kernel)
     if is_static_quant:
@@ -742,9 +823,18 @@ def process_fused_gate_up_projection_mxfp4(
                         data=up_proj_out_sb[:, i_tile, :, i_q],
                         scale=up_dequant_scale,
                         bias=bias_2d[:, col_idx],
+                        name=inst_name(f"{name_base}_up_dq_static_bias_i{i_tile}_q{i_q}")
+                        if name_base is not None
+                        else None,
                     )
         else:
-            nisa.activation(dst=up_proj_out_sb, op=nl.copy, data=up_proj_out_sb, scale=up_dequant_scale)
+            nisa.activation(
+                dst=up_proj_out_sb,
+                op=nl.copy,
+                data=up_proj_out_sb,
+                scale=up_dequant_scale,
+                name=inst_name(f"{name_base}_up_dq_static") if name_base is not None else None,
+            )
 
     # Optionally perform clamping on up projection results
     if attrs.up_clamp_upper_limit != None or attrs.up_clamp_lower_limit != None:
@@ -755,9 +845,16 @@ def process_fused_gate_up_projection_mxfp4(
             operand0=attrs.up_clamp_upper_limit,
             op1=nl.maximum if attrs.up_clamp_lower_limit != None else None,
             operand1=attrs.up_clamp_lower_limit,
+            name=inst_name(f"{name_base}_up_clamp") if name_base is not None else None,
         )
 
     # Multiply gate and up projection outputs
-    nisa.tensor_tensor(dst=output, data1=gate_proj_out_sb, data2=up_proj_out_sb, op=nl.multiply)
+    nisa.tensor_tensor(
+        dst=output,
+        data1=gate_proj_out_sb,
+        data2=up_proj_out_sb,
+        op=nl.multiply,
+        name=inst_name(f"{name_base}_gateup_mul") if name_base is not None else None,
+    )
 
     return output

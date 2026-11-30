@@ -1,0 +1,9 @@
+{
+  "max_seq_len": 4096,
+  "dim": 2560,
+  "n_layers": 36,
+  "n_heads": 32,
+  "n_kv_heads": 8,
+  "head_dim": 128,
+  "hidden_dim": 9728
+}

@@ -15,10 +15,10 @@
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.collectives.a2av_train.a2av_train_utils import (
+from nkilib.experimental.collectives.a2av_train.a2av_train_utils import (
     _validate_trn3_a2av_group_size,
 )
-from nkilib_src.nkilib.experimental.collectives.a2av_train.permute_a2av_torch import (
+from nkilib.experimental.collectives.a2av_train.permute_a2av_torch import (
     _validate_routed_row_permutation,
 )
 

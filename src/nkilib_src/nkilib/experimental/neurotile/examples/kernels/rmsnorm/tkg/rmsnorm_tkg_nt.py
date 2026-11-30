@@ -22,8 +22,7 @@ from typing import Optional
 import nki
 import nki.isa as nisa
 import nki.language as nl
-
-from nkilib_src.nkilib.experimental import neurotile as nt
+from nkilib.experimental import neurotile as nt
 
 _SHARDING_BXS_THRESHOLD = 18  # Minimum BxS to enable LNC-2 sharding
 _BXS_TILE_F_BUDGET = 1024  # Max F-dim elements per BxS tile (SBUF-fit heuristic)

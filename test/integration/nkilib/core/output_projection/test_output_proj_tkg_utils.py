@@ -23,17 +23,17 @@ Covers branches unreachable via runnable (non-sim-skipped) device shapes:
 
 import nki.language as nl
 import pytest
-from nkilib_src.nkilib.core.output_projection.output_projection_tkg import (
+from nkilib.core.output_projection.output_projection_tkg import (
     OutputProjectionTkgConfig,
     _budget_weight_blocks,
     _budget_weight_blocks_transpose,
     _get_block_sizes_and_offsets,
 )
-from nkilib_src.nkilib.core.output_projection.output_projection_tkg_mx_impl import (
+from nkilib.core.output_projection.output_projection_tkg_mx_impl import (
     _calculate_head_folded_dimensions,
 )
-from nkilib_src.nkilib.core.utils.allocator import BufferManager
-from nkilib_src.nkilib.core.utils.common_types import QuantizationType
+from nkilib.core.utils.allocator import BufferManager
+from nkilib.core.utils.common_types import QuantizationType
 
 
 @pytest.mark.fast
@@ -90,7 +90,7 @@ def test_get_block_sizes_and_offsets_exact_multiple():
     assert offsets == [0, 2048]
 
 
-@pytest.mark.fast
+@pytest.mark.fast(cases=[{"D": 3}])
 @pytest.mark.parametrize("D", [3, 5, 6])
 def test_calculate_head_folded_dimensions_no_valid_fold(D):
     """When no valid partition size (128/64/32) is divisible by D, FOLD_FACTOR

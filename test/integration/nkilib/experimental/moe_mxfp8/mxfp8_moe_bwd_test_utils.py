@@ -28,19 +28,17 @@ import math
 
 import nki.language as nl
 import numpy as np
-from nkilib_src.nkilib.experimental.moe.bwd.moe_bwd_parameters import (
+from nkilib.experimental.moe.bwd.moe_bwd_parameters import (
     ActFnType,
     AffinityOption,
     ClampLimits,
     ShardOption,
     SkipMode,
 )
-from nkilib_src.nkilib.experimental.moe_mxfp8.bwd.config import MXFP8MOEBwdConfig
-from nkilib_src.nkilib.experimental.moe_mxfp8.config_helpers import ExecutionMode
-from nkilib_src.nkilib.experimental.moe_mxfp8.fwd.blockwise_mm_forward_mxfp8_torch import (
-    _dynamic_checkpoint_extent,
-)
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
+from nkilib.experimental.moe_mxfp8._config_helpers import BWD_PHASE_NAMES, phase_presets
+from nkilib.experimental.moe_mxfp8.bwd.config import MXFP8MOEBwdConfig
+from nkilib.experimental.moe_mxfp8.config_helpers import ExecutionMode
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
     QuantScheme,
     TensorDescriptor,
     TensorOrientation,
@@ -51,6 +49,7 @@ from test.integration.nkilib.experimental.moe.test_bwmm_bwd_common import (
     _generate_fwd_golden,
     generate_token_position_to_id_and_experts,
 )
+from test.integration.nkilib.experimental.moe_mxfp8.mxfp8_moe_validated_common import routed_live_rows
 from test.utils.mx_utils import quantize_mx_golden
 
 # ============================================================================
@@ -154,11 +153,14 @@ def build_mxfp8_moe_bwd_inputs(
     fast_dma_transpose=False,
     swizzle_modes=None,
     pe_transpose_only=False,
-    quant_scheme=QuantScheme.WRAPX,
+    quant_scheme=QuantScheme._1x32,
     num_valid_tokens=None,
     num_static_block=None,
     gate_up_weight_orientation=None,
     down_weight_orientation=None,
+    token_offset=None,
+    num_window_tokens=0,
+    activation_type=ActFnType.SiLU,
 ):
     T, H, I_TP, E, B = tokens, hidden, intermediate, expert, block_size
     base = moe_bwd_config if moe_bwd_config is not None else MXFP8MOEBwdConfig()
@@ -194,14 +196,25 @@ def build_mxfp8_moe_bwd_inputs(
 
     expert_affinities_masked = (np.random.random_sample([T, E]) * token_experts).astype(dtype)
     valid_tokens = None
-    if num_valid_tokens is not None:
-        assert single_expert_dense, "num_valid_tokens is only supported on the single_expert_dense path"
+    if num_valid_tokens is not None and not single_expert_dense:
+        # Routed counts token_position_to_id rows; a negative count is the live blocks'.
+        if num_valid_tokens < 0:
+            num_valid_tokens = routed_live_rows(token_experts, B, N)
+        valid_tokens = np.array([num_valid_tokens], dtype=np.int32)
+    elif num_valid_tokens is not None:
         assert num_valid_tokens > 0, f"num_valid_tokens must be positive, got {num_valid_tokens}"
         valid_tokens = np.array([num_valid_tokens], dtype=np.int32)
         # With zero affinity a padding token contributes nothing to the weight gradients
         # or to d_hidden, so the reference matches the kernel on the blocks it skips.
         # d_affinity carries no such factor, which is why it is compared masked.
         expert_affinities_masked[min(num_valid_tokens, T) :] = 0
+    if token_offset is not None:
+        # A static window at a runtime row: the caller owns [token_offset,
+        # token_offset + num_window_tokens), so every other row carries zero affinity.
+        assert single_expert_dense and num_valid_tokens is None, "token_offset is dense-only, without num_valid_tokens"
+        assert num_static_block is not None, "token_offset requires num_static_block (the window length in blocks)"
+        expert_affinities_masked[:token_offset] = 0
+        expert_affinities_masked[token_offset + num_window_tokens :] = 0
     hidden_states = np.random.random_sample([T, H]).astype(dtype)
     grad_output = np.random.uniform(-1.0, 1.0, size=[T, H]).astype(dtype)
 
@@ -209,7 +222,9 @@ def build_mxfp8_moe_bwd_inputs(
     down_proj_bias = None
     if bias:
         gate_up_proj_bias = np.random.uniform(-0.1, 0.1, size=[E, 2, I_TP]).astype(dtype)
-        down_proj_bias = np.random.uniform(-0.1, 0.1, size=[E, H]).astype(dtype)
+        # The down bias reaches the backward only through the affinity gradient's
+        # dY . b term; +-1 keeps that term comparable to the rest of the gradient.
+        down_proj_bias = np.random.uniform(-1.0, 1.0, size=[E, H]).astype(dtype)
 
     fwd_clamp_limits = clamp_limits if clamp_limits is not None else ClampLimits()
     _, gate_up_proj_act_checkpoint_T, _ = _generate_fwd_golden(
@@ -232,16 +247,6 @@ def build_mxfp8_moe_bwd_inputs(
         down_proj_bias=down_proj_bias,
         clamp_limits=fwd_clamp_limits,
     )
-    if num_valid_tokens is not None:
-        produced_blocks, shortened_rows = _dynamic_checkpoint_extent(
-            T,
-            B,
-            valid_tokens,
-            num_static_block,
-        )
-        if shortened_rows is not None:
-            gate_up_proj_act_checkpoint_T[produced_blocks - 1, :, :, shortened_rows:] = 0
-
     # The shared BF16 forward golden emits [N, 2, I_TP, B]; the MXFP8 forward
     # and backward checkpoint contract is token-major [N, 2, B, I_TP].
     gate_up_proj_act_checkpoint_T = np.ascontiguousarray(gate_up_proj_act_checkpoint_T.transpose(0, 1, 3, 2))
@@ -254,6 +259,9 @@ def build_mxfp8_moe_bwd_inputs(
             down_proj_weights,
             quant_scheme,
         )
+        # Feed the kernel the FP8 quantize_mxfp8 output layout: gate_up
+        # [E, 2*I_TP/4, H*4], down [E, H/4, I_TP*4].
+        gate_up_data, down_data = (w.view(str(w.dtype).removesuffix("_x4")) for w in (gate_up_data, down_data))
     else:
         gate_up_data = (
             np.ascontiguousarray(gate_and_up_proj_weights.transpose(0, 3, 2, 1))
@@ -271,18 +279,20 @@ def build_mxfp8_moe_bwd_inputs(
     # Collapse every non-tensor knob into the fused backward config. Phase configs and
     # transpose modes come from ``base``; swizzle modes come from ``swizzle_modes``.
     # spill/reload and scale packing are per-phase settings, not config-level ones.
-    for phase_config in (base.phase1_config, base.phase2_config, base.phase3_config, base.phase4_config):
-        phase_config.spill_reload = spill_reload
-        phase_config.enable_scale_packing = use_scale_packing
+    for phase_config in phase_presets(base, BWD_PHASE_NAMES):
+        if phase_config is not None:
+            phase_config.spill_reload = spill_reload
+            phase_config.enable_scale_packing = use_scale_packing
     config = MXFP8MOEBwdConfig(
         affinity_option=AffinityOption.AFFINITY_ON_I,
         shard_option=ShardOption.SHARD_ON_FREE,
-        activation_type=ActFnType.SiLU,
+        activation_type=activation_type,
         accumulate_hidden_states_grad=top_k != 1,
         execution_mode=(ExecutionMode.DENSE_MOE if single_expert_dense else ExecutionMode.ROUTED_MOE),
         num_static_block=base.num_static_block if num_static_block is None else num_static_block,
         fast_dma_transpose=fast_dma_transpose,
         pe_transpose_only=pe_transpose_only,
+        skip_grad_initialization=base.skip_grad_initialization,
         skip_dma=skip_dma,
         bias=bias,
         clamp_limits=clamp_limits if clamp_limits is not None else ClampLimits(),
@@ -290,15 +300,20 @@ def build_mxfp8_moe_bwd_inputs(
         phase2_config=base.phase2_config,
         phase3_config=base.phase3_config,
         phase4_config=base.phase4_config,
+        phase1_block_configs=base.phase1_block_configs,
+        phase2_block_configs=base.phase2_block_configs,
+        phase3_block_configs=base.phase3_block_configs,
+        phase4_block_configs=base.phase4_block_configs,
         phase3_transpose_mode=base.phase3_transpose_mode,
         phase4_transpose_mode=base.phase4_transpose_mode,
+        # The kernel requires weight TDs to carry the phase-config scheme.
         gate_up_weight_td=(
-            TensorDescriptor(orientation=TensorOrientation.K_BY_F)
+            TensorDescriptor(orientation=TensorOrientation.K_BY_F, quant_scheme=base.quant_scheme)
             if gate_up_weight_orientation == TensorOrientation.K_BY_F
             else None
         ),
         down_weight_td=(
-            TensorDescriptor(orientation=TensorOrientation.K_BY_F)
+            TensorDescriptor(orientation=TensorOrientation.K_BY_F, quant_scheme=base.quant_scheme)
             if down_weight_orientation == TensorOrientation.K_BY_F
             else None
         ),
@@ -334,6 +349,10 @@ def build_mxfp8_moe_bwd_inputs(
         inputs["down_weight_scales"] = down_scales
     if valid_tokens is not None:
         inputs["num_valid_tokens"] = valid_tokens
+    if token_offset is not None:
+        inputs["token_offset"] = np.array([token_offset], dtype=np.int32)
+    if bias:
+        inputs["down_proj_bias"] = down_proj_bias
 
     if prequantize_weights:
         return inputs, gate_and_up_proj_weights, down_proj_weights

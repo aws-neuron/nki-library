@@ -33,7 +33,7 @@ import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.core.utils.interleave_copy import interleave_copy
+from nkilib.core.utils.interleave_copy import interleave_copy
 
 from test.utils.common_dataclasses import CompilerArgs
 from test.utils.pytest_parametrize import pytest_parametrize

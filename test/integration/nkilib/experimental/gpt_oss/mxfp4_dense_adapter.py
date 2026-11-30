@@ -50,7 +50,7 @@ Contraction shapes (from mx_matmul + the two projection refs):
 
 import numpy as np
 import torch
-from nkilib_src.nkilib.core.utils.mx_torch_common import unpack_float4_x4
+from nkilib.core.utils.mx_torch_common import unpack_float4_x4
 
 from test.utils.mx_utils import maybe_unpack64_gate_up_scale
 

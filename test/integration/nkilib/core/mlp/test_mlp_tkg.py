@@ -27,8 +27,8 @@ except ImportError:
 
 import nki.language as nl
 import pytest
-from nkilib_src.nkilib.core.mlp.mlp import mlp as mlp_kernel
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.mlp.mlp import mlp as mlp_kernel
+from nkilib.core.utils.common_types import (
     ActFnType,
     ComputationMode,
     DtypeMode,
@@ -202,7 +202,7 @@ nki_tkg_fused_norm_mlp_kernel_spmd_vnc1_params = [
     # Bias test with larger BxS
   	[1, 32, 2, 8192, 512, nl.bfloat16, None, QuantizationType.NONE, None, NormType.RMS_NORM, False, False, ActFnType.SiLU, False, True, True, True, False, True, True, False, False, False],
     # small H test
-    pytest.param(1, 1, 1, 256, 448, nl.bfloat16, None, QuantizationType.NONE, None, NormType.NO_NORM, False, False, ActFnType.SiLU, False, False, False, False, False, True, True, False, False, False, marks=pytest.mark.fast),
+    pytest.param(1, 1, 1, 256, 448, nl.bfloat16, None, QuantizationType.NONE, None, NormType.NO_NORM, False, False, ActFnType.SiLU, False, False, False, False, False, True, True, False, False, False),
 ]
 
 nki_tkg_fused_norm_mlp_kernel_spmd_vnc2_swap_perms = [
@@ -725,6 +725,14 @@ def _mlp_tkg_sbuf_wrapper_kernel(
     transposed_out: bool = False,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
     gate_up_w_layout: MLPGateUpWeightLayout = MLPGateUpWeightLayout.CONTIGUOUS,
+    lora_gate_A=None,
+    lora_gate_B=None,
+    lora_up_A=None,
+    lora_up_B=None,
+    lora_down_A=None,
+    lora_down_B=None,
+    adapter_ids=None,
+    lora_shared_adapter: bool = False,
 ) -> list[nl.NkiTensor]:
     """Wrapper for testing SBUF input or SBUF output paths.
 
@@ -776,6 +784,14 @@ def _mlp_tkg_sbuf_wrapper_kernel(
         transposed_out=transposed_out,
         dtype_mode=dtype_mode,
         gate_up_w_layout=gate_up_w_layout,
+        lora_gate_A=lora_gate_A,
+        lora_gate_B=lora_gate_B,
+        lora_up_A=lora_up_A,
+        lora_up_B=lora_up_B,
+        lora_down_A=lora_down_A,
+        lora_down_B=lora_down_B,
+        adapter_ids=adapter_ids,
+        lora_shared_adapter=lora_shared_adapter,
     )
 
     if store_output_in_sbuf:
@@ -825,6 +841,14 @@ def _mlp_tkg_direct_no_sbm_kernel(
     transposed_out: bool = False,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
     gate_up_w_layout: MLPGateUpWeightLayout = MLPGateUpWeightLayout.CONTIGUOUS,
+    lora_gate_A=None,
+    lora_gate_B=None,
+    lora_up_A=None,
+    lora_up_B=None,
+    lora_down_A=None,
+    lora_down_B=None,
+    adapter_ids=None,
+    lora_shared_adapter: bool = False,
 ) -> list[nl.NkiTensor]:
     """Build MLPParameters directly and invoke mlp_tkg with ``sbm=None``.
 
@@ -833,8 +857,8 @@ def _mlp_tkg_direct_no_sbm_kernel(
     through it. This wrapper calls ``mlp_tkg`` directly with ``sbm=None`` to cover
     that arc. The ``sbm`` kwarg (from the standard kernel_input dict) is ignored.
     """
-    from nkilib_src.nkilib.core.mlp.mlp_parameters import MLPParameters as _MLPParameters
-    from nkilib_src.nkilib.core.mlp.mlp_tkg.mlp_tkg import mlp_tkg as _mlp_tkg
+    from nkilib.core.mlp.mlp_parameters import MLPParameters as _MLPParameters
+    from nkilib.core.mlp.mlp_tkg.mlp_tkg import mlp_tkg as _mlp_tkg
 
     params = _MLPParameters(
         hidden_tensor=hidden_tensor,
@@ -877,6 +901,14 @@ def _mlp_tkg_direct_no_sbm_kernel(
         dtype_mode=dtype_mode,
         gate_up_w_layout=gate_up_w_layout,
         use_folded_mx_scales=use_folded_mx_scales,
+        lora_gate_A=lora_gate_A,
+        lora_gate_B=lora_gate_B,
+        lora_up_A=lora_up_A,
+        lora_up_B=lora_up_B,
+        lora_down_A=lora_down_A,
+        lora_down_B=lora_down_B,
+        adapter_ids=adapter_ids,
+        lora_shared_adapter=lora_shared_adapter,
     )
 
     out = nl.ndarray(
@@ -1652,6 +1684,54 @@ class TestMlpTkgKernel:
             use_tkg_down_proj_optimized_layout=False,
         )
 
+    # Single-token dense calls (T == 1) with gate/up column tiling off now run the
+    # down projection in column-tiling mode (_use_b1_down_column_tiling). Cover the
+    # mixed setting at LNC 1 and 2, with and without fused add + RMSNorm, at a small
+    # sim-friendly shape and at a 2048-hidden decoder shape.
+    @pytest.mark.parametrize(
+        "vnc_degree,hidden,intermediate,fused_add",
+        [
+            pytest.param(2, 1024, 448, False, marks=pytest.mark.fast),
+            pytest.param(1, 1024, 448, False),
+            pytest.param(2, 1024, 448, True),
+            pytest.param(2, 2048, 1536, True),
+            pytest.param(1, 2048, 1536, True),
+        ],
+    )
+    def test_mlp_tkg_single_token_down_column_tiling(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        vnc_degree: int,
+        hidden: int,
+        intermediate: int,
+        fused_add: bool,
+    ):
+        self._run_validated_mlp_tkg(
+            test_manager=test_manager,
+            platform_target=platform_target,
+            vnc_degree=vnc_degree,
+            batch=1,
+            seqlen=1,
+            hidden=hidden,
+            intermediate=intermediate,
+            dtype=nl.bfloat16,
+            quant_dtype=None,
+            quant_type=QuantizationType.NONE,
+            norm_type=NormType.RMS_NORM if fused_add else NormType.NO_NORM,
+            fused_add=fused_add,
+            store_add=fused_add,
+            act_fn_type=ActFnType.SiLU,
+            skip_gate=False,
+            gate_bias=False,
+            up_bias=False,
+            down_bias=False,
+            norm_bias=False,
+            use_tkg_gate_up_proj_column_tiling=False,
+            use_tkg_down_proj_column_tiling=False,
+            use_tkg_down_proj_optimized_layout=False,
+        )
+
     # ============================================================================
     # TKG FP8 ROW Sweep Tests
     # ============================================================================
@@ -1930,9 +2010,9 @@ class TestMlpTkgKernel:
         # STATIC_MX: large I
         pytest.param(2, 1, 1, 8192, 3584, QuantizationType.STATIC_MX, NormType.RMS_NORM, False, False, False, marks=pytest.mark.fast),
         # ROW_MX: SBUF path (RMS_NORM), single token
-        pytest.param(2, 1, 1, 5120, 384, QuantizationType.ROW_MX, NormType.RMS_NORM, False, False, False, marks=pytest.mark.fast),
+        pytest.param(2, 1, 1, 5120, 384, QuantizationType.ROW_MX, NormType.RMS_NORM, False, False, False, marks=pytest.mark.fast(cases=[{"platform_target": Platforms.TRN2}])),
         # ROW_MX: HBM path (NO_NORM)
-        pytest.param(2, 4, 1, 5120, 384, QuantizationType.ROW_MX, NormType.NO_NORM, False, False, False, marks=pytest.mark.fast),
+        pytest.param(2, 4, 1, 5120, 384, QuantizationType.ROW_MX, NormType.NO_NORM, False, False, False, marks=pytest.mark.fast(cases=[{"platform_target": Platforms.TRN2}])),
         # ROW_MX: SBUF path with bias
         pytest.param(2, 4, 1, 5120, 384, QuantizationType.ROW_MX, NormType.RMS_NORM, True, True, True, marks=pytest.mark.fast),
         # ROW_MX: large I (real model config)
@@ -1946,7 +2026,7 @@ class TestMlpTkgKernel:
         [2, 64, 1, 8192, 448, QuantizationType.STATIC_MX, NormType.RMS_NORM, False, False, False],
         [2, 512, 1, 8192, 3584, QuantizationType.STATIC_MX, NormType.RMS_NORM, False, False, False],
         # qwen3_32b ROW_MX: B=4 and B=64 with I=400
-        pytest.param(2, 4, 1, 5120, 400, QuantizationType.ROW_MX, NormType.RMS_NORM, False, False, False, marks=pytest.mark.fast),
+        pytest.param(2, 4, 1, 5120, 400, QuantizationType.ROW_MX, NormType.RMS_NORM, False, False, False, marks=pytest.mark.fast(cases=[{"platform_target": Platforms.TRN2}])),
         pytest.param(2, 64, 1, 5120, 400, QuantizationType.ROW_MX, NormType.RMS_NORM, False, False, False, marks=pytest.mark.fast),
         # HBM no-norm path: higher batch
         pytest.param(2, 8, 1, 8192, 448, QuantizationType.STATIC_MX, NormType.NO_NORM, False, False, False, marks=pytest.mark.fast),
@@ -2817,10 +2897,10 @@ class TestMlpTkgModel:
         makes contraction order load-bearing (modelled NRMSE > 1.0).
         """
         import numpy as np
-        from nkilib_src.nkilib.core.mlp.mlp_tkg import mlp_tkg as _mlp_tkg_mod
-        from nkilib_src.nkilib.core.mlp.mlp_tkg.mlp_tkg import mlp_tkg_llama3_70b_high_batch
-        from nkilib_src.nkilib.core.mlp.mlp_torch import mlp_torch_ref
-        from nkilib_src.nkilib.core.utils.torch_ref_wrapper import torch_ref_wrapper
+        from nkilib.core.mlp.mlp_tkg import mlp_tkg as _mlp_tkg_mod
+        from nkilib.core.mlp.mlp_tkg.mlp_tkg import mlp_tkg_llama3_70b_high_batch
+        from nkilib.core.mlp.mlp_torch import mlp_torch_ref
+        from nkilib.core.utils.torch_ref_wrapper import torch_ref_wrapper
 
         from test.integration.nkilib.core.mlp.test_mlp_common import build_fused_norm_mlp
         from test.utils.simulation_setup import simulate_kernel
@@ -2888,7 +2968,7 @@ class TestMlpTkgModel:
         mlp_tkg_mod: Any = _mlp_tkg_mod
         mlp_tkg_mod.mlp_tkg_llama3_70b_high_batch = _counting_high_batch
         try:
-            kernel_outputs = simulate_kernel(mlp_kernel, cleaned_input, lnc_count=2)
+            kernel_outputs = simulate_kernel(mlp_kernel, cleaned_input, lnc_count=2, platform_target=platform_target)
         finally:
             mlp_tkg_mod.mlp_tkg_llama3_70b_high_batch = original_high_batch
 
@@ -2991,10 +3071,10 @@ class TestMlpTkgModel:
            noise at high mean|b|, so the seed is pinned rather than swept.
         """
         import numpy as np
-        from nkilib_src.nkilib.core.mlp.mlp_tkg import mlp_tkg as _mlp_tkg_mod
-        from nkilib_src.nkilib.core.mlp.mlp_tkg.mlp_tkg import mlp_tkg_llama3_70b_high_batch
-        from nkilib_src.nkilib.core.mlp.mlp_torch import mlp_torch_ref
-        from nkilib_src.nkilib.core.utils.torch_ref_wrapper import torch_ref_wrapper
+        from nkilib.core.mlp.mlp_tkg import mlp_tkg as _mlp_tkg_mod
+        from nkilib.core.mlp.mlp_tkg.mlp_tkg import mlp_tkg_llama3_70b_high_batch
+        from nkilib.core.mlp.mlp_torch import mlp_torch_ref
+        from nkilib.core.utils.torch_ref_wrapper import torch_ref_wrapper
 
         from test.integration.nkilib.core.mlp.test_mlp_common import build_fused_norm_mlp
         from test.utils.simulation_setup import simulate_kernel
@@ -3073,7 +3153,7 @@ class TestMlpTkgModel:
         # The context manager restores the original symbol so other tests in the
         # same worker are unaffected.
         with patch.object(_mlp_tkg_mod, "mlp_tkg_llama3_70b_high_batch", _counting_high_batch):
-            kernel_outputs = simulate_kernel(mlp_kernel, cleaned_input, lnc_count=2)
+            kernel_outputs = simulate_kernel(mlp_kernel, cleaned_input, lnc_count=2, platform_target=platform_target)
 
         assert dispatch_call_count[0] > 0, (
             "mlp_tkg_llama3_70b_high_batch was NEVER called during the kernel "

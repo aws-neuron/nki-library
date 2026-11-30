@@ -18,10 +18,12 @@ import nki.isa as nisa
 import nki.language as nl
 
 from ...core.utils.allocator import SbufManager, sizeinbytes
+from ...core.utils.kernel_assert import kernel_assert
 from ...core.utils.kernel_helpers import div_ceil
 from .conv3d_bwd_helpers import (
     _ACC_DTYPE,
     _ACC_DTYPE_SIZE,
+    _DW_PW_TP_BANKS,
     _NUM_PSUM_BANKS,
     _PSUM_BANK_FMAX,
     _SBUF_HEADROOM,
@@ -31,7 +33,9 @@ from .conv3d_bwd_helpers import (
     _co_chunks,
     _cross_core_reduce_dw,
     _dw_hbm_view,
+    _dw_pw_blocks,
     _pe_transpose,
+    _plan_dw_pointwise_strided,
     _psum_offsets,
     _pw_dx_contract,
     _pw_dx_store,
@@ -1011,8 +1015,9 @@ def _dwps_alloc(cfg: Conv3dBwdConfig, dy: nl.NkiTensor, x_in: nl.NkiTensor, sbm:
     # Number of ho_base row-tiles stacked into one identity-matmul transpose so the
     G_cap = max(1, P_MAX // k_full)
 
-    rows_per_tile = max(1, min(P_MAX // W_out, H_out)) if W_out <= P_MAX else 1
-    ptile = rows_per_tile * W_out
+    cols_per_tile = min(P_MAX, W_out)
+    rows_per_tile = max(1, min(P_MAX // cols_per_tile, H_out))
+    ptile = rows_per_tile * cols_per_tile
 
     dw = nl.ndarray(shape=(cfg.K_d, K_h, K_w, C_in, C_out), dtype=dtype, buffer=nl.shared_hbm)
     db = nl.ndarray(shape=(C_out,), dtype=dy.dtype, buffer=nl.shared_hbm) if compute_db else None
@@ -1094,6 +1099,7 @@ def _dwps_alloc(cfg: Conv3dBwdConfig, dy: nl.NkiTensor, x_in: nl.NkiTensor, sbm:
         "imgs_per_pack": imgs_per_pack,
         "k_full": k_full,
         "G_cap": G_cap,
+        "cols_per_tile": cols_per_tile,
         "rows_per_tile": rows_per_tile,
         "ptile": ptile,
         "dw": dw,
@@ -1216,6 +1222,7 @@ def _dwps_compute(
     imgs_per_pack = st["imgs_per_pack"]
     k_full = st["k_full"]
     G_cap = st["G_cap"]
+    cols_per_tile = st["cols_per_tile"]
     rows_per_tile = st["rows_per_tile"]
     ptile = st["ptile"]
     dw = st["dw"]
@@ -1272,18 +1279,24 @@ def _dwps_compute(
                         src=xb.slice(dim=1, start=ih_lo, end=ih_hi, step=1),
                     )
 
-        def _build_xcol_group(grp: list[int], xpad_slot: int, xcol_slot: int) -> None:
+        def _build_xcol_group(
+            grp: list[int],
+            xpad_slot: int,
+            xcol_slot: int,
+            width_start: int,
+            width_len: int,
+        ) -> None:
             rows = min(rows_per_tile, H_out - grp[0])
-            pt = rows * W_out
+            pt = rows * width_len
             gk = len(grp) * pack_k
             xpad_band = xpad_bufs[xpad_slot]
             xcol = xcol_bufs[xcol_slot]
             for kh in range(K_h):
                 for kw in range(K_w):
                     col_base = (kh * K_w + kw) * gk
-                    base = kh * W_pad + kw
+                    base = kh * W_pad + width_start * stride_w + kw
                     xpad_row = xpad_band.ap(
-                        pattern=[[band_ci_stride, gk], [stride_h * W_pad, rows], [stride_w, W_out]],
+                        pattern=[[band_ci_stride, gk], [stride_h * W_pad, rows], [stride_w, width_len]],
                         offset=base,
                     )
                     nisa.nc_matmul(
@@ -1296,32 +1309,39 @@ def _dwps_compute(
                         dst=xcol[:pt, col_base : col_base + gk], src=tp_scratch[:pt, :gk], engine=nisa.scalar_engine
                     )
 
-        _AHEAD = _PIPE_DEGREE - 1
         _skip = preloaded if pack_start == 0 else 0
-        for j in range(min(_AHEAD, len(groups))):
-            if j >= _skip:
-                _load_group(groups[j], j % _XPAD_DEGREE)
-            _build_xcol_group(groups[j], j % _XPAD_DEGREE, j % _XCOL_DEGREE)
-        for gr_idx, grp in enumerate(groups):
-            xcol_slot = gr_idx % _XCOL_DEGREE
-            xcol_buf = xcol_bufs[xcol_slot]
-            rows = min(rows_per_tile, H_out - grp[0])
-            pt = rows * W_out
-            gk = len(grp) * pack_k
+        # Units are (group, width tile). Unit u + _AHEAD's x-pad load and xcol build are issued
+        # before unit u's matmuls so they overlap compute.
+        widths = [(w0, min(cols_per_tile, W_out - w0)) for w0 in range(0, W_out, cols_per_tile)]
+        units = [(gr_idx, wi) for gr_idx in range(len(groups)) for wi in range(len(widths))]
+        _AHEAD = _PIPE_DEGREE - 1
 
-            nxt = gr_idx + _AHEAD
-            if nxt < len(groups):
-                nxt_xpad = nxt % _XPAD_DEGREE
-                _load_group(groups[nxt], nxt_xpad)
-                _build_xcol_group(groups[nxt], nxt_xpad, nxt % _XCOL_DEGREE)
+        def _issue_unit(u: int) -> None:
+            gr_idx, wi = units[u]
+            if wi == 0 and gr_idx >= _skip:
+                _load_group(groups[gr_idx], gr_idx % _XPAD_DEGREE)
+            w0, wl = widths[wi]
+            _build_xcol_group(groups[gr_idx], gr_idx % _XPAD_DEGREE, u % _XCOL_DEGREE, w0, wl)
+
+        for u in range(min(_AHEAD, len(units))):
+            _issue_unit(u)
+        for u, (gr_idx, wi) in enumerate(units):
+            if u + _AHEAD < len(units):
+                _issue_unit(u + _AHEAD)
+            grp = groups[gr_idx]
+            rows = min(rows_per_tile, H_out - grp[0])
+            gk = len(grp) * pack_k
+            work = [(g, im) for g in range(len(grp)) for im in range(pack_n)]
+            width_start, width_len = widths[wi]
+            pt = rows * width_len
+            xcol_buf = xcol_bufs[u % _XCOL_DEGREE]
 
             def _dy_transpose(ho_base: int, im: int, slot: int) -> None:
                 b = pack_start + im
-                ps = ho_base * W_out
+                ps = ho_base * W_out + width_start
                 dy_bc = dy_flat.select(dim=0, index=b).slice(dim=1, start=ps, end=ps + pt, step=1)
                 nisa.dma_transpose(dst=dyT_bufs[slot][:pt, :C_out], src=dy_bc)
 
-            work = [(g, im) for g in range(len(grp)) for im in range(pack_n)]
             if work:
                 g0, im0 = work[0]
                 _dy_transpose(grp[g0], im0, 0)  # prime the pipeline
@@ -1646,157 +1666,260 @@ def _conv3d_dw_batched(cfg: Conv3dBwdConfig, dy: nl.NkiTensor, x_in: nl.NkiTenso
 
 
 def _conv3d_dw_pointwise_strided(
-    cfg: Conv3dBwdConfig, dy: nl.NkiTensor, x_in: nl.NkiTensor, sbm: SbufManager
+    cfg: Conv3dBwdConfig, dy: nl.NkiTensor, x_in: nl.NkiTensor, sbm: SbufManager, plan: dict | None = None
 ) -> nl.NkiTensor:
-    """1x1 pointwise dw as a plain GEMM (see DwXLoadMethod.POINTWISE)."""
-    P_MAX = nl.tile_size.pmax
-    F_MAX = nl.tile_size.psum_fmax
-    dtype = x_in.dtype
-    C_in, C_out = cfg.C_in, cfg.C_out
-    D_out, H_out, W_out = cfg.D_out, cfg.H_out, cfg.W_out
-    spatial_out = D_out * H_out * W_out
-    sd, sh, sw = cfg.stride_d, cfg.stride_h, cfg.stride_w
-    strided = sd != 1 or sh != 1 or sw != 1
+    """1x1 dw with x staged channel-major (stride>1 or batch-packed small planes), in slabs sized by _plan_dw_pointwise_strided (or the caller's plan)."""
+    if plan == None:
+        plan = _plan_dw_pointwise_strided(cfg, sbm.get_free_space())
+    kernel_assert(
+        plan != None,
+        f"conv3d_bwd: pointwise strided dw does not fit SBUF: C_in={cfg.C_in}, C_out={cfg.C_out}, "
+        f"spatial_in={cfg.spatial_in}, spatial_out={cfg.spatial_out}, B={cfg.B}, dtype_size={cfg.dtype_size}, "
+        f"free={sbm.get_free_space()} B",
+    )
+    dw = nl.ndarray(shape=(1, 1, 1, cfg.C_in, cfg.C_out), dtype=x_in.dtype, buffer=nl.shared_hbm)
+    dw_flat = dw.reshape((cfg.C_in, cfg.C_out))
+    if plan["pack"]:
+        _dw_pw_packed(cfg, dy, x_in, sbm, dw_flat, plan["size"])
+    else:
+        _dw_pw_banded(cfg, dy, x_in, sbm, dw_flat, plan["size"])
+    return dw
 
-    ci_tile = min(P_MAX, C_in)
-    co_blk = min(F_MAX, C_out)
-    n_ci = div_ceil(C_in, ci_tile)
-    n_cb = div_ceil(C_out, co_blk)
 
-    dw = nl.ndarray(shape=(1, 1, 1, C_in, C_out), dtype=dtype, buffer=nl.shared_hbm)
-    dw_flat = dw.reshape((C_in, C_out))
-
-    _PP = cfg.degree("operands", 2)
-    identity = sbm.alloc_heap(shape=(P_MAX, P_MAX), dtype=dtype, name="dwp_id")
-    nl.shared_identity_matrix(P_MAX, dtype=dtype, dst=identity)
-    _NTP = 4
-    # Transpose scratch sits in the top banks; accumulators claim banks [0, _MAX_ACC_BANKS).
-    tp_scratch = [
-        nl.ndarray(
-            shape=(P_MAX, P_MAX),
+def _dw_pw_psum_banks(cfg: Conv3dBwdConfig, grp: list[tuple[int, int]]) -> dict:
+    """One fp32 PSUM accumulator bank per (ci tile, co block) of an accumulator group."""
+    return {
+        (i, c): nl.ndarray(
+            shape=(cfg.ci_tile, cfg.co_blk),
             dtype=_ACC_DTYPE,
             buffer=nl.psum,
-            address=(0, (_NUM_PSUM_BANKS - _NTP + b) * _PSUM_BANK_FMAX * _ACC_DTYPE_SIZE),
+            address=(0, bi * _PSUM_BANK_FMAX * _ACC_DTYPE_SIZE),
         )
-        for b in range(_NTP)
-    ]
-    _MAX_ACC_BANKS = _NUM_PSUM_BANKS - _NTP
+        for bi, (i, c) in enumerate(grp)
+    }
 
+
+def _dw_pw_store(
+    cfg: Conv3dBwdConfig, dw_flat: nl.NkiTensor, psum_banks: dict, grp: list[tuple[int, int]], result: nl.NkiTensor
+) -> None:
+    """Evict each accumulator of the group through `result` and store it into dw[ci, co]."""
+    for i, c in grp:
+        ci0 = i * cfg.ci_tile
+        co0 = c * cfg.co_blk
+        ci_len = min(cfg.ci_tile, cfg.C_in - ci0)
+        cb_len = min(cfg.co_blk, cfg.C_out - co0)
+        nisa.tensor_copy(dst=result[:ci_len, :cb_len], src=psum_banks[(i, c)][:ci_len, :cb_len])
+        nisa.dma_copy(
+            dst=dw_flat.ap(pattern=[[cfg.C_out, ci_len], [1, cb_len]], offset=ci0 * cfg.C_out + co0),
+            src=result[:ci_len, :cb_len],
+        )
+
+
+def _dw_pw_banded(
+    cfg: Conv3dBwdConfig, dy: nl.NkiTensor, x_in: nl.NkiTensor, sbm: SbufManager, dw_flat: nl.NkiTensor, rows: int
+) -> None:
+    """Staged 1x1 dw, one slab of x at a time: the whole image (rows == 0) or `rows` output rows of one (batch, depth) plane."""
+    P_MAX = nl.tile_size.pmax
+    dtype = x_in.dtype
+    C_in, C_out = cfg.C_in, cfg.C_out
+    D, H, W = cfg.D, cfg.H, cfg.W
+    D_out, H_out, W_out = cfg.D_out, cfg.H_out, cfg.W_out
+    sd, sh, sw = cfg.stride_d, cfg.stride_h, cfg.stride_w
+    spatial_out = D_out * H_out * W_out
+    spatial_in = D * H * W
+    ci_tile, co_blk, n_ci = cfg.ci_tile, cfg.co_blk, cfg.n_ci
+    my_blocks, block_groups = _dw_pw_blocks(cfg)
+    my_cb = sorted({c for _, c in my_blocks})
+    cb_slot = {c: k for k, c in enumerate(my_cb)}
+
+    # Slabs: (batch, dy offset, dy length, x offset, x length, staged (D, H) extent, grid (D, H) extent).
+    slabs = []
+    for b in range(cfg.B):
+        if rows == 0:
+            slabs.append((b, 0, spatial_out, 0, spatial_in, D, H, D_out, H_out))
+            continue
+        for d_o in range(D_out):
+            for h0 in range(0, H_out, rows):
+                nh = min(rows, H_out - h0)
+                rows_in = min(nh * sh, H - h0 * sh)
+                dy_off = d_o * H_out * W_out + h0 * W_out
+                x_off = d_o * sd * H * W + h0 * sh * W
+                slabs.append((b, dy_off, nh * W_out, x_off, rows_in * W, 1, rows_in, 1, nh))
+    slab_in = max([s[4] for s in slabs])
+    slab_out = max([s[2] for s in slabs])
+    # Contraction steps: up to P_MAX positions of one slab.
+    steps = [(s, lp0, min(P_MAX, slab[2] - lp0)) for s, slab in enumerate(slabs) for lp0 in range(0, slab[2], P_MAX)]
+
+    _PP = cfg.degree("operands", 2)
     xt = [
         [sbm.alloc_heap(shape=(P_MAX, ci_tile), dtype=dtype, name=f"dwp_xt{p}_{i}", align=32) for i in range(n_ci)]
         for p in range(_PP)
     ]
-    spatial_in = cfg.D * cfg.H * cfg.W
-    G = cfg.B * spatial_out
-    # Pack positions across batches when the output plane is smaller than the PE.
-    pack = (spatial_out < P_MAX) and (cfg.B > 1)
-    # x staging (channel-major) is needed for strided subsampling and for packed staging.
-    stage_x = strided or pack
-    xstage_w = G if pack else spatial_out
-    xplane_w = (cfg.B * spatial_in) if pack else spatial_in
-    n_csub = div_ceil(co_blk, P_MAX)
-
-    # Block assignment for this core (strided across the (ci, cb) grid when sharded).
-    all_blocks = [(i, c) for i in range(n_ci) for c in range(n_cb)]
-    my_blocks = all_blocks[cfg.prg_id :: cfg.n_prgs] if cfg.is_sharded else all_blocks
-    block_groups = [my_blocks[g : g + _MAX_ACC_BANKS] for g in range(0, len(my_blocks), _MAX_ACC_BANKS)]
-    my_cb = sorted({c for _, c in my_blocks})
-    ncb_local = len(my_cb)
-    cb_slot = {c: k for k, c in enumerate(my_cb)}
-    n_steps = div_ceil(G, P_MAX) if pack else cfg.B * div_ceil(spatial_out, P_MAX)
-    # Hoist dy staging + transpose out of the block-group loop (shared across block-groups).
-    hoist_dy = pack
-
-    x_plane = (
-        [sbm.alloc_heap(shape=(ci_tile, xplane_w), dtype=dtype, name=f"dwp_xplane{i}") for i in range(n_ci)]
-        if stage_x
-        else None
-    )
-    x_stage = (
-        [sbm.alloc_heap(shape=(ci_tile, xstage_w), dtype=dtype, name=f"dwp_xstage{i}") for i in range(n_ci)]
-        if stage_x
-        else None
-    )
-    # Channel-major dy staging (positions packed across batches in the free dim).
-    dy_pack = (
+    x_plane = [sbm.alloc_heap(shape=(ci_tile, slab_in), dtype=dtype, name=f"dwp_xplane{i}") for i in range(n_ci)]
+    x_stage = [sbm.alloc_heap(shape=(ci_tile, slab_out), dtype=dtype, name=f"dwp_xstage{i}") for i in range(n_ci)]
+    dyt = [
         [
-            [sbm.alloc_heap(shape=(P_MAX, G), dtype=dtype, name=f"dwp_dypack{k}_{s}") for s in range(n_csub)]
-            for k in range(ncb_local)
+            sbm.alloc_heap(shape=(P_MAX, co_blk), dtype=dtype, name=f"dwp_dyt{p}_{k}", align=32)
+            for k in range(len(my_cb))
         ]
-        if pack
-        else None
-    )
-    if hoist_dy:
-        # Resident transposed dy for all steps (shared across block-groups).
-        dyt_all = [
-            [
-                sbm.alloc_heap(shape=(P_MAX, co_blk), dtype=dtype, name=f"dwp_dyt{si}_{k}", align=32)
-                for k in range(ncb_local)
-            ]
-            for si in range(n_steps)
-        ]
-        dyt = None
-    else:
-        dyt = [
-            [
-                sbm.alloc_heap(shape=(P_MAX, co_blk), dtype=dtype, name=f"dwp_dyt{p}_{k}", align=32)
-                for k in range(ncb_local)
-            ]
-            for p in range(_PP)
-        ]
-        dyt_all = None
+        for p in range(_PP)
+    ]
     result = sbm.alloc_heap(shape=(ci_tile, co_blk), dtype=dtype, name="dwp_result")
 
     dy_flat = dy.flatten_dims(2, 4)  # [B, C_out, spatial_out]
     x_flat = x_in.flatten_dims(2, 4)  # [B, C_in, spatial_in]
 
-    def _stage_x(b: int, grp_ci: list[int], col_off: int) -> None:
+    def _stage_x(s: int, grp_ci: list[int]) -> None:
+        # Load the slab's contiguous x extent, then subsample it onto the output grid.
+        b, _dy_off, n_out, x_off, n_in, D_ext, H_ext, nd, nh = slabs[s]
         for i in grp_ci:
             ci0 = i * ci_tile
             ci_len = min(ci_tile, C_in - ci0)
             nisa.dma_copy(
-                dst=x_plane[i][:ci_len, :],
-                src=x_flat.select(dim=0, index=b).slice(dim=0, start=ci0, end=ci0 + ci_len, step=1),
+                dst=x_plane[i][:ci_len, :n_in],
+                src=x_flat.select(dim=0, index=b)
+                .slice(dim=0, start=ci0, end=ci0 + ci_len, step=1)
+                .slice(dim=1, start=x_off, end=x_off + n_in, step=1),
             )
             grid = (
-                x_plane[i][:ci_len]
-                .reshape((ci_len, cfg.D, cfg.H, cfg.W))
-                .slice(dim=1, start=0, end=D_out * sd, step=sd)
-                .slice(dim=2, start=0, end=H_out * sh, step=sh)
-                .slice(dim=3, start=0, end=W_out * sw, step=sw)
+                x_plane[i][:ci_len, :n_in]
+                .reshape((ci_len, D_ext, H_ext, W))
+                .slice(dim=1, start=0, end=(nd - 1) * sd + 1, step=sd)
+                .slice(dim=2, start=0, end=(nh - 1) * sh + 1, step=sh)
+                .slice(dim=3, start=0, end=(W_out - 1) * sw + 1, step=sw)
             )
-            nisa.tensor_copy(
-                dst=x_stage[i][:ci_len, col_off : col_off + spatial_out].reshape((ci_len, D_out, H_out, W_out)),
-                src=grid,
-            )
+            nisa.tensor_copy(dst=x_stage[i][:ci_len, :n_out].reshape((ci_len, nd, nh, W_out)), src=grid)
 
-    def _stage_x_all(grp_ci: list[int]) -> None:
-        # Coalesced staging: load all batches of x in one strided DMA per ci tile.
+    def _transpose(step: tuple[int, int, int], slot: int, grp_ci: list[int], grp_cb: list[int]) -> None:
+        s, lp0, pl = step
+        b, dy_off = slabs[s][0], slabs[s][1]
+        for i in grp_ci:
+            ci_len = min(ci_tile, C_in - i * ci_tile)
+            nisa.dma_transpose(dst=xt[slot][i][:pl, :ci_len], src=x_stage[i][:ci_len, lp0 : lp0 + pl])
+        for c in grp_cb:
+            co0 = c * co_blk
+            cb_len = min(co_blk, C_out - co0)
+            src = (
+                dy_flat.select(dim=0, index=b)
+                .slice(dim=0, start=co0, end=co0 + cb_len, step=1)
+                .slice(dim=1, start=dy_off + lp0, end=dy_off + lp0 + pl, step=1)
+            )
+            nisa.dma_transpose(dst=dyt[slot][cb_slot[c]][:pl, :cb_len], src=src)
+
+    for grp in block_groups:
+        grp_ci = sorted({i for i, _ in grp})
+        grp_cb = sorted({c for _, c in grp})
+        psum_banks = _dw_pw_psum_banks(cfg, grp)
+        staged = steps[0][0]
+        _stage_x(staged, grp_ci)
+        _transpose(steps[0], 0, grp_ci, grp_cb)
+        for si, step in enumerate(steps):
+            slot = si % _PP
+            pl = step[2]
+            if si + 1 < len(steps):
+                nxt = steps[si + 1][0]
+                if nxt != staged:
+                    _stage_x(nxt, grp_ci)
+                    staged = nxt
+                _transpose(steps[si + 1], (si + 1) % _PP, grp_ci, grp_cb)
+            for i, c in grp:
+                ci_len = min(ci_tile, C_in - i * ci_tile)
+                cb_len = min(co_blk, C_out - c * co_blk)
+                nisa.nc_matmul(
+                    dst=psum_banks[(i, c)][:ci_len, :cb_len],
+                    stationary=xt[slot][i][:pl, :ci_len],
+                    moving=dyt[slot][cb_slot[c]][:pl, :cb_len],
+                    accumulate=(si > 0),
+                )
+        _dw_pw_store(cfg, dw_flat, psum_banks, grp, result)
+
+    sbm.pop_heap()  # result
+    for _ in range(_PP * len(my_cb)):
+        sbm.pop_heap()  # dyt
+    for _ in range(2 * n_ci):
+        sbm.pop_heap()  # x_stage, x_plane
+    for _ in range(_PP * n_ci):
+        sbm.pop_heap()  # xt
+
+
+def _dw_pw_packed(
+    cfg: Conv3dBwdConfig, dy: nl.NkiTensor, x_in: nl.NkiTensor, sbm: SbufManager, dw_flat: nl.NkiTensor, nbg: int
+) -> None:
+    """Staged 1x1 dw for planes smaller than the PE: positions of `nbg` whole images packed per group, transposed on the PE."""
+    P_MAX = nl.tile_size.pmax
+    dtype = x_in.dtype
+    C_in, C_out = cfg.C_in, cfg.C_out
+    D, H, W = cfg.D, cfg.H, cfg.W
+    D_out, H_out, W_out = cfg.D_out, cfg.H_out, cfg.W_out
+    sd, sh, sw = cfg.stride_d, cfg.stride_h, cfg.stride_w
+    spatial_out = D_out * H_out * W_out
+    spatial_in = D * H * W
+    ci_tile, co_blk, n_ci = cfg.ci_tile, cfg.co_blk, cfg.n_ci
+    n_csub = div_ceil(co_blk, P_MAX)
+    my_blocks, block_groups = _dw_pw_blocks(cfg)
+    my_cb = sorted({c for _, c in my_blocks})
+    ncb_local = len(my_cb)
+    cb_slot = {c: k for k, c in enumerate(my_cb)}
+    batch_groups = [(b0, min(nbg, cfg.B - b0)) for b0 in range(0, cfg.B, nbg)]
+    # With every batch in one group, dy is staged and transposed once and shared by all accumulator groups.
+    hoist_dy = len(batch_groups) == 1
+    G = nbg * spatial_out
+
+    identity = sbm.alloc_heap(shape=(P_MAX, P_MAX), dtype=dtype, name="dwp_id")
+    nl.shared_identity_matrix(P_MAX, dtype=dtype, dst=identity)
+    # Transpose scratch sits in the top banks; accumulators claim the banks below.
+    tp_scratch = [
+        nl.ndarray(
+            shape=(P_MAX, P_MAX),
+            dtype=_ACC_DTYPE,
+            buffer=nl.psum,
+            address=(0, (_NUM_PSUM_BANKS - _DW_PW_TP_BANKS + k) * _PSUM_BANK_FMAX * _ACC_DTYPE_SIZE),
+        )
+        for k in range(_DW_PW_TP_BANKS)
+    ]
+    x_plane = [
+        sbm.alloc_heap(shape=(ci_tile, nbg * spatial_in), dtype=dtype, name=f"dwp_xplane{i}") for i in range(n_ci)
+    ]
+    x_stage = [sbm.alloc_heap(shape=(ci_tile, G), dtype=dtype, name=f"dwp_xstage{i}") for i in range(n_ci)]
+    # Channel-major dy staging (positions packed across batches in the free dim).
+    dy_pack = [
+        [sbm.alloc_heap(shape=(P_MAX, G), dtype=dtype, name=f"dwp_dypack{k}_{s}") for s in range(n_csub)]
+        for k in range(ncb_local)
+    ]
+
+    dy_flat = dy.flatten_dims(2, 4)  # [B, C_out, spatial_out]
+    x_flat = x_in.flatten_dims(2, 4)  # [B, C_in, spatial_in]
+
+    def _group_steps(nb: int) -> list[tuple[int, int]]:
+        g_tot = nb * spatial_out
+        return [(g0, min(P_MAX, g_tot - g0)) for g0 in range(0, g_tot, P_MAX)]
+
+    def _stage_x(grp_ci: list[int], b0: int, nb: int) -> None:
+        # Load the group's images in one strided DMA per ci tile, then subsample onto the output grid.
         for i in grp_ci:
             ci0 = i * ci_tile
             ci_len = min(ci_tile, C_in - ci0)
             nisa.dma_copy(
-                dst=x_plane[i][:ci_len, :],
+                dst=x_plane[i][:ci_len, : nb * spatial_in],
                 src=x_flat.ap(
-                    pattern=[[spatial_in, ci_len], [C_in * spatial_in, cfg.B], [1, spatial_in]],
-                    offset=ci0 * spatial_in,
+                    pattern=[[spatial_in, ci_len], [C_in * spatial_in, nb], [1, spatial_in]],
+                    offset=b0 * C_in * spatial_in + ci0 * spatial_in,
                 ),
             )
             grid = (
-                x_plane[i][:ci_len]
-                .reshape((ci_len, cfg.B, cfg.D, cfg.H, cfg.W))
-                .slice(dim=2, start=0, end=D_out * sd, step=sd)
-                .slice(dim=3, start=0, end=H_out * sh, step=sh)
-                .slice(dim=4, start=0, end=W_out * sw, step=sw)
+                x_plane[i][:ci_len, : nb * spatial_in]
+                .reshape((ci_len, nb, D, H, W))
+                .slice(dim=2, start=0, end=(D_out - 1) * sd + 1, step=sd)
+                .slice(dim=3, start=0, end=(H_out - 1) * sh + 1, step=sh)
+                .slice(dim=4, start=0, end=(W_out - 1) * sw + 1, step=sw)
             )
             nisa.tensor_copy(
-                dst=x_stage[i][:ci_len].reshape((ci_len, cfg.B, D_out, H_out, W_out)),
-                src=grid,
+                dst=x_stage[i][:ci_len, : nb * spatial_out].reshape((ci_len, nb, D_out, H_out, W_out)), src=grid
             )
 
-    def _stage_dy(grp_cb: list[int]) -> None:
-        # Coalesced channel-major dy staging: one strided DMA per (co block, sub).
-        for c in grp_cb:
+    def _stage_dy_t(cbs: list[int], b0: int, nb: int, tag: str) -> list[list[nl.NkiTensor]]:
+        # Stage the group's dy channel-major, then PE-transpose it into position-major tiles per step.
+        for c in cbs:
             co0 = c * co_blk
             cb_len = min(co_blk, C_out - co0)
             for s in range(n_csub):
@@ -1805,93 +1928,23 @@ def _conv3d_dw_pointwise_strided(
                 if cs_len <= 0:
                     continue
                 nisa.dma_copy(
-                    dst=dy_pack[cb_slot[c]][s][:cs_len, :G],
+                    dst=dy_pack[cb_slot[c]][s][:cs_len, : nb * spatial_out],
                     src=dy_flat.ap(
-                        pattern=[[spatial_out, cs_len], [C_out * spatial_out, cfg.B], [1, spatial_out]],
-                        offset=(co0 + cs0) * spatial_out,
+                        pattern=[[spatial_out, cs_len], [C_out * spatial_out, nb], [1, spatial_out]],
+                        offset=b0 * C_out * spatial_out + (co0 + cs0) * spatial_out,
                     ),
                 )
-
-    def _transpose(
-        step: tuple[int, int, list[tuple[int, int, int, int]]],
-        slot: int,
-        grp_ci: list[int],
-        grp_cb: list[int],
-        do_dy: bool = True,
-    ) -> None:
-        g0, g_len, segs = step
-        if pack:
-            # x_stage / dy_pack pack positions contiguously in the free dim, so a
-            for i in grp_ci:
-                ci0 = i * ci_tile
-                ci_len = min(ci_tile, C_in - ci0)
-                nisa.dma_transpose(dst=xt[slot][i][:g_len, :ci_len], src=x_stage[i][:ci_len, g0 : g0 + g_len])
-            if do_dy:
-                for c in grp_cb:
-                    cb_len = min(co_blk, C_out - c * co_blk)
-                    for s in range(n_csub):
-                        cs0 = s * P_MAX
-                        cs_len = min(P_MAX, cb_len - cs0)
-                        if cs_len <= 0:
-                            continue
-                        nisa.dma_transpose(
-                            dst=dyt[slot][cb_slot[c]][:g_len, cs0 : cs0 + cs_len],
-                            src=dy_pack[cb_slot[c]][s][:cs_len, g0 : g0 + g_len],
-                        )
-            return
-        for i in grp_ci:
-            ci0 = i * ci_tile
-            ci_len = min(ci_tile, C_in - ci0)
-            if strided:
-                src = x_stage[i][:ci_len, g0 : g0 + g_len]
-            else:
-                b, pos0, seg_len, row = segs[0]
-                src = (
-                    x_flat.select(dim=0, index=b)
-                    .slice(dim=0, start=ci0, end=ci0 + ci_len, step=1)
-                    .slice(dim=1, start=pos0, end=pos0 + seg_len, step=1)
-                )
-            nisa.dma_transpose(dst=xt[slot][i][:g_len, :ci_len], src=src)
-        b, pos0, seg_len, row = segs[0]
-        if do_dy:
-            for c in grp_cb:
-                co0 = c * co_blk
-                cb_len = min(co_blk, C_out - co0)
-                src = (
-                    dy_flat.select(dim=0, index=b)
-                    .slice(dim=0, start=co0, end=co0 + cb_len, step=1)
-                    .slice(dim=1, start=pos0, end=pos0 + seg_len, step=1)
-                )
-                nisa.dma_transpose(dst=dyt[slot][cb_slot[c]][:g_len, :cb_len], src=src)
-
-    # Build global (batch, position) contraction tiles, each covering up to P_MAX positions.
-    steps = []
-    if pack:
-        for g0 in range(0, G, P_MAX):
-            g_len = min(P_MAX, G - g0)
-            segs = []
-            row = 0
-            p = g0
-            while p < g0 + g_len:
-                b = p // spatial_out
-                pos_in_b = p % spatial_out
-                seg_len = min(spatial_out - pos_in_b, g0 + g_len - p)
-                segs.append((b, pos_in_b, seg_len, row))
-                row += seg_len
-                p += seg_len
-            steps.append((g0, g_len, segs))
-    else:
-        for b in range(cfg.B):
-            for pos0 in range(0, spatial_out, P_MAX):
-                pl = min(P_MAX, spatial_out - pos0)
-                steps.append((b * spatial_out + pos0, pl, [(b, pos0, pl, 0)]))
-    if hoist_dy:
-        # Stage + transpose dy once for this core's C_out blocks across all steps.
-        _stage_dy(my_cb)
-        _tpi = 0
-        for si, step in enumerate(steps):
-            g0, g_len, segs = step
-            for c in my_cb:
+        steps = _group_steps(nb)
+        dyt = [
+            [
+                sbm.alloc_heap(shape=(P_MAX, co_blk), dtype=dtype, name=f"dwp_dyt{tag}_{si}_{k}", align=32)
+                for k in range(ncb_local)
+            ]
+            for si in range(len(steps))
+        ]
+        tpi = 0
+        for si, (g0, g_len) in enumerate(steps):
+            for c in cbs:
                 cb_len = min(co_blk, C_out - c * co_blk)
                 for s in range(n_csub):
                     cs0 = s * P_MAX
@@ -1899,138 +1952,75 @@ def _conv3d_dw_pointwise_strided(
                     if cs_len <= 0:
                         continue
                     _pe_transpose(
-                        dyt_all[si][cb_slot[c]][:g_len, cs0 : cs0 + cs_len],
+                        dyt[si][cb_slot[c]][:g_len, cs0 : cs0 + cs_len],
                         dy_pack[cb_slot[c]][s][:cs_len, g0 : g0 + g_len],
-                        tp_scratch[_tpi % _NTP],
+                        tp_scratch[tpi % _DW_PW_TP_BANKS],
                         identity,
                         cs_len,
                         g_len,
                     )
-                    _tpi += 1
+                    tpi += 1
+        return dyt
+
+    dyt_all = _stage_dy_t(my_cb, 0, cfg.B, "all") if hoist_dy else None
+    result = sbm.alloc_heap(shape=(ci_tile, co_blk), dtype=dtype, name="dwp_result")
+
     for gi, grp in enumerate(block_groups):
         grp_ci = sorted({i for i, _ in grp})
         grp_cb = sorted({c for _, c in grp})
-        psum_banks = {
-            (i, c): nl.ndarray(
-                shape=(ci_tile, co_blk),
-                dtype=_ACC_DTYPE,
-                buffer=nl.psum,
-                address=(0, bi * _PSUM_BANK_FMAX * _ACC_DTYPE_SIZE),
-            )
-            for bi, (i, c) in enumerate(grp)
-        }
-        if pack:
-            _stage_x_all(grp_ci)
-            if not hoist_dy:
-                _stage_dy(grp_cb)
-            # Hoist the x position-major transpose onto the PE as well.
-            ci_local = {i: k for k, i in enumerate(grp_ci)}
+        ci_local = {i: k for k, i in enumerate(grp_ci)}
+        psum_banks = _dw_pw_psum_banks(cfg, grp)
+        for bgi, (b0, nb) in enumerate(batch_groups):
+            steps = _group_steps(nb)
+            _stage_x(grp_ci, b0, nb)
+            dyt = dyt_all if hoist_dy else _stage_dy_t(grp_cb, b0, nb, f"{gi}_{bgi}")
+            # Transpose this group's x onto the PE as well.
             xt_grp = [
                 [
-                    sbm.alloc_heap(shape=(P_MAX, ci_tile), dtype=dtype, name=f"dwp_xtg{gi}_{si}_{k}", align=32)
+                    sbm.alloc_heap(shape=(P_MAX, ci_tile), dtype=dtype, name=f"dwp_xtg{gi}_{bgi}_{si}_{k}", align=32)
                     for k in range(len(grp_ci))
                 ]
-                for si in range(n_steps)
+                for si in range(len(steps))
             ]
             tpx = 0
-            for si, step in enumerate(steps):
-                g0, g_len, segs = step
+            for si, (g0, g_len) in enumerate(steps):
                 for i in grp_ci:
                     ci_len = min(ci_tile, C_in - i * ci_tile)
                     _pe_transpose(
                         xt_grp[si][ci_local[i]][:g_len, :ci_len],
                         x_stage[i][:ci_len, g0 : g0 + g_len],
-                        tp_scratch[tpx % _NTP],
+                        tp_scratch[tpx % _DW_PW_TP_BANKS],
                         identity,
                         ci_len,
                         g_len,
                     )
                     tpx += 1
-            for si, step in enumerate(steps):
-                g_len = step[1]
+            for si, (g0, g_len) in enumerate(steps):
                 for i, c in grp:
                     ci_len = min(ci_tile, C_in - i * ci_tile)
                     cb_len = min(co_blk, C_out - c * co_blk)
                     nisa.nc_matmul(
                         dst=psum_banks[(i, c)][:ci_len, :cb_len],
                         stationary=xt_grp[si][ci_local[i]][:g_len, :ci_len],
-                        moving=dyt_all[si][cb_slot[c]][:g_len, :cb_len],
-                        accumulate=(si > 0),
+                        moving=dyt[si][cb_slot[c]][:g_len, :cb_len],
+                        accumulate=(bgi > 0 or si > 0),
                     )
-            for _ in range(n_steps):
-                for _ in range(len(grp_ci)):
-                    sbm.pop_heap()  # xt_grp
-            for i, c in grp:
-                ci0 = i * ci_tile
-                co0 = c * co_blk
-                ci_len = min(ci_tile, C_in - ci0)
-                cb_len = min(co_blk, C_out - co0)
-                nisa.tensor_copy(dst=result[:ci_len, :cb_len], src=psum_banks[(i, c)][:ci_len, :cb_len])
-                nisa.dma_copy(
-                    dst=dw_flat.ap(pattern=[[C_out, ci_len], [1, cb_len]], offset=ci0 * C_out + co0),
-                    src=result[:ci_len, :cb_len],
-                )
-            continue
-        if strided and steps:
-            _stage_x(steps[0][2][0][0], grp_ci, 0)
-        staged_b = steps[0][2][0][0] if (steps and not pack) else -1
-        if steps:
-            _transpose(steps[0], 0, grp_ci, grp_cb, do_dy=not hoist_dy)
-        for si, step in enumerate(steps):
-            slot = si % _PP
-            g_len = step[1]
-            if si + 1 < len(steps):
-                if strided and not pack:
-                    nb = steps[si + 1][2][0][0]
-                    if nb != staged_b:
-                        _stage_x(nb, grp_ci, 0)
-                        staged_b = nb
-                _transpose(steps[si + 1], (si + 1) % _PP, grp_ci, grp_cb, do_dy=not hoist_dy)
-            for i, c in grp:
-                ci_len = min(ci_tile, C_in - i * ci_tile)
-                cb_len = min(co_blk, C_out - c * co_blk)
-                mov = dyt_all[si][cb_slot[c]] if hoist_dy else dyt[slot][cb_slot[c]]
-                nisa.nc_matmul(
-                    dst=psum_banks[(i, c)][:ci_len, :cb_len],
-                    stationary=xt[slot][i][:g_len, :ci_len],
-                    moving=mov[:g_len, :cb_len],
-                    accumulate=(si > 0),
-                )
-        for i, c in grp:
-            ci0 = i * ci_tile
-            co0 = c * co_blk
-            ci_len = min(ci_tile, C_in - ci0)
-            cb_len = min(co_blk, C_out - co0)
-            nisa.tensor_copy(dst=result[:ci_len, :cb_len], src=psum_banks[(i, c)][:ci_len, :cb_len])
-            nisa.dma_copy(
-                dst=dw_flat.ap(pattern=[[C_out, ci_len], [1, cb_len]], offset=ci0 * C_out + co0),
-                src=result[:ci_len, :cb_len],
-            )
+            for _ in range(len(steps) * len(grp_ci)):
+                sbm.pop_heap()  # xt_grp
+            if not hoist_dy:
+                for _ in range(len(steps) * ncb_local):
+                    sbm.pop_heap()  # dyt
+        _dw_pw_store(cfg, dw_flat, psum_banks, grp, result)
 
     sbm.pop_heap()  # result
     if hoist_dy:
-        for _ in range(n_steps):
-            for _ in range(ncb_local):
-                sbm.pop_heap()  # dyt_all
-    else:
-        for _ in range(_PP):
-            for _ in range(ncb_local):
-                sbm.pop_heap()  # dyt
-    if dy_pack != None:
-        for c in dy_pack:
-            for _ in c:
-                sbm.pop_heap()  # dy_pack
-    if x_stage != None:
-        for _ in x_stage:
-            sbm.pop_heap()
-    if x_plane != None:
-        for _ in x_plane:
-            sbm.pop_heap()
-    for _ in range(_PP):
-        for _ in range(n_ci):
-            sbm.pop_heap()  # xt
+        for _ in range(len(_group_steps(cfg.B)) * ncb_local):
+            sbm.pop_heap()  # dyt_all
+    for _ in range(ncb_local * n_csub):
+        sbm.pop_heap()  # dy_pack
+    for _ in range(2 * n_ci):
+        sbm.pop_heap()  # x_stage, x_plane
     sbm.pop_heap()  # identity
-    return dw
 
 
 def _conv3d_dw_pointwise(cfg: Conv3dBwdConfig, dy: nl.NkiTensor, x_in: nl.NkiTensor, sbm: SbufManager) -> nl.NkiTensor:
@@ -2727,7 +2717,6 @@ def _dw_fast_prefetch(cfg: Conv3dBwdConfig, dy: nl.NkiTensor, x_in: nl.NkiTensor
 
 def _dw_fast_geom(
     cfg: "Conv3dBwdConfig",
-    dtype: object,
     free_space: int,
     fast_pack_override: int | None = None,
 ) -> dict:
@@ -2773,8 +2762,9 @@ def _dw_fast_geom(
     if fast_pack_override != None:
         fast_pack = fast_pack_override
     else:
-        ds = sizeinbytes(dtype)
+        ds = cfg.dtype_size
         per_batch_bytes = (spatial_in + n_co * spatial_out + n_co * co_tile + 2 * spatial_out + ci_tile) * ds
+        # A pack takes at most a third of free SBUF, leaving room for the accumulators and the dx pass.
         free_room = max(0, (free_space - _SBUF_HEADROOM) // 3)
         fast_pack = max(1, min(B_local, free_room // max(1, per_batch_bytes)))
         if B_local >= 2:
@@ -2804,6 +2794,24 @@ def _dw_fast_geom(
     }
 
 
+def _dw_fast_packed_bytes(cfg: "Conv3dBwdConfig", geom: dict) -> int:
+    """Per-partition SBUF that _dw_fast_reserve + _conv3d_dw_fast_packed allocate for this geometry."""
+    ds = cfg.dtype_size
+    pack_ci = geom["pack_n"] * geom["ci_tile"]
+    co_tile, n_co, n_pos_fast = geom["co_tile"], geom["n_co"], geom["n_pos_fast"]
+    acc = geom["n_taps"] * n_co * co_tile * _ACC_DTYPE_SIZE
+    return (
+        nl.tile_size.pmax * ds  # identity
+        + 2 * geom["fast_pack"] * geom["spatial_in"] * ds  # x_plane ping-pong
+        + n_co * n_pos_fast * co_tile * ds  # transposed dy
+        + 2 * geom["fast_L"] * ds  # shifted-x ping-pong
+        + n_pos_fast * pack_ci * ds  # transposed packed x
+        + acc  # dw accumulator
+        + (acc if geom["batch_shard"] else 0)  # cross-rank receive
+        + co_tile * ds  # result
+    )
+
+
 def _dw_fast_reserve(
     cfg: "Conv3dBwdConfig",
     dy: nl.NkiTensor,
@@ -2813,7 +2821,7 @@ def _dw_fast_reserve(
     """Reserve dw-fast's first-pack x_plane slot0 + yt buffers BEFORE dx runs."""
     P_MAX = nl.tile_size.pmax
     dtype = x_in.dtype
-    geom = _dw_fast_geom(cfg, dtype, sbm.get_free_space())
+    geom = _dw_fast_geom(cfg, sbm.get_free_space())
     pack_n = geom["pack_n"]
     ci_tile = geom["ci_tile"]
     co_tile = geom["co_tile"]
@@ -2919,7 +2927,7 @@ def _conv3d_dw_fast_packed(
     spatial_out = D_out * H_out * W_out
     sd, sh, sw = cfg.stride_d, cfg.stride_h, cfg.stride_w
 
-    geom = prologue["geom"] if prologue != None else _dw_fast_geom(cfg, dtype, sbm.get_free_space())
+    geom = prologue["geom"] if prologue != None else _dw_fast_geom(cfg, sbm.get_free_space())
     ci_tile = geom["ci_tile"]
     co_tile = geom["co_tile"]
     n_ci = geom["n_ci"]
@@ -3920,9 +3928,27 @@ def _conv3d_dx_gemm2d(
 
 
 def _conv3d_dx_pointwise_strided(
-    cfg: Conv3dBwdConfig, dy: nl.NkiTensor, filters: nl.NkiTensor, sbm: SbufManager, fold_db: bool = False
-):
-    """1x1x1 stride>1 dx: dxc = sum_co W[ci,co]*dy over C_out, batch-packed GEMM + strided DMA-store."""
+    cfg: Conv3dBwdConfig,
+    dy: nl.NkiTensor,
+    filters: nl.NkiTensor,
+    sbm: SbufManager,
+    plan: dict,
+    fold_db: bool = False,
+    keep_buffers: bool = False,
+) -> dict[str, object]:
+    """1x1x1 stride>1 dx: dxc = sum_co W[ci,co]*dy per unit, scattered onto the stride grid of a zeroed plane, DMA-stored.
+
+    Units, buffer counts and C_in weight groups come from _plan_dx_pointwise_strided. With fold_db
+    the db partial (and its cross-core receive buffer) stay allocated for _finalize_db_pointwise_strided.
+    With keep_buffers the working buffers stay allocated too: the caller pops `n_live` heap entries
+    later. `plan` comes from _plan_dx_pointwise_strided(cfg, fold_db, ...).
+    """
+    kernel_assert(
+        plan != None,
+        f"conv3d_bwd: pointwise strided dx does not fit SBUF: C_in={cfg.C_in}, C_out={cfg.C_out}, "
+        f"spatial_out={cfg.spatial_out}, W_out={cfg.W_out}, dtype_size={cfg.dtype_size}, fold_db={fold_db}, "
+        f"free={sbm.get_free_space()} B",
+    )
     P_MAX, F_MAX = nl.tile_size.pmax, nl.tile_size.psum_fmax
     dtype = filters.dtype
     C_in, C_out = cfg.C_in, cfg.C_out
@@ -3932,177 +3958,230 @@ def _conv3d_dx_pointwise_strided(
     ci_tile, co_tile, n_ci, n_co = cfg.ci_tile, cfg.co_tile, cfg.n_ci, cfg.n_co
     spatial_out = D_out * H_out * W_out
     spatial_in = D * H * W
+    size, unit_out, unit_in = plan["size"], plan["unit_out"], plan["unit_in"]
+    ci_grp, n_dy, n_plane, n_stage = plan["ci_grp"], plan["n_dy"], plan["n_plane"], plan["n_stage"]
+    grp_starts = list(range(0, n_ci, ci_grp))
 
     dx = nl.ndarray(shape=(cfg.B, C_in, D, H, W), dtype=dtype, buffer=nl.shared_hbm)
     dx_flat = dx.flatten_dims(2, 4)  # [B, C_in, spatial_in]
     dy_flat = dy.flatten_dims(2, 4)  # [B, C_out, spatial_out]
 
+    # Units: (batches, dy offset, dy length, x offset, x length, plane (D, H) extent, grid (D, H) extent),
+    # offsets/lengths per image. Whole images are batch-sharded; row bands are sharded unit by unit.
+    batch_step = cfg.n_prgs if cfg.is_sharded else 1
+    units = []
+    if plan["whole"]:
+        my_b = list(range(cfg.prg_id, cfg.B, cfg.n_prgs)) if cfg.is_sharded else list(range(cfg.B))
+        for gi in range(0, len(my_b), size):
+            units.append((my_b[gi : gi + size], 0, spatial_out, 0, spatial_in, D, H, D_out, H_out))
+    else:
+        bands = []
+        for b in range(cfg.B):
+            for d_o in range(D_out):
+                for h0 in range(0, H_out, size):
+                    nh = min(size, H_out - h0)
+                    rows_in = min(nh * sh, H - h0 * sh)
+                    dy_off = d_o * H_out * W_out + h0 * W_out
+                    x_off = d_o * sd * H * W + h0 * sh * W
+                    bands.append(([b], dy_off, nh * W_out, x_off, rows_in * W, 1, rows_in, 1, nh))
+        units = bands[cfg.prg_id :: cfg.n_prgs] if cfg.is_sharded else bands
+    # Matmul column chunks (w0, wl) over each output row; one chunk unless a row exceeds F_MAX.
+    chunks = [(w0, min(F_MAX, W_out - w0)) for w0 in range(0, W_out, F_MAX)] if W_out > F_MAX else [(0, W_out)]
+
     db = None
-    db_part = db_tmp = None
+    db_part = db_recv = db_tmp = db_scr = None
     if fold_db:
         db = nl.ndarray(shape=(C_out,), dtype=dy.dtype, buffer=nl.shared_hbm)
         db_part = sbm.alloc_heap(shape=(co_tile, n_co), dtype=_ACC_DTYPE, name="dxps_db_part")
-        db_tmp = sbm.alloc_heap(shape=(co_tile, 1), dtype=_ACC_DTYPE, name="dxps_db_tmp")
+        if cfg.is_sharded:
+            # Allocated under the working buffers so it outlives them on the heap.
+            db_recv = sbm.alloc_heap(shape=(co_tile, n_co), dtype=_ACC_DTYPE, name="dxps_db_recv")
+        if n_co > 1:
+            db_tmp = sbm.alloc_heap(shape=(co_tile, 1), dtype=_ACC_DTYPE, name="dxps_db_tmp")
         nisa.memset(dst=db_part[:, :], value=0.0)
+        db_scr = sbm.alloc_heap(shape=(co_tile, unit_out), dtype=_ACC_DTYPE, name="dxps_db_scr")
 
-    imgs_per_pack = max(1, F_MAX // spatial_out)
-    pack_w = imgs_per_pack * spatial_out
-    db_scr = None
-    if fold_db:
-        db_scr = sbm.alloc_heap(shape=(co_tile, pack_w), dtype=_ACC_DTYPE, name="dxps_db_scr")
-
-    # Transposed filters Wt[co, ci] (built once).
+    # Transposed filters Wt[co, ci] for one C_in group, rebuilt per group.
     filt2d = filters.select(dim=0, index=0).select(dim=0, index=0).select(dim=0, index=0)  # [C_in, C_out]
     wt = [
-        [sbm.alloc_heap(shape=(co_tile, ci_tile), dtype=dtype, name=f"dxps_wt{c}_{i}", align=32) for i in range(n_ci)]
+        [sbm.alloc_heap(shape=(co_tile, ci_tile), dtype=dtype, name=f"dxps_wt{c}_{k}", align=32) for k in range(ci_grp)]
         for c in range(n_co)
     ]
-    # Build the transposed filters on the (idle-at-startup) PE via nc_matmul with an identity.
-    mm_banks_tp = _psum_offsets(cfg, "dx_pointwise")["dxp_mm"]
-    n_mm_tp = len(mm_banks_tp)
-    identity = sbm.alloc_heap(shape=(P_MAX, P_MAX), dtype=dtype, name="dxps_id")
-    nl.shared_identity_matrix(P_MAX, dtype=dtype, dst=identity)
-    f_stage = [sbm.alloc_heap(shape=(ci_tile, C_out), dtype=dtype, name=f"dxps_fstage{i}") for i in range(n_ci)]
-    for i in range(n_ci):
-        ci0 = i * ci_tile
-        ci_len = min(ci_tile, C_in - ci0)
-        nisa.dma_copy(
-            dst=f_stage[i][:ci_len, :],
-            src=filt2d.slice(dim=0, start=ci0, end=ci0 + ci_len, step=1),
-        )
-    for c in range(n_co):
-        co0 = c * co_tile
-        co_len = min(co_tile, C_out - co0)
-        for i in range(n_ci):
-            ci0 = i * ci_tile
-            ci_len = min(ci_tile, C_in - ci0)
-            tp_psum = nl.ndarray(
-                shape=(co_len, ci_len),
-                dtype=_ACC_DTYPE,
-                buffer=nl.psum,
-                address=(0, mm_banks_tp[(c * n_ci + i) % n_mm_tp]),
-            )
-            _pe_transpose(
-                wt[c][i][:co_len, :ci_len], f_stage[i][:ci_len, co0 : co0 + co_len], tp_psum, identity, ci_len, co_len
-            )
-    dy_buf = [sbm.alloc_heap(shape=(co_tile, pack_w), dtype=dtype, name=f"dxps_dy{c}") for c in range(n_co)]
-    # Reusable, pre-zeroed output planes; gap positions are memset once and never touched again.
-    pack_in = imgs_per_pack * spatial_in
-    N_PLANE = 8  # Rotate eight output planes to overlap pointwise dx compute and stores.
-    planes = [sbm.alloc_heap(shape=(ci_tile, pack_in), dtype=dtype, name=f"dxps_plane{p}") for p in range(N_PLANE)]
-    for p in range(N_PLANE):
-        nisa.memset(dst=planes[p][:, :], value=0.0)
     mm_banks = _psum_offsets(cfg, "dx_pointwise")["dxp_mm"]
     n_mm = len(mm_banks)
 
-    my_b = list(range(cfg.prg_id, cfg.B, cfg.n_prgs)) if cfg.is_sharded else list(range(cfg.B))
-    batch_step = cfg.n_prgs if cfg.is_sharded else 1
-
-    plane_sel = 0
-    for gi in range(0, len(my_b), imgs_per_pack):
-        batches = my_b[gi : gi + imgs_per_pack]
-        nb = len(batches)
-        w = nb * spatial_out
-        base_b = batches[0]
-        # Load this group's batches' dy [co, (b, spatial_out)] packed side by side in one DMA.
-        for c in range(n_co):
-            co0 = c * co_tile
-            co_len = min(co_tile, C_out - co0)
-            nisa.dma_copy(
-                dst=dy_buf[c][:co_len, :w].reshape((co_len, nb, spatial_out)),
-                src=dy_flat.ap(
-                    pattern=[[spatial_out, co_len], [batch_step * C_out * spatial_out, nb], [1, spatial_out]],
-                    offset=base_b * C_out * spatial_out + co0 * spatial_out,
-                ),
-            )
-        if fold_db:
+    def _build_wt(g0: int) -> None:
+        # Stage filter rows [ci, C_out] through an n_stage-slot ring and transpose them on the PE.
+        sbm.open_scope(name="dxps_wt_build")
+        identity = sbm.alloc_stack(shape=(P_MAX, P_MAX), dtype=dtype, name=f"dxps_id{g0}")
+        nl.shared_identity_matrix(P_MAX, dtype=dtype, dst=identity)
+        f_stage = [
+            sbm.alloc_stack(shape=(ci_tile, C_out), dtype=dtype, name=f"dxps_fstage{g0}_{s}") for s in range(n_stage)
+        ]
+        for k in range(min(ci_grp, n_ci - g0)):
+            ci0 = (g0 + k) * ci_tile
+            ci_len = min(ci_tile, C_in - ci0)
+            stage = f_stage[k % n_stage]
+            nisa.dma_copy(dst=stage[:ci_len, :], src=filt2d.slice(dim=0, start=ci0, end=ci0 + ci_len, step=1))
             for c in range(n_co):
                 co0 = c * co_tile
                 co_len = min(co_tile, C_out - co0)
-                # Reduce over the packed free dim on the Scalar (Activation) engine.
-                nisa.activation(
-                    dst=db_scr[:co_len, :w],
-                    op=nl.copy,
-                    data=dy_buf[c][:co_len, :w],
-                    reduce_op=nl.add,
-                    reduce_res=db_tmp[:co_len, :],
-                    reduce_cmd=nisa.reduce_cmd.reset_reduce,
+                tp_psum = nl.ndarray(
+                    shape=(co_len, ci_len),
+                    dtype=_ACC_DTYPE,
+                    buffer=nl.psum,
+                    address=(0, mm_banks[(c * ci_grp + k) % n_mm]),
                 )
-                nisa.tensor_tensor(
-                    dst=db_part[:co_len, c : c + 1],
-                    data1=db_part[:co_len, c : c + 1],
-                    data2=db_tmp[:co_len, :],
-                    op=nl.add,
+                _pe_transpose(
+                    wt[c][k][:co_len, :ci_len], stage[:ci_len, co0 : co0 + co_len], tp_psum, identity, ci_len, co_len
                 )
-        for i in range(n_ci):
-            ci0 = i * ci_tile
-            ci_len = min(ci_tile, C_in - ci0)
-            dx_psum = nl.ndarray(shape=(ci_len, w), dtype=_ACC_DTYPE, buffer=nl.psum, address=(0, mm_banks[i % n_mm]))
+        sbm.close_scope()
+
+    if len(grp_starts) == 1:
+        _build_wt(0)
+    dy_buf = [
+        [sbm.alloc_heap(shape=(co_tile, unit_out), dtype=dtype, name=f"dxps_dy{s}_{c}") for c in range(n_co)]
+        for s in range(n_dy)
+    ]
+    # Reusable, pre-zeroed output planes; gap positions are memset once and never touched again.
+    planes = [sbm.alloc_heap(shape=(ci_tile, unit_in), dtype=dtype, name=f"dxps_plane{p}") for p in range(n_plane)]
+    for p in range(n_plane):
+        nisa.memset(dst=planes[p][:, :], value=0.0)
+
+    if not plan["whole"] and sd > 1:
+        # Row bands never cover the input depths between stride-grid depths: store zeros there.
+        gaps = [(b, d) for b in range(cfg.B) for d in range(D) if d % sd != 0]
+        my_gaps = gaps[cfg.prg_id :: cfg.n_prgs] if cfg.is_sharded else gaps
+        for b, d in my_gaps:
+            for i in range(n_ci):
+                ci0 = i * ci_tile
+                ci_len = min(ci_tile, C_in - ci0)
+                for z0 in range(0, H * W, unit_in):
+                    zl = min(unit_in, H * W - z0)
+                    nisa.dma_copy(
+                        dst=dx_flat.ap(
+                            pattern=[[spatial_in, ci_len], [1, zl]],
+                            offset=b * C_in * spatial_in + ci0 * spatial_in + d * H * W + z0,
+                        ),
+                        src=planes[0][:ci_len, :zl],
+                    )
+
+    plane_sel = 0
+    for gi, g0 in enumerate(grp_starts):
+        if len(grp_starts) > 1:
+            _build_wt(g0)
+        for ui, unit in enumerate(units):
+            batches, dy_off, n_out, x_off, n_in, D_ext, H_ext, nd, nh = unit
+            nb = len(batches)
+            w = nb * n_out
+            base_b = batches[0]
+            dy_set = dy_buf[ui % n_dy]
+            # Load this unit's dy [co, (b, n_out)], its batches side by side, in one DMA per co tile.
             for c in range(n_co):
-                co_len = min(co_tile, C_out - c * co_tile)
-                nisa.nc_matmul(
-                    dst=dx_psum,
-                    stationary=wt[c][i][:co_len, :ci_len],
-                    moving=dy_buf[c][:co_len, :w],
-                    accumulate=(c > 0),
-                )
-            plane = planes[plane_sel]
-            plane_sel = (plane_sel + 1) % N_PLANE
-            for j, b in enumerate(batches):
-                # Scatter this batch's dxc straight from PSUM onto its slot's strided value grid.
-                dst_grid = (
-                    plane[:ci_len, j * spatial_in : j * spatial_in + spatial_in]
-                    .reshape((ci_len, D, H, W))
-                    .slice(dim=1, start=0, end=D_out * sd, step=sd)
-                    .slice(dim=2, start=0, end=H_out * sh, step=sh)
-                    .slice(dim=3, start=0, end=W_out * sw, step=sw)
-                )
-                nisa.tensor_copy(
-                    dst=dst_grid,
-                    src=dx_psum[:ci_len, j * spatial_out : j * spatial_out + spatial_out].reshape(
-                        (ci_len, D_out, H_out, W_out)
+                co0 = c * co_tile
+                co_len = min(co_tile, C_out - co0)
+                nisa.dma_copy(
+                    dst=dy_set[c][:co_len, :w].reshape((co_len, nb, n_out)),
+                    src=dy_flat.ap(
+                        pattern=[[spatial_out, co_len], [batch_step * C_out * spatial_out, nb], [1, n_out]],
+                        offset=base_b * C_out * spatial_out + co0 * spatial_out + dy_off,
                     ),
-                    engine=nisa.scalar_engine if (i + j) % 2 == 0 else nisa.vector_engine,
                 )
-            # One coalesced strided DMA flushes this ci-tile for ALL nb batches at once.
-            nisa.dma_copy(
-                dst=dx_flat.ap(
-                    pattern=[[spatial_in, ci_len], [batch_step * C_in * spatial_in, nb], [1, spatial_in]],
-                    offset=base_b * C_in * spatial_in + ci0 * spatial_in,
-                ),
-                src=plane[:ci_len, : nb * spatial_in].reshape((ci_len, nb, spatial_in)),
-            )
+            if fold_db and gi == 0 and n_co == 1:
+                # One co tile: accumulate every unit in the Scalar engine's reduce registers and read
+                # them out once, after the last unit.
+                nisa.activation(
+                    dst=db_scr[:C_out, :w],
+                    op=nl.copy,
+                    data=dy_set[0][:C_out, :w],
+                    reduce_op=nl.add,
+                    reduce_res=db_part[:C_out, 0:1] if ui == len(units) - 1 else None,
+                    reduce_cmd=nisa.reduce_cmd.reset_reduce if ui == 0 else nisa.reduce_cmd.reduce,
+                )
+            elif fold_db and gi == 0:
+                for c in range(n_co):
+                    co_len = min(co_tile, C_out - c * co_tile)
+                    # Reduce over the packed free dim on the Scalar (Activation) engine.
+                    nisa.activation(
+                        dst=db_scr[:co_len, :w],
+                        op=nl.copy,
+                        data=dy_set[c][:co_len, :w],
+                        reduce_op=nl.add,
+                        reduce_res=db_tmp[:co_len, :],
+                        reduce_cmd=nisa.reduce_cmd.reset_reduce,
+                    )
+                    nisa.tensor_tensor(
+                        dst=db_part[:co_len, c : c + 1],
+                        data1=db_part[:co_len, c : c + 1],
+                        data2=db_tmp[:co_len, :],
+                        op=nl.add,
+                    )
+            for k in range(min(ci_grp, n_ci - g0)):
+                i = g0 + k
+                ci0 = i * ci_tile
+                ci_len = min(ci_tile, C_in - ci0)
+                plane = planes[plane_sel]
+                plane_sel = (plane_sel + 1) % n_plane
+                for ch, (w0, wl) in enumerate(chunks):
+                    m = nd * nh * wl  # per-image positions in this chunk
+                    dx_psum = nl.ndarray(
+                        shape=(ci_len, nb * m),
+                        dtype=_ACC_DTYPE,
+                        buffer=nl.psum,
+                        address=(0, mm_banks[(i + ch) % n_mm]),
+                    )
+                    for c in range(n_co):
+                        co_len = min(co_tile, C_out - c * co_tile)
+                        nisa.nc_matmul(
+                            dst=dx_psum,
+                            stationary=wt[c][k][:co_len, :ci_len],
+                            moving=dy_set[c][:co_len, w0 : w0 + nb * m],
+                            accumulate=(c > 0),
+                        )
+                    for j in range(nb):
+                        # Scatter this image's dxc straight from PSUM onto its slot's strided value grid.
+                        dst_grid = (
+                            plane[:ci_len, j * n_in : (j + 1) * n_in]
+                            .reshape((ci_len, D_ext, H_ext, W))
+                            .slice(dim=1, start=0, end=(nd - 1) * sd + 1, step=sd)
+                            .slice(dim=2, start=0, end=(nh - 1) * sh + 1, step=sh)
+                            .slice(dim=3, start=w0 * sw, end=(w0 + wl - 1) * sw + 1, step=sw)
+                        )
+                        nisa.tensor_copy(
+                            dst=dst_grid,
+                            src=dx_psum[:ci_len, j * m : (j + 1) * m].reshape((ci_len, nd, nh, wl)),
+                            engine=nisa.scalar_engine if (i + j + ch) % 2 == 0 else nisa.vector_engine,
+                        )
+                # One coalesced DMA flushes this ci tile of the unit for all its images.
+                nisa.dma_copy(
+                    dst=dx_flat.ap(
+                        pattern=[[spatial_in, ci_len], [batch_step * C_in * spatial_in, nb], [1, n_in]],
+                        offset=base_b * C_in * spatial_in + ci0 * spatial_in + x_off,
+                    ),
+                    src=plane[:ci_len, : nb * n_in].reshape((ci_len, nb, n_in)),
+                )
 
-    for _ in range(N_PLANE):
-        sbm.pop_heap()  # planes
-    for _ in range(n_co):
-        sbm.pop_heap()  # dy_buf
-    for row in wt:
-        for _ in row:
-            sbm.pop_heap()  # wt
-
-    if not fold_db:
-        return dx
-
-    # Defer the cross-core db reduction + write to kernel end (after the dw pass).
-    sbm.pop_heap()  # db_scr
-    sbm.pop_heap()  # db_tmp
-    return dx, db, db_part
+    # planes, dy_buf, wt, then db_scr (+ db_tmp); db_part / db_recv stay for the deferred db.
+    n_live = n_plane + n_dy * n_co + n_co * ci_grp + ((2 if n_co > 1 else 1) if fold_db else 0)
+    if not keep_buffers:
+        for _ in range(n_live):
+            sbm.pop_heap()
+        n_live = 0
+    return {
+        "dx": dx,
+        "db": db,
+        "db_part": db_part,
+        "db_recv": db_recv,
+        "n_live": n_live,
+    }
 
 
-def _issue_db_sendrecv(
-    cfg: Conv3dBwdConfig,
-    db_part: nl.NkiTensor,
-    sbm: SbufManager,
-) -> nl.NkiTensor | None:
+def _issue_db_sendrecv(cfg: Conv3dBwdConfig, db_part: nl.NkiTensor, db_recv: nl.NkiTensor | None) -> None:
     """Kick off the cross-core exchange of the deferred per-shard db partial BEFORE the dw pass so the sendrecv rendezvous overlaps dw compute instead of stalling after it."""
     if not cfg.is_sharded:
-        return None
-    co_tile, n_co = cfg.co_tile, cfg.n_co
+        return
     other = 1 - cfg.prg_id
-    db_recv = sbm.alloc_heap(shape=(co_tile, n_co), dtype=_ACC_DTYPE, name="dxps_db_recv")
     nisa.sendrecv(src=db_part, dst=db_recv, send_to_rank=other, recv_from_rank=other, pipe_id=0)
-    return db_recv
 
 
 def _finalize_db_pointwise_strided(
@@ -4145,10 +4224,28 @@ def _dxc_alloc(
     wt = _build_wt_per_tap(sbm, filt_flat, n_taps, C_in, C_out, co_tile, n_co, dtype, "dx_wt")
 
     # Band the outer axis (D for 3D, else H); size it so dy_res + plane + result + g fit SBUF.
-    outer_is_d = D_out > 1
-    s_outer = cfg.stride_d if outer_is_d else cfg.stride_h
+    # The 2D branch uses only the kd = 0 taps and writes only dx's plane 0, so it needs D == K_d == 1.
+    outer_is_d = D_out > 1 or cfg.D > 1 or cfg.K_d > 1
     row_stride = H_out * W_out if outer_is_d else W_out  # dy cols per outer-output row
     budget = max(1, sbm.get_free_space() - _SBUF_HEADROOM)
+    if outer_is_d:
+        n_outer, s_outer, dilation_outer, pad_outer, out_outer, kernel_outer = (
+            cfg.D,
+            cfg.stride_d,
+            cfg.dilation_d,
+            cfg.pad_d_left,
+            cfg.D_out,
+            cfg.K_d,
+        )
+    else:
+        n_outer, s_outer, dilation_outer, pad_outer, out_outer, kernel_outer = (
+            cfg.H,
+            cfg.stride_h,
+            cfg.dilation_h,
+            cfg.pad_h_top,
+            cfg.H_out,
+            cfg.K_h,
+        )
 
     # Image packing (2D branch only): pack several batch images side-by-side on the moving free axis.
     sp_plane = H_out * W_out  # max moving free per image per matmul
@@ -4158,8 +4255,20 @@ def _dxc_alloc(
         imgs_this_core = (-(-cfg.B // cfg.n_prgs)) if cfg.is_sharded else cfg.B
         imgs_per_pack = max(1, min(F_MAX // max(1, sp_plane), imgs_this_core))
 
+    def _max_output_rows(band: int) -> int:
+        max_rows = 0
+        for input_start in range(0, n_outer, band):
+            input_end = min(n_outer, input_start + band)
+            output_start = max(
+                0,
+                div_ceil(input_start - (kernel_outer - 1) * dilation_outer + pad_outer, s_outer),
+            )
+            output_end = min(out_outer, div_ceil(input_end + pad_outer, s_outer))
+            max_rows = max(max_rows, output_end - output_start)
+        return max(1, max_rows)
+
     def _band_bytes(band: int, ring_deg: int = 2) -> int:
-        g_outer = band // s_outer + 2  # outer output rows the band pulls
+        g_outer = _max_output_rows(band)
         band_pos = g_outer * row_stride  # dy_res / g positions
         plane_cols = (band * cfg.H * cfg.W) if outer_is_d else (band * cfg.W)
         per_img = (
@@ -4180,7 +4289,7 @@ def _dxc_alloc(
     ring_deg = 2
     if _band_bytes(band, ring_deg=2) > budget:
         ring_deg = 1
-    band_pos_img = (band // s_outer + 2) * row_stride
+    band_pos_img = _max_output_rows(band) * row_stride
     plane_cols_img = (band * cfg.H * cfg.W) if outer_is_d else (band * cfg.W)
     dy_res_ring = [
         [

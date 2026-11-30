@@ -22,21 +22,20 @@ LNC Sharding Strategy: H dimension
 These sub-kernels can be used by any algorithm that requires H-sharded down projection.
 """
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
 from ...quantization.fp8_quantize import pre_combine_dequant_scales
+from ...utils.allocator import SbufManager
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import NUM_HW_PSUM_BANKS, PSUM_BANK_SIZE, _psum_alloc, _sbm_alloc, div_ceil
 from ...utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 from .projection_mx_constants import (
+    _PSUM_F_MAX,
+    _Q_HEIGHT,
     SBUF_QUADRANT_SIZE,
     ProjConfig,
     _pmax,
-    _psum_fmax,
-    _q_height,
     _q_width,
 )
 
@@ -125,7 +124,7 @@ def _load_down_scale(
     Load down projection weight scale into pre-allocated SBUF via vector DGE.
 
     :param down_scale_sb: uint8[_pmax, n_I512_tile, H_shard] @ SB (pre-allocated).
-    :param down_w_scale: uint8[E, p_I // _q_height, n_I512_tile, H] @ HBM.
+    :param down_w_scale: uint8[E, p_I // _Q_HEIGHT, n_I512_tile, H] @ HBM.
     :param p_idx_vector: float32[_pmax, 1] @ SB. Prepared expert index for vector DGE.
     :param n_I512_tile: Number of I512 tiles.
     :param H_shard: Sharded hidden dimension size.
@@ -153,7 +152,7 @@ def _down_proj_prep_inter_and_weights(
     weight: nl.NkiTensor,
     weight_scale: nl.NkiTensor,
     cfg: ProjConfig,
-    sbm=None,
+    sbm: SbufManager | None = None,
     name_prefix: str = None,
 ) -> tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]:
     """
@@ -166,7 +165,7 @@ def _down_proj_prep_inter_and_weights(
         I-contiguous x4 packing: element [p, tile, h] packs W[512*tile + 4p + q, h]
         for q=0..3 (4 consecutive I values at the same H column). This layout is
         shared with the CTE MX down projection path.
-    :param weight_scale: uint8[128_I // _q_height, ceil(I/512), H] @ HBM. NOTE: expect zero-padding.
+    :param weight_scale: uint8[128_I // _Q_HEIGHT, ceil(I/512), H] @ HBM. NOTE: expect zero-padding.
     :return:
         1. (inter_qtz)        mxfp8_x4[_pmax, cfg.n_total_I512_tile, BxS]
         2. (inter_qtz_scale)  uint8[_pmax, cfg.n_total_I512_tile, BxS]
@@ -176,7 +175,7 @@ def _down_proj_prep_inter_and_weights(
     n_prgs, prg_id = cfg.n_prgs, cfg.prg_id
     H, I, BxS = cfg.H, cfg.I, cfg.BxS
     H_sharded = H // n_prgs
-    p_I = _pmax if I > _psum_fmax else I // _q_width  # we do not pad I if I<512 to save HBM
+    p_I = _pmax if I > _PSUM_F_MAX else I // _q_width  # we do not pad I if I<512 to save HBM
 
     """
     Quantize intermediate state to MXFP8.
@@ -224,7 +223,10 @@ def _down_proj_prep_inter_and_weights(
         if p_I != _pmax:
             nisa.memset(dst=weight_qtz[:, cfg.n_total_I512_tile - 1, :], value=0.0)
 
-        kernel_assert(weight.shape == (p_I, cfg.n_total_I512_tile, H), "Incorrect weight shape")
+        kernel_assert(
+            weight.shape == (p_I, cfg.n_total_I512_tile, H),
+            f"Incorrect weight shape ({weight.shape=}, {p_I=}, {cfg.n_total_I512_tile=}, {H=})",
+        )
         nisa.dma_copy(
             src=weight[:, :, prg_id * H_sharded : (prg_id + 1) * H_sharded],
             dst=weight_qtz[:p_I, :, :],
@@ -255,10 +257,13 @@ def _down_proj_prep_inter_and_weights(
         # Load 4 partitions of scales for every quadrant
         n_quadrants_needed = _pmax // SBUF_QUADRANT_SIZE
         for i_quad in range(n_quadrants_needed):
-            kernel_assert(weight_scale.shape == (p_I // _q_height, cfg.n_total_I512_tile, H), "Incorrect weight shape")
+            kernel_assert(
+                weight_scale.shape == (p_I // _Q_HEIGHT, cfg.n_total_I512_tile, H),
+                f"Incorrect weight shape ({weight_scale.shape=}, {p_I=}, {cfg.n_total_I512_tile=}, {H=})",
+            )
             # Scalar DGE needs AP to access either exactly 1 partitions or multiple of 16 partitions
             for i_4 in range(4):
-                if i_quad * 4 + i_4 < p_I // _q_height:
+                if i_quad * 4 + i_4 < p_I // _Q_HEIGHT:
                     nisa.dma_copy(
                         src=weight_scale[
                             i_quad * 4 + i_4 : i_quad * 4 + i_4 + 1, :, prg_id * H_sharded : (prg_id + 1) * H_sharded
@@ -276,13 +281,13 @@ def down_projection_mx_tp_shard_H(
     inter_sb: nl.NkiTensor,
     weight: nl.NkiTensor,
     weight_scale: nl.NkiTensor,
-    bias_sb: Optional[nl.NkiTensor],
+    bias_sb: nl.NkiTensor | None,
     cfg: ProjConfig,
     partial_output: bool = False,
     pre_quantized: bool = False,
-    pre_quantized_scale: Optional[nl.NkiTensor] = None,
-    w_dequant_scale=None,
-    input_dequant_scale=None,
+    pre_quantized_scale: nl.NkiTensor | None = None,
+    w_dequant_scale: nl.NkiTensor | None = None,
+    input_dequant_scale: nl.NkiTensor | None = None,
     name_prefix: str = None,
 ) -> nl.NkiTensor:
     """
@@ -300,7 +305,7 @@ def down_projection_mx_tp_shard_H(
 
     :param inter_sb: bf16[_pmax, n_I512_tile, BxS, 4] @ SB (MX path), or fp8_x4[_pmax, n_I512_tile, BxS] @ SB (pre_quantized).
     :param weight: mxfp_x4[128_I, ceil(I/512), H] @ HBM. I-contiguous x4 packing. NOTE: expect zero-padding.
-    :param weight_scale: uint8[128_I // _q_height, ceil(I/512), H] @ HBM (MX), or uint8[_pmax, n_I512_tile, H_sharded] @ SB (pre_quantized).
+    :param weight_scale: uint8[128_I // _Q_HEIGHT, ceil(I/512), H] @ HBM (MX), or uint8[_pmax, n_I512_tile, H_sharded] @ SB (pre_quantized).
     :param bias_sb [OPTIONAL]: bf16[_pmax, H_sharded//_pmax] @ SB.
     :param partial_output: If True, skips LNC synchronization and returns only local shard.
     :param pre_quantized: If True, inter_sb is already fp8_x4 quantized with dummy scales (STATIC_MX path).
@@ -310,9 +315,34 @@ def down_projection_mx_tp_shard_H(
     :param input_dequant_scale [OPTIONAL]: Input dequant scale in SBUF.
         [_pmax, 1] for STATIC_MX, [_pmax, T_padded, 1] for ROW_MX, None for MX.
     :return: bf16[_pmax, H1_sharded, BxS] @ SB if partial_output=True, else bf16[_pmax, H1, BxS] @ SB.
+
+    Args:
+        inter_sb (nl.NkiTensor): Intermediate activations in SBUF. bf16 [_pmax, n_I512_tile, BxS, 4] on the MX path, or fp8_x4 [_pmax, n_I512_tile, BxS] if pre_quantized.
+        weight (nl.NkiTensor): Quantized down projection weight in HBM or SBUF. Expected zero-padded.
+        weight_scale (nl.NkiTensor): uint8 weight scales. In HBM [128_I // _Q_HEIGHT, ceil(I/512), H] on the MX path, or in SBUF [_pmax, n_I512_tile, H_sharded] if pre_quantized.
+        bias_sb (nl.NkiTensor | None): Optional bf16 bias in SBUF of shape [_pmax, H_sharded//_pmax].
+        cfg (ProjConfig): Projection configuration.
+        partial_output (bool): If True, skips LNC synchronization and returns only the local shard.
+        pre_quantized (bool): If True, inter_sb is already fp8_x4 quantized and pre_quantized_scale is used as its scale.
+        pre_quantized_scale (nl.NkiTensor | None): uint8 dummy scale for the pre-quantized intermediate. Required when pre_quantized is True.
+        w_dequant_scale (nl.NkiTensor | None): Weight dequant scale in SBUF. If given, dequantization and bias are applied after the LNC exchange.
+        input_dequant_scale (nl.NkiTensor | None): Input dequant scale in SBUF, applied together with w_dequant_scale.
+        name_prefix (str | None): Name prefix forwarded to the intermediate and weight preparation on the MX path.
+
+    Returns:
+        nl.NkiTensor: bf16 SBUF tensor of shape (H0, H1_sharded, BxS) if partial_output is True, otherwise (H0, H1, BxS).
+        If cfg.dbg_weight is set, returns (weight_qtz, weight_qtz_scale) instead.
+
+    Notes:
+        cfg.H_sharded must be divisible by _pmax and cfg.BxS must be at most 128 (both checked with kernel_assert).
+        If pre_quantized is True, pre_quantized_scale must not be None.
+        On the pre_quantized path with weight in HBM, weight.shape must be (p_I, cfg.n_total_I512_tile, cfg.H).
     """
     n_prgs, prg_id = cfg.n_prgs, cfg.prg_id
-    kernel_assert(cfg.H_sharded % _pmax == 0, "down projection with [H, T] output layout requires H divisible by 128")
+    kernel_assert(
+        cfg.H_sharded % _pmax == 0,
+        f"down projection with [H, T] output layout requires H divisible by 128 ({cfg.H_sharded=})",
+    )
     kernel_assert(cfg.BxS <= 128, f"MX4 down proj with HT output layout only supports TKG but got {cfg.BxS=}")
 
     if pre_quantized:
@@ -328,7 +358,7 @@ def down_projection_mx_tp_shard_H(
             weight_qtz_scale = weight_scale
         else:
             # Load weight from HBM
-            p_I = _pmax if cfg.I > _psum_fmax else cfg.I // _q_width
+            p_I = _pmax if cfg.I > _PSUM_F_MAX else cfg.I // _q_width
             weight_qtz = nl.ndarray(
                 (_pmax, cfg.n_total_I512_tile, cfg.H_sharded),
                 dtype=weight.dtype,
@@ -337,7 +367,10 @@ def down_projection_mx_tp_shard_H(
             )
             if p_I != _pmax:
                 nisa.memset(dst=weight_qtz[:, cfg.n_total_I512_tile - 1, :], value=0.0)
-            kernel_assert(weight.shape == (p_I, cfg.n_total_I512_tile, cfg.H), "Incorrect weight shape")
+            kernel_assert(
+                weight.shape == (p_I, cfg.n_total_I512_tile, cfg.H),
+                f"Incorrect weight shape ({weight.shape=}, {p_I=}, {cfg.n_total_I512_tile=}, {cfg.H=})",
+            )
             nisa.dma_copy(
                 src=weight[:, :, prg_id * cfg.H_sharded : (prg_id + 1) * cfg.H_sharded],
                 dst=weight_qtz[:p_I, :, :],
@@ -347,7 +380,7 @@ def down_projection_mx_tp_shard_H(
     else:
         # ── MX path: quantize intermediate and load weights ──
         inter_qtz, inter_qtz_scale, weight_qtz, weight_qtz_scale = _down_proj_prep_inter_and_weights(
-            inter_sb, weight, weight_scale, cfg, name_prefix=name_prefix
+            inter_sb=inter_sb, weight=weight, weight_scale=weight_scale, cfg=cfg, name_prefix=name_prefix
         )
         # Wrap in nl.NkiTensor for consistent access in the matmul loop (inter_qtz_tv.slice)
         inter_qtz_tv = inter_qtz
@@ -458,10 +491,10 @@ def down_projection_mx_shard_H(
     weight_scale: nl.NkiTensor,
     bias_sb: nl.NkiTensor,
     cfg: ProjConfig,
-    sbm=None,
+    sbm: SbufManager | None = None,
     psum_bank_offset: int = 0,
     name_prefix: str = None,
-    out_sb=None,
+    out_sb: nl.NkiTensor | None = None,
 ) -> nl.NkiTensor:
     """
     Perform down projection with MXFP quantization.
@@ -498,11 +531,11 @@ def down_projection_mx_shard_H(
     H_sharded = H // n_prgs
 
     n_BxS_tile = div_ceil(BxS, _pmax)
-    BxS_tile_sz = _pmax
+    BxS_tile_size = _pmax
 
     # Prep inputs
     inter_qtz, inter_qtz_scale, weight_qtz, weight_qtz_scale = _down_proj_prep_inter_and_weights(
-        inter_sb, weight, weight_scale, cfg, sbm=sbm, name_prefix=name_prefix
+        inter_sb=inter_sb, weight=weight, weight_scale=weight_scale, cfg=cfg, sbm=sbm, name_prefix=name_prefix
     )
 
     if cfg.dbg_weight:
@@ -522,7 +555,7 @@ def down_projection_mx_shard_H(
     if bias_sb and bias_sb.shape[0] == 1:
         bias_broadcasted = _sbm_alloc(
             sbm,
-            (BxS_tile_sz, H_sharded),
+            (BxS_tile_size, H_sharded),
             dtype=bias_sb.dtype,
             name=f"{name_prefix}_bias_bcast" if name_prefix else None,
             align=SBUF_QUADRANT_SIZE,
@@ -542,15 +575,17 @@ def down_projection_mx_shard_H(
             )
             nisa.memset(dst=ones_sb, value=1.0)
 
-            n_bias_tiles = div_ceil(H_sharded, _psum_fmax)
+            n_bias_tiles = div_ceil(H_sharded, _PSUM_F_MAX)
             for i_bias_tile in nl.affine_range(n_bias_tiles):
-                bias_h_offset = i_bias_tile * _psum_fmax
-                bias_h_size = min(_psum_fmax, H_sharded - bias_h_offset)
+                bias_h_offset = i_bias_tile * _PSUM_F_MAX
+                bias_h_size = min(_PSUM_F_MAX, H_sharded - bias_h_offset)
                 bias_h_slice = nl.ds(bias_h_offset, bias_h_size)
-                bias_psum = _psum_alloc((BxS_tile_sz, bias_h_size), nl.float32, sbm, psum_bank_offset * PSUM_BANK_SIZE)
+                bias_psum = _psum_alloc(
+                    (BxS_tile_size, bias_h_size), nl.float32, sbm, psum_bank_offset * PSUM_BANK_SIZE
+                )
                 nisa.nc_matmul(
                     dst=bias_psum,
-                    stationary=ones_sb[:, :BxS_tile_sz],
+                    stationary=ones_sb[:, :BxS_tile_size],
                     moving=bias_sb[:, bias_h_slice],
                     is_stationary_onezero=True,
                 )
@@ -565,7 +600,7 @@ def down_projection_mx_shard_H(
     # Allocate output buffer
     if out_sb != None:
         out_sb_p_start = 0
-        out_sb_p_end = BxS_tile_sz
+        out_sb_p_end = BxS_tile_size
     elif cfg.out_p_offset != 0:
         out_sb = _sbm_alloc(
             sbm,
@@ -579,21 +614,21 @@ def down_projection_mx_shard_H(
     else:
         out_sb = _sbm_alloc(
             sbm,
-            (BxS_tile_sz, n_BxS_tile, H),
+            (BxS_tile_size, n_BxS_tile, H),
             dtype=nl.bfloat16,
             name=f"{name_prefix}_out_sb" if name_prefix else None,
             align=SBUF_QUADRANT_SIZE,
         )
         out_sb_p_start = 0
-        out_sb_p_end = BxS_tile_sz
+        out_sb_p_end = BxS_tile_size
 
     for i_H_tile in nl.affine_range(cfg.n_H_tile_sharded):
         H_offset = i_H_tile * cfg.H_tile_size
         curr_H_slice = nl.ds(H_offset, cfg.H_tile_size)
 
         for i_BxS_tile in nl.affine_range(n_BxS_tile):
-            BxS_offset = i_BxS_tile * BxS_tile_sz
-            curr_BxS = min(BxS_tile_sz, BxS - BxS_offset)
+            BxS_offset = i_BxS_tile * BxS_tile_size
+            curr_BxS = min(BxS_tile_size, BxS - BxS_offset)
             curr_BxS_slice = nl.ds(BxS_offset, curr_BxS)
 
             bank_id = (i_H_tile * n_BxS_tile + i_BxS_tile) % NUM_HW_PSUM_BANKS

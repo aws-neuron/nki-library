@@ -17,10 +17,13 @@
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.deformable_attention.ms_deformable_attention import (
+from nkilib.experimental.deformable_attention.ms_deformable_attention import (
     ms_deformable_attention,
 )
-from nkilib_src.nkilib.experimental.deformable_attention.ms_deformable_attention_torch import (
+from nkilib.experimental.deformable_attention.ms_deformable_attention_quad_torch import (
+    ms_deformable_attention_quad_torch_ref,
+)
+from nkilib.experimental.deformable_attention.ms_deformable_attention_torch import (
     ms_deformable_attention_torch_ref,
 )
 
@@ -29,6 +32,33 @@ from test.utils.common_dataclasses import CompilerArgs, LazyGoldenGenerator, Pla
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
 from test.utils.test_orchestrator import Orchestrator
 from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
+
+
+def routed_torch_ref(
+    value,
+    spatial_shapes,
+    level_start_index,
+    sampling_locations,
+    attention_weights,
+    value_layout="BLNC",
+    sampling_locations_layout="BQHLP2",
+    align_corners=False,
+    padding_mode="zeros",
+    max_indices_per_indirect=None,
+    gather_method="transpose",
+):
+    """The float64 reference with ms_deformable_attention's signature (the gather options do not change the result)."""
+    return ms_deformable_attention_quad_torch_ref(
+        value,
+        spatial_shapes,
+        level_start_index,
+        sampling_locations,
+        attention_weights,
+        value_layout,
+        sampling_locations_layout,
+        align_corners,
+        padding_mode,
+    )
 
 
 def generate_ms_deformable_attention_inputs(
@@ -121,7 +151,7 @@ MS_DEFORM_ATTN_PARAM_NAMES = (
 )
 
 # Basic test parameters
-MS_DEFORM_ATTN_BASIC_PARAMS = [
+MS_DEFORM_ATTN_BASIC_ALL_PARAMS = [
     # align_corners = False, padding_mode = zeros, BLNC layout
     (2, 256, 8, 32, 4, 8, [(50, 45), (25, 21), (13, 9), (5, 7)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, "transpose"),
     (2, 256, 8, 32, 4, 8, [(50, 45), (25, 21), (13, 9), (5, 7)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, "transpose"),
@@ -133,24 +163,149 @@ MS_DEFORM_ATTN_BASIC_PARAMS = [
     (1, 256, 8, 32, 4, 8, [(50, 45), (25, 21), (13, 9), (5, 7)], nl.bfloat16, "BLNC", "BQHLP2", True, "zeros", None, "transpose"),
     # align_corners = True, padding_mode = border
     (1, 256, 8, 32, 4, 8, [(50, 45), (25, 21), (13, 9), (5, 7)], nl.bfloat16, "BLNC", "BQHLP2", True, "border", None, "transpose"),
-    (1, 256, 8, 32, 4, 8, [(50, 45), (25, 21), (13, 9), (5, 7)], nl.bfloat16, "BLNC", "BQHLP2", True, "border", None, "transpose"),
+    pytest.param(
+        1, 256, 8, 32, 4, 8, [(50, 45), (25, 21), (13, 9), (5, 7)], nl.bfloat16,
+        "BLNC", "BQHLP2", True, "border", None, "transpose", marks=pytest.mark.fast,
+    ),
     # C_h > 128
-    (1, 256, 4, 256, 4, 4, [(50, 45), (25, 21), (13, 9), (5, 7)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, "transpose"),
+    pytest.param(
+        1, 256, 4, 256, 4, 4, [(50, 45), (25, 21), (13, 9), (5, 7)], nl.bfloat16,
+        "BLNC", "BQHLP2", False, "zeros", None, "transpose", marks=[
+            pytest.mark.fast,
+            pytest.mark.keep_fast(reason="only fast row with C_h > 128: gather transposes compile over two C_h tiles"),
+        ],
+    ),
     # N_q % 128 != 0
-    (1, 263, 8, 32, 4, 8, [(50, 45), (25, 21), (13, 9), (5, 7)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, "transpose"),
+    pytest.param(
+        1, 263, 8, 32, 4, 8, [(50, 45), (25, 21), (13, 9), (5, 7)], nl.bfloat16,
+        "BLNC", "BQHLP2", False, "zeros", None, "transpose",
+    ),
+    # BNLC values with B2QHLP locations: simulates on mainline's kernel but does not compile there for hardware
+    (1, 256, 8, 32, 4, 8, [(50, 45), (25, 21), (13, 9), (5, 7)], nl.bfloat16, "BNLC", "B2QHLP", False, "zeros", None, "transpose"),
 ]
-MS_DEFORM_ATTN_BASIC_ALL_PARAMS = [
-    pytest.param(*c, marks=pytest.mark.fast) for c in MS_DEFORM_ATTN_BASIC_PARAMS
+
+# Calls at the edges of ms_deformable_attention's kernel selection, run through the routed entry point against the float64
+# reference: samples outside the levels, both location layouts, fp32, 1 and 2 points, few queries, an odd batch at LNC=2,
+# single levels just under and over 576 px, and levels past the int16 seed-pair stride with 8 and 4 points.
+_SMALL_LEVELS = [(50, 45), (25, 21), (13, 9), (5, 7)]
+MS_DEFORM_ATTN_ROUTED_PARAM_NAMES = (
+    "batch, n_queries, n_heads, c_head, n_points, spatial_shapes, dtype, sampling_locations_layout, margin, lnc"
+)
+MS_DEFORM_ATTN_ROUTED_PARAMS = [
+    pytest.param(1, 256, 8, 32, 8, _SMALL_LEVELS, nl.bfloat16, "BQHLP2", 0.3, 1, marks=pytest.mark.fast, id="outside_levels"),
+    pytest.param(1, 256, 8, 32, 8, _SMALL_LEVELS, nl.bfloat16, "B2QHLP", 0.1, 2, marks=pytest.mark.fast, id="b2qhlp_lnc2"),
+    pytest.param(1, 256, 8, 32, 8, _SMALL_LEVELS, nl.float32, "BQHLP2", 0.1, 1, id="fp32"),
+    pytest.param(2, 256, 8, 32, 2, _SMALL_LEVELS, nl.bfloat16, "BQHLP2", 0.1, 1, id="points_2"),
+    pytest.param(1, 300, 8, 32, 1, [(50, 45)], nl.bfloat16, "BQHLP2", 0.1, 1, id="points_1"),
+    pytest.param(1, 7, 8, 32, 8, _SMALL_LEVELS, nl.bfloat16, "BQHLP2", 0.1, 1, id="queries_7"),
+    pytest.param(3, 256, 8, 32, 8, _SMALL_LEVELS, nl.bfloat16, "BQHLP2", 0.1, 2, id="odd_batch_lnc2"),
+    pytest.param(1, 4000, 8, 32, 8, [(24, 24)], nl.bfloat16, "BQHLP2", 0.1, 1, id="local_576px"),
+    pytest.param(1, 4000, 8, 32, 8, [(17, 34)], nl.bfloat16, "BQHLP2", 0.1, 1, id="sbuf_578px_quad"),
+    pytest.param(1, 900, 8, 32, 8, [(200, 200)], nl.bfloat16, "BQHLP2", 0.1, 2, id="far_pairs_8pts_lnc2"),
+    pytest.param(1, 900, 8, 32, 4, [(200, 200)], nl.bfloat16, "BQHLP2", 0.1, 2, id="far_pairs_4pts_lnc2"),
 ]
+
+
+# The same rows without the fast mark, for the SBUF-gather kernel: it skips the B2QHLP rows and the rows the router
+# already sends it, and its own fast rows compile it.
+_SBUF_GATHER_ROUTED_PARAMS = [
+    pytest.param(*p.values, id=p.id, marks=[m for m in p.marks if m.name != "fast"]) for p in MS_DEFORM_ATTN_ROUTED_PARAMS
+]
+
+def run_routed(test_manager, platform_target, kernel_entry, params, inference_args=None):
+    """Run one MS_DEFORM_ATTN_ROUTED_PARAM_NAMES row through kernel_entry (ms_deformable_attention or an entry point
+    with its signature) against the float64 reference."""
+    from test.integration.nkilib.experimental.deformable_attention.test_ms_deformable_attention_quad import (
+        _msda_comparator,
+        generate_msda_inputs,
+    )
+
+    batch, n_queries, n_heads, c_head, n_points, spatial_shapes, dtype, sampling_locations_layout, margin, lnc = params
+    inputs = {}
+
+    def input_generator(test_config):
+        value, shapes, starts, loc, aw = generate_msda_inputs(
+            batch,
+            n_queries,
+            n_heads,
+            c_head,
+            len(spatial_shapes),
+            n_points,
+            spatial_shapes,
+            dtype,
+            "BLNC",
+            sampling_locations_layout,
+            margin,
+            seed=batch * 131 + n_queries * 7 + n_points,
+        )
+        args = {
+            "value": value,
+            "spatial_shapes": shapes,
+            "level_start_index": starts,
+            "sampling_locations": loc,
+            "attention_weights": aw,
+            "value_layout": "BLNC",
+            "sampling_locations_layout": sampling_locations_layout,
+            "align_corners": False,
+            "padding_mode": "zeros",
+        }
+        inputs.update(args, dtype=np.dtype(dtype))
+        return args
+
+    def output_tensors(kernel_input):
+        return {"output": np.zeros((batch, n_queries, n_heads * c_head), dtype=dtype)}
+
+    framework = UnitTestFramework(
+        test_manager=test_manager,
+        kernel_entry=kernel_entry,
+        torch_ref=torch_ref_wrapper(routed_torch_ref),
+        kernel_input_generator=input_generator,
+        output_tensor_descriptor=output_tensors,
+    )
+    framework.run_test(
+        test_config=None,
+        compiler_args=CompilerArgs(logical_nc_config=lnc, platform_target=platform_target),
+        custom_comparator=_msda_comparator(inputs),
+        inference_args=inference_args,
+    )
+
+# The basic rows that trn2 and trn3 now route to quad (border padding, align_corners, N_q % 128 != 0, four 50 x 50
+# levels), run on the indirect-DMA path itself: the kernel other targets, tuned gather options and sparse calls still
+# use.
+_BASIC_LEVELS = [(50, 45), (25, 21), (13, 9), (5, 7)]
+# fmt: off
+MS_DEFORM_ATTN_INDIRECT_PARAMS = [
+    pytest.param(1, 512, 8, 32, 4, 8, _BASIC_LEVELS, nl.bfloat16, "BLNC", "BQHLP2", False, "border", None, "transpose", id="border"),
+    pytest.param(1, 256, 8, 32, 4, 8, _BASIC_LEVELS, nl.bfloat16, "BLNC", "BQHLP2", True, "zeros", None, "transpose", id="align_corners"),
+    pytest.param(1, 256, 8, 32, 4, 8, _BASIC_LEVELS, nl.bfloat16, "BLNC", "BQHLP2", True, "border", None, "transpose", id="align_corners_border"),
+    pytest.param(1, 263, 8, 32, 4, 8, _BASIC_LEVELS, nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, "transpose", marks=pytest.mark.fast, id="nq_263"),
+    pytest.param(1, 1250, 8, 32, 4, 8, [(50, 50)] * 4, nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, "transpose", id="sca_1250"),
+]
+# fmt: on
 
 # BEVFormer test parameters
 MS_DEFORM_ATTN_BEVFORMER_SLOW_PARAMS = [
-    (1, 1024, 1, 512, 1, 1, [(57, 100)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, "transpose"), # DCNv2
-    (1, 2048, 1, 256, 1, 1, [(57, 100)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, "transpose"), # DCNv2
+    (1, 1024, 1, 512, 1, 1, [(57, 100)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, "transpose"),  # DCNv2
+    (1, 2048, 1, 256, 1, 1, [(57, 100)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, "transpose"),  # DCNv2
     # BEVFormer Tiny (50x50)
-    (1, 1250, 8, 32, 4, 8, [(50, 50), (50, 50), (50, 50), (50, 50)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, "transpose"), # SCA
-    (1, 1250, 8, 32, 1, 4, [(50, 50)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, "transpose"), # TSA
-    (1, 450, 8, 32, 1, 4, [(50, 50)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, "transpose"), # Decoder
+    (
+        1,
+        1250,
+        8,
+        32,
+        4,
+        8,
+        [(50, 50), (50, 50), (50, 50), (50, 50)],
+        nl.bfloat16,
+        "BLNC",
+        "BQHLP2",
+        False,
+        "zeros",
+        None,
+        "transpose",
+    ),  # SCA
+    (1, 1250, 8, 32, 1, 4, [(50, 50)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, "transpose"),  # TSA
+    (1, 450, 8, 32, 1, 4, [(50, 50)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, "transpose"),  # Decoder
 ]
 MS_DEFORM_ATTN_BEVFORMER_ALL_PARAMS = MS_DEFORM_ATTN_BEVFORMER_SLOW_PARAMS
 # fmt: on
@@ -310,3 +465,188 @@ class TestMSDeformableAttention:
             compiler_args=CompilerArgs(platform_target=platform_target),
             custom_validation_args=custom_validation,
         )
+
+    @pytest_marks(["routed"])
+    @pytest.mark.platforms(exclude=[Platforms.TRN1])
+    @pytest.mark.parametrize(MS_DEFORM_ATTN_ROUTED_PARAM_NAMES, MS_DEFORM_ATTN_ROUTED_PARAMS)
+    def test_ms_deformable_attention_routed(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        batch,
+        n_queries,
+        n_heads,
+        c_head,
+        n_points,
+        spatial_shapes,
+        dtype,
+        sampling_locations_layout,
+        margin,
+        lnc,
+    ):
+        """Calls at the edges of the kernel selection, through ms_deformable_attention, against the float64
+        reference."""
+        run_routed(
+            test_manager,
+            platform_target,
+            ms_deformable_attention,
+            (
+                batch,
+                n_queries,
+                n_heads,
+                c_head,
+                n_points,
+                spatial_shapes,
+                dtype,
+                sampling_locations_layout,
+                margin,
+                lnc,
+            ),
+        )
+
+    @pytest_marks(["sbuf_gather"])
+    @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+    @pytest.mark.parametrize(MS_DEFORM_ATTN_ROUTED_PARAM_NAMES, _SBUF_GATHER_ROUTED_PARAMS)
+    def test_ms_deformable_attention_sbuf_gather_routed(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        monkeypatch,
+        batch,
+        n_queries,
+        n_heads,
+        c_head,
+        n_points,
+        spatial_shapes,
+        dtype,
+        sampling_locations_layout,
+        margin,
+        lnc,
+    ):
+        """The routed edge-case calls the SBUF-gather kernel runs but the router sends elsewhere, forced to it through
+        ms_deformable_attention."""
+        from nkilib.experimental.deformable_attention import ms_deformable_attention as msda
+        from nkilib.experimental.deformable_attention.ms_deformable_attention_sbuf_gather import (
+            sbuf_gather_supported,
+        )
+
+        # The row's own dtypes, as run_routed generates them: float32 locations and weights for float32 values, else
+        # float16.
+        value_dtype = "float32" if dtype == nl.float32 else "bfloat16" if dtype == nl.bfloat16 else "float16"
+        coords = "float32" if dtype == nl.float32 else "float16"
+        supported = sbuf_gather_supported(
+            n_heads, c_head, n_points, spatial_shapes, value_dtype, coords, coords, "BLNC", sampling_locations_layout
+        )
+        if not supported:
+            pytest.skip("the SBUF-gather kernel does not run this call")
+        call = msda._MsdaCall(
+            B=batch, N_q=n_queries, N_h=n_heads, C_h=c_head, N_p=n_points,
+            spatial_shapes=tuple(tuple(shape) for shape in spatial_shapes), value_layout="BLNC",
+            sampling_locations_layout=sampling_locations_layout, align_corners=False, padding_mode="zeros",
+            value_dtype=value_dtype, loc_dtype=coords, aw_dtype=coords, lnc=lnc, target="trn3",
+        )  # fmt: skip
+        if msda._builtin_backend(call) == "sbuf_gather":
+            pytest.skip(
+                "the router already sends this call to the SBUF-gather kernel (test_ms_deformable_attention_routed)"
+            )
+        forced = []
+
+        def force_sbuf_gather(call, extra, builtin=None):
+            forced.append(call)
+            return "sbuf_gather"
+
+        monkeypatch.setattr(msda, "_select_msda_backend", force_sbuf_gather)
+        run_routed(
+            test_manager,
+            platform_target,
+            ms_deformable_attention,
+            (
+                batch,
+                n_queries,
+                n_heads,
+                c_head,
+                n_points,
+                spatial_shapes,
+                dtype,
+                sampling_locations_layout,
+                margin,
+                lnc,
+            ),
+        )
+        assert forced, "ms_deformable_attention no longer asks _select_msda_backend: the kernel was not forced"
+
+    @pytest_marks(["indirect"])
+    @pytest.mark.platforms(exclude=[Platforms.TRN1])
+    @pytest.mark.parametrize(MS_DEFORM_ATTN_PARAM_NAMES, MS_DEFORM_ATTN_INDIRECT_PARAMS)
+    def test_ms_deformable_attention_indirect(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        monkeypatch,
+        batch,
+        n_queries,
+        n_heads,
+        c_head,
+        n_levels,
+        n_points,
+        spatial_shapes,
+        dtype,
+        value_layout,
+        sampling_locations_layout,
+        align_corners,
+        padding_mode,
+        max_indices_per_indirect,
+        gather_method,
+    ):
+        """The indirect kernel on trn2 and trn3, for the basic rows the kernel selection sends elsewhere."""
+        from nkilib.experimental.deformable_attention import ms_deformable_attention as msda
+
+        forced = []
+
+        def force_indirect(call, extra, builtin=None):
+            forced.append(call)
+            return "indirect"
+
+        monkeypatch.setattr(msda, "_select_msda_backend", force_indirect)
+        self.test_ms_deformable_attention_basic(
+            test_manager,
+            platform_target,
+            batch,
+            n_queries,
+            n_heads,
+            c_head,
+            n_levels,
+            n_points,
+            spatial_shapes,
+            dtype,
+            value_layout,
+            sampling_locations_layout,
+            align_corners,
+            padding_mode,
+            max_indices_per_indirect,
+            gather_method,
+        )
+        assert forced, "ms_deformable_attention no longer asks _select_msda_backend: the indirect kernel was not forced"
+
+    @pytest.mark.fast(cases=[{"platform_target": Platforms.TRN2}])
+    def test_ms_deformable_attention_rejects_unknown_gather_method(self, test_manager: Orchestrator, platform_target):
+        """gather_method is checked before the kernel selection, whichever kernel then runs the call."""
+        with pytest.raises(Exception, match="gather_method must be"):
+            self.test_ms_deformable_attention_basic(
+                test_manager,
+                platform_target,
+                2,
+                256,
+                8,
+                32,
+                4,
+                8,
+                _BASIC_LEVELS,
+                nl.bfloat16,
+                "BLNC",
+                "BQHLP2",
+                False,
+                "zeros",
+                None,
+                "bogus",
+            )

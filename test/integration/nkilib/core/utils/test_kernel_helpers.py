@@ -20,9 +20,8 @@ Two flavors of test live here:
 * Helpers that touch ``nl.ndarray`` / ``nki.isa`` / ``nisa.get_nc_version()``
   are exercised inside a small ``@nki.jit`` kernel run through ``nki.simulate``
   (no ``trace_only`` marker, so they contribute coverage in simulation mode).
-  The ``@nki.jit`` + ``nki.simulate`` trace path always targets gen4
-  (``nisa.get_nc_version()`` returns gen4 regardless of ``NKI_NC_VERSION``), so no
-  per-test hardware-generation setup is needed.
+  Tests whose result depends on the hardware generation pin trn3 (gen4) with
+  ``simulated_platform_target``; the others do not depend on it.
 """
 
 from unittest.mock import Mock
@@ -32,12 +31,14 @@ import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils import kernel_helpers as kh
-from nkilib_src.nkilib.core.utils.allocator import SbufManager
-from nkilib_src.nkilib.core.utils.common_types import ActFnType, DtypeMode
-from nkilib_src.nkilib.core.utils.kernel_assert import kernel_assert
+from nkilib.core.utils import kernel_helpers as kh
+from nkilib.core.utils.allocator import SbufManager
+from nkilib.core.utils.common_types import ActFnType, DtypeMode
+from nkilib.core.utils.kernel_assert import kernel_assert
 
+from test.utils.common_dataclasses import Platforms
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
+from test.utils.simulation_setup import simulated_platform_target
 
 # =============================================================================
 # Pure-Python helpers (no backend required)
@@ -176,9 +177,8 @@ class TestResolveDtypeToNki:
 
 
 # Distinct sentinels so a test can assert WHICH fp8 dtype the resolver returned,
-# not merely that the kernel traced. The @nki.jit + nki.simulate trace path always
-# targets gen4 (nisa.get_nc_version() == gen4 regardless of NKI_NC_VERSION), so the
-# gen4-branch dtype, float8_e4m3fn, is the expected result here.
+# not merely that the kernel traced. The tests pin trn3 (nisa.get_nc_version() == gen4),
+# so the gen4-branch dtype, float8_e4m3fn, is the expected result here.
 _FP8_E4M3FN_SENTINEL = 1.0
 _FP8_E4M3_SENTINEL = 2.0
 
@@ -219,7 +219,8 @@ def _resolve_fp8_auto_kernel():
 def test_resolve_dtype_to_nki_float8_e4m3fn():
     """resolve_dtype_to_nki('float8_e4m3fn') resolves to float8_e4m3fn under the
     gen4 simulate trace (its nisa.get_nc_version() == gen4 branch)."""
-    result = nki.simulate(_resolve_dtype_kernel)[1](dtype_str="float8_e4m3fn")
+    with simulated_platform_target(Platforms.TRN3):
+        result = nki.simulate(_resolve_dtype_kernel)[1](dtype_str="float8_e4m3fn")
     assert np.asarray(result).ravel()[0] == _FP8_E4M3FN_SENTINEL
 
 
@@ -227,7 +228,8 @@ def test_resolve_dtype_to_nki_float8_e4m3fn():
 def test_resolve_fp8_e4m3_dtype_auto():
     """resolve_fp8_e4m3_dtype(AUTO) resolves to float8_e4m3fn under the gen4
     simulate trace (its nisa.get_nc_version() == gen4 branch)."""
-    result = nki.simulate(_resolve_fp8_auto_kernel)[1]()
+    with simulated_platform_target(Platforms.TRN3):
+        result = nki.simulate(_resolve_fp8_auto_kernel)[1]()
     assert np.asarray(result).ravel()[0] == _FP8_E4M3FN_SENTINEL
 
 

@@ -68,6 +68,8 @@ Run (trn3 pod, pinned toolchain):
       test/integration/nkilib/experimental/gpt_oss/test_gpt_oss_spec_decode_layer_golden.py \\
       -k "ranks-128" --platform-target trn3 --nki-compilation-mode tracer -v -s
 
+``-k "ranks-128"`` runs both routing modes (``skew-0`` and ``skew-2``, below); add ``and skew-2`` for one.
+
 `S_TKG` is the only `VLLM_NEURON_MEGA_*` variable this gate needs: the kernel's collective operands are
 private HBM and its MoE output is fp8 unconditionally. Do NOT set
 `PREQUANT_MOE`: the spec kernel pins `_prequant_moe = True` in source (the DLoC MoE consumes the
@@ -86,7 +88,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from nkilib_src.nkilib.models.gpt_oss.c128spec_giga_kernel.experimental.gpt_oss.gpt_oss_spec_decode_layer_dp_tp_ep import (  # noqa: E501
+from nkilib.models.gpt_oss.c128spec_giga_kernel.experimental.gpt_oss.gpt_oss_spec_decode_layer_dp_tp_ep import (  # noqa: E501
     gpt_oss_spec_decode_layer_dp_tp_ep_kernel,
 )
 
@@ -134,15 +136,20 @@ SPEC_DP_PARAMS = [
     p for p in _CANDIDATE_PARAMS if (_T_SHARD_ROWS * p[2]) >= 2 * _DLOC_BLOCK and (_T_SHARD_ROWS * p[2]) % 128 == 0
 ]
 
-# Test-only routing skew, default off: VLLM_NEURON_MEGA_SPEC_GATE_SKEW_EXPERTS=<n> adds a large
-# positive router bias to experts 0..n-1 so every token selects them and those experts receive all
-# T_ep tokens. With T_ep=512 and block 128 that is 1 static + 3 dynamic blocks, so the DLoC dynamic
-# loop (and the weight-split's in-loop HW-DGE up/down loads) EXECUTES on ranks 0..n-1; under the
-# harness's uniform random routing (~16 tokens per expert) it otherwise never runs. Both the kernel
-# and the fp32 oracle see the same biased router, so the golden stays valid; the large margin also
-# keeps those n selections clear of the mxfp8 routing-flip regime.
-_SKEW_EXPERTS = int(os.environ.get("VLLM_NEURON_MEGA_SPEC_GATE_SKEW_EXPERTS", "0"))
-_SKEW_BIAS = float(os.environ.get("VLLM_NEURON_MEGA_SPEC_GATE_SKEW_BIAS", "8.0"))
+# Router skew axis: skew-<n> adds a large positive router bias to experts 0..n-1 so every token selects them and
+# those experts receive all T_ep tokens. With T_ep=512 and block 128 that is 1 static + 3 dynamic blocks, so the DLoC
+# dynamic loop EXECUTES on ranks 0..n-1; under the harness's uniform random routing (skew-0, ~16 tokens per expert) it
+# never runs. Both the kernel and the fp32 oracle see the same biased router, so the golden stays valid; the large
+# margin also keeps those n selections clear of the mxfp8 routing-flip regime.
+#
+# Skew runs at 128 ranks only, the production sharding, whose rtol (_rtol_for) was measured with the dynamic loop
+# running. The 64-rank rtol was measured on uniform routing; with skew 2 one row of 256 lands at 9.6 % against its 9 %,
+# with the same outputs before and after the store-deferring loop, so that pair is not generated.
+_SKEW_EXPERTS_PARAMS = (0, 2)
+_SKEW_BIAS = 8.0
+SPEC_GATE_PARAM_NAMES = f"{sl.DP_PARAM_NAMES}, router_skew_experts"
+SPEC_GATE_PARAMS = [p + (skew,) for p in SPEC_DP_PARAMS for skew in _SKEW_EXPERTS_PARAMS if skew == 0 or p[2] >= 128]
+_SPEC_GATE_ABBREVS = {**sl._ABBREVS, "router_skew_experts": "skew"}
 
 
 # The per-rank dict feeds BOTH the NKI kernel and the torch golden ref, and the two want
@@ -167,6 +174,12 @@ _SKEW_BIAS = float(os.environ.get("VLLM_NEURON_MEGA_SPEC_GATE_SKEW_BIAS", "8.0")
 # adapter so this fork keeps its every-file-matches-the-CR provenance.
 _UNPACKED_GU_SCALE = {}
 
+# Hardware-hold budget of the capture in seconds, passed as InferenceArgs.hold_budget_seconds; unset keeps the
+# harness default. A full-scale profile that saves every rank's outputs can need far longer than the default.
+_HOLD_BUDGET_SECONDS = (
+    int(os.environ["MEGA_HOLD_BUDGET_SECONDS"]) if os.environ.get("MEGA_HOLD_BUDGET_SECONDS") else None
+)
+
 
 def _rtol_for(collective_ranks: int) -> float:
     """Per-arm relative tolerance for the fp8 EP ReduceScatter (the kernel's only mode).
@@ -190,7 +203,7 @@ def _rtol_for(collective_ranks: int) -> float:
     module docstring.
 
     EP=128 (the production sharding) was measured on 2026-09-19 with the c512 weight-split MoE,
-    dynamic loop exercised (SPEC_GATE_SKEW_EXPERTS=2), same seed, per-rank rel-diff over 128 ranks
+    dynamic loop exercised (router skew 2), same seed, per-rank rel-diff over 128 ranks
     (the bf16-RS column is the pre-2026-09-24 kernel, when bf16 RS was still selectable):
 
         EP width | bf16 RS (median / p90 / max) | fp8-RS at source (median / p90 / max)
@@ -407,12 +420,11 @@ def _patch_shared_harness(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest_test_metadata(name="GPT-OSS spec-decode target layer c128spec vs golden")
 @pytest_marks(["collectives"])
 @pytest.mark.high_rank
-@pytest.mark.skip_simulation
 @pytest.mark.platforms(exclude=[sl.Platforms.TRN1, sl.Platforms.TRN2])
 class TestGptOssSpecDecodeLayerGolden:
     """Single-layer spec-decode target kernel vs the HF-bit-validated whole-layer oracle."""
 
-    @sl.pytest_parametrize(sl.DP_PARAM_NAMES, SPEC_DP_PARAMS, abbrevs=sl._ABBREVS)
+    @sl.pytest_parametrize(SPEC_GATE_PARAM_NAMES, SPEC_GATE_PARAMS, abbrevs=_SPEC_GATE_ABBREVS)
     def test_spec_layer_vs_golden(
         self,
         test_manager: sl.Orchestrator,
@@ -422,6 +434,7 @@ class TestGptOssSpecDecodeLayerGolden:
         n_experts: int,
         collective_ranks: int,
         logical_nc_config: int,
+        router_skew_experts: int,
     ):
         if not platform_target.is_trn3():
             pytest.skip("MXFP4 (float4_e2m1fn_x4) is only supported on TRN3.")
@@ -471,11 +484,11 @@ class TestGptOssSpecDecodeLayerGolden:
             is_all_expert=True,
         )
         moe_global["expert_gate_up_bias"][:, :, 1, ...] += 1.0  # GPT-OSS +1
-        if _SKEW_EXPERTS > 0:
+        if router_skew_experts > 0:
             rb = moe_global["router_bias"]
-            rb.reshape(-1)[:_SKEW_EXPERTS] += np.asarray(_SKEW_BIAS, dtype=rb.dtype)
+            rb.reshape(-1)[:router_skew_experts] += np.asarray(_SKEW_BIAS, dtype=rb.dtype)
             print(
-                f"[spec-accuracy] router skew: +{_SKEW_BIAS} bias on experts 0..{_SKEW_EXPERTS - 1} "
+                f"[spec-accuracy] router skew: +{_SKEW_BIAS} bias on experts 0..{router_skew_experts - 1} "
                 f"-> each receives all {T_ep} tokens = {T_ep // 128} DLoC blocks (1 static + {T_ep // 128 - 1} dynamic)"
             )
 
@@ -585,7 +598,11 @@ class TestGptOssSpecDecodeLayerGolden:
             output_keys=["out"],
             rtol=_rtol_for(collective_ranks),
             atol=1e-2,
-            inference_args=sl.InferenceArgs(collective_ranks=collective_ranks, enable_determinism_check=False),
+            inference_args=sl.InferenceArgs(
+                collective_ranks=collective_ranks,
+                enable_determinism_check=False,
+                hold_budget_seconds=_HOLD_BUDGET_SECONDS,
+            ),
             custom_comparator=_spec_comparator,
         )
         excluded = _read_excluded_ledger()

@@ -35,8 +35,8 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.experimental.attention.swa_fused_cte import swa_fused_cte
-from nkilib_src.nkilib.experimental.attention.swa_fused_cte_torch import swa_fused_cte_torch_ref
+from nkilib.experimental.attention.swa_fused_cte import swa_fused_cte
+from nkilib.experimental.attention.swa_fused_cte_torch import swa_fused_cte_torch_ref
 
 from test.integration.nkilib.utils.tensor_generators import np_random_sample
 from test.utils.common_dataclasses import CompilerArgs, CustomValidator, CustomValidatorWithOutputTensorData, Platforms
@@ -209,6 +209,16 @@ _SWA = 128
 _BLOCK = 128
 _SINK = 2.0
 
+# float8_e4m3fn is the OCP E4M3 encoding, which only Trn3 and later support: the compiler rejects it on
+# Trn1 and Trn2 (NCC_EOCP002), whose one E4M3 encoding is the legacy format.
+_PRE_TRN3_PLATFORMS = (Platforms.TRN1, Platforms.TRN2)
+
+
+def _skip_unsupported_dtype(dtype, platform_target):
+    """Skip a dtype the target platform doesn't support."""
+    if dtype == nl.float8_e4m3fn and platform_target in _PRE_TRN3_PLATFORMS:
+        pytest.skip("float8_e4m3fn requires Trn3 or later (NCC_EOCP002 on Trn1 and Trn2)")
+
 
 @pytest_test_metadata(
     name="SWA Fused CTE",
@@ -245,6 +255,7 @@ class TestSwaFusedCTE:
         rtol=4e-2,
         atol=1e-2,
     ):
+        _skip_unsupported_dtype(cache_dtype, platform_target)
         bs = 1
 
         def input_generator(test_config, input_tensor_def=None):
@@ -542,6 +553,7 @@ class TestSwaFusedCTE:
         prior_tokens = 0
         real_active_blocks = real_len // block_size  # blocks holding real tokens
         cache_dtype = nl.float8_e4m3fn if fp8_packed else None
+        _skip_unsupported_dtype(cache_dtype, platform_target)
         k_scale_val, v_scale_val = (1.5, 0.5) if fp8_packed else (None, None)
 
         def input_generator(test_config, input_tensor_def=None):

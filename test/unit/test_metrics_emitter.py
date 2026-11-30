@@ -20,6 +20,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from aws_embedded_metrics.logger.metrics_context import MetricsContext
 
 from ..utils.metrics_collector import MetricName, MetricsCollector
@@ -203,3 +204,60 @@ class TestMetricsEmitter:
                 data = json.load(f)
             assert data["hidden"] == 4096
             assert "clamp" in data["feature_kwargs"]
+
+
+def _emit_record(collector: MetricsCollector, tmpdir: str) -> dict | None:
+    """Emit `collector` in file mode and return the one record written, or None if none was."""
+    collector.set_namespace("NeuronCompiler")
+    collector.set_output_dir(tmpdir)
+    collector.start_test()
+    MetricsEmitter(output_mode=OutputMode.FILE).emit(collector)
+    files = list(Path(tmpdir).joinpath("metrics").glob("*.json"))
+    if len(files) != 1:
+        return None
+    with open(files[0], "r") as f:
+        return json.load(f)
+
+
+class TestRecordsTheQoRFoldNeeds:
+    """The QoR CSV is folded from the emitted record, so anything that makes emit raise loses it."""
+
+    def test_numpy_float32_metric_is_emitted_as_a_float(self):
+        """NumPy 2 keeps the validation accuracy float32; json.dumps rejects np.float32."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            collector = MetricsCollector()
+            collector.add_dimension({"TestName": "test_float32"})
+            # Typed float, but callers hand it numpy scalars that the annotation does not catch.
+            collector.record_metric(MetricName.ACCURACY_HW, np.float32(0.00125), "None")  # ty: ignore[invalid-argument-type]
+
+            record = _emit_record(collector, tmpdir)
+
+            assert record is not None
+            assert record[MetricName.ACCURACY_HW] == float(np.float32(0.00125))
+
+    def test_numpy_int_metric_stays_an_int(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            collector = MetricsCollector()
+            collector.add_dimension({"TestName": "test_int64"})
+            collector.record_metric("RetryCount", np.int64(7), "Count")  # ty: ignore[invalid-argument-type]
+
+            record = _emit_record(collector, tmpdir)
+
+            assert record is not None
+            assert record["RetryCount"] == 7
+            assert type(record["RetryCount"]) is int
+
+    def test_empty_dimension_is_written_as_unknown_and_the_record_still_emitted(self):
+        """neuron-ls --output-format json without a per-device instance_type gave InstanceType=''."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            collector = MetricsCollector()
+            collector.add_dimension({"TestName": "test_empty_dim", MetricName.INSTANCE_TYPE: ""})
+            collector.record_metric(MetricName.ACTIVE_INFERENCE_TIME, 9.1e-05, "Seconds")
+
+            record = _emit_record(collector, tmpdir)
+
+            assert record is not None
+            assert record[MetricName.ACTIVE_INFERENCE_TIME] == 9.1e-05
+            # The dimension set stays the same, so the record lands in the same CloudWatch series.
+            assert record["_aws"]["CloudWatchMetrics"][0]["Dimensions"] == [["TestName", MetricName.INSTANCE_TYPE]]
+            assert record[MetricName.INSTANCE_TYPE] == "unknown"

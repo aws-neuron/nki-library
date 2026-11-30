@@ -18,8 +18,8 @@ from typing import final
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.scan.ssd import ssd
-from nkilib_src.nkilib.experimental.scan.ssd_torch import ssd_torch_ref
+from nkilib.experimental.scan.ssd import ssd
+from nkilib.experimental.scan.ssd_torch import ssd_torch_ref
 
 from test.integration.nkilib.utils.tensor_generators import gaussian_tensor_generator
 from test.utils.common_dataclasses import CompilerArgs, Platforms
@@ -140,7 +140,7 @@ def _run_ssd_test(
 class TestSSDKernel:
     """Test class for SSD (Mamba-2) kernel."""
 
-    @pytest.mark.fast
+    @pytest.mark.fast(cases=[{"seqlen": 128}, {"seqlen": 256}])
     @pytest.mark.coverage_parametrize(
         batch=[1, 2],
         nheads=[1, 2],
@@ -248,6 +248,33 @@ class TestSSDKernel:
         # large headdim (>512, exercises headdim tiling)
         [1, 4, 512, 1024, 64, 128, False, False],
         [1, 4, 512, 1024, 128, 128, False, False],
+        # mamba2_1.3b / mamba2_2.7b head shape, long context
+        [1, 64, 8192, 64, 128, 128, True, True],
+        # batch > 1
+        [2, 64, 4096, 64, 128, 128, True, True],
+        # 128 heads (codestral-mamba-7b-like)
+        [1, 128, 4096, 64, 128, 128, True, True],
+        # mamba2_370m head shape, long context
+        [1, 48, 8192, 32, 64, 128, True, True],
+        # mamba2_2.7b full head count (80 heads; 40 per core under LNC 2)
+        [1, 80, 4096, 64, 128, 128, True, True],
+        # large headdim (> 512, single-head groups tiled over headdim)
+        [1, 8, 2048, 1024, 128, 128, True, True],
+        # large resident states (under LNC 2: 80 KiB and exactly the 96 KiB budget per partition per core)
+        [1, 80, 1024, 512, 128, 128, True, True],
+        [1, 48, 1024, 1024, 128, 128, True, True],
+        # states too large for SBUF (> 96 KiB per partition): HBM state path
+        [1, 64, 1024, 1024, 128, 128, True, True],  # LNC 2 race guard (128 KiB per core)
+        # ssd_block code paths at small sizes
+        # chunk_size < 128 with grouped heads (fast compile-only coverage of ssd_block)
+        pytest.param(1, 16, 256, 64, 64, 64, True, True, marks=pytest.mark.fast),
+        # uneven head split across LNC cores (5 + 4 heads)
+        [1, 9, 512, 64, 128, 128, True, True],
+        # more than 128 heads per core: two head blocks, SBUF-resident and HBM state
+        [1, 260, 256, 64, 64, 128, True, True],
+        [1, 260, 256, 256, 64, 128, True, True],  # LNC 2 race guard (130 KiB per core)
+        # headdim > 512 that is not a multiple of 512, batch > 1, no D
+        [2, 12, 256, 768, 64, 128, False, True],
     ]
     # fmt: on
 
@@ -265,7 +292,19 @@ class TestSSDKernel:
         use_D,
         use_initial_state,
     ):
-        """Model-driven tests with real Mamba-2 architecture dimensions."""
+        """Model-driven tests with real Mamba-2 architecture dimensions, plus small vectors
+        for the remaining ssd_block code paths.
+
+        All vectors take the chunk-outer ssd_block path. The tolerance is tight
+        because the outputs are small (max |y| ~0.15): a cross-core race on the
+        ssd_block state buffer under LNC 2 gave errors of 1e-2 to 1e-1 and still
+        passed atol=0.2 (aws-neuron/nki-library#31). A correct kernel matches the
+        reference to ~1e-6.
+
+        Only vectors whose states don't fit in SBUF (ssd_block._state_fits_in_sbuf)
+        on both LNC 2 cores can detect that race; they are marked "LNC 2 race guard"
+        above. test_ssd_state_budget.py fails if no unskipped such vector remains.
+        """
         _run_ssd_test(
             test_manager,
             platform_target,
@@ -277,6 +316,6 @@ class TestSSDKernel:
             chunk_size,
             use_D,
             use_initial_state,
-            atol=2e-1,
-            rtol=5e-2,
+            atol=1e-3,
+            rtol=1e-2,
         )

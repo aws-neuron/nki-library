@@ -15,12 +15,13 @@
 assert the observable contract: when caching applies vs. when compute is returned
 unwrapped."""
 
+import functools
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 
 from ..utils.golden_provider import CustomComparatorProducer, GoldenProvider, TorchRefProducer
-from ..utils.torch_ref_cache import GoldenCache
+from ..utils.torch_ref_cache import GoldenCache, _input_hash
 
 
 class _RefWithCacheOptions:
@@ -35,6 +36,10 @@ class _RefWithCacheOptions:
 
 def _ref(**kwargs):
     return {"out": np.ones((2,))}
+
+
+def _scaled_ref(x, factor):
+    return {"out": np.full((2,), x * factor)}
 
 
 class TestGoldenProvider:
@@ -127,6 +132,34 @@ class TestGoldenProvider:
         assert captured[0] != captured[1]
         assert captured[0]["__torch_ref_cache_options__"] == {"preserve_lower_precision": False}
         assert captured[1]["__torch_ref_cache_options__"] == {"preserve_lower_precision": True}
+
+    @patch("test.utils.golden_provider.ref_dependency_hash", return_value="DEPHASH")
+    def test_partial_bindings_key_partials_apart(self, _mock_dep):
+        # Arguments a functools.partial binds change the golden but are not in its kwargs: two
+        # partials of one reference with the same kwargs must get different keys, both named
+        # after the reference's own function rather than functools.
+        captured = []
+        with (
+            patch.object(GoldenCache, "load", return_value=None),
+            patch.object(GoldenCache, "store", side_effect=lambda q, d, inp, g: captured.append((q, inp))),
+        ):
+            provider = GoldenProvider(collector=MagicMock(), torch_ref_cache_path="s3://b/p")
+            for factor in (2, 3):
+                ref = functools.partial(_scaled_ref, factor=factor)
+                provider.get(MagicMock(return_value={"out": np.ones((2,))}), ref, {"x": 1})()
+
+        (name_2, inputs_2), (name_3, inputs_3) = captured
+        assert name_2 == name_3 == "_scaled_ref"
+        assert inputs_2["__torch_ref_partial_bindings__"][0]["keywords"] == {"factor": 2}
+        assert _input_hash(inputs_2) != _input_hash(inputs_3)
+
+    @patch("test.utils.golden_provider.ref_dependency_hash", return_value="DEPHASH")
+    def test_unfingerprintable_partial_bindings_decline(self, _mock_dep):
+        # A bound argument the key can't fingerprint could let two bindings share a golden.
+        compute = MagicMock()
+        provider = GoldenProvider(collector=MagicMock(), torch_ref_cache_path="s3://b/p")
+        ref = functools.partial(_scaled_ref, factor=lambda: 2)
+        assert provider.get(compute, ref, {"x": 1}) is compute
 
 
 class TestTorchRefProducer:

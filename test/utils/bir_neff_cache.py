@@ -78,12 +78,22 @@ def _hash_normalized_json(h, path: str) -> None:
 
 
 def compute_cache_key(bir_result: Any, compile_opts: Any) -> str | None:
-    """Return a SHA-256 hex digest over BIR kernel JSON, constant files, and compile options.
+    """Return a SHA-256 hex digest over the BIR, its constant files, and compile options.
 
-    The kernel JSON at bir_result.descriptor.kernel_json_path is the actual input
-    to neuronx-cc. Only the .npy constant files in the same directory are also
-    hashed; other sibling files are compiler outputs/debug artifacts that may embed
+    The BIR is identified by NKI's debug-free content hash (``bir_result.cache_hash``)
+    when NKI reports one. The kernel file at bir_result.descriptor.kernel_json_path,
+    the actual input to neuronx-cc, embeds debug info such as the absolute paths of
+    the kernel's source files, so its bytes differ for every checkout location; it is
+    also compressed by default, which leaves nothing to normalize. Without a
+    cache_hash the kernel file is hashed, with host-specific site-packages prefixes
+    stripped. Only the .npy constant files in the same directory are also hashed;
+    other sibling files are compiler outputs/debug artifacts that may embed
     host-specific paths or timestamps and must not influence the key.
+
+    The options hashed are those neuronx-cc is invoked with: the target, the LNC
+    degree, the neuronx-cc and backend arguments, the LNC1 shared-memory option,
+    NEURON_CC_FLAGS and the device-dump mode. The BIRSim and barrier-checker
+    options NKI can add are not: the harness enables neither.
 
     The neuronxcc version is encoded in the S3 path rather than the key.
     Returns None if the kernel JSON is missing.
@@ -95,7 +105,11 @@ def compute_cache_key(bir_result: Any, compile_opts: Any) -> str | None:
 
     h = hashlib.sha256()
 
-    _hash_normalized_json(h, kernel_json_path)
+    nki_cache_hash = getattr(bir_result, "cache_hash", "")
+    if nki_cache_hash:
+        h.update(f"nki-cache-hash:{nki_cache_hash}".encode())
+    else:
+        _hash_normalized_json(h, kernel_json_path)
 
     # Hash only the path-independent constant inputs (.npy) alongside the kernel
     # JSON.
@@ -108,6 +122,13 @@ def compute_cache_key(bir_result: Any, compile_opts: Any) -> str | None:
         "target": compile_opts.target,
         "lnc": compile_opts.lnc,
         "neuronx_cc_args": " ".join(sorted(compile_opts.neuronx_cc_args)),
+        # NKI also passes neuronx-cc the backend options, in their order since a later one can
+        # override an earlier one, --lnc1-with-shared-mem when lnc1_with_shared_mem is set, and
+        # NEURON_CC_FLAGS, which it appends to every invocation. getattr: older NKI versions have
+        # neither option.
+        "neuronx_cc_backend_opts": list(getattr(compile_opts, "neuronx_cc_backend_opts", ())),
+        "lnc1_with_shared_mem": getattr(compile_opts, "lnc1_with_shared_mem", None),
+        "neuron_cc_flags": os.environ.get("NEURON_CC_FLAGS", ""),
         # Device dump mode adds instrumentation to the NEFF, producing different output
         "enable_device_dump": compile_opts.enable_device_dump,
     }
@@ -130,8 +151,8 @@ def lookup_cache(
         s3.download_file(parsed_uri.bucket, neff_key, local_neff_path)
         meta = json.loads(s3.get_object(Bucket=parsed_uri.bucket, Key=meta_key)["Body"].read())
         # JSON only allows string keys, so the int output indices stored at
-        # cache-write time come back as strings. The framework's rename loop
-        # in test_orchestrator.py looks them up by int (`i in aliases`), so
+        # cache-write time come back as strings. The framework's output rename
+        # (neff_output_names in kernel_outputs.py) looks them up by int, so
         # without this coercion every cache hit produces a missing-rename and
         # the validator fails with "<name> was not emitted by neuron-explorer
         # capture". Coerce on read so existing entries stay usable.
@@ -160,8 +181,8 @@ def store_cache(cache_path: str, cache_key: str, compiled: Any, collector: IMetr
 
     # Validate the producer contract before serializing. NKI declares
     # input_output_aliases as dict[int, str] in nki.compiler.ncc_driver, and
-    # the framework rename loop in test_orchestrator.py looks up entries via
-    # `i in aliases` with int keys. If NKI ever changes the type, JSON
+    # the framework's output rename (neff_output_names in kernel_outputs.py)
+    # looks up entries by int key. If NKI ever changes the type, JSON
     # round-tripping plus our int-coercion-on-read would silently break. Fail
     # loudly here so contract drift surfaces at the boundary instead of as
     # downstream validation failures.

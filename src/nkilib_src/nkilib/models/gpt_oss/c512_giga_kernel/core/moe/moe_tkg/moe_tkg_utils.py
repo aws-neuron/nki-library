@@ -18,6 +18,7 @@ import nki.isa as nisa
 import nki.language as nl
 
 from ...utils.allocator import SbufManager
+from ...utils.dma_names import dma_name, inst_name
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import div_ceil
 from ...utils.stream_shuffle_broadcast import stream_shuffle_broadcast
@@ -63,12 +64,16 @@ def gather_expert_affinities(
 
         # Convert expert indices to uint16 for local_gather operation
         expert_idx_u16 = sbm.alloc_stack((dims._pmax, PARTITIONS_PER_GPSIMD_CORE), dtype=nl.uint16, buffer=nl.sbuf)
-        nisa.memset(dst=expert_idx_u16, value=0)
-        nisa.tensor_copy(dst=expert_idx_u16[0 : dims.T, 0 : dims.K], src=expert_idx[0 : dims.T, 0 : dims.K])
+        nisa.memset(dst=expert_idx_u16, value=0, name=inst_name("moe_gather_idx_u16_memset_small"))
+        nisa.tensor_copy(
+            dst=expert_idx_u16[0 : dims.T, 0 : dims.K],
+            src=expert_idx[0 : dims.T, 0 : dims.K],
+            name=inst_name("moe_gather_idx_u16_copy_small"),
+        )
 
         # Prepare index values for gathering
         index_values = sbm.alloc_stack((dims._pmax, PARTITIONS_PER_GPSIMD_CORE), dtype=nl.uint16, buffer=nl.sbuf)
-        nisa.memset(dst=index_values, value=0)
+        nisa.memset(dst=index_values, value=0, name=inst_name("moe_gather_index_values_memset_small"))
         expert_indices_trans = sbm.alloc_stack(
             (PARTITIONS_PER_GPSIMD_CORE, PARTITIONS_PER_GPSIMD_CORE),
             dtype=nl.uint16,
@@ -79,10 +84,12 @@ def gather_expert_affinities(
             dst=expert_indices_trans,
             data=expert_idx_u16[0:PARTITIONS_PER_GPSIMD_CORE, 0:PARTITIONS_PER_GPSIMD_CORE],
             engine=nisa.vector_engine,
+            name=inst_name("moe_gather_idx_transpose_small"),
         )
         nisa.tensor_copy(
             dst=index_values[0:PARTITIONS_PER_GPSIMD_CORE, 0:PARTITIONS_PER_GPSIMD_CORE],
             src=expert_indices_trans,
+            name=inst_name("moe_gather_index_values_copy_small"),
         )
 
     else:
@@ -92,14 +99,18 @@ def gather_expert_affinities(
 
         # Convert expert indices to uint16 for local_gather operation
         expert_idx_u16 = sbm.alloc_stack((128, PARTITIONS_PER_GPSIMD_CORE), dtype=nl.uint16, buffer=nl.sbuf)
-        nisa.memset(dst=expert_idx_u16, value=0)
-        nisa.tensor_copy(dst=expert_idx_u16[0 : dims.T, 0 : dims.K], src=expert_idx[0 : dims.T, 0 : dims.K])
+        nisa.memset(dst=expert_idx_u16, value=0, name=inst_name("moe_gather_idx_u16_memset_large"))
+        nisa.tensor_copy(
+            dst=expert_idx_u16[0 : dims.T, 0 : dims.K],
+            src=expert_idx[0 : dims.T, 0 : dims.K],
+            name=inst_name("moe_gather_idx_u16_copy_large"),
+        )
 
         # Fill out 16 partition layout requirement in blocks of 16 partitions up to 128 partitions total
         index_values = sbm.alloc_stack(
             (dims._pmax, PARTITIONS_PER_GPSIMD_CORE), dtype=nl.uint16, buffer=nl.sbuf, align=32
         )
-        nisa.memset(dst=index_values, value=0)
+        nisa.memset(dst=index_values, value=0, name=inst_name("moe_gather_index_values_memset_large"))
         for channel_idx in range(active_channels):
             # Use DMA Transpose for better performance with larger token counts
             nisa.dma_transpose(
@@ -122,6 +133,7 @@ def gather_expert_affinities(
                     offset=channel_idx * PARTITIONS_PER_GPSIMD_CORE * PARTITIONS_PER_GPSIMD_CORE,
                 ),
                 dge_mode=nisa.dge_mode.none,
+                name=dma_name(f"moe_gather_idx_transpose_{channel_idx}"),
             )
 
     # Perform local gather to collect affinities based on indices
@@ -134,13 +146,14 @@ def gather_expert_affinities(
     ga_sb_fdim = PARTITIONS_PER_GPSIMD_CORE * PARTITIONS_PER_GPSIMD_CORE
 
     # num_valid_indices is hard-coded due to compiler limitation
-    nisa.memset(dst=gathered_affinities_sb, value=0.0)
+    nisa.memset(dst=gathered_affinities_sb, value=0.0, name=inst_name("moe_gathered_affinity_memset"))
     nisa.local_gather(
         dst=gathered_affinities_sb.ap([[ga_sb_fdim, dims._pmax], [1, ga_sb_fdim]]),
         src_buffer=expert_affinities_sb,
         index=index_values[:, :],
         num_elem_per_idx=1,
         num_valid_indices=ga_sb_fdim,
+        name=inst_name("moe_gather_local_gather"),
     )
 
     return gathered_affinities_sb
@@ -197,7 +210,12 @@ def broadcast_token_affinity(
         buffer=nl.sbuf,
         name="token_affinities_partition_aligned",
     )
-    nisa.nc_stream_shuffle(src=token_affinities, dst=token_affinities_partition_aligned, shuffle_mask=shuffle_mask)
+    nisa.nc_stream_shuffle(
+        src=token_affinities,
+        dst=token_affinities_partition_aligned,
+        shuffle_mask=shuffle_mask,
+        name=inst_name(f"moe_token_affinity_shuffle_t{token_index}"),
+    )
 
     # Select the appropriate quadrant group and broadcast across all partitions
     quadrant_start = current_quadrant_group * PARTITIONS_PER_QUADRANT
@@ -243,7 +261,11 @@ def load_all_expert_affinities(expert_affinities, expert_affinities_in_sbuf, T_t
     aff_tile_T = min(T_total, pmax)
     if aff_num_tiles == 1:
         expert_affinities_sb = allocator((T_total, dims.E), dtype=expert_affinities.dtype, buffer=nl.sbuf)
-        nisa.dma_copy(dst=expert_affinities_sb[:T_total, : dims.E], src=expert_affinities[:T_total, : dims.E])
+        nisa.dma_copy(
+            dst=expert_affinities_sb[:T_total, : dims.E],
+            src=expert_affinities[:T_total, : dims.E],
+            name=dma_name("moe_all_expert_affinity_load"),
+        )
     else:
         expert_affinities_sb = allocator(
             (aff_tile_T, aff_num_tiles, dims.E), dtype=expert_affinities.dtype, buffer=nl.sbuf
@@ -252,11 +274,14 @@ def load_all_expert_affinities(expert_affinities, expert_affinities_in_sbuf, T_t
             nisa.dma_copy(
                 dst=expert_affinities_sb[: t_tile.size, t_tile.index, : dims.E],
                 src=expert_affinities[nl.ds(t_tile.start_offset, t_tile.size), : dims.E],
+                name=dma_name(f"moe_all_expert_affinity_load_t{t_tile.index}"),
             )
     return expert_affinities_sb, aff_num_tiles
 
 
-def get_all_expert_tile_affinities(expert_affinities_sb, aff_num_tiles, t_offset, current_tile_T, dims, allocator):
+def get_all_expert_tile_affinities(
+    expert_affinities_sb, aff_num_tiles, t_offset, current_tile_T, dims, allocator, name_tag: str | None = None
+):
     """Get all-expert affinities for a T-tile, gathering from pmax-sized chunks if needed.
 
     Args:
@@ -279,7 +304,9 @@ def get_all_expert_tile_affinities(expert_affinities_sb, aff_num_tiles, t_offset
     if aff_count == 1:
         result = allocator((current_tile_T, dims.E), dtype=expert_affinities_sb.dtype, buffer=nl.sbuf)
         nisa.tensor_copy(
-            dst=result[:current_tile_T, : dims.E], src=expert_affinities_sb[:current_tile_T, aff_start, : dims.E]
+            dst=result[:current_tile_T, : dims.E],
+            src=expert_affinities_sb[:current_tile_T, aff_start, : dims.E],
+            name=inst_name(f"moe_tile_affinity_copy_{name_tag}"),
         )
     else:
         result = allocator((pmax, aff_count, dims.E), dtype=expert_affinities_sb.dtype, buffer=nl.sbuf)
@@ -288,6 +315,7 @@ def get_all_expert_tile_affinities(expert_affinities_sb, aff_num_tiles, t_offset
             nisa.tensor_copy(
                 dst=result[:chunk_size, ai, : dims.E],
                 src=expert_affinities_sb[:chunk_size, aff_start + ai, : dims.E],
+                name=inst_name(f"moe_tile_affinity_copy_{name_tag}_a{ai}"),
             )
     return result
 
@@ -341,6 +369,7 @@ def broadcast_all_expert_affinity(
                 dst=chunk_affinity_cast[:chunk_size, :],
                 op=nl.copy,
                 data=expert_affinities_sb[nl.ds(chunk_t_start, chunk_size), nl.ds(expertIdx, 1)],
+                name=inst_name(f"moe_bcast_affinity_cast_e{expertIdx}_o{t_offset}_c{ac}"),
             )
         else:
             aff_chunk_idx = (t_offset + chunk_t_start) // pmax
@@ -348,6 +377,7 @@ def broadcast_all_expert_affinity(
                 dst=chunk_affinity_cast[:chunk_size, :],
                 op=nl.copy,
                 data=expert_affinities_sb[:chunk_size, aff_chunk_idx, nl.ds(expertIdx, 1)],
+                name=inst_name(f"moe_bcast_affinity_cast_e{expertIdx}_o{t_offset}_c{ac}"),
             )
 
         chunk_psum = nl.ndarray(
@@ -357,15 +387,18 @@ def broadcast_all_expert_affinity(
             dst=chunk_psum[:, :],
             stationary=chunk_affinity_cast,
             moving=chunk_identity[:chunk_size, :chunk_size],
+            name=inst_name(f"moe_bcast_affinity_matmul_e{expertIdx}_o{t_offset}_c{ac}"),
         )
         nisa.tensor_copy(
             src=chunk_psum[:, :],
             dst=expert_affinities_broadcast[:1, nl.ds(chunk_t_start, chunk_size)],
+            name=inst_name(f"moe_bcast_affinity_copy_e{expertIdx}_o{t_offset}_c{ac}"),
         )
     for partition_group_idx in range(4):
         nisa.nc_stream_shuffle(
             dst=expert_affinities_broadcast[nl.ds(32 * partition_group_idx, 32), :current_tile_T],
             src=expert_affinities_broadcast[:1, :current_tile_T],
             shuffle_mask=[0] * 32,
+            name=inst_name(f"moe_bcast_affinity_shuffle_e{expertIdx}_o{t_offset}_p{partition_group_idx}"),
         )
     return expert_affinities_broadcast

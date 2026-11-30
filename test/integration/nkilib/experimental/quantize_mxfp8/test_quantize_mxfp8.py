@@ -19,19 +19,19 @@ import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._common_utils import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils._common_utils import (
     create_and_set_active_sbm,
     get_active_sbm,
     with_active_sbm,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._dense_scales import get_dense_scale_shape
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._quantize_mxfp8_utils import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils._dense_scales import get_dense_scale_shape
+from nkilib.experimental.mxfp_utils.mxfp8_utils._quantize_mxfp8_utils import (
     INTERLEAVE_FACTOR,
     MX_PARTITION_SIZE,
     get_fp8_dtype,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import TensorOrientation
-from nkilib_src.nkilib.experimental.quantize_mxfp8.quantize_mxfp8 import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import TensorOrientation
+from nkilib.experimental.quantize_mxfp8.quantize_mxfp8 import (
     quantize_block_mxfp8_kernel,
 )
 
@@ -115,11 +115,11 @@ LNC2_SPLIT_F_PARAMS = [
 ]
 
 NON_DIVISIBLE_K_PARAMS = [
-    pytest.param("bfloat16", -1, 1, 128, 512, "float8_e4m3fn", marks=pytest.mark.fast),
+    ("bfloat16", -1, 1, 128, 512, "float8_e4m3fn"),
     ("bfloat16", -1, 1, 256, 512, "float8_e4m3fn"),
     ("bfloat16", -1, 1, 384, 512, "float8_e4m3fn"),
-    pytest.param("bfloat16", -1, 1, 640, 512, "float8_e4m3fn", marks=pytest.mark.fast),
-    pytest.param("bfloat16", -5, 5, 768, 512, "float8_e5m2", marks=pytest.mark.fast),
+    ("bfloat16", -1, 1, 640, 512, "float8_e4m3fn"),
+    ("bfloat16", -5, 5, 768, 512, "float8_e5m2"),
     ("bfloat16", -1, 1, 896, 1024, "float8_e4m3fn"),
     ("bfloat16", -1, 1, 1152, 512, "float8_e4m3fn"),
     ("bfloat16", -5, 5, 1280, 1024, "float8_e4m3fn"),
@@ -157,7 +157,7 @@ QUANT_SCHEME_1X32_PARAMS = [
     ("bfloat16", -1, 1, 512, 512, "float8_e4m3fn"),
     ("bfloat16", -1, 1, 1024, 512, "float8_e4m3fn"),
     ("bfloat16", -1, 1, 512, 1024, "float8_e4m3fn"),
-    pytest.param("bfloat16", -1, 1, 1024, 1024, "float8_e4m3fn", marks=pytest.mark.fast),
+    ("bfloat16", -1, 1, 1024, 1024, "float8_e4m3fn"),
     ("bfloat16", -5, 5, 2048, 2048, "float8_e5m2"),
     ("bfloat16", -200, 200, 512, 512, "float8_e4m3fn"),
     # F not a multiple of L_TILE_F: the short final F tile loads into a SUB_TILE-padded buffer
@@ -180,6 +180,58 @@ QUANT_SCHEME_1X32_LNC2_PARAMS = [
     ("bfloat16", -5, 5, 2048, 1536, "float8_e5m2"),
     ("bfloat16", -1, 1, 640, 1024, "float8_e4m3fn"),
     ("bfloat16", -1, 1, 480, 2048, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 1568, 1104, "float8_e4m3fn"),
+]
+
+
+# logical_layout: full tiles, K % 512 remainders down to 32, non-SUB_TILE F, many F tiles, large K x F
+# (several scale groups).
+LOGICAL_LAYOUT_PARAMS = [
+    pytest.param(
+        "bfloat16",
+        -1,
+        1,
+        512,
+        512,
+        "float8_e4m3fn",
+        marks=pytest.mark.fast(cases=[{"src_orientation": TensorOrientation.F_BY_K}]),
+    ),
+    ("bfloat16", -1, 1, 1024, 512, "float8_e4m3fn"),
+    ("bfloat16", -5, 5, 2048, 2048, "float8_e5m2"),
+    ("bfloat16", -200, 200, 512, 512, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 2048, 1104, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 512, 136, "float8_e4m3fn"),
+    pytest.param("bfloat16", -1, 1, 160, 512, "float8_e4m3fn", marks=pytest.mark.fast),
+    ("bfloat16", -1, 1, 32, 512, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 1696, 1024, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 2016, 2344, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 5120, 25600, "float8_e4m3fn"),
+]
+
+# Qwen3-32B TP4 weight shards as (K, F) for both encodings of each linear: the TP4 shard, then
+# the FSDP16-local shard the pre-quantized training path actually quantizes (wqkv [2560, 320],
+# wo [320, 2048], w1/w3 [6400, 320], w2 [320, 6400]). fprop contracts in_features, dgrad
+# out_features.
+QWEN3_32B_TP4_WEIGHT_PARAMS = [
+    # TP4 shards: qkv, o_proj, gate/up, down -- fprop (K = in) and dgrad (K = out)
+    ("bfloat16", -1, 1, 5120, 2560, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 2560, 5120, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 2048, 5120, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 5120, 2048, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 5120, 6400, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 6400, 5120, "float8_e4m3fn"),
+    # FSDP16-local shards
+    ("bfloat16", -1, 1, 320, 2560, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 2560, 320, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 2048, 320, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 320, 2048, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 320, 6400, "float8_e4m3fn"),
+    ("bfloat16", -1, 1, 6400, 320, "float8_e4m3fn"),
+]
+
+LOGICAL_LAYOUT_LNC2_PARAMS = [
+    ("bfloat16", -1, 1, 512, 1024, "float8_e4m3fn"),
+    ("bfloat16", -5, 5, 2048, 1536, "float8_e5m2"),
     ("bfloat16", -1, 1, 1568, 1104, "float8_e4m3fn"),
 ]
 
@@ -290,6 +342,14 @@ def filter_illegal_combinations(
     return FilterResult.VALID
 
 
+def _without_fast_marks(params: list) -> list:
+    """Return a copy of params in which no row carries the fast mark."""
+    return [
+        pytest.param(*p.values, marks=[m for m in p.marks if m.name != "fast"], id=p.id) if hasattr(p, "values") else p
+        for p in params
+    ]
+
+
 # ============================================================================
 # Helper to run a single test via UnitTestFramework
 # ============================================================================
@@ -309,6 +369,7 @@ def _run_test(
     quant_scheme: str = QUANT_SCHEME_WRAPX,
     use_fast_dma_transpose: bool = False,
     src_orientation: TensorOrientation | None = None,
+    logical_layout: bool = False,
 ):
     if not platform_target.is_trn3():
         pytest.skip("MX is only supported on TRN3.")
@@ -326,6 +387,7 @@ def _run_test(
         quant_scheme,
         use_fast_dma_transpose,
         src_orientation,
+        logical_layout,
     )
 
     def input_generator(test_config):
@@ -535,7 +597,7 @@ class TestQuantizeMxfp8Kernel:
             quant_scheme=QUANT_SCHEME_1X32,
         )
 
-    @pytest_parametrize(_BASE_PARAM_NAMES, K_DIV_32_PARAMS, abbrevs=_BASE_ABBREVS)
+    @pytest_parametrize(_BASE_PARAM_NAMES, _without_fast_marks(K_DIV_32_PARAMS), abbrevs=_BASE_ABBREVS)
     def test_quantize_mxfp8_1x32_k_div_32(
         self, test_manager, platform_target, input_dtype, input_range_low, input_range_high, K, F, return_fp8_dtype
     ) -> None:
@@ -639,7 +701,7 @@ class TestQuantizeMxfp8Kernel:
             src_orientation=TensorOrientation.K_BY_F,
         )
 
-    @pytest_parametrize(_BASE_PARAM_NAMES, QUANT_SCHEME_1X32_PARAMS, abbrevs=_BASE_ABBREVS)
+    @pytest_parametrize(_BASE_PARAM_NAMES, _without_fast_marks(QUANT_SCHEME_1X32_PARAMS), abbrevs=_BASE_ABBREVS)
     def test_quantize_mxfp8_1x32_k_by_f(
         self, test_manager, platform_target, input_dtype, input_range_low, input_range_high, K, F, return_fp8_dtype
     ) -> None:
@@ -658,7 +720,7 @@ class TestQuantizeMxfp8Kernel:
             src_orientation=TensorOrientation.K_BY_F,
         )
 
-    @pytest_parametrize(_BASE_PARAM_NAMES, K_DIV_32_PARAMS, abbrevs=_BASE_ABBREVS)
+    @pytest_parametrize(_BASE_PARAM_NAMES, _without_fast_marks(K_DIV_32_PARAMS), abbrevs=_BASE_ABBREVS)
     def test_quantize_mxfp8_1x32_k_by_f_k_div_32(
         self, test_manager, platform_target, input_dtype, input_range_low, input_range_high, K, F, return_fp8_dtype
     ) -> None:
@@ -692,6 +754,115 @@ class TestQuantizeMxfp8Kernel:
             platform_target,
             quant_scheme=QUANT_SCHEME_1X32,
             src_orientation=TensorOrientation.K_BY_F,
+        )
+
+    @pytest_parametrize(_BASE_PARAM_NAMES, LOGICAL_LAYOUT_PARAMS, abbrevs=_BASE_ABBREVS)
+    @pytest.mark.parametrize("src_orientation", [TensorOrientation.F_BY_K, TensorOrientation.K_BY_F])
+    def test_quantize_mxfp8_1x32_logical_layout(
+        self,
+        test_manager,
+        platform_target,
+        input_dtype,
+        input_range_low,
+        input_range_high,
+        K,
+        F,
+        return_fp8_dtype,
+        src_orientation,
+    ) -> None:
+        """logical_layout: data shaped like the input, scales [F, K // 32] / [K // 32, F]."""
+        _run_test(
+            test_manager,
+            input_dtype,
+            input_range_low,
+            input_range_high,
+            K,
+            F,
+            return_fp8_dtype,
+            1,
+            platform_target,
+            quant_scheme=QUANT_SCHEME_1X32,
+            src_orientation=src_orientation,
+            logical_layout=True,
+        )
+
+    @pytest_parametrize(_BASE_PARAM_NAMES, LOGICAL_LAYOUT_LNC2_PARAMS, abbrevs=_BASE_ABBREVS)
+    @pytest.mark.parametrize("src_orientation", [TensorOrientation.F_BY_K, TensorOrientation.K_BY_F])
+    def test_quantize_mxfp8_1x32_logical_layout_lnc2(
+        self,
+        test_manager,
+        platform_target,
+        input_dtype,
+        input_range_low,
+        input_range_high,
+        K,
+        F,
+        return_fp8_dtype,
+        src_orientation,
+    ) -> None:
+        _run_test(
+            test_manager,
+            input_dtype,
+            input_range_low,
+            input_range_high,
+            K,
+            F,
+            return_fp8_dtype,
+            2,
+            platform_target,
+            quant_scheme=QUANT_SCHEME_1X32,
+            src_orientation=src_orientation,
+            logical_layout=True,
+        )
+
+    @pytest_parametrize(_BASE_PARAM_NAMES, QWEN3_32B_TP4_WEIGHT_PARAMS, abbrevs=_BASE_ABBREVS)
+    @pytest.mark.parametrize("src_orientation", [TensorOrientation.F_BY_K, TensorOrientation.K_BY_F])
+    @pytest.mark.parametrize("logical_layout", [False, True], ids=["swizzled", "logical"])
+    def test_quantize_mxfp8_1x32_qwen3_32b_tp4(
+        self,
+        test_manager,
+        platform_target,
+        input_dtype,
+        input_range_low,
+        input_range_high,
+        K,
+        F,
+        return_fp8_dtype,
+        src_orientation,
+        logical_layout,
+    ) -> None:
+        """The Qwen3-32B TP4 weight shards, swizzled and logical, with LNC2 where F allows it."""
+        _run_test(
+            test_manager,
+            input_dtype,
+            input_range_low,
+            input_range_high,
+            K,
+            F,
+            return_fp8_dtype,
+            2 if F >= 512 else 1,
+            platform_target,
+            quant_scheme=QUANT_SCHEME_1X32,
+            src_orientation=src_orientation,
+            logical_layout=logical_layout,
+        )
+
+    @pytest.mark.fast
+    def test_quantize_mxfp8_wrapx_logical_layout_rejected(self, test_manager, platform_target) -> None:
+        """The logical layout is the 1x32 grouping; wrapX must be rejected."""
+        _run_test(
+            test_manager,
+            "bfloat16",
+            -1,
+            1,
+            1024,
+            512,
+            "float8_e4m3fn",
+            1,
+            platform_target,
+            is_negative_test=True,
+            quant_scheme=QUANT_SCHEME_WRAPX,
+            logical_layout=True,
         )
 
     @pytest.mark.fast

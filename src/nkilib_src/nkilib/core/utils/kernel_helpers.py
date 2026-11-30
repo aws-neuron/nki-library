@@ -23,7 +23,6 @@ and provide consistent behavior for common operations.
 """
 
 import os as _os
-from typing import List, Optional, Tuple
 
 import nki.isa as nisa
 import nki.language as nl
@@ -359,7 +358,7 @@ def normalization_uses_weights(norm_type: NormType) -> bool:
     return norm_type == NormType.RMS_NORM or norm_type == NormType.LAYER_NORM
 
 
-def get_program_sharding_info() -> Tuple[int, int, int]:
+def get_program_sharding_info() -> tuple[int, int, int]:
     """
     Get program sharding information for current execution.
 
@@ -395,9 +394,9 @@ def get_program_sharding_info() -> Tuple[int, int, int]:
 
 def get_verified_program_sharding_info(
     kernel_name: str = "",
-    allowed_ndims: Optional[Tuple[int, ...]] = None,
-    max_sharding: Optional[int] = None,
-) -> Tuple[int, int, int]:
+    allowed_ndims: tuple[int, ...] | None = None,
+    max_sharding: int | None = None,
+) -> tuple[int, int, int]:
     """
     Get and optionally verify program sharding information.
 
@@ -423,6 +422,46 @@ def get_verified_program_sharding_info(
     grid_ndim, n_prgs, prg_id = get_program_sharding_info()
     ndim_check = allowed_ndims is None or (grid_ndim == allowed_ndims[0] if len(allowed_ndims) == 1 else False)
     return grid_ndim, n_prgs, prg_id
+
+
+def get_lnc_shard(total: int, alignment: int = 1) -> tuple[int, int]:
+    """
+    Get this program's contiguous, balanced shard of `total` units across LNC programs.
+
+    Splits `total` into `alignment`-sized groups and distributes them across programs, with
+    the first programs taking one extra group when the count doesn't divide evenly. Shard
+    boundaries fall on multiples of `alignment`; any leftover below `alignment` goes to the
+    program that owns the last group (program 0 when there are no full groups), so no
+    program gets only a sub-alignment fragment.
+
+    Args:
+        total (int): Number of units to split.
+        alignment (int): Shard boundary alignment, in units (default 1).
+
+    Returns:
+        Tuple[int, int]: (shard_size, shard_offset) for the current program.
+
+    Notes:
+        - Returns (total, 0) for non-SPMD execution
+
+    Pseudocode:
+        n_groups, leftover = divmod(total, alignment)
+        base, extra = divmod(n_groups, n_prgs)
+        owner = n_prgs - 1 if base > 0 else max(extra - 1, 0)   # owns the last group
+        shard_offset = (base * prg_id + min(prg_id, extra)) * alignment + (leftover if prg_id > owner else 0)
+        shard_size = (base + (prg_id < extra)) * alignment + (leftover if prg_id == owner else 0)
+    """
+    _, n_prgs, prg_id = get_program_sharding_info()
+    n_groups, leftover = divmod(total, alignment)
+    base_groups, extra_groups = divmod(n_groups, n_prgs)
+    leftover_owner = n_prgs - 1 if base_groups > 0 else max(extra_groups - 1, 0)
+    shard_offset = (base_groups * prg_id + min(prg_id, extra_groups)) * alignment
+    shard_size = (base_groups + (1 if prg_id < extra_groups else 0)) * alignment
+    if prg_id == leftover_owner:
+        shard_size += leftover
+    elif prg_id > leftover_owner:
+        shard_offset += leftover
+    return shard_size, shard_offset
 
 
 def div_ceil(n, d):
@@ -478,7 +517,7 @@ def get_max_positive_value_for_dtype(dtype) -> float:
     return result
 
 
-def reduce(op='mul', input: List = None, initial_value=None):
+def reduce(op='mul', input: list[int] | tuple[int, ...] | None = None, initial_value=None):
     """
     Perform reduction operation on a list of values.
 
@@ -487,7 +526,7 @@ def reduce(op='mul', input: List = None, initial_value=None):
 
     Args:
         op (str): Reduction operation - 'mul', 'add', 'min', or 'max'.
-        input (List): List of values to reduce.
+        input (list[int] | tuple[int, ...] | None): Values to reduce.
         initial_value: Starting value for the reduction.
 
     Returns:

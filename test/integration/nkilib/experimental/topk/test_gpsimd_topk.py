@@ -31,14 +31,14 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.experimental.topk.gpsimd_topk import (
+from nkilib.experimental.topk.gpsimd_topk import (
     BFLOAT16_MIN,
     _validate_gpsimd_topk,
     create_gpsimd_topk_config,
     gpsimd_topk,
     snake_padded_n,
 )
-from nkilib_src.nkilib.experimental.topk.gpsimd_topk_torch import gpsimd_topk_torch_ref
+from nkilib.experimental.topk.gpsimd_topk_torch import gpsimd_topk_torch_ref
 from typing_extensions import override
 
 from test.utils.common_dataclasses import (
@@ -567,7 +567,7 @@ class TestGpsimdTopKKernel:
     # A/B head-to-head shapes vs the rotational baseline (all bf16, LNC=1).
     topk_ab_perms = [
         # BxS=1,  v=3168,  k=256
-        pytest.param(2, 1, 1, 3168, 256, nl.bfloat16, marks=pytest.mark.fast),
+        [2, 1, 1, 3168, 256, nl.bfloat16],
         # BxS=32, v=3168,  k=256
         [1, 16, 1, 3168, 256, nl.bfloat16],
         # BxS=40, v=4058,  k=256  (b=8, s=5 -> BxS=40)
@@ -580,7 +580,7 @@ class TestGpsimdTopKKernel:
     topk_edge_perms = [
         pytest.param(2, 1, 1, 8, 8, nl.bfloat16, marks=pytest.mark.fast),  # n == 8 minimum, k == n
         [1, 1, 1, 64, 1, nl.bfloat16],         # k == 1
-        pytest.param(2, 1, 1, 3168, 7, nl.bfloat16, marks=pytest.mark.fast),  # k non-multiple-of-16 remainder
+        [2, 1, 1, 3168, 7, nl.bfloat16],       # k non-multiple-of-16 remainder
         [1, 1, 1, 3168, 99, nl.bfloat16],      # k remainder, multi-column
         [1, 2, 1, 3168, 256, nl.bfloat16],     # partial tile (4 rows < 8 groups)
         pytest.param(2, 17, 1, 3168, 256, nl.bfloat16, marks=pytest.mark.fast),  # multi-tile + partial last tile
@@ -593,7 +593,7 @@ class TestGpsimdTopKKernel:
     # (the model upcasts to fp32 only for the DVE rotational kernel's accuracy).
     topk_gptoss_perms = [
         # GBS=128 -> n_rows=16
-        pytest.param(2, 16, 1, 3142, 256, nl.bfloat16, marks=pytest.mark.fast),   # local
+        [2, 16, 1, 3142, 256, nl.bfloat16],                                       # local
         [1, 8, 1, 16384, 256, nl.bfloat16],                                      # global
         # GBS=512 -> n_rows=64
         [1, 32, 1, 3142, 256, nl.bfloat16],                                       # local
@@ -601,6 +601,11 @@ class TestGpsimdTopKKernel:
         # GBS=1024 -> n_rows=128
         [1, 64, 1, 3142, 256, nl.bfloat16],                                      # local
         [1, 64, 1, 16384, 256, nl.bfloat16],                                     # global
+    ]
+    # topk_gptoss_perms with the GBS=128 local row marked fast.
+    topk_gptoss_unsorted_perms = [
+        pytest.param(*p, marks=pytest.mark.fast) if p == [2, 16, 1, 3142, 256, nl.bfloat16] else p
+        for p in topk_gptoss_perms
     ]
 
     # Regression guard for the small-tile (partial-tile, par_dim <= 32) cross-engine
@@ -625,8 +630,8 @@ class TestGpsimdTopKKernel:
     # decode sampling (batch ~1 per sequence). The BxS=16 gptoss rows are the large-batch
     # controls (fast_dma_safe path), which were always correct.
     topk_kbug_perms = [
-        pytest.param(2, 2, 1, 1024, 16, nl.bfloat16, marks=pytest.mark.fast),   # split, HALF=8
-        pytest.param(2, 2, 1, 1024, 32, nl.bfloat16, marks=pytest.mark.fast),   # split, odd stages, value+index path
+        [2, 2, 1, 1024, 16, nl.bfloat16],    # split, HALF=8
+        [2, 2, 1, 1024, 32, nl.bfloat16],    # split, odd stages, value+index path
         pytest.param(2, 2, 1, 1024, 50, nl.bfloat16, marks=pytest.mark.fast),   # full-width, scattered padding
         [1, 8, 1, 3142, 16, nl.bfloat16],    # gptoss local vocab, k=16 (decode-realistic)
         [1, 8, 1, 3142, 32, nl.bfloat16],    # gptoss local vocab, k=32
@@ -853,7 +858,7 @@ class TestGpsimdTopKKernel:
     topk_unsorted_perms = [
         # k % 16 == 0: valid de-snaked columns are already a contiguous prefix
         # (single full-width compaction run).
-        pytest.param(2, 16, 1, 3142, 256, nl.bfloat16, marks=pytest.mark.fast),   # gptoss-style local
+        [2, 16, 1, 3142, 256, nl.bfloat16],                                       # gptoss-style local
         [1, 1, 1, 3168, 256, nl.bfloat16],                                        # BxS=1
         # k % 16 != 0: valid columns are scattered, multi-run compaction.
         pytest.param(2, 1, 1, 3168, 99, nl.bfloat16, marks=pytest.mark.fast),     # multi-column compaction
@@ -1336,7 +1341,7 @@ class TestGpsimdTopKKernel:
             sorted=False,
         )
 
-    @pytest_parametrize(topk_unit_params, topk_gptoss_perms, abbrevs=_ABBREVS)
+    @pytest_parametrize(topk_unit_params, topk_gptoss_unsorted_perms, abbrevs=_ABBREVS)
     def test_gpsimd_topk_gptoss_unsorted(
         self,
         test_manager: Orchestrator,

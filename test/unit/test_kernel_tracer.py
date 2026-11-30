@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import nki
 import numpy as np
@@ -140,9 +141,34 @@ class TestKernelTracerFailsOnAssert:
                     kernel_args,
                     mode=TraceMode.CompileOnly,
                     output_directory=tmpdir,
-                    frontendMode=NKICompilationMode.parser,
+                    frontendMode=NKICompilationMode.tracer,
                     collector=NoopMetricsCollector(),
                 )
+
+
+@pytest.mark.parametrize("enable_device_dump", [False, True])
+def test_trace_kernel_uses_tracer_with_device_dump_option(monkeypatch, tmp_path, enable_device_dump):
+    """Device dumps use the same tracing path and preserve the requested option."""
+    compile_to_bir = Mock(return_value=SimpleNamespace(allocation=None))
+    monkeypatch.setattr(kernel_tracer, "compile_to_bir", compile_to_bir)
+    kernel_args = KernelArgs(
+        kernel_func=kernel_with_assert_false,
+        compiler_input=CompilerArgs(platform_target=Platforms.TRN2, enable_device_dump=enable_device_dump),
+        kernel_input={},
+    )
+
+    trace_kernel(
+        kernel_args,
+        mode=TraceMode.TraceOnly,
+        output_directory=tmp_path,
+        frontendMode=NKICompilationMode.tracer,
+        collector=NoopMetricsCollector(),
+    )
+
+    compile_to_bir.assert_called_once()
+    kwargs = compile_to_bir.call_args.kwargs
+    assert isinstance(kwargs["frontend"], kernel_tracer.TracerFrontend)
+    assert kwargs["compile_opts"].enable_device_dump is enable_device_dump
 
 
 class TestRecordActualCompileFlow:

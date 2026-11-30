@@ -14,12 +14,7 @@
 
 """PyTorch reference implementation of the blockwise MoE MXFP8 forward kernel.
 
-Uses a local NumPy golden for the output and the
-``gate_up_proj_act_checkpoint_T`` checkpoint.
-
-The parameter list mirrors ``blockwise_mm_fwd_mxfp8`` exactly so the test
-framework's ``validate_torch_ref_signature`` passes; hardware/quantization-only
-arguments are accepted and intentionally ignored (they do not change the math).
+It uses a local NumPy golden for the output and the ``gate_up_proj_act_checkpoint_T`` checkpoint.
 """
 
 from typing import Optional
@@ -30,7 +25,12 @@ from scipy.special import expit
 
 from ....core.utils.kernel_assert import kernel_assert
 from ...moe.bwd.moe_bwd_parameters import ActFnType
-from ...mxfp_utils.mxfp8_utils._dyn_blocks import resolve_blocks, tail_sizes_for
+from ...mxfp_utils.mxfp8_utils._dyn_blocks import (
+    BlockSharding,
+    first_block_for_offset,
+    resolve_blocks,
+    tail_sizes_for,
+)
 from ...mxfp_utils.mxfp8_utils.common_dataclasses import TensorOrientation
 from .config import MXFP8MOEFwdConfig
 
@@ -120,11 +120,11 @@ def _generate_fwd_golden(
 
         if skip_gate_proj:
             if activation_function == ActFnType.SiLU:
-                multiply_1 = _silu(up_activation)
+                intermediate_activation = _silu(up_activation)
             elif activation_function == ActFnType.Swish:
-                multiply_1 = _gelu_apprx_sigmoid(up_activation)
+                intermediate_activation = _gelu_apprx_sigmoid(up_activation)
             elif activation_function == ActFnType.SquaredReLU:
-                multiply_1 = np.maximum(up_activation, 0) ** 2
+                intermediate_activation = np.maximum(up_activation, 0) ** 2
         else:
             if activation_function == ActFnType.SiLU:
                 act_res = _silu(gate_activation)
@@ -132,8 +132,8 @@ def _generate_fwd_golden(
                 act_res = _gelu_apprx_sigmoid(gate_activation)
             elif activation_function == ActFnType.SquaredReLU:
                 act_res = np.maximum(gate_activation, 0) ** 2
-            multiply_1 = act_res * up_activation
-        down_activation = np.matmul(multiply_1, down_weights)
+            intermediate_activation = act_res * up_activation
+        down_activation = np.matmul(intermediate_activation, down_weights)
 
         if down_proj_bias is not None:
             down_activation += down_proj_bias[expert_idx]
@@ -147,7 +147,13 @@ def _generate_fwd_golden(
 
 
 def _dynamic_checkpoint_extent(T, B, num_valid_tokens, num_static_block):
-    """Return produced checkpoint blocks and any shortened final-block row count."""
+    """Return produced checkpoint blocks and any shortened final-block row count.
+
+    The rows past the static prefix fill whole blocks, then one last block of the
+    smallest tail size that holds the rest. A halvable block always shortens that
+    last block; otherwise the forward shortens it only when it is unpaired. The
+    shortened block's checkpoint rows past its size are not written.
+    """
     N = T // B
     schedule = resolve_blocks(
         n_blocks=N,
@@ -155,18 +161,50 @@ def _dynamic_checkpoint_extent(T, B, num_valid_tokens, num_static_block):
         num_static_block=num_static_block,
         has_dynamic=True,
     )
-    valid_tokens = min(max(int(num_valid_tokens.reshape(-1)[0].item()), 0), T)
-    dynamic_tokens = max(0, valid_tokens - schedule.n_static * B)
-    active_dynamic = min((dynamic_tokens + B - 1) // B, schedule.n_dynamic)
-    produced_blocks = schedule.n_static + active_dynamic
+    valid_tokens = min(max(int(num_valid_tokens), 0), T)
+    dynamic_tokens = min(max(0, valid_tokens - schedule.n_static * B), schedule.n_dynamic * B)
+    n_whole, rem = divmod(dynamic_tokens, B)
+    produced_blocks = schedule.n_static + n_whole + (1 if rem else 0)
 
     shortened_rows = None
-    if active_dynamic % 2 == 1:
-        rows_needed = dynamic_tokens - (active_dynamic - 1) * B
-        selected_rows = next(size for size in tail_sizes_for(B) if rows_needed <= size)
+    if rem and (schedule.can_split_halves or n_whole % 2 == 0):
+        selected_rows = next(size for size in tail_sizes_for(B) if rem <= size)
         if selected_rows < B:
             shortened_rows = selected_rows
     return produced_blocks, shortened_rows
+
+
+def _mask_skipped_routed_slots(
+    token_position_to_id, B, num_valid_tokens, num_static_block, pad_id, sharding=BlockSharding.SHARD_ON_BLOCK
+):
+    """``token_position_to_id`` with the slots a routed dynamic block loop skips set to ``pad_id``.
+
+    The loop runs the slot rows below ``num_valid_tokens`` (clamped to the table), the
+    last of them in the shortened block that holds them: always under SHARD_ON_FREE (the
+    backward), and under SHARD_ON_BLOCK when the block halves or is unpaired.
+    """
+    n_slots = token_position_to_id.shape[0]
+    schedule = resolve_blocks(
+        n_blocks=n_slots // B, block_size=B, num_static_block=num_static_block, has_dynamic=True, sharding=sharding
+    )
+    valid = min(max(int(num_valid_tokens), 0), n_slots)
+    dynamic = min(max(0, valid - schedule.n_static * B), schedule.n_dynamic * B)
+    n_whole, rem = divmod(dynamic, B)
+    end = (schedule.n_static + n_whole) * B
+    if rem:
+        shorten = sharding == BlockSharding.SHARD_ON_FREE or schedule.can_split_halves or n_whole % 2 == 0
+        end += next(size for size in tail_sizes_for(B) if rem <= size) if shorten else B
+    masked = token_position_to_id.copy()
+    masked[end:] = pad_id
+    return masked
+
+
+def _merge_expert_rows(expert_rows: list, expert_affinities_masked: torch.Tensor) -> torch.Tensor:
+    """Each row from the expert with a nonzero affinity on it, else zero, as the kernels merge them."""
+    merged = torch.zeros_like(expert_rows[0])
+    for rows, affinities in zip(expert_rows, expert_affinities_masked, strict=True):
+        merged = torch.where(affinities != 0, rows, merged)
+    return merged
 
 
 def blockwise_mm_fwd_mxfp8_torch_ref(
@@ -181,27 +219,70 @@ def blockwise_mm_fwd_mxfp8_torch_ref(
     gate_up_weight_scales=None,
     down_weight_scales=None,
     num_valid_tokens: torch.Tensor = None,
+    token_offset: torch.Tensor = None,
+    gate_and_up_proj_bias: torch.Tensor = None,
+    down_proj_bias: torch.Tensor = None,
 ) -> dict:
     """PyTorch reference for ``blockwise_mm_fwd_mxfp8``.
 
-    Parameter list matches the kernel entry exactly (framework requirement). Only
-    the tensor inputs + ``block_size`` and the ``config`` fields ``skip_dma``,
-    ``single_expert_dense``, ``clamp_limits``, ``bias`` and ``checkpoint_config``
-    affect the result; the remaining hardware/quantization knobs on ``config`` (and
-    the pre-quantized weight scales) do not change the reference math.
+    The parameter list mirrors ``blockwise_mm_fwd_mxfp8`` exactly so the test
+    framework's ``validate_torch_ref_signature`` passes; hardware/quantization-only
+    arguments are accepted and intentionally ignored (they do not change the math).
+    Only the tensor inputs (including the optional biases) + ``block_size`` and the
+    ``config`` fields ``activation_type``, ``skip_dma``, ``execution_mode``, ``bias``,
+    ``clamp_limits``, ``checkpoint_config``, ``num_static_block`` (with ``num_valid_tokens``
+    or ``token_offset``) and the ``gate_up_weight_td`` / ``down_weight_td`` orientations
+    affect the result. The pre-quantized weight scales only mark the weights as
+    backward-natural (the pre-quantized test wrapper passes its original weights); the
+    remaining hardware/quantization knobs on ``config`` do not change the reference math.
 
-    Rows past ``num_valid_tokens`` are undefined on device and are not compared.
+    Rows past ``num_valid_tokens``, or outside the ``token_offset`` window, are
+    undefined on device and are not compared. Routed, ``num_valid_tokens`` counts
+    ``token_position_to_id`` rows, and the skipped blocks add nothing.
 
     Returns:
         dict with keys matching the kernel's positional outputs (a checkpoint key
         is present only when its ``checkpoint_config`` save flag is set):
             - output_hidden_states: [T, H]
-            - gate_up_proj_act_checkpoint_T: [N, 2, B, I_TP]  (when saved)
+            - gate_up_proj_act_checkpoint_T: [N, 2, B, I_TP]  (when saved); [E, N, 2, B,
+              I_TP] with an [E] token_offset, slots outside each window zero here and
+              undefined on device
     """
+    if token_offset is not None and token_offset.reshape(-1).shape[0] > 1:
+        # Several experts packed back to back: each expert's window, rows merged.
+        expert_results = [
+            blockwise_mm_fwd_mxfp8_torch_ref(
+                hidden_states,
+                expert_affinities_masked[expert_idx],
+                gate_up_proj_weight[expert_idx : expert_idx + 1],
+                down_proj_weight[expert_idx : expert_idx + 1],
+                token_position_to_id,
+                block_to_expert,
+                block_size,
+                config,
+                gate_up_weight_scales,
+                down_weight_scales,
+                None if num_valid_tokens is None else num_valid_tokens.reshape(-1)[expert_idx : expert_idx + 1],
+                token_offset.reshape(-1)[expert_idx : expert_idx + 1],
+                gate_and_up_proj_bias,
+                down_proj_bias,
+            )
+            for expert_idx in range(token_offset.reshape(-1).shape[0])
+        ]
+        result = {
+            "output_hidden_states": _merge_expert_rows(
+                [expert_result["output_hidden_states"] for expert_result in expert_results], expert_affinities_masked
+            )
+        }
+        if "gate_up_proj_act_checkpoint_T" in expert_results[0]:
+            result["gate_up_proj_act_checkpoint_T"] = torch.stack(
+                [expert_result["gate_up_proj_act_checkpoint_T"] for expert_result in expert_results]
+            )
+        return result
     if config is None:
         config = MXFP8MOEFwdConfig()
-    # Pre-quantized scales do not change the reference math. The dynamic loop
-    # changes which blocks run, not the math.
+    # Pre-quantized scales do not change the reference math (below they only mark the
+    # weights backward-natural). The dynamic loop changes which blocks run, not the math.
     _ignored = (gate_up_weight_scales, down_weight_scales)
     del _ignored
 
@@ -210,10 +291,18 @@ def blockwise_mm_fwd_mxfp8_torch_ref(
     clamp_limits = config.clamp_limits
     checkpoint_config = config.checkpoint_config
     single_expert_dense = config.execution_mode.is_dense
-    bias = config.bias
+    # [E, 2, I_TP] / [E, H], or None.
+    gate_up_bias = gate_and_up_proj_bias.numpy().astype(np.float32) if gate_and_up_proj_bias is not None else None
+    down_bias = down_proj_bias.numpy().astype(np.float32) if down_proj_bias is not None else None
+    # Same bias contract as the kernel, so a mismatch fails instead of diverging.
+    for name, bias_tensor in (("gate_and_up_proj_bias", gate_and_up_proj_bias), ("down_proj_bias", down_proj_bias)):
+        kernel_assert(
+            (bias_tensor is not None) == config.bias,
+            f"{name} must be provided exactly when config.bias=True (config.bias={config.bias})",
+        )
     kernel_assert(
-        num_valid_tokens is None or single_expert_dense,
-        "num_valid_tokens (hardware dynamic block loop) requires single_expert_dense=True (E=1)",
+        not config.bias or not single_expert_dense,
+        f"bias is only supported in routed MoE, got execution_mode={config.execution_mode}",
     )
 
     hidden_np = hidden_states.numpy()
@@ -252,15 +341,21 @@ def blockwise_mm_fwd_mxfp8_torch_ref(
     dtype = hidden_np.dtype
 
     if single_expert_dense:
-        kernel_assert(E == 1, f"single_expert_dense requires one expert, got E={E}")
-        kernel_assert(T % B == 0, "single_expert_dense requires T to be divisible by block_size")
+        kernel_assert(E == 1, f"a dense config.execution_mode={config.execution_mode} requires one expert, got E={E}")
+        kernel_assert(
+            T % B == 0,
+            f"a dense config.execution_mode={config.execution_mode} requires T to be divisible by block_size, "
+            f"got T={T}, block_size={B}",
+        )
         kernel_assert(
             tok_pos_np.shape == (1,),
-            f"single_expert_dense expects dummy token_position_to_id [1], got {tok_pos_np.shape}",
+            f"config.execution_mode={config.execution_mode} expects dummy token_position_to_id [1], "
+            f"got {tok_pos_np.shape}",
         )
         kernel_assert(
             blk_exp_np.shape == (1,),
-            f"single_expert_dense expects dummy block_to_expert [1, 1], got {blk_exp_np.shape}",
+            f"config.execution_mode={config.execution_mode} expects dummy block_to_expert [1, 1], "
+            f"got {blk_exp_np.shape}",
         )
 
         hidden_f32 = hidden_np.astype(np.float32)
@@ -278,12 +373,10 @@ def blockwise_mm_fwd_mxfp8_torch_ref(
 
         gate_c = gate.astype(dtype)
         up_c = up.astype(dtype)
-        inter = _silu(gate_c.astype(np.float32)) * up_c.astype(np.float32)
+        act = _gelu_apprx_sigmoid if config.activation_type == ActFnType.Swish else _silu
+        inter = act(gate_c.astype(np.float32)) * up_c.astype(np.float32)
         scaled = (inter * expert_aff_2d[:, 0:1].astype(np.float32)).astype(dtype)
         output_np = (scaled.astype(np.float32) @ down_w_np[0].astype(np.float32)).astype(dtype)
-
-        # Blocks the kernel skips are never written; zero them so the golden encodes the
-        # same "not produced" region the comparator masks off.
 
         result = {
             "output_hidden_states": torch.from_numpy(np.ascontiguousarray(output_np)),
@@ -291,32 +384,51 @@ def blockwise_mm_fwd_mxfp8_torch_ref(
         # Each checkpoint is emitted only when its save flag is set (matches the
         # kernel's checkpoint_config gating and the routed path below).
         if checkpoint_config.save_gate_up_proj_act:
+            # Blocks the kernel skips are never written; they stay zero so the golden encodes
+            # the same "not produced" region the comparator masks off.
             gate_up_activations_T = np.zeros((N, 2, B, I_TP), dtype=dtype)
             produced_blocks = N
-            shortened_rows = None
+            first_block = 0
             if num_valid_tokens is not None:
-                produced_blocks, shortened_rows = _dynamic_checkpoint_extent(
+                produced_blocks, _ = _dynamic_checkpoint_extent(
                     T,
                     B,
-                    num_valid_tokens,
+                    num_valid_tokens.reshape(-1)[0].item(),
                     config.num_static_block,
                 )
-            for block_idx in range(produced_blocks):
+            if token_offset is not None:
+                offset = int(token_offset.reshape(-1)[0].item())
+                if num_valid_tokens is None:
+                    produced_blocks = min(config.num_static_block, N)
+                    first_block = first_block_for_offset(offset, B, N, produced_blocks)
+                else:
+                    # The static prefix starts at the block holding the offset; the count
+                    # runs from the offset, so the extent counts from that block's first row.
+                    n_static = resolve_blocks(N, B, config.num_static_block, has_dynamic=True).n_static
+                    first_block = first_block_for_offset(offset, B, N, n_static)
+                    produced_blocks, _ = _dynamic_checkpoint_extent(
+                        T - first_block * B,
+                        B,
+                        offset - first_block * B + num_valid_tokens.reshape(-1)[0].item(),
+                        config.num_static_block,
+                    )
+            for block_idx in range(first_block, first_block + produced_blocks):
                 start = block_idx * B
                 end = start + B
                 gate_up_activations_T[block_idx, 0] = gate_c[start:end, :]
                 gate_up_activations_T[block_idx, 1] = up_c[start:end, :]
-            if shortened_rows is not None:
-                last_block = produced_blocks - 1
-                gate_up_activations_T[last_block, :, shortened_rows:, :] = 0
             result["gate_up_proj_act_checkpoint_T"] = torch.from_numpy(np.ascontiguousarray(gate_up_activations_T))
         return result
 
-    gate_up_bias = None
-    down_bias = None
-    if bias:
-        gate_up_bias = np.zeros((E, 2, I_TP), dtype=gate_up_w_np.dtype)
-        down_bias = np.zeros((E, H), dtype=down_w_np.dtype)
+    if num_valid_tokens is not None:
+        # Routed: blocks the dynamic loop skips add nothing, so mark their slots padding.
+        tok_pos_np = _mask_skipped_routed_slots(
+            tok_pos_np,
+            B,
+            num_valid_tokens.reshape(-1)[0].item(),
+            config.num_static_block,
+            -1 if skip_dma.skip_token else T,
+        )
 
     output_np, gate_up_activations_T, _down_activations = _generate_fwd_golden(
         expert_affinities=expert_aff_2d,
@@ -333,7 +445,7 @@ def blockwise_mm_fwd_mxfp8_torch_ref(
         I_TP=I_TP,
         dtype=dtype,
         dma_skip=skip_dma,
-        activation_function=ActFnType.SiLU,
+        activation_function=config.activation_type,
         gate_up_proj_bias=gate_up_bias,
         down_proj_bias=down_bias,
         clamp_limits=clamp_limits,

@@ -50,6 +50,9 @@ from .projection_mx_constants import ProjConfig
 # SBUF budget reserved for RMSNorm / outer-level SbufManager (200 KiB).
 _RMSNORM_SBUF_BUDGET_BYTES = 200 * 1024
 
+# SBUF address alignment in bytes for the quantized input cache and output tiles.
+_SBUF_ALIGN_BYTES = 32
+
 # I-dimension tile size for STATIC_MX path.
 # Chosen to balance SBUF occupancy (gate/up/down weight tiles + activations) against
 # DMA bandwidth; empirically 1536 gives the best QoR across supported model configs.
@@ -78,10 +81,10 @@ def _mlp_tkg_static_mx_impl(
     name_prefix: str = "",
     sbm: SbufManager = None,
     mx_buf: StaticMxPreallocBuffers = None,
-    inp_qtz_in: nl.NkiTensor = None,
+    input_quantized_in: nl.NkiTensor = None,
     skip_norm: bool = False,
     skip_output_store: bool = False,
-    activation_op=None,
+    activation_op: nl.Op | None = None,
 ) -> list[nl.NkiTensor]:
     """
     MLP TKG kernel with STATIC_MX (tensor-wise) FP8 quantization.
@@ -206,12 +209,12 @@ def _mlp_tkg_static_mx_impl(
     quant_scale = mx_buf.quant_scale
     down_in_scale = mx_buf.down_in_scale
 
-    # inp_qtz is set directly by all paths below.
-    inp_qtz = None
+    # input_quantized is set directly by all paths below.
+    input_quantized = None
 
-    if inp_qtz_in != None:
+    if input_quantized_in != None:
         # Caller provided pre-quantized input — skip quantization entirely
-        inp_qtz = inp_qtz_in
+        input_quantized = input_quantized_in
         input_dequant_scale = gate_up_in_scale
     elif params.input_in_sbuf or mlpp_has_rms_normalization(params):
         # ── SBUF path ──
@@ -229,8 +232,8 @@ def _mlp_tkg_static_mx_impl(
             hidden_tensor = hidden_permuted
 
         quantized_input, input_dequant_scale = static_quantization(
-            hidden_tensor,
-            gate_up_in_scale,
+            hidden_state=hidden_tensor,
+            input_dequant_scale=gate_up_in_scale,
             quant_scale=quant_scale,
         )
 
@@ -261,10 +264,12 @@ def _mlp_tkg_static_mx_impl(
                     ).permute(dims=[0, 2, 1])  # [H0, n_H512_sharded, T]
                 )
 
-            inp_qtz = nl.ndarray((_pmax, n_H512_tile_sharded, T_padded), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf)
-            nisa.memset(dst=inp_qtz, value=0)
+            input_quantized = nl.ndarray(
+                (_pmax, n_H512_tile_sharded, T_padded), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf
+            )
+            nisa.memset(dst=input_quantized, value=0)
             nisa.tensor_copy(
-                dst=inp_qtz[:, :, : dims.T],
+                dst=input_quantized[:, :, : dims.T],
                 src=src_perm_x4,
             )
         else:
@@ -275,10 +280,12 @@ def _mlp_tkg_static_mx_impl(
 
             src_perm_x4 = qtz_x4.permute(dims=[0, 2, 1])
 
-            inp_qtz = nl.ndarray((_pmax, n_H512_tile_sharded, T_padded), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf)
-            nisa.memset(dst=inp_qtz, value=0)
+            input_quantized = nl.ndarray(
+                (_pmax, n_H512_tile_sharded, T_padded), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf
+            )
+            nisa.memset(dst=input_quantized, value=0)
             nisa.tensor_copy(
-                dst=inp_qtz[:, :, : dims.T],
+                dst=input_quantized[:, :, : dims.T],
                 src=src_perm_x4,
             )
 
@@ -298,8 +305,8 @@ def _mlp_tkg_static_mx_impl(
             nisa.dma_copy(src=input_view, dst=input_sb)
 
             quantized_input, input_dequant_scale = static_quantization(
-                input_sb,
-                gate_up_in_scale,
+                hidden_state=input_sb,
+                input_dequant_scale=gate_up_in_scale,
                 quant_scale=quant_scale,
             )
 
@@ -309,10 +316,12 @@ def _mlp_tkg_static_mx_impl(
 
             src_perm_x4 = qtz_x4.permute(dims=[0, 2, 1])
 
-            inp_qtz = nl.ndarray((_pmax, n_H512_tile_sharded, T_padded), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf)
-            nisa.memset(dst=inp_qtz, value=0)
+            input_quantized = nl.ndarray(
+                (_pmax, n_H512_tile_sharded, T_padded), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf
+            )
+            nisa.memset(dst=input_quantized, value=0)
             nisa.tensor_copy(
-                dst=inp_qtz[:, :, : dims.T],
+                dst=input_quantized[:, :, : dims.T],
                 src=src_perm_x4,
             )
         else:
@@ -344,8 +353,8 @@ def _mlp_tkg_static_mx_impl(
             )
 
             quantized_input, input_dequant_scale = static_quantization(
-                cx4_xpose_tile,
-                gate_up_in_scale,
+                hidden_state=cx4_xpose_tile,
+                input_dequant_scale=gate_up_in_scale,
                 quant_scale=quant_scale,
             )
 
@@ -354,19 +363,21 @@ def _mlp_tkg_static_mx_impl(
             qtz_x4 = qtz_x4_4d.reshape((_pmax, dims.T, n_H512_tile_sharded))
             src_perm_x4 = qtz_x4.permute(dims=[0, 2, 1])
 
-            inp_qtz = nl.ndarray((_pmax, n_H512_tile_sharded, T_padded), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf)
-            nisa.memset(dst=inp_qtz, value=0)
+            input_quantized = nl.ndarray(
+                (_pmax, n_H512_tile_sharded, T_padded), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf
+            )
+            nisa.memset(dst=input_quantized, value=0)
             nisa.tensor_copy(
-                dst=inp_qtz[:, :, : dims.T],
+                dst=input_quantized[:, :, : dims.T],
                 src=src_perm_x4,
             )
 
     # Cache quantized input for reuse across I-tiles (first I-tile only)
-    if mx_buf.inp_qtz_cache_buf != None and inp_qtz_in == None:
+    if mx_buf.inp_qtz_cache_buf != None and input_quantized_in == None:
         cache_buf = mx_buf.inp_qtz_cache_buf
         if T_padded > dims.T:
             nisa.memset(dst=cache_buf, value=0)
-        nisa.tensor_copy(dst=cache_buf[:, :, : dims.T], src=inp_qtz[:, :, : dims.T])
+        nisa.tensor_copy(dst=cache_buf[:, :, : dims.T], src=input_quantized[:, :, : dims.T])
 
     # Create ProjConfig
     proj_cfg = ProjConfig(
@@ -379,12 +390,18 @@ def _mlp_tkg_static_mx_impl(
     )
 
     # Section 3: Gate Projection with MXFP
-    gate_bias_sb = load_gate_up_bias_mx(params.bias_params.gate_proj_bias_tensor, dims.I, _pmax, n_I512_tile, _q_width)
+    gate_bias_sb = load_gate_up_bias_mx(
+        bias_hbm=params.bias_params.gate_proj_bias_tensor,
+        I=dims.I,
+        _pmax=_pmax,
+        n_I512_tile=n_I512_tile,
+        _q_width=_q_width,
+    )
 
     gate_w_dequant_sb = mx_buf.gate_w_dequant_sb
 
     gate_out_sb = gate_up_projection_mx_tp_shard_H(
-        hidden_qtz_sb=inp_qtz,
+        hidden_qtz_sb=input_quantized,
         hidden_scale_sb=dummy_scale_tile,
         weight_qtz=params.gate_proj_weights_tensor,
         weight_scale=dummy_scale_tile,
@@ -407,12 +424,18 @@ def _mlp_tkg_static_mx_impl(
         )
 
     # Section 4: Up Projection with MXFP
-    up_bias_sb = load_gate_up_bias_mx(params.bias_params.up_proj_bias_tensor, dims.I, _pmax, n_I512_tile, _q_width)
+    up_bias_sb = load_gate_up_bias_mx(
+        bias_hbm=params.bias_params.up_proj_bias_tensor,
+        I=dims.I,
+        _pmax=_pmax,
+        n_I512_tile=n_I512_tile,
+        _q_width=_q_width,
+    )
 
     up_w_dequant_sb = mx_buf.up_w_dequant_sb
 
     up_out_sb = gate_up_projection_mx_tp_shard_H(
-        hidden_qtz_sb=inp_qtz,
+        hidden_qtz_sb=input_quantized,
         hidden_scale_sb=dummy_scale_tile,
         weight_qtz=params.up_proj_weights_tensor,
         weight_scale=dummy_scale_tile,
@@ -437,9 +460,11 @@ def _mlp_tkg_static_mx_impl(
     down_weights = params.down_proj_weights_tensor
     down_bias = params.bias_params.down_proj_bias_tensor
 
-    down_bias_sb = load_down_bias_mx(down_bias, dims.num_shards, dims.H1_shard, dims.H0, dims.shard_id)
+    down_bias_sb = load_down_bias_mx(
+        bias_hbm=down_bias, num_shards=dims.num_shards, H1_shard=dims.H1_shard, H0=dims.H0, shard_id=dims.shard_id
+    )
 
-    # STATIC_MX: static_quantization on intermediate
+    # STATIC_MX
     inter_flat = intermediate_sb.reshape((_pmax, n_I512_tile * T_padded * _q_width))
     quantized_inter, inter_dequant_scale = static_quantization(
         inter_flat,
@@ -447,13 +472,13 @@ def _mlp_tkg_static_mx_impl(
     )
     inter_4d = quantized_inter.reshape((_pmax, n_I512_tile, T_padded, _q_width))
 
-    inter_qtz = inter_4d.view(nl.float8_e4m3fn_x4)
-    inter_qtz = inter_qtz.reshape((_pmax, n_I512_tile, T_padded))
+    inter_quantized = inter_4d.view(nl.float8_e4m3fn_x4)
+    inter_quantized = inter_quantized.reshape((_pmax, n_I512_tile, T_padded))
 
     down_w_dequant_sb = mx_buf.down_w_dequant_sb
 
     down_out_sb = down_projection_mx_tp_shard_H(
-        inter_sb=inter_qtz,
+        inter_sb=inter_quantized,
         weight=down_weights,
         weight_scale=dummy_scale_tile,
         bias_sb=down_bias_sb,
@@ -561,7 +586,9 @@ def mlp_tkg_quad_fp8_static(
     tile_size = min(BS_TILE_SIZE, T)
 
     if params.store_output_in_sbuf or params.input_in_sbuf:
-        kernel_assert(T <= tile_size, "store_output_in_sbuf/input_in_sbuf requires BxS <= BS_TILE_SIZE")
+        kernel_assert(
+            T <= tile_size, f"store_output_in_sbuf/input_in_sbuf requires BxS <= BS_TILE_SIZE ({T=}, {tile_size=})"
+        )
 
     if not params.input_in_sbuf:
         hidden = params.hidden_tensor.reshape((T, H))
@@ -578,7 +605,7 @@ def mlp_tkg_quad_fp8_static(
     n_I_tiles = div_ceil(I, _I_TILE_SIZE)
 
     # Hardware-constant shorthands; match projection_mx_constants / mlp_parameters
-    _pmax = 128
+    _pmax = nl.tile_size.pmax
     _q_width = 4
     H_sharded = H // num_shards
     H1_shard = H_sharded // _pmax
@@ -623,7 +650,12 @@ def mlp_tkg_quad_fp8_static(
     inp_qtz_cache = []
     for t_tile_idx in range(n_T_tiles):
         inp_qtz_cache.append(
-            sbm.alloc_stack((_pmax, n_H512_tile_sharded, T_padded), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf, align=32)
+            sbm.alloc_stack(
+                (_pmax, n_H512_tile_sharded, T_padded),
+                dtype=nl.float8_e4m3fn_x4,
+                buffer=nl.sbuf,
+                align=_SBUF_ALIGN_BYTES,
+            )
         )
 
     fused_act_op = get_nl_act_fn_from_type(params.activation_fn)
@@ -649,7 +681,9 @@ def mlp_tkg_quad_fp8_static(
 
     # Persistent SBUF accumulator for store_output_in_sbuf
     if params.store_output_in_sbuf:
-        output_sb_accum = sbm.alloc_stack((tile_size, H_sharded), dtype=nl.bfloat16, buffer=nl.sbuf, align=32)
+        output_sb_accum = sbm.alloc_stack(
+            (tile_size, H_sharded), dtype=nl.bfloat16, buffer=nl.sbuf, align=_SBUF_ALIGN_BYTES
+        )
 
     # Save full dequant scale tensors for per-I-tile slicing
     gate_w_dequant_full = mx_buf.gate_w_dequant_sb
@@ -670,10 +704,34 @@ def mlp_tkg_quad_fp8_static(
             mx_buf.up_w_dequant_sb = up_w_dequant_full[:, col_start:col_end]
 
         # Load gate/up/down weight slices for this I-tile
-        gate_w_sb = load_gate_up_weight(sbm, gate_w_hbm, i_tile, n_H512_tile_sharded, num_shards, shard_id, _pmax)
-        up_w_sb = load_gate_up_weight(sbm, up_w_hbm, i_tile, n_H512_tile_sharded, num_shards, shard_id, _pmax)
+        gate_w_sb = load_gate_up_weight(
+            sbm=sbm,
+            w_hbm=gate_w_hbm,
+            i_tile=i_tile,
+            n_H512_tile_sharded=n_H512_tile_sharded,
+            num_shards=num_shards,
+            shard_id=shard_id,
+            _pmax=_pmax,
+        )
+        up_w_sb = load_gate_up_weight(
+            sbm=sbm,
+            w_hbm=up_w_hbm,
+            i_tile=i_tile,
+            n_H512_tile_sharded=n_H512_tile_sharded,
+            num_shards=num_shards,
+            shard_id=shard_id,
+            _pmax=_pmax,
+        )
         down_w_sb = load_down_weight(
-            sbm, down_w_hbm, i_tile, H_sharded, num_shards, shard_id, original_I, _pmax, _q_width
+            sbm=sbm,
+            down_w_hbm=down_w_hbm,
+            i_tile=i_tile,
+            H_sharded=H_sharded,
+            num_shards=num_shards,
+            shard_id=shard_id,
+            original_I=original_I,
+            _pmax=_pmax,
+            _q_width=_q_width,
         )
         params.gate_proj_weights_tensor = gate_w_sb
         params.up_proj_weights_tensor = up_w_sb
@@ -699,22 +757,22 @@ def mlp_tkg_quad_fp8_static(
                 )
 
             if i_tile.index == 0:
-                inp_qtz_in = None
+                input_quantized_in = None
                 skip_norm = False
                 mx_buf.inp_qtz_cache_buf = inp_qtz_cache[bxs_tile.index] if inp_qtz_cache else None
             else:
-                inp_qtz_in = inp_qtz_cache[bxs_tile.index] if inp_qtz_cache else None
+                input_quantized_in = inp_qtz_cache[bxs_tile.index] if inp_qtz_cache else None
                 skip_norm = True if inp_qtz_cache else False
                 mx_buf.inp_qtz_cache_buf = None
 
             _mlp_tkg_static_mx_impl(
-                params,
-                output_tensor_hbm,
-                output_stored_add_tensor_hbm,
+                params=params,
+                output_tensor_hbm=output_tensor_hbm,
+                output_stored_add_tensor_hbm=output_stored_add_tensor_hbm,
                 name_prefix=f"i{i_tile.index}_t{bxs_tile.index}_",
                 sbm=sbm,
                 mx_buf=mx_buf,
-                inp_qtz_in=inp_qtz_in,
+                input_quantized_in=input_quantized_in,
                 skip_norm=skip_norm,
                 skip_output_store=True,
                 activation_op=fused_act_op,
@@ -723,7 +781,9 @@ def mlp_tkg_quad_fp8_static(
             # Transpose down_out_sb [H0, H1_shard, T] → [T, H_shard]
             down_out_sb = mx_buf.down_out_sb
             down_out_view = down_out_sb.slice(dim=2, start=0, end=bxs_tile.size)
-            output_sb = sbm.alloc_stack((bxs_tile.size, H_sharded), dtype=nl.bfloat16, buffer=nl.sbuf, align=32)
+            output_sb = sbm.alloc_stack(
+                (bxs_tile.size, H_sharded), dtype=nl.bfloat16, buffer=nl.sbuf, align=_SBUF_ALIGN_BYTES
+            )
 
             for h1_tile_idx in range(H1_shard):
                 tp_psum = nl.ndarray((bxs_tile.size, _pmax), dtype=nl.bfloat16, buffer=nl.psum)

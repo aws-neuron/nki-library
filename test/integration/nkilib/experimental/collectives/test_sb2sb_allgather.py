@@ -17,11 +17,11 @@ import nki.language as nl
 import numpy as np
 import pytest
 from nki.collectives import ReplicaGroup
-from nkilib_src.nkilib.experimental.collectives.sb2sb_allgather import (
+from nkilib.experimental.collectives.sb2sb_allgather import (
     allgather_sb2sb,
     allgather_sb2sb_tiled,
 )
-from nkilib_src.nkilib.experimental.collectives.sb2sb_allgather_torch import (
+from nkilib.experimental.collectives.sb2sb_allgather_torch import (
     allgather_sb2sb_tiled_torch_ref,
     allgather_sb2sb_torch_ref,
 )
@@ -101,11 +101,16 @@ def _run_sb2sb_allgather_test(
     )
 
 
-@pytest.mark.skip_simulation
 class TestSb2sbAllgather:
     """Test class for SBUF-to-SBUF all-gather kernels."""
 
-    @pytest.mark.fast
+    @pytest.mark.fast(
+        cases=[
+            {"m": 64, "k": 1024, "dtype": nl.bfloat16},
+            {"m": 128, "k": 512, "dtype": np.float32},
+            {"m": 64, "k": 1024, "dtype": np.float16},
+        ]
+    )
     @pytest_parametrize(SB2SB_PARAM_NAMES, SB2SB_TEST_PARAMS, abbrevs=_ABBREVS)
     def test_allgather_sb2sb(
         self, test_manager: Orchestrator, platform_target: Platforms, m: int, k: int, dtype: np.dtype, tp_degree: int
@@ -124,7 +129,16 @@ class TestSb2sbAllgather:
             output_keys=["out"],
         )
 
-    @pytest.mark.fast
+    @pytest.mark.fast(
+        cases=[
+            {"m": 256, "k": 512, "dtype": nl.bfloat16, "tp_degree": 8, "lnc": 1},
+            {"m": 256, "k": 512, "dtype": np.float32},
+            {"m": 512, "k": 1024, "dtype": np.float16},
+            {"m": 64, "k": 1024, "platform_target": Platforms.TRN2},
+            {"m": 256, "k": 512, "tp_degree": 4, "platform_target": Platforms.TRN2},
+            {"m": 128, "k": 512, "platform_target": Platforms.TRN3_A0},
+        ]
+    )
     @pytest_parametrize(TILED_PARAM_NAMES, TILED_TEST_PARAMS, abbrevs=_ABBREVS)
     def test_allgather_sb2sb_tiled(
         self,

@@ -1040,7 +1040,7 @@ def _stage1_desnake_only(
             dst=c_u32[nl.ds(0, par_dim), :],
             data=idx_stage[nl.ds(0, par_dim), :],
             op0=nl.right_shift,
-            operand0=4,  # log2(PARTS_PER_GROUP); an int method call is rejected by the parser
+            operand0=4,  # log2(PARTS_PER_GROUP)
         )
         # Read from idx_stage, NOT from c_u32: two ops reading one source and writing two
         # distinct destinations have no hazard between them, whereas chaining them through a
@@ -1488,7 +1488,6 @@ def _inline_topk(
                 dge_mode=desnake_dge,
             )
             _valid_runs = _valid_desnake_col_runs(k, k_cols, k_pad)
-            # The parser frontend rejects tuple-unpacking in a for-target, so index explicitly.
             for _run_idx in range(len(_valid_runs)):
                 _src_col = _valid_runs[_run_idx][0]
                 _dst_col = _valid_runs[_run_idx][1]

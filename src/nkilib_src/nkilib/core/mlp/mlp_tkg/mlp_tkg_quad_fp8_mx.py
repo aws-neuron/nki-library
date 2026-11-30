@@ -121,35 +121,34 @@ def _mlp_tkg_hw_mx_impl(
     T_padded = div_ceil(dims.T, _q_width) * _q_width
 
     # ── MX path: existing hardware quantization ──
-    input_sb_shfl = None
+    input_sb_shuffled = None
 
     if params.input_in_sbuf or mlpp_has_rms_normalization(params):
-        input_sb_shfl = _layout_adapter_sb(hidden_tensor, n_prgs=dims.num_shards, prg_id=dims.shard_id)
+        input_sb_shuffled = _layout_adapter_sb(src=hidden_tensor, n_prgs=dims.num_shards, prg_id=dims.shard_id)
     else:
         hidden_tensor = hidden_tensor.reshape((dims.T, dims.H))
-        input_sb_shfl = _layout_adapter_hbm(hidden_tensor, n_prgs=dims.num_shards, prg_id=dims.shard_id)
+        input_sb_shuffled = _layout_adapter_hbm(src=hidden_tensor, n_prgs=dims.num_shards, prg_id=dims.shard_id)
 
-    # Allocate quantized tensors for mxfp8 format
-    inp_qtz = nl.ndarray(
+    input_quantized = nl.ndarray(
         (_pmax, n_H512_tile_sharded * T_padded),
         dtype=nl.float8_e4m3fn_x4,
         buffer=nl.sbuf,
         name=f"{name_prefix}input_quantized",
     )
     inp_scale = nl.ndarray(
-        inp_qtz.shape,
+        input_quantized.shape,
         dtype=nl.uint8,
         buffer=nl.sbuf,
         name=f"{name_prefix}input_scale",
     )
 
     # Quantize input from bf16 to mxfp8
-    input_flat = input_sb_shfl.reshape((_pmax, n_H512_tile_sharded * T_padded * _q_width))
-    nisa.quantize_mx(dst=inp_qtz, src=input_flat, dst_scale=inp_scale)
+    input_flat = input_sb_shuffled.reshape((_pmax, n_H512_tile_sharded * T_padded * _q_width))
+    nisa.quantize_mx(dst=input_quantized, src=input_flat, dst_scale=inp_scale)
 
     # Reshape to tiled format for matmul operations
-    inp_qtz = inp_qtz.reshape((_pmax, n_H512_tile_sharded, T_padded))
-    inp_scale = inp_scale.reshape(inp_qtz.shape)
+    input_quantized = input_quantized.reshape((_pmax, n_H512_tile_sharded, T_padded))
+    inp_scale = inp_scale.reshape(input_quantized.shape)
 
     # ---------------- Create ProjConfig ----------------
     proj_cfg = ProjConfig(
@@ -162,10 +161,16 @@ def _mlp_tkg_hw_mx_impl(
     )
 
     # Section 3: Gate Projection with MXFP
-    gate_bias_sb = load_gate_up_bias_mx(params.bias_params.gate_proj_bias_tensor, dims.I, _pmax, n_I512_tile, _q_width)
+    gate_bias_sb = load_gate_up_bias_mx(
+        bias_hbm=params.bias_params.gate_proj_bias_tensor,
+        I=dims.I,
+        _pmax=_pmax,
+        n_I512_tile=n_I512_tile,
+        _q_width=_q_width,
+    )
 
     gate_out_sb = gate_up_projection_mx_tp_shard_H(
-        hidden_qtz_sb=inp_qtz,
+        hidden_qtz_sb=input_quantized,
         hidden_scale_sb=inp_scale,
         weight_qtz=params.gate_proj_weights_tensor,
         weight_scale=params.quant_params.gate_w_scale,
@@ -181,10 +186,16 @@ def _mlp_tkg_hw_mx_impl(
     )
 
     # Section 4: Up Projection with MXFP
-    up_bias_sb = load_gate_up_bias_mx(params.bias_params.up_proj_bias_tensor, dims.I, _pmax, n_I512_tile, _q_width)
+    up_bias_sb = load_gate_up_bias_mx(
+        bias_hbm=params.bias_params.up_proj_bias_tensor,
+        I=dims.I,
+        _pmax=_pmax,
+        n_I512_tile=n_I512_tile,
+        _q_width=_q_width,
+    )
 
     up_out_sb = gate_up_projection_mx_tp_shard_H(
-        hidden_qtz_sb=inp_qtz,
+        hidden_qtz_sb=input_quantized,
         hidden_scale_sb=inp_scale,
         weight_qtz=params.up_proj_weights_tensor,
         weight_scale=params.quant_params.up_w_scale,
@@ -206,7 +217,9 @@ def _mlp_tkg_hw_mx_impl(
     down_scale = params.quant_params.down_w_scale
     down_bias = params.bias_params.down_proj_bias_tensor
 
-    down_bias_sb = load_down_bias_mx(down_bias, dims.num_shards, dims.H1_shard, dims.H0, dims.shard_id)
+    down_bias_sb = load_down_bias_mx(
+        bias_hbm=down_bias, num_shards=dims.num_shards, H1_shard=dims.H1_shard, H0=dims.H0, shard_id=dims.shard_id
+    )
 
     down_out_sb = down_projection_mx_tp_shard_H(
         inter_sb=intermediate_sb,
@@ -298,7 +311,9 @@ def mlp_tkg_quad_fp8_mx(
     tile_size = min(BS_TILE_SIZE, T)
 
     if params.store_output_in_sbuf or params.input_in_sbuf:
-        kernel_assert(T <= tile_size, "store_output_in_sbuf/input_in_sbuf requires BxS <= BS_TILE_SIZE")
+        kernel_assert(
+            T <= tile_size, f"store_output_in_sbuf/input_in_sbuf requires BxS <= BS_TILE_SIZE ({T=}, {tile_size=})"
+        )
 
     if not params.input_in_sbuf:
         hidden = params.hidden_tensor.reshape((T, H))
@@ -317,9 +332,9 @@ def mlp_tkg_quad_fp8_mx(
             dim=0
         )
         _mlp_tkg_hw_mx_impl(
-            params,
-            output_tile,
-            output_stored_add_tensor_hbm,
+            params=params,
+            output_tensor_hbm=output_tile,
+            output_stored_add_tensor_hbm=output_stored_add_tensor_hbm,
             name_prefix=f"bxs_{bxs_tile.index}_",
         )
     return [output_tensor_hbm, output_stored_add_tensor_hbm] if mlpp_store_fused_add(params) else [output_tensor_hbm]

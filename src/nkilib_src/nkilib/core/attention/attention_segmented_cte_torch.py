@@ -14,8 +14,6 @@
 
 """Torch reference implementation for segmented attention with block-based KV cache."""
 
-from typing import Optional
-
 import torch
 import torch.nn.functional as F
 
@@ -31,21 +29,22 @@ def attention_segmented_cte_torch_ref(
     scale: float = 1.0,
     tp_q: bool = True,
     tp_out: bool = False,
-    sliding_window: Optional[int] = None,
-    sink: Optional[torch.Tensor] = None,
+    sliding_window: int | None = None,
+    sink: torch.Tensor | None = None,
     num_q_heads: int = 1,
     k_pre_transposed: bool = False,
     fp8_packed: bool = False,
-    k_scale: Optional[torch.Tensor] = None,
-    v_scale: Optional[torch.Tensor] = None,
-    kvp_q_offset: Optional[torch.Tensor] = None,
-    kvp_rank_id: Optional[torch.Tensor] = None,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+    kvp_q_offset: torch.Tensor | None = None,
+    kvp_rank_id: torch.Tensor | None = None,
     kvp_group_size: int = 0,
     kvp_cp_offset_int: int = 0,
     kvp_seg_block_offset_int: int = 0,
     kvp_prior_load_blocks: int = 0,
     kvp_prior_fully_visible: bool = False,
     allow_vector_exp: bool = True,
+    kvp_fast_paths: bool = False,
 ) -> torch.Tensor:
     """
     Torch reference for segmented attention with block-based KV cache.

@@ -54,6 +54,7 @@ def mxfp_load_performance_wrapper(tensor: nl.NkiTensor):
 
     Pseudocode:
         mx_data, mx_scale = allocate_sbuf(P_MAX, M * K // 512)
+        memset(mx_scale.view(uint8), 0)
         load_and_quantize_mxfp_mk(tensor, mx_data, mx_scale)
         out_data_hbm, out_scale_hbm = dma_copy(mx_data), dma_copy(mx_scale)
         return out_data_hbm, out_scale_hbm
@@ -67,6 +68,10 @@ def mxfp_load_performance_wrapper(tensor: nl.NkiTensor):
 
     mx_data_sbuf = nl.ndarray((P_MAX, out_free_dim), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf)
     mx_scale_sbuf = nl.ndarray((P_MAX, out_free_dim), dtype=nl.float8_e8m0fnu, buffer=nl.sbuf)
+    # nisa.quantize_mx writes only 4 of 32 scale partitions per quadrant; zero-init so the
+    # unwritten padding reads as 0 (matching the golden reference) rather than an uninitialized value.
+    # float8_e8m0fnu has no zero, so set the bytes through a uint8 view.
+    nisa.memset(mx_scale_sbuf.view(nl.uint8), value=0)
 
     load_and_quantize_mxfp_mk(tensor, mx_data_sbuf, mx_scale_sbuf)
 

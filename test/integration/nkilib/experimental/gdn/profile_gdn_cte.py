@@ -59,6 +59,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 
 import numpy as np
 
@@ -66,6 +67,7 @@ import numpy as np
 # works in a checkout without an editable install.
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", ".."))
 sys.path.insert(0, os.path.join(_REPO_ROOT, "src"))
+sys.path.insert(0, _REPO_ROOT)
 
 import neuron_dtypes as dt  # noqa: E402
 
@@ -74,13 +76,15 @@ import neuron_dtypes as dt  # noqa: E402
 # public `nki.jit` does not accept.
 from nki.compiler.frontend import TracerFrontend  # noqa: E402  # ty: ignore[unresolved-import]
 from nki.framework.compiled import CompileKernel  # noqa: E402  # ty: ignore[unresolved-import]
-from nkilib_src.nkilib.experimental.gdn.gdn_cte import gdn_cte  # noqa: E402
-from nkilib_src.nkilib.experimental.gdn.gdn_cte_utils import (  # noqa: E402
+from nkilib.experimental.gdn.gdn_cte import gdn_cte  # noqa: E402
+from nkilib.experimental.gdn.gdn_cte_utils import (  # noqa: E402
     ALGORITHM_NEUMANN,
     ALGORITHM_SCHUR,
     ALGORITHMS,
     build_mask_pack,
 )
+
+from test.utils.profiler_tables import read_profile_summary  # noqa: E402
 
 HEAD_DIM = 128
 # The kernel's tensor inputs, in signature order. Also the ifmap NAMES: the NEFF takes its
@@ -223,7 +227,7 @@ def run_phase(kernel_inputs, algorithm, artifacts_dir, lnc=1):
         result against itself.
     """
     import torch
-    from nkilib_src.nkilib.experimental.gdn.gdn_cte_torch import gdn_cte_torch_ref
+    from nkilib.experimental.gdn.gdn_cte_torch import gdn_cte_torch_ref
 
     scale = query_scale()
     names = input_names(algorithm)
@@ -322,16 +326,25 @@ def profile_phase(kernel_inputs, artifacts_dir, algorithm):
         cwd=artifacts_dir,
     )
     trace = sorted(glob.glob(os.path.join(artifacts_dir, "profile*.ntff")))[-1]
-    view = subprocess.run(
-        ["neuron-explorer", "view", "-n", neff, "-s", trace, "--output-format", "summary-json"],
+    parquet_dir = os.path.abspath(tempfile.mkdtemp(prefix="profiler_db_", dir=artifacts_dir))
+    subprocess.run(
+        [
+            "neuron-explorer",
+            "view",
+            "-n",
+            neff,
+            "-s",
+            trace,
+            "--output-format=parquet",
+            f"--output-file={parquet_dir}",
+            "--ingest-only",
+        ],
         check=True,
         capture_output=True,
         text=True,
         cwd=artifacts_dir,
     )
-    # The summary is keyed by one opaque execution id; the last stdout line is the JSON.
-    summary = json.loads(view.stdout.strip().split("\n")[-1])
-    metrics = next(iter(summary.values()))
+    metrics = read_profile_summary(parquet_dir)
     result = {
         "total_time_us": metrics["total_time"] * 1e6,
         "total_active_time_us": metrics["total_active_time"] * 1e6,

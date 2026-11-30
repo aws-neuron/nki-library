@@ -44,6 +44,7 @@ from nki.isa.constants import dge_mode, oob_mode
 from ....core.utils.kernel_assert import kernel_assert
 from ._common_utils import get_active_sbm
 from ._dense_scales import DATA_ROWS_PER_SCALE, load_dense_scales
+from ._prequant_logical_layout import _load_f_by_k_logical_data, _load_f_by_k_logical_scales, _load_k_by_f_logical_data
 from ._quantize_mxfp8_utils import (
     INTERLEAVE_FACTOR,
     L_TILE_K,
@@ -53,7 +54,7 @@ from ._quantize_mxfp8_utils import (
     Q_TILE_K,
     get_fp8_dtype_x4,
 )
-from .common_dataclasses import QuantScheme, TensorDescriptor, TensorOrientation, _TileLocation
+from .common_dataclasses import QuantScheme, SwizzleMode, TensorDescriptor, TensorOrientation, _TileLocation
 
 P_MAX = 128  # 128, hardware partition dimension size
 TRANSPOSE_CHUNK_SIZE = 32  # Element count per nc_transpose chunk
@@ -151,8 +152,27 @@ def load_tile(
         dma_engine is None or is_unswizzled_1x32,
         "dma_engine is only supported for unswizzled 1x32 loads.",
     )
+    kernel_assert(
+        load_loc.tensor.k_scalar_offset is None or (is_unswizzled_1x32 and not load_loc.tensor.is_f_by_k),
+        "k_scalar_offset is only applied by the unswizzled 1x32 K-by-F loaders.",
+    )
+    # Unswizzled loads honor scalar_offset only through the DGT vector offsets; the 1x32,
+    # PE-swizzle and fast-DGT loaders would silently read expert 0's rows. A 1x32 weight
+    # takes its expert offset in F rows as f_scalar_offset instead.
+    tensor = load_loc.tensor
+    if tensor.scalar_offset is not None and not tensor.is_quantized and not tensor.is_swizzled:
+        kernel_assert(
+            tensor.quant_scheme == QuantScheme.WRAPX and tensor.swizzle_mode == SwizzleMode.DGT,
+            "The 1x32, PE-swizzle and fast-DGT loaders do not apply the per-expert scalar_offset; routed MoE "
+            "BF16 weights must use WRAPX with SwizzleMode.DGT, or 1x32 with the expert offset in f_scalar_offset; "
+            f"wrapX PE-swizzle and fast-DGT weight loads are dense-only. Got quant_scheme={tensor.quant_scheme}, "
+            f"swizzle_mode={tensor.swizzle_mode}.",
+        )
+    # MXFP8 in the logical layout: rearranged into the swizzled SBUF layout while loading.
+    if load_loc.tensor.is_quantized and load_loc.tensor.is_prequant_logical_layout:
+        _load_tile_logical(load_loc, data_store_loc, scale_store_loc, num_packed_scale_tiles, k_end)
     # MXFP8, preswizzled. Load data and scales separately using dma_copy
-    if load_loc.tensor.is_quantized:
+    elif load_loc.tensor.is_quantized:
         kernel_assert(not load_loc.tensor.is_f_by_k, "The tensor needs to be K by F.")
         if data_store_loc != None:
             _load_tile_dma_copy(load_loc, data_store_loc, k_end)
@@ -165,7 +185,11 @@ def load_tile(
         _load_tile_dma_copy(load_loc, data_store_loc, k_end)
     # Unswizzled 1x32: choose the PE or tensor-copy loader here.
     elif load_loc.tensor.quant_scheme == QuantScheme._1x32:
-        use_tensor_copy = not load_loc.tensor.is_f_by_k and use_strided_copy_swizzle_1x32
+        # The compiler cannot split a DMA transpose with a runtime offset, so a K-by-F tile
+        # with a K-row k_scalar_offset always takes the DMA-copy + tensor-copy loader.
+        use_tensor_copy = not load_loc.tensor.is_f_by_k and (
+            use_strided_copy_swizzle_1x32 or load_loc.tensor.k_scalar_offset is not None
+        )
         if use_tensor_copy:
             load_tile_tensor_copy_1x32(load_loc, data_store_loc, dma_engine=dma_engine)
         else:
@@ -301,16 +325,17 @@ def _load_tile_dma_copy(
     active_scalar_offset = load_loc.tensor.scalar_offset
     use_scalar_offset = active_scalar_offset is not None
 
-    # Non-x4 MXFP8 data: use BIR AP to reinterpret as x4 during load
+    # Non-x4 MXFP8 data: use BIR AP to reinterpret as x4 during load. Reinterpret with
+    # view(), which rescales a view's own offset (one expert of a stacked weight);
+    # ap(dtype=...) would count it in the new dtype's elements.
     if load_loc.tensor.is_quantized and not is_x4:
         x4_f_dim = load_loc.tensor.scales.shape[1]
         global_offset = load_loc.k_offset * x4_f_dim + load_loc.f_offset
         if use_scalar_offset:
             nisa.dma_copy(
-                src=src.ap(
+                src=src.view(dst_dtype).ap(
                     pattern=[[x4_f_dim, num_k], [1, num_f]],
                     offset=global_offset,
-                    dtype=dst_dtype,
                     scalar_offset=active_scalar_offset,
                     indirect_dim=0,
                 ),
@@ -319,10 +344,9 @@ def _load_tile_dma_copy(
             )
         else:
             nisa.dma_copy(
-                src=src.ap(
+                src=src.view(dst_dtype).ap(
                     pattern=[[x4_f_dim, num_k], [1, num_f]],
                     offset=global_offset,
-                    dtype=dst_dtype,
                 ),
                 dst=dst_ap,
             )
@@ -374,7 +398,9 @@ def _load_tile_dense_scales(
         None
     """
     td = load_loc.tensor
-    K_data = td.effective_f_dim if td.effective_f_dim is not None else td.data.shape[0]
+    # A logical-layout tensor's data is not [K // 4, F]; its physical_shape is the swizzled one.
+    K_rows = td.physical_shape[0] if td.is_prequant_logical_layout else td.data.shape[0]
+    K_data = td.effective_f_dim if td.effective_f_dim is not None else K_rows
     if k_end is not None:
         K_data = min(K_data, k_end)
     num_k = min(num_packed_tiles * load_loc.tile_k, K_data - load_loc.k_offset)
@@ -405,6 +431,108 @@ def _load_tile_dense_scales(
     )
 
 
+def _load_tile_logical(
+    load_loc: _TileLocation,
+    data_store_loc: Optional[_TileLocation],
+    scale_store_loc: Optional[_TileLocation],
+    num_packed_scale_tiles: int,
+    k_end: Optional[int],
+) -> None:
+    """
+    Load a pre-quantized tile from logical-layout HBM into the swizzled SBUF layout.
+
+    Same contract as the swizzled MXFP8 branch of load_tile: k_offset / tile_k / k_end are in
+    swizzled data rows (logical K / 4), f_offset / tile_f in features, and the SBUF destinations
+    are the ones _load_tile_dma_copy and _load_tile_dense_scales fill. F-by-K data and scales
+    are transposed on PE; K-by-F data is byte-interleaved, and its scales are the dense layout.
+
+    Args:
+        load_loc (_TileLocation): Source tile; tensor has is_prequant_logical_layout set.
+        data_store_loc (Optional[_TileLocation]): SBUF data destination; None skips the data.
+        scale_store_loc (Optional[_TileLocation]): SBUF scale destination; None skips the scales.
+        num_packed_scale_tiles (int): See load_tile.
+        k_end (Optional[int]): See load_tile.
+
+    Returns:
+        None
+    """
+    td = load_loc.tensor
+    kernel_assert(
+        td.scalar_offset is None
+        and td.f_scalar_offset is None
+        and td.effective_f_dim is None
+        and td.indirect_dma_vector_offset is None,
+        "Runtime offsets, per-expert extents and indirect loads are not supported for logical-layout operands.",
+    )
+    K_rows, F = td.physical_shape
+    if k_end is not None:
+        K_rows = min(K_rows, k_end)
+    num_k = min(load_loc.tile_k, K_rows - load_loc.k_offset)
+    num_f = min(load_loc.tile_f, F - load_loc.f_offset)
+    if num_k <= 0 or num_f <= 0:
+        return
+
+    if data_store_loc != None:
+        kernel_assert(data_store_loc.k_offset == 0, "A logical-layout tile loads at SBUF partition 0.")
+        load_data = _load_f_by_k_logical_data if td.is_f_by_k else _load_k_by_f_logical_data
+        load_data(
+            td.data,
+            data_store_loc.tensor.data,
+            sbuf_free_offset=data_store_loc.f_offset,
+            row_offset=load_loc.k_offset,
+            num_rows=num_k,
+            f_offset=load_loc.f_offset,
+            num_f=num_f,
+        )
+
+    if scale_store_loc != None:
+        if not td.is_f_by_k:
+            # K-by-F logical scales are the dense layout.
+            _load_tile_dense_scales(load_loc, scale_store_loc, num_packed_scale_tiles, k_end)
+            return
+        kernel_assert(
+            load_loc.k_offset % DATA_ROWS_PER_SCALE == 0,
+            f"A quantized tile must start on a {DATA_ROWS_PER_SCALE}-row scale boundary, got k_offset={load_loc.k_offset}",
+        )
+        _load_f_by_k_logical_scales(
+            td.scales,
+            scale_store_loc.tensor.scales,
+            sbuf_free_offset=scale_store_loc.f_offset,
+            hbm_row=load_loc.k_offset // DATA_ROWS_PER_SCALE,
+            tile_rows=load_loc.tile_k,
+            num_data_rows=min(num_packed_scale_tiles * load_loc.tile_k, K_rows - load_loc.k_offset),
+            f_offset=load_loc.f_offset,
+            num_f=num_f,
+            num_packed_tiles=num_packed_scale_tiles,
+        )
+
+
+def alloc_fast_dgt_dst(physical_k: int, shape_tail: tuple, dtype) -> nl.NkiTensor:
+    """
+    Allocate an SBUF destination for the fast DGT loader that starts at partition 0.
+
+    On trn3, a 4D hwdge dma_transpose from an HBM tensor the kernel itself allocated loses
+    its data when the SBUF destination starts at a nonzero partition. The allocator may
+    place a tensor shorter than P_MAX partitions at any partition, so allocate P_MAX
+    partitions and return the first physical_k of them.
+
+    Args:
+        physical_k (int): Partitions the caller uses (<= P_MAX).
+        shape_tail (tuple): Shape after the partition dim.
+        dtype: Element dtype.
+
+    Returns:
+        nl.NkiTensor: A [physical_k, *shape_tail] view of a [P_MAX, *shape_tail] allocation.
+    """
+    # TODO: Temporary workaround for a compiler bug. Delete this helper and allocate physical_k
+    # partitions directly once the fast DMA transpose writes correctly at a nonzero start partition.
+    kernel_assert(physical_k <= P_MAX, f"physical_k={physical_k} exceeds {P_MAX} partitions")
+    buf = get_active_sbm().alloc_stack(shape=(P_MAX, *shape_tail), dtype=dtype, buffer=nl.sbuf)
+    if physical_k == P_MAX:
+        return buf
+    return buf[(nl.ds(0, physical_k),) + tuple(slice(None) for _ in shape_tail)]
+
+
 def load_tile_dgt(
     load_loc: _TileLocation,
     store_loc: Optional[_TileLocation] = None,
@@ -423,6 +551,8 @@ def load_tile_dgt(
         load_loc (_TileLocation): Source tile location with tensor, tile dimensions, and offsets.
             If access_pattern and vector_offset are None, they are generated automatically.
         store_loc (Optional[_TileLocation]): Destination in SBUF. If None, allocated automatically.
+            With fast_dma_transpose its tensor must start at partition 0: allocate it with
+            alloc_fast_dgt_dst (a shorter allocation may be placed at a partition offset).
 
     Returns:
         store_loc (_TileLocation): The store location with the loaded data tensor in SBUF.
@@ -472,11 +602,18 @@ def load_tile_dgt(
 
     # Allocate destination SBUF tensor if store_loc not provided
     if store_loc == None:
-        dst_sbuf = sbm.alloc_stack(
-            shape=(load_loc.tile_k // INTERLEAVE_FACTOR, 1, 1, load_loc.tile_f * INTERLEAVE_FACTOR),
-            dtype=nl.bfloat16,
-            buffer=nl.sbuf,
-        )
+        if load_loc.tensor.fast_dma_transpose:
+            dst_sbuf = alloc_fast_dgt_dst(
+                physical_k=load_loc.tile_k // INTERLEAVE_FACTOR,
+                shape_tail=(1, 1, load_loc.tile_f * INTERLEAVE_FACTOR),
+                dtype=nl.bfloat16,
+            )
+        else:
+            dst_sbuf = sbm.alloc_stack(
+                shape=(load_loc.tile_k // INTERLEAVE_FACTOR, 1, 1, load_loc.tile_f * INTERLEAVE_FACTOR),
+                dtype=nl.bfloat16,
+                buffer=nl.sbuf,
+            )
         store_loc = _TileLocation(
             tensor=TensorDescriptor(data=dst_sbuf, is_swizzled=True, orientation=TensorOrientation.K_BY_F),
             tile_k=load_loc.tile_k,
@@ -579,6 +716,10 @@ def _validate_1x32_load(load_loc: _TileLocation) -> None:
     kernel_assert(
         tensor.f_scalar_offset is None or tensor.is_f_by_k,
         "f_scalar_offset requires an F-by-K operand; on a K-by-F tensor F is not the dim-0 axis",
+    )
+    kernel_assert(
+        tensor.k_scalar_offset is None or not tensor.is_f_by_k,
+        "k_scalar_offset requires a K-by-F operand; on an F-by-K tensor K is not the dim-0 axis",
     )
 
 
@@ -707,6 +848,8 @@ def load_tile_tensor_copy_1x32(
                         [1, actual_tile_f],
                     ],
                     offset=k_start * F + load_loc.f_offset,
+                    scalar_offset=load_loc.tensor.k_scalar_offset,
+                    indirect_dim=0,
                 ),
                 **dma_kwargs,
             )
@@ -819,6 +962,11 @@ def load_tile_PE_Swizzle_1x32(
     # Runtime F-row offset, in F rows. Only the F-by-K gathers below index dim 0 by F, so
     # the K-by-F layout (where F is dim 1) cannot carry it.
     f_scalar_offset = load_loc.tensor.f_scalar_offset
+    kernel_assert(
+        load_loc.tensor.k_scalar_offset is None,
+        "The PE 1x32 loader does not apply k_scalar_offset (a DMA transpose cannot take a runtime offset); "
+        "load_tile routes such K-by-F tiles to load_tile_tensor_copy_1x32.",
+    )
 
     # K extents. tile_k is 32-aligned and may span several L_TILE_K with coalescing.
     tile_k = load_loc.tile_k
@@ -860,6 +1008,8 @@ def load_tile_PE_Swizzle_1x32(
     dma_kwargs = {} if dma_engine is None else {"dge_mode": dge_mode.hwdge, "engine": dma_engine}
 
     if is_f_by_k:
+        # The BF16 rows are read as FP32 pairs through view(), which rescales a view's own
+        # offset (one expert of a stacked weight); ap(dtype=...) would not.
         if not has_partial_f:
             # Tile fits: grab up to MAX_SUBTILES_PER_DMA sub-tiles per DMA with one folded gather.
             # More than that at a nonzero offset trips the compiler's bounds checker (NCC_IBIR243).
@@ -870,10 +1020,9 @@ def load_tile_PE_Swizzle_1x32(
                         pattern=[[row_stride_fp32, P_MAX], [1, chunk_subtiles * tile_k_fp32]],
                         offset=chunk_start * tile_k_fp32,
                     ),
-                    src=src_data.ap(
+                    src=src_data.view(nl.float32).ap(
                         pattern=[[K_fp32, P_MAX], [K_fp32 * SUB_TILE, chunk_subtiles], [1, tile_k_fp32]],
                         offset=(f_offset + chunk_start * SUB_TILE) * K_fp32 + k_fp32_offset,
-                        dtype=nl.float32,
                         scalar_offset=f_scalar_offset,
                         indirect_dim=0,
                     ),
@@ -890,10 +1039,9 @@ def load_tile_PE_Swizzle_1x32(
                         pattern=[[row_stride_fp32, sub_tile_f], [1, tile_k_fp32]],
                         offset=subtile_idx * tile_k_fp32,
                     ),
-                    src=src_data.ap(
+                    src=src_data.view(nl.float32).ap(
                         pattern=[[K_fp32, sub_tile_f], [1, tile_k_fp32]],
                         offset=f_sub * K_fp32 + k_fp32_offset,
-                        dtype=nl.float32,
                         scalar_offset=f_scalar_offset,
                         indirect_dim=0,
                     ),

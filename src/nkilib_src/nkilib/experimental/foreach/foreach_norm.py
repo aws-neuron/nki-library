@@ -20,8 +20,13 @@ import nki.language as nl
 
 from .foreach_utils import get_spmd_tiling_info
 
-_F_SIZE_BF16 = 16384
-_F_SIZE_F32 = 8192
+# Free-dim elements per tile, both dtypes. Tiles of 4096 rather than 16384 (bf16) / 8192 (fp32) give each core more,
+# smaller tiles on large tensors (16 rather than 4 at 16M bf16 elements), so the loads overlap the compute over more of
+# the run; tensors up to 1M elements are a single tile per core either way.
+_F_SIZE = 4096
+# Fewest elements per partition for which a sum accumulates in the activation instruction (tensors of 128K elements
+# and up across two cores); below it the separate reduce is faster.
+_FUSED_SUM_MIN_F = 512
 
 
 def _norm_compute(tile: nl.NkiTensor, act_op, reduce_op, accum: nl.NkiTensor) -> None:
@@ -42,6 +47,41 @@ def _norm_compute(tile: nl.NkiTensor, act_op, reduce_op, accum: nl.NkiTensor) ->
     nisa.tensor_tensor(accum, accum, tile_reduced, reduce_op)
 
 
+def _norm_sum_tile(tile: nl.NkiTensor, act_op, tile_sum: nl.NkiTensor, on_vector_engine: bool) -> None:
+    """
+    Per-tile sum for L1 / L2: apply the activation and add-reduce along the free dimension in one instruction.
+
+    Only the per-partition sums are kept; the activated values are written back over the tile.
+
+    Args:
+        tile (nl.NkiTensor): [P_MAX, F], Input tile in SBUF, overwritten.
+        act_op: Activation operation (nl.square, nl.abs).
+        tile_sum (nl.NkiTensor): [P_MAX, 1], FP32 SBUF destination of the per-partition sums.
+        on_vector_engine (bool): Square on the Vector Engine as x * 1 * x instead of on the Scalar Engine
+            (act_op must be nl.square).
+    """
+    if on_vector_engine:
+        nisa.scalar_tensor_tensor(
+            dst=tile,
+            data=tile,
+            op0=nl.multiply,
+            operand0=1.0,
+            op1=nl.multiply,
+            operand1=tile,
+            reduce_op=nl.add,
+            reduce_res=tile_sum,
+        )
+    else:
+        nisa.activation(
+            dst=tile,
+            op=act_op,
+            data=tile,
+            reduce_op=nl.add,
+            reduce_res=tile_sum,
+            reduce_cmd=nisa.reduce_cmd.reset_reduce,
+        )
+
+
 def _norm_spmd_body(
     data: nl.NkiTensor,
     numel: int,
@@ -53,7 +93,9 @@ def _norm_spmd_body(
     SPMD tiling body for norm kernels: loads tiles and applies norm compute.
 
     Handles SPMD partitioning, tile sizing, DMA loads, and tail elements.
-    Delegates per-tile computation to _norm_compute.
+    Sums over at least _FUSED_SUM_MIN_F elements per partition take one fused
+    activation-reduce per tile (_norm_sum_tile); smaller sums and a max delegate
+    per-tile computation to _norm_compute.
 
     Args:
         data (nl.NkiTensor): [N], Input tensor on HBM.
@@ -66,16 +108,34 @@ def _norm_spmd_body(
         int: Program ID of the current SPMD core.
     """
     P_MAX = nl.tile_size.pmax
-    f_size = _F_SIZE_F32 if data.dtype == nl.float32 else _F_SIZE_BF16
-    tile_size = P_MAX * f_size
+    tile_size = P_MAX * _F_SIZE
     core_base, core_n_aligned, num_tiles, tail, prog_id = get_spmd_tiling_info(numel, tile_size)
+
+    # Sums (L1, L2) are accumulated by the instruction that applies the activation (add-reduce along the free
+    # dimension), one per-partition partial sum per tile, reduced once after the loop. L2 alternates its tiles
+    # between the Scalar Engine (activation) and the Vector Engine (x * 1 * x, add-reduced) so that both engines
+    # square. A max (Linf) has no fused form here (both fused reductions only add) and keeps the separate reduce per
+    # tile, as do sums over fewer than _FUSED_SUM_MIN_F elements per partition, where reading out the accumulated sum
+    # costs more than the reduce it saves.
+    fuse_reduce = reduce_op == nl.add and core_n_aligned // P_MAX >= _FUSED_SUM_MIN_F
+    if fuse_reduce:
+        partials = nl.ndarray((P_MAX, num_tiles), dtype=nl.float32, buffer=nl.sbuf)
 
     for tile_idx in nl.affine_range(num_tiles):
         offset = core_base + tile_idx * tile_size
-        masked_f = min(f_size, (core_n_aligned - tile_idx * tile_size) // P_MAX)
+        masked_f = min(_F_SIZE, (core_n_aligned - tile_idx * tile_size) // P_MAX)
         tile = nl.ndarray((P_MAX, masked_f), dtype=data.dtype, buffer=nl.sbuf)
         nisa.dma_copy(tile, data.ap([[masked_f, P_MAX], [1, masked_f]], offset))
-        _norm_compute(tile, act_op, reduce_op, accum)
+        if fuse_reduce:
+            tile_sum = partials[:, tile_idx : tile_idx + 1]
+            _norm_sum_tile(tile, act_op, tile_sum, on_vector_engine=act_op == nl.square and tile_idx % 2 == 1)
+        else:
+            _norm_compute(tile, act_op, reduce_op, accum)
+
+    if fuse_reduce:
+        tiles_reduced = nl.ndarray((P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_reduce(tiles_reduced, op=nl.add, data=partials, axis=1, keepdims=True)
+        nisa.tensor_tensor(accum, accum, tiles_reduced, nl.add)
 
     if tail > 0:
         tail_offset = core_base + core_n_aligned

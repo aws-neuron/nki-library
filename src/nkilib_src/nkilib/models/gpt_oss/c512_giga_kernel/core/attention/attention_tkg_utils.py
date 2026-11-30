@@ -34,7 +34,17 @@ _ATTN_TKG_NO_SWAP = os.environ.get("NKILIB_EXPERIMENTAL_ATTN_TKG_NO_SWAP", "").l
 # BOTH fixes were measured and BOTH regress: a single 10240 tile costs +0.21 ms (wider
 # qk/qk_io_type/mask_sb, loses FA's incremental-softmax working set), and a balanced 5120+5120 split
 # costs +0.35 ms (doubles per-tile fixed cost, still shares k_sb). 8192 is a local optimum.
-_FA_TILE_SIZE = 6 * 1024
+_FA_TILE_SIZE = 4 * 1024
+
+
+def _fa_tile_size() -> int:
+    """FA tile size; VLLM_NEURON_MEGA_FA_TILE_SIZE=<s_prior> overrides _FA_TILE_SIZE (read at call time).
+
+    Tiles are uniform with the remainder last, so 6144 on a 10240 context gives a 6144 + 4096 split.
+    """
+    v = os.environ.get("VLLM_NEURON_MEGA_FA_TILE_SIZE")
+    return int(v) if v else _FA_TILE_SIZE
+
 
 # Batch tiling: SBUF memory budget for batch-dependent buffers
 # Rule of thumb for SBUF memory budget: 8 * bs * q_head * s_active * fa_tile_s_prior <= _BATCH_TILE_SBUF_BUDGET
@@ -159,9 +169,10 @@ def uses_flash_attention(cfg_flag: bool, s_prior: int) -> Tuple[bool, int]:
     Returns if flash attention should be enabled, also returns the tile size.
     """
 
-    should_enable = cfg_flag if not cfg_flag else s_prior > _FA_TILE_SIZE
+    fa_tile_size = _fa_tile_size()
+    should_enable = cfg_flag if not cfg_flag else s_prior > fa_tile_size
 
-    return (should_enable, _FA_TILE_SIZE)
+    return (should_enable, fa_tile_size)
 
 
 def uses_batch_tiling(
@@ -463,7 +474,8 @@ def is_qk_swapped(
     qk_row_tile_factor = 2 if d_head == 64 else 1
     pack_factor = 2 if fp8_packed else 1
     evict_unit = p_max * qk_row_tile_factor * pack_factor
-    last_fa_tile = s_prior_per_shard % _FA_TILE_SIZE if s_prior_per_shard > _FA_TILE_SIZE else s_prior_per_shard
+    fa_tile_size = _fa_tile_size()
+    last_fa_tile = s_prior_per_shard % fa_tile_size if s_prior_per_shard > fa_tile_size else s_prior_per_shard
     if last_fa_tile % evict_unit != 0:
         return False
 

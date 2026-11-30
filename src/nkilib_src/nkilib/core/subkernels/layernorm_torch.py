@@ -14,15 +14,13 @@
 
 """PyTorch reference implementations for the layernorm_tkg kernel."""
 
-from typing import Optional
-
 import torch
 
 
 def layer_norm_torch_ref(
     hidden: torch.Tensor,
-    gamma: Optional[torch.Tensor],
-    norm_b: Optional[torch.Tensor] = None,
+    gamma: torch.Tensor | None,
+    norm_b: torch.Tensor | None = None,
     eps: float = 1e-6,
     **_,
 ) -> torch.Tensor:
@@ -56,11 +54,11 @@ def layernorm_tkg_torch_ref_lnc1(
     input: torch.Tensor,
     gamma: torch.Tensor,
     output: torch.Tensor,
-    beta: Optional[torch.Tensor] = None,
+    beta: torch.Tensor | None = None,
     eps: float = 1e-6,
     shard_on_h: bool = False,
     use_heap_memory: bool = False,
-    sbm: Optional[object] = None,
+    sbm: object | None = None,
 ) -> dict[str, torch.Tensor]:
     """Torch reference for layernorm_tkg kernel (LNC1 output layout).
 
@@ -99,11 +97,11 @@ def layernorm_tkg_torch_ref(
     input: torch.Tensor,
     gamma: torch.Tensor,
     output: torch.Tensor,
-    beta: Optional[torch.Tensor] = None,
+    beta: torch.Tensor | None = None,
     eps: float = 1e-6,
     shard_on_h: bool = False,
     use_heap_memory: bool = False,
-    sbm: Optional[object] = None,
+    sbm: object | None = None,
 ) -> dict[str, torch.Tensor]:
     """Torch reference for layernorm_tkg kernel (LNC2 output layout).
 

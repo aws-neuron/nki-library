@@ -24,12 +24,11 @@ LNC Sharding Strategy: H dimension
 These sub-kernels can be used by any algorithm that requires H-sharded gate/up projection.
 """
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
 from ...quantization.fp8_quantize import pre_combine_dequant_scales
+from ...utils.allocator import SbufManager
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import (
     PSUM_BANK_SIZE,
@@ -41,13 +40,14 @@ from ...utils.kernel_helpers import (
 from ..mlp_parameters import MLPParameters
 from .mlp_tkg_constants import MLPTKGConstantsDimensionSizes
 from .projection_mx_constants import (
+    _PSUM_BMAX,
+    _Q_HEIGHT,
+    _Q_WIDTH,
     SBUF_QUADRANT_SIZE,
+    SCALE_P_ELEM_PER_QUADRANT,
     ProjConfig,
     _pmax,
-    _psum_bmax,
     _psum_fmax,
-    _q_height,
-    _q_width,
 )
 
 
@@ -58,13 +58,13 @@ def gate_up_projection_mx_tp_shard_H(
     weight_scale: nl.NkiTensor,
     bias_sb: nl.NkiTensor,
     cfg: ProjConfig,
-    w_dequant_scale=None,
-    input_dequant_scale=None,
-    sbm=None,
+    w_dequant_scale: nl.NkiTensor | None = None,
+    input_dequant_scale: nl.NkiTensor | None = None,
+    sbm: SbufManager | None = None,
     psum_bank_offset: int = 0,
     name_prefix: str = None,
-    out_sb=None,
-    activation_op=None,
+    out_sb: nl.NkiTensor | None = None,
+    activation_op: nl.Op | None = None,
     pre_quantized: bool = False,
 ) -> nl.NkiTensor:
     """
@@ -73,9 +73,9 @@ def gate_up_projection_mx_tp_shard_H(
         hidden (moving) [H, BxS] @ weight (stationary) [H, I] → [I, BxS].
 
     Further, the output will be in SBUF with swizzle layout for subsequent quantization, thus the output layout will
-    be: [sb_p, I // sb_p // _q_width, BxS, _q_width].
+    be: [sb_p, I // sb_p // _Q_WIDTH, BxS, _Q_WIDTH].
 
-    NOTE: In the shapes below, H has a tile size of 512 because it's the contraction size of mx_matmul (_pmax * _q_width).
+    NOTE: In the shapes below, H has a tile size of 512 because it's the contraction size of mx_matmul (_pmax * _Q_WIDTH).
 
     :param hidden_qtz_sb: mxfp8_x4[_pmax, n_H512_tile_sharded, BxS] @ SB. Dim H is shuffled on _pmax.
     :param hidden_scale_sb: uint8[_pmax, n_H512_tile_sharded, BxS] @ SB. Dim H is shuffled on _pmax. NOTE: pdim has holes
@@ -84,21 +84,44 @@ def gate_up_projection_mx_tp_shard_H(
         - mxfp_x4[_pmax, n_H512_tile, I] @ HBM.
     :param weight_scale:
         - uint8[_pmax, n_H512_tile_sharded, I] @ SB, or
-        - uint8[_pmax // _q_height, n_H512_tile, I] @ HBM.
-    :param bias_sb [OPTIONAL]: nl.NkiTensor of bf16[_pmax, n_I512_tile, _q_width] @ SB.
+        - uint8[_pmax // _Q_HEIGHT, n_H512_tile, I] @ HBM.
+    :param bias_sb [OPTIONAL]: nl.NkiTensor of bf16[_pmax, n_I512_tile, _Q_WIDTH] @ SB.
         - For already-sliced (gate or up only): cfg.bias_t_shared_base_offset should be 0
         - For combined gate+up: cfg.bias_t_shared_base_offset specifies offset for up projection
     :param w_dequant_scale [OPTIONAL]: Weight dequant scale in SBUF.
-        [_pmax, 1] for STATIC_MX, [_pmax, n_I512_tile * _q_width] for ROW_MX, None for MX.
+        [_pmax, 1] for STATIC_MX, [_pmax, n_I512_tile * _Q_WIDTH] for ROW_MX, None for MX.
     :param input_dequant_scale [OPTIONAL]: Input dequant scale in SBUF.
         [_pmax, 1] for STATIC_MX, [_pmax, T_padded, 1] for ROW_MX, None for MX.
-    :return: bf16[_pmax, ceil(I / 512), BxS, _q_width] @ SB.
+    :return: bf16[_pmax, ceil(I / 512), BxS, _Q_WIDTH] @ SB.
+
+    Args:
+        hidden_qtz_sb (nl.NkiTensor): Quantized hidden tensor in SBUF.
+        hidden_scale_sb (nl.NkiTensor): Hidden scales in SBUF.
+        weight_qtz (nl.NkiTensor): Quantized weight, in SBUF or HBM.
+        weight_scale (nl.NkiTensor): Weight scales, in SBUF or HBM.
+        bias_sb (nl.NkiTensor): Optional bias in SBUF, may be None.
+        cfg (ProjConfig): Projection configuration. Provides the dimensions, the LNC program count and id, and the debug flags.
+        w_dequant_scale (nl.NkiTensor | None): Weight dequant scale in SBUF, None for MX.
+        input_dequant_scale (nl.NkiTensor | None): Input dequant scale in SBUF, None for MX.
+        sbm (SbufManager | None): SBUF manager used for allocations.
+        psum_bank_offset (int): Offset added to the I512 tile index to choose the PSUM bank of each output tile.
+        name_prefix (str): Prefix for the names of tensors allocated through sbm.
+        out_sb (nl.NkiTensor | None): Optional output tensor. When None, one is allocated with shape (_pmax, n_total_I512_tile, BxS, _Q_WIDTH).
+        activation_op (nl.Op | None): Activation fused into the STATIC_MX dequant step, nl.copy when None.
+        pre_quantized (bool): If True, weight_scale and hidden_scale_sb are used directly as matmul scales. Their load and shape checks are skipped.
+
+    Returns:
+        nl.NkiTensor: The bf16 projection output in SBUF, out_sb or the allocated tensor. When cfg.dbg_hidden is set, the tuple (hidden_qtz_sb, hidden_scale_sb) is returned instead. When cfg.dbg_weight is set, the tuple (weight_quantized_view, weight_scale_3d) is returned instead.
+
+    Notes:
+        - A weight_qtz in SBUF must have shape (_pmax, n_H512_tile_sharded, I) and in HBM shape (_pmax, n_H512_tile, I).
+        - When pre_quantized is False, a weight_scale in SBUF must have shape (_pmax, n_H512_tile_sharded, I) and in HBM shape (_pmax // _Q_HEIGHT, n_H512_tile, I).
     """
     n_prgs, prg_id = cfg.n_prgs, cfg.prg_id
     H0, H1, H1_sharded, I, BxS = cfg.H0, cfg.H1, cfg.H1_sharded, cfg.I, cfg.BxS
 
-    BxS_tile_sz = min(BxS, _psum_fmax * 2 // _q_width)  # double psum elts because out is in bf16
-    n_BxS_tile = div_ceil(BxS, BxS_tile_sz)
+    BxS_tile_size = min(BxS, _psum_fmax * 2 // _Q_WIDTH)  # double psum elts because out is in bf16
+    n_BxS_tile = div_ceil(BxS, BxS_tile_size)
 
     # Either load weight_qtz from HBM to sbuf or directly use it if it is already in SBUF
     # _weight_use_direct_idx: when True, use direct NKI indexing instead of NkiTensor slicing
@@ -113,9 +136,9 @@ def gate_up_projection_mx_tp_shard_H(
         if weight_qtz.dtype == nl.uint32:
             weight_qtz_sb = weight_qtz.view(nl.float8_e4m3fn_x4)
             _weight_use_direct_idx = True
-            weight_qtz_tv = weight_qtz_sb
+            weight_quantized_view = weight_qtz_sb
         else:
-            weight_qtz_tv = weight_qtz
+            weight_quantized_view = weight_qtz
     else:
         kernel_assert(
             weight_qtz.shape == (_pmax, cfg.n_H512_tile, I),
@@ -138,14 +161,14 @@ def gate_up_projection_mx_tp_shard_H(
         if weight_qtz_sb.dtype == nl.uint32:
             weight_qtz_sb = weight_qtz_sb.view(nl.float8_e4m3fn_x4)
             _weight_use_direct_idx = True
-        weight_qtz_tv = weight_qtz_sb
+        weight_quantized_view = weight_qtz_sb
 
     if cfg.dbg_hidden:
         return hidden_qtz_sb, hidden_scale_sb
 
     if pre_quantized:
-        # Software quant: use weight_qtz_tv as placeholder for parser (3D, never actually read as scale)
-        weight_scale_3d = weight_qtz_tv
+        # Software quant: use weight_quantized_view as a 3D placeholder; never read as a scale.
+        weight_scale_3d = weight_quantized_view
         hidden_scale_3d = hidden_qtz_sb
     elif weight_scale.buffer == nl.sbuf:
         kernel_assert(
@@ -156,7 +179,7 @@ def gate_up_projection_mx_tp_shard_H(
         hidden_scale_3d = hidden_scale_sb
     else:
         kernel_assert(
-            weight_scale.shape == (_pmax // _q_height, cfg.n_H512_tile, I),
+            weight_scale.shape == (_pmax // _Q_HEIGHT, cfg.n_H512_tile, I),
             f"Expect weight_scale in SBUF to have the shape of (16, {cfg.n_H512_tile}, {I}), got {weight_scale.shape}",
         )
         weight_scale_sb = _sbm_alloc(
@@ -170,25 +193,27 @@ def gate_up_projection_mx_tp_shard_H(
         for i_quad in range(n_quadrants_needed):
             nisa.dma_copy(
                 src=weight_scale[
-                    i_quad * 4 : (i_quad + 1) * 4,
+                    i_quad * SCALE_P_ELEM_PER_QUADRANT : (i_quad + 1) * SCALE_P_ELEM_PER_QUADRANT,
                     prg_id * cfg.n_H512_tile_sharded : (prg_id + 1) * cfg.n_H512_tile_sharded,
                     :,
                 ],
-                dst=weight_scale_sb[i_quad * SBUF_QUADRANT_SIZE : i_quad * SBUF_QUADRANT_SIZE + 4, :, :],
+                dst=weight_scale_sb[
+                    i_quad * SBUF_QUADRANT_SIZE : i_quad * SBUF_QUADRANT_SIZE + SCALE_P_ELEM_PER_QUADRANT, :, :
+                ],
                 dge_mode=nisa.dge_mode.hwdge,
             )
         weight_scale_3d = weight_scale_sb
         hidden_scale_3d = hidden_scale_sb
 
     if cfg.dbg_weight:
-        return weight_qtz_tv, weight_scale_3d
+        return weight_quantized_view, weight_scale_3d
 
     out_sb = (
         out_sb
         if out_sb != None
         else _sbm_alloc(
             sbm,
-            (_pmax, cfg.n_total_I512_tile, BxS, _q_width),
+            (_pmax, cfg.n_total_I512_tile, BxS, _Q_WIDTH),
             dtype=nl.bfloat16,
             name=f"{name_prefix}_out_sb" if name_prefix else None,
             align=SBUF_QUADRANT_SIZE,
@@ -208,109 +233,101 @@ def gate_up_projection_mx_tp_shard_H(
 
     # Loop over BxS tiles (each of size 256)
     for i_BxS_tile in range(n_BxS_tile):
-        # For the last iter, we may have less than BxS_tile_sz to work with
-        cur_BxS_tile_offset = i_BxS_tile * BxS_tile_sz
-        cur_BxS_tile_sz = min(BxS_tile_sz, BxS - cur_BxS_tile_offset)
+        # For the last iter, we may have less than BxS_tile_size to work with
+        cur_BxS_tile_offset = i_BxS_tile * BxS_tile_size
+        cur_BxS_tile_size = min(BxS_tile_size, BxS - cur_BxS_tile_offset)
 
         # Allocate and init output psum and sbuf. Note that there are cfg.n_total_I512_tile instances of out_psum
-        out_psum_lst = []
+        out_psum_list = []
         for i_I512_tile in range(cfg.n_total_I512_tile):
-            psum_bank_id = (i_I512_tile + psum_bank_offset) % _psum_bmax
-            out_psum_lst.append(
-                _psum_alloc((_pmax, _q_width, cur_BxS_tile_sz), nl.bfloat16, sbm, psum_bank_id * PSUM_BANK_SIZE)
+            psum_bank_id = (i_I512_tile + psum_bank_offset) % _PSUM_BMAX
+            out_psum_list.append(
+                _psum_alloc((_pmax, _Q_WIDTH, cur_BxS_tile_size), nl.bfloat16, sbm, psum_bank_id * PSUM_BANK_SIZE)
             )
 
-        # Matmul compute, tiles on H, then I, then _q_width (4)
+        # Matmul compute, tiles on H, then I, then _Q_WIDTH (4)
         for i_H512_tile in range(cfg.n_H512_tile_sharded):
             for i_I512_tile in range(cfg.n_total_I512_tile):
-                cur_I512_tile_sz = min(512, I - i_I512_tile * 512)
+                cur_I512_tile_size = min(512, I - i_I512_tile * 512)
 
-                # Iterate _q_width number of I128 tiles, each uses 1/4 elts of an I512 tile (which may not be 512 for the last tile)
-                for i_I_mm_tile in range(_q_width):
-                    cur_I128_tile_sz = cur_I512_tile_sz // 4
-                    weight_I_offset = i_I512_tile * 512 + i_I_mm_tile * cur_I128_tile_sz
+                # Iterate _Q_WIDTH number of I128 tiles, each uses 1/4 elts of an I512 tile (which may not be 512 for the last tile)
+                for i_I_mm_tile in range(_Q_WIDTH):
+                    cur_I128_tile_size = cur_I512_tile_size // _Q_WIDTH
+                    weight_I_offset = i_I512_tile * 512 + i_I_mm_tile * cur_I128_tile_size
 
                     nisa.nc_matmul_mx(
-                        dst=out_psum_lst[i_I512_tile][:cur_I128_tile_sz, i_I_mm_tile, :cur_BxS_tile_sz],
-                        stationary=weight_qtz_sb[:, i_H512_tile, weight_I_offset : weight_I_offset + cur_I128_tile_sz]
+                        dst=out_psum_list[i_I512_tile][:cur_I128_tile_size, i_I_mm_tile, :cur_BxS_tile_size],
+                        stationary=weight_qtz_sb[:, i_H512_tile, weight_I_offset : weight_I_offset + cur_I128_tile_size]
                         if _weight_use_direct_idx
-                        else weight_qtz_tv.slice(1, i_H512_tile, i_H512_tile + 1).slice(
-                            2, weight_I_offset, weight_I_offset + cur_I128_tile_sz
+                        else weight_quantized_view.slice(1, i_H512_tile, i_H512_tile + 1).slice(
+                            2, weight_I_offset, weight_I_offset + cur_I128_tile_size
                         ),
                         moving=hidden_qtz_sb.slice(1, i_H512_tile, i_H512_tile + 1).slice(
-                            2, cur_BxS_tile_offset, cur_BxS_tile_offset + cur_BxS_tile_sz
+                            2, cur_BxS_tile_offset, cur_BxS_tile_offset + cur_BxS_tile_size
                         ),
-                        stationary_scale=weight_scale[:, :cur_I128_tile_sz]
+                        stationary_scale=weight_scale[:, :cur_I128_tile_size]
                         if pre_quantized
                         else weight_scale_3d.slice(1, i_H512_tile, i_H512_tile + 1).slice(
-                            2, weight_I_offset, weight_I_offset + cur_I128_tile_sz
+                            2, weight_I_offset, weight_I_offset + cur_I128_tile_size
                         ),
-                        moving_scale=hidden_scale_sb[:, :cur_BxS_tile_sz]
+                        moving_scale=hidden_scale_sb[:, :cur_BxS_tile_size]
                         if pre_quantized
                         else hidden_scale_3d.slice(1, i_H512_tile, i_H512_tile + 1).slice(
-                            2, cur_BxS_tile_offset, cur_BxS_tile_offset + cur_BxS_tile_sz
+                            2, cur_BxS_tile_offset, cur_BxS_tile_offset + cur_BxS_tile_size
                         ),
                     )
 
         # Copy out psum to output sbuf NOTE: final tile may not use all partitions
         for i_I512_tile in range(cfg.n_total_I512_tile):
             # Last tile of psum may have less partitions to copy
-            cur_I_pdim_sz = min(_pmax, I // _q_width - i_I512_tile * _pmax)
+            cur_I_pdim_size = min(_pmax, I // _Q_WIDTH - i_I512_tile * _pmax)
 
             """
             Copy output while adding bias if needed.
 
             Only NC0 needs to add bias because we shard on contraction dimension (H).
-            out_sb shape: [_pmax, cfg.n_total_I512_tile, BxS, _q_width]
-            out_psum shape: [_pmax, _q_width, BxS_tile_sz] (for each item in out_psum_lst)
+            out_sb shape: [_pmax, cfg.n_total_I512_tile, BxS, _Q_WIDTH]
+            out_psum shape: [_pmax, _Q_WIDTH, BxS_tile_size] (for each item in out_psum_list)
             """
             if w_dequant_scale == None:
                 # ── Standard path (MX with real scales, or no dequant needed) ──
                 if (bias_sb != None) and (prg_id == 0):
                     # Slice and broadcast bias to match output shape
-                    bias_tile_view = bias_sb.slice(dim=0, start=0, end=cur_I_pdim_sz)
+                    bias_tile_view = bias_sb.slice(dim=0, start=0, end=cur_I_pdim_size)
                     if cfg.bias_t_shared_between_gate_up:
                         gate_or_up_idx = 0 if cfg.bias_t_shared_base_offset == 0 else 1
                         bias_tile_view = bias_tile_view.select(dim=1, index=gate_or_up_idx)
                     bias_tile_view = bias_tile_view.slice(dim=1, start=i_I512_tile, end=i_I512_tile + 1)
-                    bias_tile_view = bias_tile_view.broadcast(dim=1, size=cur_BxS_tile_sz)
+                    bias_tile_view = bias_tile_view.broadcast(dim=1, size=cur_BxS_tile_size)
 
                     nisa.tensor_tensor(
                         dst=out_sb[
-                            :cur_I_pdim_sz, i_I512_tile, cur_BxS_tile_offset : cur_BxS_tile_offset + cur_BxS_tile_sz, :
+                            :cur_I_pdim_size,
+                            i_I512_tile,
+                            cur_BxS_tile_offset : cur_BxS_tile_offset + cur_BxS_tile_size,
+                            :,
                         ],
-                        data1=out_psum_lst[i_I512_tile].ap(
-                            [
-                                [_q_width * cur_BxS_tile_sz, cur_I_pdim_sz],
-                                [1, cur_BxS_tile_sz],
-                                [cur_BxS_tile_sz, _q_width],
-                            ]
-                        ),
+                        data1=out_psum_list[i_I512_tile][:cur_I_pdim_size, :, :].permute((0, 2, 1)),
                         data2=bias_tile_view,
                         op=nl.add,
                     )
                 else:
                     nisa.tensor_copy(
                         dst=out_sb[
-                            :cur_I_pdim_sz, i_I512_tile, cur_BxS_tile_offset : cur_BxS_tile_offset + cur_BxS_tile_sz, :
+                            :cur_I_pdim_size,
+                            i_I512_tile,
+                            cur_BxS_tile_offset : cur_BxS_tile_offset + cur_BxS_tile_size,
+                            :,
                         ],
-                        src=out_psum_lst[i_I512_tile].ap(
-                            [
-                                [_q_width * cur_BxS_tile_sz, cur_I_pdim_sz],
-                                [1, cur_BxS_tile_sz],
-                                [cur_BxS_tile_sz, _q_width],
-                            ]
-                        ),
+                        src=out_psum_list[i_I512_tile][:cur_I_pdim_size, :, :].permute((0, 2, 1)),
                     )
             else:
                 # ── Software quant path (STATIC_MX / ROW_MX): copy psum to sbuf first ──
                 nisa.tensor_copy(
                     dst=out_sb[
-                        :cur_I_pdim_sz, i_I512_tile, cur_BxS_tile_offset : cur_BxS_tile_offset + cur_BxS_tile_sz, :
+                        :cur_I_pdim_size, i_I512_tile, cur_BxS_tile_offset : cur_BxS_tile_offset + cur_BxS_tile_size, :
                     ],
-                    src=out_psum_lst[i_I512_tile].ap(
-                        [[_q_width * cur_BxS_tile_sz, cur_I_pdim_sz], [1, cur_BxS_tile_sz], [cur_BxS_tile_sz, _q_width]]
-                    ),
+                    src=out_psum_list[i_I512_tile][:cur_I_pdim_size, :, :].permute((0, 2, 1)),
                 )
 
     # Receive projection output from the other NC when LNC > 1
@@ -332,7 +349,7 @@ def gate_up_projection_mx_tp_shard_H(
         # Pre-compute bias in 2D layout for per-slice access (shared by both paths)
         bias_2d = None
         if bias_sb != None:
-            bias_2d = bias_sb.reshape((_pmax, cfg.n_total_I512_tile * _q_width))
+            bias_2d = bias_sb.reshape((_pmax, cfg.n_total_I512_tile * _Q_WIDTH))
 
         if w_dequant_scale.shape[1] == 1:
             # ── STATIC_MX: both scales are [_pmax, 1], pre-combine and broadcast ──
@@ -341,8 +358,8 @@ def gate_up_projection_mx_tp_shard_H(
             if bias_2d != None:
                 # Fuse scale + bias (+ optional activation): out = act(out * combined + bias)
                 for i_tile in nl.affine_range(cfg.n_total_I512_tile):
-                    for i_q in nl.affine_range(_q_width):
-                        col_idx = i_tile * _q_width + i_q
+                    for i_q in nl.affine_range(_Q_WIDTH):
+                        col_idx = i_tile * _Q_WIDTH + i_q
                         nisa.activation(
                             dst=out_sb[:, i_tile, :, i_q],
                             op=act_op,
@@ -364,8 +381,8 @@ def gate_up_projection_mx_tp_shard_H(
             # This halves the dequant instruction count vs two separate loops.
             if bias_2d != None:
                 for i_tile in nl.affine_range(cfg.n_total_I512_tile):
-                    for i_q in nl.affine_range(_q_width):
-                        i_col = i_tile * _q_width + i_q
+                    for i_q in nl.affine_range(_Q_WIDTH):
+                        i_col = i_tile * _Q_WIDTH + i_q
                         nisa.scalar_tensor_tensor(
                             dst=out_sb[:, i_tile, :, i_q],
                             data=out_sb[:, i_tile, :, i_q],
@@ -383,8 +400,8 @@ def gate_up_projection_mx_tp_shard_H(
                         )
             else:
                 for i_tile in nl.affine_range(cfg.n_total_I512_tile):
-                    for i_q in nl.affine_range(_q_width):
-                        i_col = i_tile * _q_width + i_q
+                    for i_q in nl.affine_range(_Q_WIDTH):
+                        i_col = i_tile * _Q_WIDTH + i_q
                         nisa.scalar_tensor_tensor(
                             dst=out_sb[:, i_tile, :, i_q],
                             data=out_sb[:, i_tile, :, i_q],
@@ -420,11 +437,11 @@ def process_fused_gate_up_projection_mxfp4(
     output: nl.NkiTensor,
     attrs: MLPParameters,
     dims: MLPTKGConstantsDimensionSizes,
-    gate_up_weights_E_offset: Optional[nl.NkiTensor],
-    gate_up_bias_E_offset: Optional[nl.NkiTensor],
-    gate_dequant_scale: Optional[nl.NkiTensor] = None,
-    up_dequant_scale: Optional[nl.NkiTensor] = None,
-    input_dequant_scale: Optional[nl.NkiTensor] = None,
+    gate_up_weights_E_offset: nl.NkiTensor | None,
+    gate_up_bias_E_offset: nl.NkiTensor | None,
+    gate_dequant_scale: nl.NkiTensor | None = None,
+    up_dequant_scale: nl.NkiTensor | None = None,
+    input_dequant_scale: nl.NkiTensor | None = None,
 ):
     """
     Process gate and up projection, including the activation of gate projection and the final elem-wise multiply:
@@ -433,10 +450,10 @@ def process_fused_gate_up_projection_mxfp4(
     :param hidden: mxfp8_x4[_pmax, n_H512_tile_sharded, T] @ SB.
     :param hidden_scale: uint8[_pmax, n_H512_tile_sharded, T] @ SB.
     :param gate_up_weights: mxfp4_x4[_pmax, 2, n_H512_tiles, I] @ HBM.
-    :param gate_up_scale: uint8[E, _pmax // _q_height, 2, n_H512_tiles, I] @ HBM.
+    :param gate_up_scale: uint8[E, _pmax // _Q_HEIGHT, 2, n_H512_tiles, I] @ HBM.
     :param gate_up_bias: bf16[I_p, 2, ceil(I/512), 4] @ HBM, where I_p = I//4 if I <= 512 else _pmax.
     :param gate_up_scale_sb: uint8[_pmax, 2, n_H512_tile_sharded, I] @ SB.
-    :param output: bf16[_pmax, ceil(I/512), T, _q_width] @ SB.
+    :param output: bf16[_pmax, ceil(I/512), T, _Q_WIDTH] @ SB.
     :param gate_up_weight_E_offset: int32[1, 1] @ SB. When this is provided, gate_up_weights has an additional leading E dim.
     :param gate_up_bias_E_offset: int32[1, 1] @ SB. When this is provided, gate_up_weights has an additional leading E dim.
     :param gate_dequant_scale: Optional fp32 @ SB. Dequant scale for gate projection.
@@ -446,6 +463,26 @@ def process_fused_gate_up_projection_mxfp4(
     :param input_dequant_scale: Optional fp32[_pmax, T, 1] @ SB. ROW_MX per-token input dequant scale.
 
     NOTE: In the fused weights/scales/bias above, idx 0 is for gate and idx 1 is for up.
+
+    Args:
+        hidden (nl.NkiTensor): Quantized hidden tensor in SBUF.
+        hidden_scale (nl.NkiTensor): Hidden scales in SBUF.
+        gate_up_weights (nl.NkiTensor): Fused gate and up weights in HBM.
+        gate_up_scale (nl.NkiTensor): Fused gate and up weight scales in HBM.
+        gate_up_bias (nl.NkiTensor): Fused gate and up bias in HBM, may be None.
+        p_idx_vector (nl.NkiTensor): Copied to SBUF as int32 and used as the indirect partition index when the weight scales are loaded.
+        gate_up_scale_sb (nl.NkiTensor): SBUF destination for the weight scales.
+        output (nl.NkiTensor): SBUF tensor that receives the result.
+        attrs (MLPParameters): MLP parameters. shard_on_h_disabled selects whether H is sharded.
+        dims (MLPTKGConstantsDimensionSizes): Dimension sizes, including H, H_shard, I and the shard id and count.
+        gate_up_weights_E_offset (nl.NkiTensor | None): When provided, gate_up_weights has an additional leading E dim and this selects the expert.
+        gate_up_bias_E_offset (nl.NkiTensor | None): When provided, selects the expert slice of the bias.
+        gate_dequant_scale (nl.NkiTensor | None): Dequant scale for gate projection. When None, the weight scales are loaded from gate_up_scale.
+        up_dequant_scale (nl.NkiTensor | None): Dequant scale for up projection.
+        input_dequant_scale (nl.NkiTensor | None): ROW_MX per-token input dequant scale.
+
+    Returns:
+        nl.NkiTensor: output, holding act_fn(clamp(gate_proj(hidden))) * clamp(up_proj(hidden)).
     """
     # Get sharding info on H
     shard_id, num_shards = (0, 1) if attrs.shard_on_h_disabled else (dims.shard_id, dims.num_shards)
@@ -454,9 +491,9 @@ def process_fused_gate_up_projection_mxfp4(
     _, _, T = (
         hidden.shape
     )  # NOTE: this may be different from dims.T, e.g. all tokens would iter tokens 1-by-1 making T==1
-    n_H512_tile_sharded = dims.H_shard // (_pmax * _q_width)
-    n_H512_tiles = dims.H // (_pmax * _q_width)
-    n_I512_tile = div_ceil(dims.I, (_pmax * _q_width))
+    n_H512_tile_sharded = dims.H_shard // (_pmax * _Q_WIDTH)
+    n_H512_tiles = dims.H // (_pmax * _Q_WIDTH)
+    n_I512_tile = div_ceil(dims.I, (_pmax * _Q_WIDTH))
 
     # Allocate and load weight sbuf shared between gate and up projection
     weight_sb = nl.ndarray((_pmax, 2, n_H512_tile_sharded, dims.I), dtype=gate_up_weights.dtype, buffer=nl.sbuf)
@@ -478,15 +515,15 @@ def process_fused_gate_up_projection_mxfp4(
     # STATIC_MX/ROW_MX skips scale load; caller already memset 127.
     if gate_dequant_scale == None:
         scale_shape = gate_up_scale.shape
-        gup_scale_view = gate_up_scale.reshape(
+        gate_up_scale_view = gate_up_scale.reshape(
             (scale_shape[0] * scale_shape[1], scale_shape[2], scale_shape[3], scale_shape[4])
-        )  # [E * _pmax//_q_height, 2, n_H512_tiles, I]
+        )  # [E * _pmax//_Q_HEIGHT, 2, n_H512_tiles, I]
 
         token_indices_on_p = nl.ndarray(p_idx_vector.shape, dtype=nl.int32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=token_indices_on_p, src=p_idx_vector)
         nisa.dma_copy(
             dst=gate_up_scale_sb,
-            src=gup_scale_view.ap(
+            src=gate_up_scale_view.ap(
                 pattern=[
                     [2 * n_H512_tiles * dims.I, _pmax],
                     [n_H512_tiles * dims.I, 2],
@@ -502,7 +539,7 @@ def process_fused_gate_up_projection_mxfp4(
 
     # Alloc and load bias, which needs zero padding if I < 512
     if gate_up_bias != None:
-        bias_sb = nl.ndarray((_pmax, 2, n_I512_tile, _q_width), dtype=gate_up_bias.dtype, buffer=nl.sbuf)
+        bias_sb = nl.ndarray((_pmax, 2, n_I512_tile, _Q_WIDTH), dtype=gate_up_bias.dtype, buffer=nl.sbuf)
     else:
         bias_sb = None
     if gate_up_bias != None and dims.I < 512:  # when I<512, gate/up bias HBM is not padded so pad it here
@@ -514,10 +551,10 @@ def process_fused_gate_up_projection_mxfp4(
                 dst=bias_sb[: dims.I // 4, :, :, :],
                 src=gate_up_bias.ap(
                     pattern=[
-                        [2 * n_I512_tile * _q_width, dims.I // 4],
-                        [n_I512_tile * _q_width, 2],
-                        [_q_width, n_I512_tile],
-                        [1, _q_width],
+                        [2 * n_I512_tile * _Q_WIDTH, dims.I // 4],
+                        [n_I512_tile * _Q_WIDTH, 2],
+                        [_Q_WIDTH, n_I512_tile],
+                        [1, _Q_WIDTH],
                     ],
                     offset=0,
                     scalar_offset=gate_up_bias_E_offset,
@@ -532,10 +569,10 @@ def process_fused_gate_up_projection_mxfp4(
                 dst=bias_sb,
                 src=gate_up_bias.ap(
                     pattern=[
-                        [2 * n_I512_tile * _q_width, _pmax],
-                        [n_I512_tile * _q_width, 2],
-                        [_q_width, n_I512_tile],
-                        [1, _q_width],
+                        [2 * n_I512_tile * _Q_WIDTH, _pmax],
+                        [n_I512_tile * _Q_WIDTH, 2],
+                        [_Q_WIDTH, n_I512_tile],
+                        [1, _Q_WIDTH],
                     ],
                     offset=0,
                     scalar_offset=gate_up_bias_E_offset,
@@ -555,7 +592,7 @@ def process_fused_gate_up_projection_mxfp4(
     """
     Compute gate and up projections separately.
 
-    Both projections' output shape is bf16[_pmax, n_I512_tile, T, _q_width].
+    Both projections' output shape is bf16[_pmax, n_I512_tile, T, _Q_WIDTH].
     The bottom portion of the final I512 tile contains garbage.
     By providing prg_id even with n_prgs=1, we enforce only one NC to apply the bias
     (we shard on H for gate/up proj).
@@ -576,13 +613,13 @@ def process_fused_gate_up_projection_mxfp4(
         n_prgs=num_shards,
         prg_id=shard_id,
         bias_t_shared_between_gate_up=True,
-        bias_t_shared_base_offset=n_I512_tile * _q_width,
+        bias_t_shared_base_offset=n_I512_tile * _Q_WIDTH,
     )
     is_static_quant = attrs.quant_params.is_quant_static_mx()
     is_row_quant = attrs.quant_params.is_quant_row_mx()
     # STATIC_MX: bias applied after dequant in this function (not inside projection kernel)
     # ROW_MX/MX: bias applied inside projection kernel
-    bias_tv = bias_sb if not is_static_quant else None
+    projection_bias_sb = bias_sb if not is_static_quant else None
 
     # ROW_MX: pass weight dequant scales to underlying kernel (dispatches on shape internally)
     # STATIC_MX: dequant applied after LNC reduce in this function (not inside kernel)
@@ -591,21 +628,21 @@ def process_fused_gate_up_projection_mxfp4(
         hidden_scale_sb=hidden_scale,
         weight_qtz=weight_sb.slice(dim=1, start=0, end=n_H512_tile_sharded),
         weight_scale=gate_up_scale_sb.slice(dim=1, start=0, end=n_H512_tile_sharded),
-        bias_sb=bias_tv,
+        bias_sb=projection_bias_sb,
         cfg=gate_proj_cfg,
         w_dequant_scale=gate_dequant_scale if is_row_quant else None,
         input_dequant_scale=input_dequant_scale,
-    )  # bf16[_pmax, n_I512_tile, T, _q_width]
+    )  # bf16[_pmax, n_I512_tile, T, _Q_WIDTH]
     up_proj_out_sb = gate_up_projection_mx_tp_shard_H(
         hidden_qtz_sb=hidden,
         hidden_scale_sb=hidden_scale,
         weight_qtz=weight_sb.slice(dim=1, start=n_H512_tile_sharded, end=2 * n_H512_tile_sharded),
         weight_scale=gate_up_scale_sb.slice(dim=1, start=n_H512_tile_sharded, end=2 * n_H512_tile_sharded),
-        bias_sb=bias_tv,
+        bias_sb=projection_bias_sb,
         cfg=up_proj_cfg,
         w_dequant_scale=up_dequant_scale if is_row_quant else None,
         input_dequant_scale=input_dequant_scale,
-    )  # bf16[_pmax, n_I512_tile, T, _q_width]
+    )  # bf16[_pmax, n_I512_tile, T, _Q_WIDTH]
 
     # Perform SendRecv between two NCs to reduce/gather gate_proj results.
     # The SendRecv for up_proj results is postponed for ILP.
@@ -616,10 +653,10 @@ def process_fused_gate_up_projection_mxfp4(
     # Fuse scale+bias: out = out * scale + bias in one nisa.activation per (i_tile, i_q) slice.
     if is_static_quant:
         if gate_up_bias != None:
-            bias_2d = bias_sb.reshape((_pmax, 2 * n_I512_tile * _q_width))
+            bias_2d = bias_sb.reshape((_pmax, 2 * n_I512_tile * _Q_WIDTH))
             for i_tile in range(n_I512_tile):
-                for i_q in range(_q_width):
-                    col_idx = i_tile * _q_width + i_q
+                for i_q in range(_Q_WIDTH):
+                    col_idx = i_tile * _Q_WIDTH + i_q
                     nisa.activation(
                         dst=gate_proj_out_sb[:, i_tile, :, i_q],
                         op=nl.copy,
@@ -653,8 +690,8 @@ def process_fused_gate_up_projection_mxfp4(
         if gate_up_bias != None:
             # bias_2d already computed above for gate; reuse the same reshape
             for i_tile in range(n_I512_tile):
-                for i_q in range(_q_width):
-                    col_idx = n_I512_tile * _q_width + i_tile * _q_width + i_q
+                for i_q in range(_Q_WIDTH):
+                    col_idx = n_I512_tile * _Q_WIDTH + i_tile * _Q_WIDTH + i_q
                     nisa.activation(
                         dst=up_proj_out_sb[:, i_tile, :, i_q],
                         op=nl.copy,
@@ -676,7 +713,6 @@ def process_fused_gate_up_projection_mxfp4(
             operand1=attrs.up_clamp_lower_limit,
         )
 
-    # Multiply gate and up projection outputs
     nisa.tensor_tensor(dst=output, data1=gate_proj_out_sb, data2=up_proj_out_sb, op=nl.multiply)
 
     return output

@@ -30,12 +30,11 @@ test = [
     "fabric2",
     "paramiko",
     "websocket-client",
-    # Preserve compatibility with concurrent fork-based simulator startup.
-    "filelock==3.24.2",
+    "filelock",
     "plotext",
     "allpairspy",
     "debugpy",
-    "pytest==8.4.1",
+    "pytest",
     "pytest-cov",
     "pytest-xdist",
     "pytest-timeout",
@@ -76,10 +75,11 @@ nkilib_src = ["py.typed"]
 # Infer the language baseline from project.requires-python.
 # ty (unlike the test harness) does not read PYTHONPATH or the runtime sys.path.
 # These paths let it resolve first-party helpers imported by tests via runtime
-# sys.path.insert (scripts/, build-tools/bin/). The interpreter is supplied via
-# --python by the caller, which also passes --extra-search-path for any
-# environment-specific location the compiler wheels are installed into.
-extra-paths = ["scripts", "build-tools/bin", "scripts/weight_store"]
+# sys.path.insert (scripts/, build-tools/bin/). The interpreter, which also holds
+# the compiler wheels, is supplied via --python by the caller.
+# src/nkilib_src makes `nkilib` resolve to this package, as it does at run time,
+# instead of the older copy bundled in the compiler wheel.
+extra-paths = ["scripts", "build-tools/bin", "scripts/weight_store", "src/nkilib_src"]
 
 [tool.ty.rules]
 # Only entries that differ from the checker's default severity are listed. Every
@@ -138,6 +138,13 @@ select = [
     "I",     # isort (import sorting)
     "F401",  # unused imports
     "F821",  # undefined names
+    "UP006", # List[X] -> list[X], Tuple/Dict likewise (core only, see per-file-ignores)
+    "UP007", # Union[X, Y] -> X | Y (core only, see per-file-ignores)
+    "UP045", # Optional[X] -> X | None (core only, see per-file-ignores)
+    "ANN001", # type hint on each function parameter (core kernels only, see per-file-ignores)
+    "ANN002", # type hint on *args (core kernels only)
+    "ANN003", # type hint on **kwargs (core kernels only)
+    "TID251", # banned APIs, see flake8-tidy-imports.banned-api (core only, see per-file-ignores)
 ]
 
 # Allow fix for all enabled rules (when `--fix`) is provided.
@@ -147,6 +154,9 @@ unfixable = []
 # Allow unused variables when underscore-prefixed.
 dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"nki.dtype".msg = "Use nl.DType. Importing the nki.dtype submodule replaces this alias with the module, so an annotation such as nki.dtype | None fails at import."
+
 [tool.ruff.lint.per-file-ignores]
 "test/**/*.py" = ["S101"]
 "**/test_*.py" = ["S101"]
@@ -155,3 +165,9 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 # sparse_attention_indexer numpy torch references use `assert`. The kernel
 # files use kernel_assert instead.
 "src/nkilib_src/nkilib/experimental/sparse_attention_indexer/*_torch.py" = ["S101"]
+# The moe_index GPSIMD wrapper uses assertions for host-side operand packing and layout validation.
+"src/nkilib_src/nkilib/private/gpsimd/moe_index/**" = ["S101"]
+"!src/nkilib_src/nkilib/core/**" = ["UP006", "UP007", "UP045", "ANN001", "ANN002", "ANN003", "TID251"]
+# ANN001-ANN003 apply to the core kernels only. The torch references and core/utils are not kernels.
+"src/nkilib_src/nkilib/core/utils/**" = ["ANN001", "ANN002", "ANN003"]
+"src/nkilib_src/nkilib/core/**/*_torch.py" = ["ANN001", "ANN002", "ANN003"]

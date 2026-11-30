@@ -14,20 +14,21 @@
 
 """RMSNorm kernel optimized for token generation (decoding) phase with efficient sharding and memory management."""
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
 from ...utils.allocator import SbufManager
 from ...utils.common_types import HiddenLayout
 from ...utils.kernel_assert import kernel_assert
-from ...utils.kernel_helpers import get_verified_program_sharding_info
+from ...utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
 from ...utils.logging import get_logger
 from ...utils.tiled_range import TiledRange
 
 # Tile size for T (token) dimension processing in HT layout
 T_FULL_TILE_SIZE = 512
+
+# SBUF address alignment in bytes for the input and gamma tiles.
+_SBUF_ALIGN_BYTES = 32
 
 # DMA engine mode
 _DGE_MODE_NONE = 3
@@ -59,18 +60,18 @@ def _transpose_th_fused(
         H0: partition dimension size (128).
         H2: number of H2 tiles.
     """
-    _psum_fmax = nl.tile_size.psum_fmax
+    _psum_fmax = nl.tile_size.psum_bank_fmax
 
-    padded_tile_T = ((tile_T * 2 + 3) // 4) * 4 // 2
-    tiles_per_psum = _psum_fmax // padded_tile_T
+    padded_tile_T = (div_ceil(tile_T * 2, 4)) * 4 // 2
+    h2_slices_per_psum = _psum_fmax // padded_tile_T
 
-    for batch_start in range(0, H2, tiles_per_psum):
-        batch_end = min(batch_start + tiles_per_psum, H2)
-        batch_size = batch_end - batch_start
+    for batch_start in range(0, H2, h2_slices_per_psum):
+        batch_end = min(batch_start + h2_slices_per_psum, H2)
+        h2_batch_size = batch_end - batch_start
 
-        tp_psum = nl.ndarray((H0, batch_size * padded_tile_T), dtype=src.dtype, buffer=nl.psum)
+        tp_psum = nl.ndarray((H0, h2_batch_size * padded_tile_T), dtype=src.dtype, buffer=nl.psum)
 
-        for i in range(batch_size):
+        for i in range(h2_batch_size):
             h2_idx = batch_start + i
             tile_src = src.slice(dim=2, start=h2_idx, end=h2_idx + 1).squeeze_dim(dim=2)
             col_offset = i * padded_tile_T
@@ -79,7 +80,9 @@ def _transpose_th_fused(
                 data=tile_src,
             )
 
-        tp_psum_view = tp_psum.reshape_dim(dim=1, shape=[batch_size, padded_tile_T]).slice(dim=2, start=0, end=tile_T)
+        tp_psum_view = tp_psum.reshape_dim(dim=1, shape=[h2_batch_size, padded_tile_T]).slice(
+            dim=2, start=0, end=tile_T
+        )
         dst_batch = dst.slice(dim=1, start=batch_start, end=batch_end)
         gamma_batch = gamma.slice(dim=1, start=batch_start, end=batch_end)
         gamma_broadcast = gamma_batch.expand_dim(dim=2).broadcast(dim=2, size=tile_T)
@@ -98,7 +101,7 @@ def rmsnorm_tkg(
     hidden_scale: float,
     eps: float = 1e-6,
     hidden_dim_tp: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     """
     RMSNorm implementation optimized for inference token generation (decoding) phase.
@@ -121,7 +124,7 @@ def rmsnorm_tkg(
     _H0 = nl.tile_size.pmax
     kernel_assert(len(output.shape) in (2, 3), f"output must be 2D or 3D, got {len(output.shape)}D")
     kernel_assert(output.shape[0] == _H0, f"output partition dim must be {_H0}, got {output.shape[0]}")
-    kernel_assert((output.buffer == nl.sbuf), "output should be in sbuf")
+    kernel_assert((output.buffer == nl.sbuf), f"output should be in sbuf ({output.buffer=})")
 
     if not sbm:
         sbm = SbufManager(
@@ -219,7 +222,7 @@ def _rmsnorm_tkg_th(
     eps: float = 1e-6,
     hidden_dim_tp: bool = False,
     shard_on_h: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     """
     RMSNorm in [T, H] layout (T on partition dim, H on free dim).
@@ -265,24 +268,24 @@ def _rmsnorm_tkg_th(
     num_allocs = 0
 
     # Pre-allocate tensors (reused across T-tiles)
-    gamma_align = 32 if hidden_dim_tp else None
+    gamma_align = _SBUF_ALIGN_BYTES if hidden_dim_tp else None
     gamma_sb = alloc_tensor(
         shape=(H0, H2), dtype=gamma.dtype, buffer=nl.sbuf, name="rmsnorm_th_gamma", align=gamma_align
     )
     num_allocs += 1
     input_buf = alloc_tensor(
-        shape=(T0, H_load), dtype=input.dtype, buffer=nl.sbuf, name="rmsnorm_th_input_buf", align=32
+        shape=(T0, H_load), dtype=input.dtype, buffer=nl.sbuf, name="rmsnorm_th_input_buf", align=_SBUF_ALIGN_BYTES
     )
     num_allocs += 1
-    reduced_sq = alloc_tensor(shape=(T0, 1), dtype=inter_dtype, buffer=nl.sbuf, name="rmsnorm_th_reduced_sq")
+    reduced_square = alloc_tensor(shape=(T0, 1), dtype=inter_dtype, buffer=nl.sbuf, name="rmsnorm_th_reduced_sq")
     num_allocs += 1
     square_buf = alloc_tensor(
-        shape=(T0, H_load), dtype=inter_dtype, buffer=nl.sbuf, name="rmsnorm_th_square_buf", align=32
+        shape=(T0, H_load), dtype=inter_dtype, buffer=nl.sbuf, name="rmsnorm_th_square_buf", align=_SBUF_ALIGN_BYTES
     )
     sbm.pop_heap()  # trick to reuse start addr of square_buf
 
     if shard_on_h:
-        remote_reduced_sq = alloc_tensor(
+        remote_reduced_square = alloc_tensor(
             shape=(T0, 1), dtype=inter_dtype, buffer=nl.sbuf, name="rmsnorm_th_remote_reduced_sq"
         )
         num_allocs += 1
@@ -308,8 +311,8 @@ def _rmsnorm_tkg_th(
 
         # Slice per-tile views from pre-allocated buffers
         tile_input = input_buf.slice(dim=0, start=0, end=tile_T)
-        tile_sq = square_buf.slice(dim=0, start=0, end=tile_T)
-        tile_red = reduced_sq.slice(dim=0, start=0, end=tile_T)
+        tile_square = square_buf.slice(dim=0, start=0, end=tile_T)
+        tile_reduced = reduced_square.slice(dim=0, start=0, end=tile_T)
 
         # --- Step 1: Load input tile from HBM → SBUF [tile_T, H_load] ---
         input_tile = input_shard.slice(dim=0, start=t_tile.start_offset, end=t_tile.end_offset)
@@ -317,33 +320,33 @@ def _rmsnorm_tkg_th(
 
         # --- Step 2: Compute x^2 and reduce along H: [tile_T, H_load] → [tile_T, 1] ---
         nisa.activation_reduce(
-            tile_sq,
+            tile_square,
             op=nl.square,
             data=tile_input,
             reduce_op=nl.add,
-            reduce_res=tile_red,
+            reduce_res=tile_reduced,
         )
 
         # --- Step 3: Cross-core exchange (shard_on_h only) ---
         if shard_on_h:
-            tile_remote_red = remote_reduced_sq.slice(dim=0, start=0, end=tile_T)
+            tile_remote_red = remote_reduced_square.slice(dim=0, start=0, end=tile_T)
             nisa.sendrecv(
                 dst=tile_remote_red,
-                src=tile_red,
+                src=tile_reduced,
                 send_to_rank=1 - shard_id,
                 recv_from_rank=1 - shard_id,
                 pipe_id=0,
                 dma_engine=nisa.dma_engine.gpsimd_dma,
             )
             nisa.tensor_tensor(
-                tile_red,
-                tile_red,
+                tile_reduced,
+                tile_reduced,
                 tile_remote_red,
                 nl.add,
             )
 
         # --- Step 4: Normalization factor: 1/sqrt(mean(x^2) + eps) ---
-        nisa.activation(tile_red, op=nl.rsqrt, data=tile_red, scale=hidden_scale, bias=eps)
+        nisa.activation(tile_reduced, op=nl.rsqrt, data=tile_reduced, scale=hidden_scale, bias=eps)
 
         # --- Step 5: Normalize input shard: input_shard * norm_factor ---
         if shard_on_h:
@@ -354,7 +357,7 @@ def _rmsnorm_tkg_th(
             norm_result_shard,
             (tile_input if shard_on_h else norm_result_shard),
             op0=nl.multiply,
-            operand0=tile_red,
+            operand0=tile_reduced,
         )
 
         # --- Step 6+7: Transpose [tile_T, H_per_shard] → [H0, H2, tile_T] and gamma multiply ---
@@ -395,7 +398,7 @@ def _rmsnorm_tkg_ht(
     eps: float = 1e-6,
     hidden_dim_tp: bool = False,
     shard_on_h: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     """
     RMSNorm in [H, T] layout (H on partition dim, T on free dim).
@@ -472,7 +475,7 @@ def _rmsnorm_tkg_ht(
         input_sb = input
     else:
         # Input is [T, H] in HBM (already sliced if shard_on_h), load to [H0, T, H1] in SBUF
-        input_align = 32 if hidden_dim_tp else None
+        input_align = _SBUF_ALIGN_BYTES if hidden_dim_tp else None
         input_sb = alloc_tensor(
             shape=(H0, T, H1), dtype=input.dtype, buffer=nl.sbuf, name="rmsnorm_ht_input", align=input_align
         )
@@ -497,7 +500,7 @@ def _rmsnorm_tkg_ht(
             nisa.dma_copy(dst=input_sb_reshaped, src=input_hbm_view, dge_mode=_DGE_MODE_NONE)
 
     # Load gamma (always this core's shard — gamma was sliced above)
-    gamma_align = 32 if hidden_dim_tp else None
+    gamma_align = _SBUF_ALIGN_BYTES if hidden_dim_tp else None
     gamma_sb = alloc_tensor(
         shape=(H0, shard_H1_dim), dtype=gamma.dtype, buffer=nl.sbuf, name="rmsnorm_gamma", align=gamma_align
     )

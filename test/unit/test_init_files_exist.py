@@ -34,6 +34,7 @@ EXCLUDED_DIR_PATTERNS = {
     ".ruff_cache",
     ".venv",
     "build",
+    "api_snapshots",  # JSON baseline data, not Python packages.
 }
 
 

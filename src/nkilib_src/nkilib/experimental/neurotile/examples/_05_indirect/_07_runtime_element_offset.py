@@ -24,9 +24,8 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 import torch
-
-from nkilib_src.nkilib.experimental import neurotile as nt
-from nkilib_src.nkilib.experimental.neurotile.examples._05_indirect._07_runtime_element_offset_torch import (
+from nkilib.experimental import neurotile as nt
+from nkilib.experimental.neurotile.examples._05_indirect._07_runtime_element_offset_torch import (
     dynamic_elementwise_add_logical_tile_index_torch_ref,
     dynamic_elementwise_add_torch_ref,
 )

@@ -180,7 +180,7 @@ def validate_cross_entropy_backward_inputs(
           chunk size requirements, and batch size limits
         - logits_hbm must be 2D [num_positions, vocab_size]
         - targets_hbm must be 1D [num_positions]
-        - lse_state_hbm must be 1D [num_positions]
+        - lse_state_hbm must be 2D [num_positions, 2], float32
         - targets_hbm must be int32, others must be bfloat16 or float32
         - positions_per_batch must be in (0, MAX_PARTITION_DIM]
         - chunk_size must be in (0, vocab_size] and not exceed MAX_FREE_DIM
@@ -193,7 +193,7 @@ def validate_cross_entropy_backward_inputs(
         # Validate tensor structure
         assert len(logits_hbm.shape) == 2
         assert len(targets_hbm.shape) == 1
-        assert len(lse_state_hbm.shape) == 1
+        assert len(lse_state_hbm.shape) == 2 and lse_state_hbm.shape[1] == 2
 
         # Validate shapes match
         assert targets_hbm.shape[0] == logits_hbm.shape[0]
@@ -202,7 +202,7 @@ def validate_cross_entropy_backward_inputs(
         # Validate dtypes
         assert targets_hbm.dtype == int32
         assert logits_hbm.dtype in (bfloat16, float32)
-        assert lse_state_hbm.dtype in (bfloat16, float32)
+        assert lse_state_hbm.dtype == float32
 
         # Validate dimensions
         assert num_positions > 0 and vocab_size > 0
@@ -230,8 +230,8 @@ def validate_cross_entropy_backward_inputs(
         f"{func_name}: targets_hbm must be 1D [num_positions], got shape {targets_hbm.shape}",
     )
     kernel_assert(
-        len(lse_state_hbm.shape) == 1,
-        f"{func_name}: lse_state_hbm must be 1D [num_positions], got shape {lse_state_hbm.shape}",
+        len(lse_state_hbm.shape) == 2 and lse_state_hbm.shape[1] == 2,
+        f"{func_name}: lse_state_hbm must be 2D [num_positions, 2], got shape {lse_state_hbm.shape}",
     )
 
     # Get dimensions
@@ -255,8 +255,8 @@ def validate_cross_entropy_backward_inputs(
         f"{func_name}: logits_hbm must be bfloat16 or float32, got {logits_hbm.dtype}",
     )
     kernel_assert(
-        lse_state_hbm.dtype in (nl.bfloat16, nl.float32),
-        f"{func_name}: lse_state_hbm must be bfloat16 or float32, got {lse_state_hbm.dtype}",
+        lse_state_hbm.dtype == nl.float32,
+        f"{func_name}: lse_state_hbm must be float32, got {lse_state_hbm.dtype}",
     )
 
     # Validate dimensions

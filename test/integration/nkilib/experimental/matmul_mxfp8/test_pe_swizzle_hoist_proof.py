@@ -39,8 +39,8 @@ Configs (shape 512x4096x1536, LNC1, wrapX PE-swizzle):
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_generic_kernel
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import matmul_mxfp8_torch_ref
+from nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_generic_kernel
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import matmul_mxfp8_torch_ref
 
 from test.integration.nkilib.experimental.matmul_mxfp8 import config_helper, constants
 from test.integration.nkilib.experimental.matmul_mxfp8.test_matmul_mxfp8_generic_kernel import (

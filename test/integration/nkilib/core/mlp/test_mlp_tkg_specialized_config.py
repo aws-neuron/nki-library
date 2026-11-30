@@ -25,8 +25,8 @@ from types import SimpleNamespace
 
 import nki.language as nl
 import pytest
-from nkilib_src.nkilib.core.mlp.mlp_tkg.mlp_tkg import _is_llama3_70b_specialized_config
-from nkilib_src.nkilib.core.utils.common_types import ActFnType, NormType, QuantizationType
+from nkilib.core.mlp.mlp_tkg.mlp_tkg import _is_llama3_70b_specialized_config
+from nkilib.core.utils.common_types import ActFnType, NormType, QuantizationType
 
 
 def _base():

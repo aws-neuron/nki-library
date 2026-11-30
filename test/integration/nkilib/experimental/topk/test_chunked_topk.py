@@ -46,7 +46,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.topk.chunked_topk import (
+from nkilib.experimental.topk.chunked_topk import (
     _HW_SORT_AVAILABLE,
     TAP_NAMES,
     _chunk_legal,
@@ -56,7 +56,7 @@ from nkilib_src.nkilib.experimental.topk.chunked_topk import (
     create_chunked_topk_config,
     pick_chunks,
 )
-from nkilib_src.nkilib.experimental.topk.chunked_topk_torch import (
+from nkilib.experimental.topk.chunked_topk_torch import (
     MAPPING_BUGS,
     chunked_topk_ref_chunkwise,
     chunked_topk_torch_ref,
@@ -1114,7 +1114,7 @@ class TestChunkedTopkValidation:
         refused at trace time, never silently served by a fallback (the software sort was
         deleted). Both directions are pinned so the gate can neither rot into a no-op nor
         reject a capable toolchain."""
-        import nkilib_src.nkilib.experimental.topk.chunked_topk as ct
+        import nkilib.experimental.topk.chunked_topk as ct
 
         cfg = create_chunked_topk_config(inp_shape=(8, 2048), inp_dtype=_BF16, k=16, chunks=8, sorted=True)
         monkeypatch.setattr(ct, "_HW_SORT_AVAILABLE", False)

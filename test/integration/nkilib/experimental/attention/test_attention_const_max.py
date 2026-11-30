@@ -14,12 +14,16 @@
 
 from typing import final
 
+import ml_dtypes
+import nki
+import nki.isa as nisa
 import nki.language as nl
-import nkilib_src.nkilib.experimental.attention.attention_const_max as kernel_module
+import nkilib.experimental.attention.attention_const_max as kernel_module
+import nkilib.experimental.neurotile as nt
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils.common_types import AttentionLayout
-from nkilib_src.nkilib.experimental.attention.attention_const_max_torch import attention_const_max_torch_ref
+from nkilib.core.utils.common_types import AttentionLayout
+from nkilib.experimental.attention.attention_const_max_torch import attention_const_max_torch_ref
 
 from test.integration.nkilib.utils.tensor_generators import gaussian_tensor_generator
 from test.utils.common_dataclasses import CompilerArgs, InferenceArgs, Platforms
@@ -42,6 +46,65 @@ def generate_inputs(N, Sq, Sk, d):
 
 
 _SOFTMAX_MAX = 4.0  # 4 sigma of normalized scores (Q,K after RMSNorm, scale=1/sqrt(d))
+_LOUD_ROW_STRIDE = 64  # Every 64th query row is amplified in the loud-rows cases
+_LOUD_ROW_GAIN = 1.5  # Gain applied to the loud query rows
+
+
+@nki.jit
+def attention_const_max_core_row_bias_kernel(q_hbm, k_hbm, v_hbm, c_row_hbm, softmax_scale: float):
+    """Run attention_const_max_core with a per-row bias on [N, d, Sq] Q and [N, Sq] c_row_hbm.
+
+    Each query block is pre-scaled, and its slice of c_row_hbm is broadcast to all partitions
+    with one partition-stride-0 DMA, so every partition holds the same bias row.
+    """
+    num_heads, head_dim, seq_q = q_hbm.shape
+    o_hbm = nl.ndarray((num_heads, seq_q, head_dim), dtype=q_hbm.dtype, buffer=nl.shared_hbm)
+    sq_block_limit = kernel_module.max_sq_block_size()
+    out_tiles_per_block = sq_block_limit // nl.tile_size.pmax
+    for head_idx in range(num_heads):
+        q_tiles = nt.tiles(q_hbm[head_idx], tile_size=(nl.tile_size.pmax, sq_block_limit))
+        o_tiles = nt.tiles(o_hbm[head_idx], tile_size=(nl.tile_size.pmax, head_dim))
+        for q_block_idx in range(q_tiles.shape[1]):
+            q_loaded = q_tiles[0, q_block_idx].load()
+            q_block = q_loaded.data
+            sq_block_size = q_loaded.element_shape[1]
+            nisa.tensor_scalar(dst=q_block, data=q_block, op0=nl.multiply, operand0=softmax_scale)
+            row_bias = nl.ndarray((nl.tile_size.pmax, sq_block_size), dtype=c_row_hbm.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(
+                dst=row_bias,
+                src=c_row_hbm[head_idx].ap(
+                    pattern=[[0, nl.tile_size.pmax], [1, sq_block_size]], offset=q_block_idx * sq_block_limit
+                ),
+            )
+            o_aug_psums = nt.psum_pool(
+                tile_size=(nl.tile_size.pmax, head_dim + 1), element_shape=(sq_block_size, head_dim + 1)
+            )
+            kernel_module.attention_const_max_core(
+                k_stream=kernel_module.KVBlockStream(k_hbm[head_idx], layout=AttentionLayout.HEAD_MAJOR),
+                v_stream=kernel_module.KVBlockStream(
+                    v_hbm[head_idx], layout=AttentionLayout.SEQ_MAJOR, transpose=False
+                ),
+                q_block=q_block,
+                o_aug_psums=o_aug_psums,
+                softmax_max=None,
+                row_bias=row_bias,
+            )
+            for out_tile_idx in range(o_aug_psums.shape[0]):
+                o_out = kernel_module._normalize(o_aug_psums[out_tile_idx].data)
+                o_tiles[q_block_idx * out_tiles_per_block + out_tile_idx, 0].store(o_out)
+    return o_hbm
+
+
+def _row_bias_torch_ref(q_hbm, k_hbm, v_hbm, c_row_hbm, softmax_scale):
+    """Exact attention: the output does not depend on the bias, so c_row_hbm is unused."""
+    return attention_const_max_torch_ref(q_hbm, k_hbm, v_hbm, softmax_max=None, softmax_scale=softmax_scale)
+
+
+def _cauchy_schwarz_row_bias(q, k, softmax_scale):
+    """Per-row bound c_i = softmax_scale * ||q_i|| * max_j ||k_j||, [N, Sq] bf16, for [N, d, S] Q and K."""
+    q_norm = np.linalg.norm(q.astype(np.float32), axis=1)
+    k_max_norm = np.linalg.norm(k.astype(np.float32), axis=1).max(axis=1, keepdims=True)
+    return (softmax_scale * q_norm * k_max_norm).astype(ml_dtypes.bfloat16)
 
 
 @pytest_test_metadata(name="AttentionConstMax")
@@ -60,22 +123,22 @@ class TestAttentionConstMax:
         "N, Sq, Sk, d, softmax_max, softmax_scale, q_layout, k_layout",
         [
             # Head-major layouts
-            pytest.param(1, 512, 16384, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.HEAD_MAJOR, id="512_16k", marks=pytest.mark.fast),
+            pytest.param(1, 512, 16384, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.HEAD_MAJOR, id="512_16k"),
             pytest.param(5, 512, 43008, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.HEAD_MAJOR, id="5h_512_42k"),
-            pytest.param(5, 675, 43200, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.HEAD_MAJOR, id="5h_675_43200", marks=pytest.mark.fast),
+            pytest.param(5, 675, 43200, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.HEAD_MAJOR, id="5h_675_43200"),
             pytest.param(2, 16384, 16384, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.HEAD_MAJOR, id="2h_16k_16k"),
-            pytest.param(1, 900, 2176, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.HEAD_MAJOR, id="partial_blocks", marks=pytest.mark.fast),
-            pytest.param(1, 100, 72, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.HEAD_MAJOR, id="partial_sk_only", marks=pytest.mark.fast),
-            pytest.param(1, 256, 200, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.HEAD_MAJOR, id="full_plus_partial_sk", marks=pytest.mark.fast),
+            pytest.param(1, 900, 2176, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.HEAD_MAJOR, id="partial_blocks"),
+            pytest.param(1, 100, 72, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.HEAD_MAJOR, id="partial_sk_only"),
+            pytest.param(1, 256, 200, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.HEAD_MAJOR, id="full_plus_partial_sk"),
             pytest.param(1, 128, 1, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.HEAD_MAJOR, id="sk_1_boundary", marks=pytest.mark.fast),
-            pytest.param(5, 1, 43200, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.HEAD_MAJOR, id="5h_tkg_sq1", marks=pytest.mark.fast),
+            pytest.param(5, 1, 43200, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.HEAD_MAJOR, id="5h_tkg_sq1"),
             # Sequence-major layouts — Sq=675 (not 128-aligned): exercises nc_transpose remainder tile path
-            pytest.param(5, 675, 43200, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.SEQ_MAJOR, AttentionLayout.HEAD_MAJOR, id="5h_675_43200_q_seq_major", marks=pytest.mark.fast),
-            pytest.param(5, 675, 43200, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.SEQ_MAJOR, id="5h_675_43200_k_seq_major", marks=pytest.mark.fast),
-            pytest.param(5, 675, 43200, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.SEQ_MAJOR, AttentionLayout.SEQ_MAJOR, id="5h_675_43200_qk_seq_major", marks=pytest.mark.fast),
+            pytest.param(5, 675, 43200, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.SEQ_MAJOR, AttentionLayout.HEAD_MAJOR, id="5h_675_43200_q_seq_major"),
+            pytest.param(5, 675, 43200, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.HEAD_MAJOR, AttentionLayout.SEQ_MAJOR, id="5h_675_43200_k_seq_major"),
+            pytest.param(5, 675, 43200, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.SEQ_MAJOR, AttentionLayout.SEQ_MAJOR, id="5h_675_43200_qk_seq_major"),
             # Sequence-major — Sq=512 (128-aligned): no remainder tile
-            pytest.param(1, 512, 16384, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.SEQ_MAJOR, AttentionLayout.HEAD_MAJOR, id="512_16k_q_seq_major", marks=pytest.mark.fast),
-            pytest.param(1, 512, 16384, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.SEQ_MAJOR, AttentionLayout.SEQ_MAJOR, id="512_16k_qk_seq_major", marks=pytest.mark.fast),
+            pytest.param(1, 512, 16384, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.SEQ_MAJOR, AttentionLayout.HEAD_MAJOR, id="512_16k_q_seq_major"),
+            pytest.param(1, 512, 16384, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.SEQ_MAJOR, AttentionLayout.SEQ_MAJOR, id="512_16k_qk_seq_major"),
             # Sequence-major — Sq=1 (TKG): single sub-128 tile, both axes
             pytest.param(5, 1, 43200, 128, _SOFTMAX_MAX, 0.0884, AttentionLayout.SEQ_MAJOR, AttentionLayout.SEQ_MAJOR, id="5h_tkg_sq1_qk_seq_major", marks=pytest.mark.fast),
             # Sequence-major — Sq=128 (exact single tile)
@@ -127,7 +190,7 @@ class TestAttentionConstMax:
     @pytest_parametrize(
         "N, Sq, Sk, d, softmax_max, softmax_scale",
         [
-            pytest.param(1, 512, 16384, 128, _SOFTMAX_MAX, 0.0884, id="tensor_max_512_16k", marks=pytest.mark.fast),
+            pytest.param(1, 512, 16384, 128, _SOFTMAX_MAX, 0.0884, id="tensor_max_512_16k"),
             pytest.param(
                 1, 900, 2176, 128, _SOFTMAX_MAX, 0.0884, id="tensor_max_partial_blocks", marks=pytest.mark.fast
             ),
@@ -178,7 +241,19 @@ class TestAttentionConstMax:
     @pytest_parametrize(
         "N, Sq, Sk, d, softmax_max, softmax_scale",
         [
-            pytest.param(6, 512, 32768, 128, _SOFTMAX_MAX, 0.0884, id="lnc2_6h_512_32k", marks=pytest.mark.fast),
+            pytest.param(
+                6,
+                512,
+                32768,
+                128,
+                _SOFTMAX_MAX,
+                0.0884,
+                id="lnc2_6h_512_32k",
+                marks=[
+                    pytest.mark.fast,
+                    pytest.mark.keep_fast(reason="only fast compile of the head-sharded path under LNC2"),
+                ],
+            ),
             pytest.param(5, 1024, 16384, 128, _SOFTMAX_MAX, 0.0884, id="lnc2_5h_1024_16k"),
             pytest.param(5, 1023, 16384, 128, _SOFTMAX_MAX, 0.0884, id="lnc2_5h_1023_16k_uneven"),
             pytest.param(5, 1350, 10800, 128, _SOFTMAX_MAX, 0.0884, id="lnc2_5h_1350_10800", marks=pytest.mark.fast),
@@ -285,4 +360,57 @@ class TestAttentionConstMax:
             inference_args=InferenceArgs(),
             rtol=0.03,
             atol=1e-1,
+        )
+
+    @pytest_parametrize(
+        "N, Sq, Sk, d, softmax_scale, loud_rows",
+        [
+            pytest.param(1, 512, 4096, 128, 0.0884, False, id="row_bias_512_4k", marks=pytest.mark.fast),
+            pytest.param(2, 900, 2200, 128, 0.0884, False, id="row_bias_2h_900_2200"),
+            pytest.param(1, 100, 72, 128, 0.0884, False, id="row_bias_partial_sk_only"),
+            pytest.param(2, 1024, 16384, 128, 0.0884, True, id="row_bias_2h_1024_16k_loud_rows"),
+        ],
+    )
+    def test_attention_const_max_core_row_bias(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        N,
+        Sq,
+        Sk,
+        d,
+        softmax_scale,
+        loud_rows,
+    ):
+        """attention_const_max_core with a per-row bias instead of a softmax max.
+
+        The bias is the Cauchy-Schwarz bound c_i = softmax_scale * ||q_i|| * max_j ||k_j||, which
+        no score exceeds. loud_rows amplifies every 64th query row, so rows sharing a query block
+        need biases several nats apart.
+        """
+
+        def input_generator(test_config):
+            inputs = generate_inputs(N, Sq, Sk, d)
+            if loud_rows:
+                q = inputs["q_hbm"].astype(np.float32)
+                q[:, :, ::_LOUD_ROW_STRIDE] *= _LOUD_ROW_GAIN
+                inputs["q_hbm"] = q.astype(inputs["q_hbm"].dtype)
+            inputs["c_row_hbm"] = _cauchy_schwarz_row_bias(inputs["q_hbm"], inputs["k_hbm"], softmax_scale)
+            inputs["softmax_scale"] = softmax_scale
+            return inputs
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=attention_const_max_core_row_bias_kernel,
+            torch_ref=torch_ref_wrapper(_row_bias_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=self._output_tensors,
+        )
+
+        framework.run_test(
+            test_config=None,
+            compiler_args=CompilerArgs(platform_target=platform_target, logical_nc_config=1),
+            inference_args=InferenceArgs(),
+            rtol=0.01,
+            atol=1e-3,
         )

@@ -29,6 +29,7 @@ import nki.language as nl
 from nki.isa.constants import oob_mode
 
 from ...quantization.fp8_quantize import pre_combine_dequant_scales
+from ...utils.dma_names import dma_name, inst_name
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import NUM_HW_PSUM_BANKS, PSUM_BANK_SIZE, _psum_alloc, _sbm_alloc, div_ceil
 from ...utils.stream_shuffle_broadcast import stream_shuffle_broadcast
@@ -84,7 +85,11 @@ def _load_down_weight(
     :return: weight_sb viewed as down_weights.dtype.
     """
     if p_I != _pmax:
-        nisa.memset(dst=weight_sb[:, n_I512_tile - 1, :], value=0)
+        nisa.memset(
+            dst=weight_sb[:, n_I512_tile - 1, :],
+            value=0,
+            name=inst_name(f"down_w_load_shardH_memset_h{H_offset}"),
+        )
 
     down_weights_view = down_weights.select(dim=0, index=expert_scalar).slice(
         dim=2, start=H_offset, end=H_offset + H_shard
@@ -93,6 +98,7 @@ def _load_down_weight(
         dst=weight_sb[:p_I, :, :],
         src=down_weights_view,
         dge_mode=nisa.dge_mode.hwdge,
+        name=dma_name(f"down_w_load_shardH_h{H_offset}"),
     )
     return weight_sb.view(down_weights.dtype)
 
@@ -136,7 +142,9 @@ def _load_down_scale(
     down_scale_view = down_w_scale.reshape((scale_shape[0] * scale_shape[1], scale_shape[2], scale_shape[3]))
 
     token_indices_on_p = nl.ndarray(p_idx_vector.shape, dtype=nl.int32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=token_indices_on_p, src=p_idx_vector)
+    nisa.tensor_copy(
+        dst=token_indices_on_p, src=p_idx_vector, name=inst_name(f"down_scale_load_shardH_idxcopy_h{H_offset}")
+    )
     nisa.dma_copy(
         dst=down_scale_sb,
         src=down_scale_view.ap(
@@ -146,6 +154,7 @@ def _load_down_scale(
             indirect_dim=0,
         ),
         oob_mode=oob_mode.skip,
+        name=dma_name(f"down_scale_load_shardH_h{H_offset}"),
     )
 
 
@@ -202,7 +211,12 @@ def _down_proj_prep_inter_and_weights(
         name=f"{name_prefix}_inter_qtz_scale" if name_prefix else None,
         align=SBUF_QUADRANT_SIZE,
     )
-    nisa.quantize_mx(dst=inter_qtz, src=inter_sb, dst_scale=inter_qtz_scale)
+    nisa.quantize_mx(
+        dst=inter_qtz,
+        src=inter_sb,
+        dst_scale=inter_qtz_scale,
+        name=inst_name(f"{cfg.name_prefix}down_inter_qmx_p{prg_id}"),
+    )
     inter_qtz = inter_qtz.reshape((_pmax, cfg.n_total_I512_tile, BxS))
     inter_qtz_scale = inter_qtz_scale.reshape(inter_qtz.shape)
 
@@ -223,13 +237,18 @@ def _down_proj_prep_inter_and_weights(
         )
         # Memset weight if input weight HBM does not pad on par dim
         if p_I != _pmax:
-            nisa.memset(dst=weight_qtz[:, cfg.n_total_I512_tile - 1, :], value=0.0)
+            nisa.memset(
+                dst=weight_qtz[:, cfg.n_total_I512_tile - 1, :],
+                value=0.0,
+                name=inst_name(f"{cfg.name_prefix}down_w_prep_shardH_memset_p{prg_id}"),
+            )
 
         kernel_assert(weight.shape == (p_I, cfg.n_total_I512_tile, H), "Incorrect weight shape")
         nisa.dma_copy(
             src=weight[:, :, prg_id * H_sharded : (prg_id + 1) * H_sharded],
             dst=weight_qtz[:p_I, :, :],
             dge_mode=nisa.dge_mode.hwdge,
+            name=dma_name(f"{cfg.name_prefix}down_w_prep_shardH_p{prg_id}"),
         )
 
     # Check if weight scale is already in SBUF or needs to be loaded from HBM
@@ -251,7 +270,11 @@ def _down_proj_prep_inter_and_weights(
         )
         # Memset weight scale if input weight scale HBM does not pad on par dim
         if p_I != _pmax:
-            nisa.memset(dst=weight_qtz_scale[:, cfg.n_total_I512_tile - 1, :], value=0)
+            nisa.memset(
+                dst=weight_qtz_scale[:, cfg.n_total_I512_tile - 1, :],
+                value=0,
+                name=inst_name(f"{cfg.name_prefix}down_scale_prep_shardH_memset_p{prg_id}"),
+            )
 
         # Load 4 partitions of scales for every quadrant
         n_quadrants_needed = _pmax // SBUF_QUADRANT_SIZE
@@ -268,6 +291,7 @@ def _down_proj_prep_inter_and_weights(
                             i_quad * SBUF_QUADRANT_SIZE + i_4 : i_quad * SBUF_QUADRANT_SIZE + i_4 + 1, :, :
                         ],
                         dge_mode=nisa.dge_mode.hwdge,
+                        name=dma_name(f"{cfg.name_prefix}down_scale_prep_shardH_p{prg_id}_q{i_quad}_i{i_4}"),
                     )
 
     return inter_qtz, inter_qtz_scale, weight_qtz, weight_qtz_scale
@@ -337,12 +361,17 @@ def down_projection_mx_tp_shard_H(
                 name=f'{cfg.name_prefix}down_w_qtz_sb',
             )
             if p_I != _pmax:
-                nisa.memset(dst=weight_qtz[:, cfg.n_total_I512_tile - 1, :], value=0.0)
+                nisa.memset(
+                    dst=weight_qtz[:, cfg.n_total_I512_tile - 1, :],
+                    value=0.0,
+                    name=inst_name(f"{cfg.name_prefix}down_w_tp_shardH_memset_p{prg_id}"),
+                )
             kernel_assert(weight.shape == (p_I, cfg.n_total_I512_tile, cfg.H), "Incorrect weight shape")
             nisa.dma_copy(
                 src=weight[:, :, prg_id * cfg.H_sharded : (prg_id + 1) * cfg.H_sharded],
                 dst=weight_qtz[:p_I, :, :],
                 dge_mode=nisa.dge_mode.hwdge,
+                name=dma_name(f"{cfg.name_prefix}down_w_tp_shardH_p{prg_id}"),
             )
             weight_qtz_scale = weight_scale
     else:
@@ -372,17 +401,29 @@ def down_projection_mx_tp_shard_H(
                 moving=inter_qtz_tv.slice(1, i_I512_tile, i_I512_tile + 1),
                 stationary_scale=weight_qtz_scale[:, i_I512_tile, i_H1 * _pmax : (i_H1 + 1) * _pmax],
                 moving_scale=inter_qtz_scale[:, i_I512_tile, :],
+                name=inst_name(f"{cfg.name_prefix}down_tp_shardH_mm_h{i_H1}_i{i_I512_tile}_p{prg_id}"),
             )
 
         # Copy out the current H128 tile to SB, use ACT because DVE is usually bottlenecked
         idx = i_H1 if partial_output else cfg.H1_sharded * prg_id + i_H1
         if w_dequant_scale is not None:
             # ── Software quant path: copy psum to sbuf first, dequant applied after sendrecv ──
-            nisa.activation(dst=out_sb[:, idx, :], op=nl.copy, data=h128_psum)
+            nisa.activation(
+                dst=out_sb[:, idx, :],
+                op=nl.copy,
+                data=h128_psum,
+                name=inst_name(f"{cfg.name_prefix}down_tp_shardH_evict_h{i_H1}_p{prg_id}"),
+            )
         else:
             # ── MX path or no dequant: fuse bias into the copy ──
             act_bias_arg = bias_sb[:, i_H1] if bias_sb is not None else None
-            nisa.activation(dst=out_sb[:, idx, :], op=nl.copy, data=h128_psum, bias=act_bias_arg)
+            nisa.activation(
+                dst=out_sb[:, idx, :],
+                op=nl.copy,
+                data=h128_psum,
+                bias=act_bias_arg,
+                name=inst_name(f"{cfg.name_prefix}down_tp_shardH_evict_h{i_H1}_p{prg_id}"),
+            )
 
     # Receive projection output from the other NC when LNC > 1
     # Skip sendrecv if partial_output=True (caller handles synchronization or only needs local shard)
@@ -394,6 +435,7 @@ def down_projection_mx_tp_shard_H(
             send_to_rank=other_prg_id,
             recv_from_rank=other_prg_id,
             pipe_id=0,
+            name=inst_name(f"{cfg.name_prefix}down_tp_shardH_sendrecv_p{prg_id}"),
         )
 
     # ── Post-matmul dequant (STATIC_MX / ROW_MX): apply w_dequant_scale, input_dequant_scale, bias ──
@@ -412,6 +454,7 @@ def down_projection_mx_tp_shard_H(
                 op=nl.copy,
                 data=out_sb,
                 scale=combined,
+                name=inst_name(f"{cfg.name_prefix}down_tp_shardH_dq_static_p{prg_id}"),
             )
         else:
             # ── ROW_MX: fuse per-row weight scale × per-token input scale ──
@@ -422,6 +465,7 @@ def down_projection_mx_tp_shard_H(
                     op=nl.copy,
                     data=out_sb[:, i_H1, :],
                     scale=w_dequant_scale[:, h_col : h_col + 1],
+                    name=inst_name(f"{cfg.name_prefix}down_tp_shardH_dq_row_w_h{i_H1}_p{prg_id}"),
                 )
             if input_dequant_scale is not None:
                 # Broadcast input_dequant_scale [_pmax, BxS] across H1 dim to avoid per-H1 loop
@@ -435,6 +479,7 @@ def down_projection_mx_tp_shard_H(
                     data1=out_sb[:, :H1_out, :],
                     data2=scale_broadcast,
                     op=nl.multiply,
+                    name=inst_name(f"{cfg.name_prefix}down_tp_shardH_dq_row_in_p{prg_id}"),
                 )
 
         # Add bias if present (after dequant for both STATIC_MX and ROW_MX)
@@ -448,6 +493,7 @@ def down_projection_mx_tp_shard_H(
                     op=nl.copy,
                     data=out_sb[:, out_idx, :],
                     bias=bias_sb[:, i_H1],
+                    name=inst_name(f"{cfg.name_prefix}down_tp_shardH_dq_bias_h{i_H1}_p{prg_id}"),
                 )
 
     return out_sb
@@ -541,7 +587,7 @@ def down_projection_mx_shard_H(
                 name=f"{name_prefix}_ones_sb" if name_prefix else None,
                 align=SBUF_QUADRANT_SIZE,
             )
-            nisa.memset(dst=ones_sb, value=1.0)
+            nisa.memset(dst=ones_sb, value=1.0, name=inst_name(f"{name_prefix or ''}down_shardH_ones_memset_p{prg_id}"))
 
             n_bias_tiles = div_ceil(H_sharded, _psum_fmax)
             for i_bias_tile in nl.affine_range(n_bias_tiles):
@@ -554,10 +600,12 @@ def down_projection_mx_shard_H(
                     stationary=ones_sb[:, :BxS_tile_sz],
                     moving=bias_sb[:, bias_h_slice],
                     is_stationary_onezero=True,
+                    name=inst_name(f"{name_prefix or ''}down_shardH_bias_bc_mm_b{i_bias_tile}_p{prg_id}"),
                 )
                 nisa.tensor_copy(
                     dst=bias_broadcasted[:, bias_h_slice],
                     src=bias_psum,
+                    name=inst_name(f"{name_prefix or ''}down_shardH_bias_bc_copy_b{i_bias_tile}_p{prg_id}"),
                 )
     else:
         # Path 2: Bias already broadcasted to (128, H)
@@ -607,6 +655,9 @@ def down_projection_mx_shard_H(
                     moving=weight_qtz[:, i_I512_tile, curr_H_slice],
                     stationary_scale=inter_qtz_scale[:, i_I512_tile, curr_BxS_slice],
                     moving_scale=weight_qtz_scale[:, i_I512_tile, curr_H_slice],
+                    name=inst_name(
+                        f"{name_prefix or ''}down_shardH_mm_h{i_H_tile}_b{i_BxS_tile}_i{i_I512_tile}_p{prg_id}"
+                    ),
                 )
 
             H_out_start = H_sharded * prg_id + i_H_tile * cfg.H_tile_size
@@ -620,6 +671,9 @@ def down_projection_mx_shard_H(
                         data1=psum_bank,
                         data2=bias_broadcasted[:curr_BxS, curr_H_slice],
                         op=nl.add,
+                        name=inst_name(
+                            f"{name_prefix or ''}down_shardH_evict_bias_h{i_H_tile}_b{i_BxS_tile}_p{prg_id}"
+                        ),
                     )
                 else:
                     engine = nisa.scalar_engine if i_BxS_tile % 2 == 0 else nisa.vector_engine
@@ -627,6 +681,9 @@ def down_projection_mx_shard_H(
                         dst=out_sb[:curr_BxS, i_BxS_tile, curr_H_out_slice],
                         src=psum_bank,
                         engine=engine,
+                        name=inst_name(
+                            f"{name_prefix or ''}down_shardH_evict_copy_h{i_H_tile}_b{i_BxS_tile}_p{prg_id}"
+                        ),
                     )
             else:
                 if bias_broadcasted is not None:
@@ -639,6 +696,9 @@ def down_projection_mx_shard_H(
                         data1=psum_bank,
                         data2=bias_broadcasted[:curr_BxS, curr_H_slice],
                         op=nl.add,
+                        name=inst_name(
+                            f"{name_prefix or ''}down_shardH_evict_bias_off_h{i_H_tile}_b{i_BxS_tile}_p{prg_id}"
+                        ),
                     )
                 else:
                     engine = nisa.scalar_engine if i_BxS_tile % 2 == 0 else nisa.vector_engine
@@ -650,6 +710,9 @@ def down_projection_mx_shard_H(
                         ],
                         src=psum_bank,
                         engine=engine,
+                        name=inst_name(
+                            f"{name_prefix or ''}down_shardH_evict_copy_off_h{i_H_tile}_b{i_BxS_tile}_p{prg_id}"
+                        ),
                     )
 
     # LNC sync
@@ -661,6 +724,7 @@ def down_projection_mx_shard_H(
             send_to_rank=other_prg,
             recv_from_rank=other_prg,
             pipe_id=0,
+            name=inst_name(f"{name_prefix or ''}down_shardH_sendrecv_p{prg_id}"),
         )
 
     return out_sb

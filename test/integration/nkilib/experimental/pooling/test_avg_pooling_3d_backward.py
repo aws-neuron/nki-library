@@ -17,10 +17,10 @@
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.pooling.avg_pooling_3d_backward import (
+from nkilib.experimental.pooling.avg_pooling_3d_backward import (
     avg_pooling_3d_backward,
 )
-from nkilib_src.nkilib.experimental.pooling.avg_pooling_3d_backward_torch import (
+from nkilib.experimental.pooling.avg_pooling_3d_backward_torch import (
     avg_pooling_3d_backward_torch_ref,
 )
 
@@ -81,58 +81,58 @@ AVG_POOL_3D_BWD_PARAM_NAMES = "b, c, spatial, kernel_size, stride, padding, dtyp
 # Basic tests
 AVG_POOL_3D_BWD_BASIC_ALL_PARAMS = [
     # k2s2, unpadded
-    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float32,  "NCDHW", "NCDHW", marks=pytest.mark.fast),
-    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.bfloat16, "NCDHW", "NCDHW", marks=pytest.mark.fast),
-    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float16,  "NCDHW", "NCDHW", marks=pytest.mark.fast),
+    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float32,  "NCDHW", "NCDHW"),
+    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.bfloat16, "NCDHW", "NCDHW"),
+    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float16,  "NCDHW", "NCDHW"),
     # k3s1 pad1
     pytest.param(8, 16, (6, 8, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1), nl.float32,  "NCDHW", "NCDHW", marks=pytest.mark.fast),
-    pytest.param(8, 16, (6, 8, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1), nl.bfloat16, "NCDHW", "NCDHW", marks=pytest.mark.fast),
-    pytest.param(8, 16, (6, 8, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1), nl.float16,  "NCDHW", "NCDHW", marks=pytest.mark.fast),
+    pytest.param(8, 16, (6, 8, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1), nl.bfloat16, "NCDHW", "NCDHW"),
+    pytest.param(8, 16, (6, 8, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1), nl.float16,  "NCDHW", "NCDHW"),
     # C > 128, NCDHW
-    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float32,  "NCDHW", "NCDHW", marks=pytest.mark.fast),
-    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.bfloat16, "NCDHW", "NCDHW", marks=pytest.mark.fast),
-    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float16,  "NCDHW", "NCDHW", marks=pytest.mark.fast),
+    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float32,  "NCDHW", "NCDHW"),
+    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.bfloat16, "NCDHW", "NCDHW"),
+    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float16,  "NCDHW", "NCDHW"),
     # k3s2 pad1
-    pytest.param(8, 16, (5, 7, 7), (3, 3, 3), (2, 2, 2), (1, 1, 1), nl.float32,  "NCDHW", "NCDHW", marks=pytest.mark.fast),
-    pytest.param(8, 16, (5, 7, 7), (3, 3, 3), (2, 2, 2), (1, 1, 1), nl.bfloat16, "NCDHW", "NCDHW", marks=pytest.mark.fast),
-    pytest.param(8, 16, (5, 7, 7), (3, 3, 3), (2, 2, 2), (1, 1, 1), nl.float16,  "NCDHW", "NCDHW", marks=pytest.mark.fast),
+    pytest.param(8, 16, (5, 7, 7), (3, 3, 3), (2, 2, 2), (1, 1, 1), nl.float32,  "NCDHW", "NCDHW"),
+    pytest.param(8, 16, (5, 7, 7), (3, 3, 3), (2, 2, 2), (1, 1, 1), nl.bfloat16, "NCDHW", "NCDHW"),
+    pytest.param(8, 16, (5, 7, 7), (3, 3, 3), (2, 2, 2), (1, 1, 1), nl.float16,  "NCDHW", "NCDHW"),
     # k2s2, unpadded
-    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float32,  "NDHWC", "NDHWC", marks=pytest.mark.fast),
-    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.bfloat16, "NDHWC", "NDHWC", marks=pytest.mark.fast),
-    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float16,  "NDHWC", "NDHWC", marks=pytest.mark.fast),
+    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float32,  "NDHWC", "NDHWC"),
+    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.bfloat16, "NDHWC", "NDHWC"),
+    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float16,  "NDHWC", "NDHWC"),
     # k3s1 pad1
-    pytest.param(8, 16, (6, 8, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1), nl.float32,  "NDHWC", "NDHWC", marks=pytest.mark.fast),
-    pytest.param(8, 16, (6, 8, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1), nl.bfloat16, "NDHWC", "NDHWC", marks=pytest.mark.fast),
-    pytest.param(8, 16, (6, 8, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1), nl.float16,  "NDHWC", "NDHWC", marks=pytest.mark.fast),
+    pytest.param(8, 16, (6, 8, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1), nl.float32,  "NDHWC", "NDHWC"),
+    pytest.param(8, 16, (6, 8, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1), nl.bfloat16, "NDHWC", "NDHWC"),
+    pytest.param(8, 16, (6, 8, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1), nl.float16,  "NDHWC", "NDHWC"),
     # C > 128, NDHWC
-    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float32,  "NDHWC", "NDHWC", marks=pytest.mark.fast),
-    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.bfloat16, "NDHWC", "NDHWC", marks=pytest.mark.fast),
-    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float16,  "NDHWC", "NDHWC", marks=pytest.mark.fast),
+    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float32,  "NDHWC", "NDHWC"),
+    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.bfloat16, "NDHWC", "NDHWC"),
+    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float16,  "NDHWC", "NDHWC"),
     # k3s2 pad1
-    pytest.param(8, 16, (5, 7, 7), (3, 3, 3), (2, 2, 2), (1, 1, 1), nl.float32,  "NDHWC", "NDHWC", marks=pytest.mark.fast),
-    pytest.param(8, 16, (5, 7, 7), (3, 3, 3), (2, 2, 2), (1, 1, 1), nl.bfloat16, "NDHWC", "NDHWC", marks=pytest.mark.fast),
+    pytest.param(8, 16, (5, 7, 7), (3, 3, 3), (2, 2, 2), (1, 1, 1), nl.float32,  "NDHWC", "NDHWC"),
+    pytest.param(8, 16, (5, 7, 7), (3, 3, 3), (2, 2, 2), (1, 1, 1), nl.bfloat16, "NDHWC", "NDHWC"),
     pytest.param(8, 16, (5, 7, 7), (3, 3, 3), (2, 2, 2), (1, 1, 1), nl.float16,  "NDHWC", "NDHWC", marks=pytest.mark.fast),
     # NCDHW in -> NDHWC out
-    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float32,  "NCDHW", "NDHWC", marks=pytest.mark.fast),
-    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.bfloat16, "NCDHW", "NDHWC", marks=pytest.mark.fast),
-    pytest.param(8, 16, (5, 7, 7), (3, 3, 3), (2, 2, 2), (1, 1, 1), nl.bfloat16, "NCDHW", "NDHWC", marks=pytest.mark.fast),
-    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float16,  "NCDHW", "NDHWC", marks=pytest.mark.fast),
+    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float32,  "NCDHW", "NDHWC"),
+    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.bfloat16, "NCDHW", "NDHWC"),
+    pytest.param(8, 16, (5, 7, 7), (3, 3, 3), (2, 2, 2), (1, 1, 1), nl.bfloat16, "NCDHW", "NDHWC"),
+    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float16,  "NCDHW", "NDHWC"),
     # NDHWC in -> NCDHW out
     pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float32,  "NDHWC", "NCDHW", marks=pytest.mark.fast),
-    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.bfloat16, "NDHWC", "NCDHW", marks=pytest.mark.fast),
-    pytest.param(8, 16, (5, 7, 7), (3, 3, 3), (2, 2, 2), (1, 1, 1), nl.bfloat16, "NDHWC", "NCDHW", marks=pytest.mark.fast),
-    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float16,  "NDHWC", "NCDHW", marks=pytest.mark.fast),
+    pytest.param(8, 16, (4, 8, 8), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.bfloat16, "NDHWC", "NCDHW"),
+    pytest.param(8, 16, (5, 7, 7), (3, 3, 3), (2, 2, 2), (1, 1, 1), nl.bfloat16, "NDHWC", "NCDHW"),
+    pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float16,  "NDHWC", "NCDHW"),
     # Global pool
-    pytest.param(8, 16, (1, 7, 7), (1, 7, 7), (1, 7, 7), (0, 0, 0), nl.bfloat16, "NCDHW", "NCDHW", marks=pytest.mark.fast),
+    pytest.param(8, 16, (1, 7, 7), (1, 7, 7), (1, 7, 7), (0, 0, 0), nl.bfloat16, "NCDHW", "NCDHW"),
     pytest.param(8, 16, (1, 7, 7), (1, 7, 7), (1, 7, 7), (0, 0, 0), nl.bfloat16, "NDHWC", "NDHWC", marks=pytest.mark.fast),
     # Spatially tiled
     pytest.param(1, 4, (1, 128, 128),   (1, 3, 3),       (1, 2, 2),       (0, 1, 1), nl.float32,  "NCDHW", "NCDHW", marks=pytest.mark.fast),
-    pytest.param(1, 2, (128, 16, 16),   (2, 2, 2),       (2, 2, 2),       (0, 0, 0), nl.float32,  "NCDHW", "NCDHW", marks=pytest.mark.fast),
-    pytest.param(1, 4, (1, 1, 16384),   (1, 1, 3),       (1, 1, 2),       (0, 0, 1), nl.float32,  "NCDHW", "NCDHW", marks=pytest.mark.fast),
-    pytest.param(1, 2, (1, 176, 176),   (1, 176, 176),   (1, 176, 176),   (0, 0, 0), nl.float32,  "NCDHW", "NCDHW", marks=pytest.mark.fast),
-    pytest.param(1, 4, (1, 176, 176),   (1, 3, 3),       (1, 2, 2),       (0, 1, 1), nl.bfloat16, "NDHWC", "NDHWC", marks=pytest.mark.fast),
+    pytest.param(1, 2, (128, 16, 16),   (2, 2, 2),       (2, 2, 2),       (0, 0, 0), nl.float32,  "NCDHW", "NCDHW"),
+    pytest.param(1, 4, (1, 1, 16384),   (1, 1, 3),       (1, 1, 2),       (0, 0, 1), nl.float32,  "NCDHW", "NCDHW"),
+    pytest.param(1, 2, (1, 176, 176),   (1, 176, 176),   (1, 176, 176),   (0, 0, 0), nl.float32,  "NCDHW", "NCDHW"),
+    pytest.param(1, 4, (1, 176, 176),   (1, 3, 3),       (1, 2, 2),       (0, 1, 1), nl.bfloat16, "NDHWC", "NDHWC"),
     pytest.param(1, 4, (1, 176, 176),   (1, 3, 3),       (1, 2, 2),       (0, 1, 1), nl.bfloat16, "NCDHW", "NDHWC", marks=pytest.mark.fast),
-    pytest.param(1, 4, (1, 176, 176),   (1, 3, 3),       (1, 2, 2),       (0, 1, 1), nl.bfloat16, "NDHWC", "NCDHW", marks=pytest.mark.fast),
+    pytest.param(1, 4, (1, 176, 176),   (1, 3, 3),       (1, 2, 2),       (0, 1, 1), nl.bfloat16, "NDHWC", "NCDHW"),
 ]
 
 # ResNet tests

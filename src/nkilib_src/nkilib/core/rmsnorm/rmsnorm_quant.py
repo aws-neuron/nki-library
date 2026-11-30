@@ -45,6 +45,29 @@ from .rmsnorm_quant_tile_info import (
 # sharing is -4..-6% at 8 tiles per core and -19% at 64, but +5% at 4 tiles, hence the threshold.
 _SHARED_SQUARED_SCRATCH_MIN_TILES = 8
 
+# Columns per normalize instruction. Each multiplies by the gamma rows that two 512-column matmuls broadcast into
+# PSUM, which halves the Vector Engine instructions of 512-column chunks (fixed cost per instruction).
+_NORMALIZE_CHUNK = 1024
+
+# Columns of each copy of the gamma broadcast from PSUM to SBUF (four PSUM banks of fp32).
+_GAMMA_BROADCAST_CHUNK = 2048
+
+# Largest hidden size of _rmsnorm_quant_fast, which keeps two bf16 input tiles, the fp32 squares, the bf16 absolute
+# values, two FP8 tiles and the bf16 gamma broadcast in SBUF (14 bytes per element and partition).
+_FAST_PATH_MAX_H = 12288
+
+# Largest hidden size of _rmsnorm_quant_fused_fast, which also keeps two residual tiles and the pre-norm gamma
+# broadcast in SBUF (20 bytes per element and partition).
+_FUSED_FAST_PATH_MAX_H = 8192
+
+# The STATIC fast path keeps each tile's rsqrt next to its squares (see _tile_inverse_rms) for up to this many
+# tiles per core and tiles times H, the range in which that was faster on the model configs.
+_STATIC_ORDERED_RSQRT_MAX_TILES = 16
+_STATIC_ORDERED_RSQRT_MAX_ELEMENTS = 16 * 5120
+
+# Values of lower_bound at or below this are treated as no lower bound by has_lower_bound.
+_LOWER_BOUND_MIN = 0.000001
+
 
 @dataclass(frozen=True)
 class RmsNormQuantKernelArgs(nl.NKIObject):
@@ -82,7 +105,7 @@ class RmsNormQuantKernelArgs(nl.NKIObject):
         return is_rms_normalization(self.norm_type)
 
     def has_lower_bound(self) -> bool:
-        return self.lower_bound != None and self.lower_bound > 0.000001
+        return self.lower_bound != None and self.lower_bound > _LOWER_BOUND_MIN
 
     def is_row_quant(self) -> bool:
         return self.quantization_type == QuantizationType.ROW
@@ -125,7 +148,8 @@ def rmsnorm_quant_kernel(
         residual_out = norm1 + residual
         output = [optional RMSNorm(residual_out, ln_w, eps) ->] Quantize(...)
 
-    TODO: Specify intended usage range (e.g., sequence length, batch size).
+    Supports a hidden size (last dimension) of up to 16384 and up to 65536 rows: B <= 2 and
+    S <= 32768 for 3D input.
 
     Dimensions:
         B: Batch size (first dimension of input)
@@ -198,12 +222,21 @@ def rmsnorm_quant_kernel(
 
     # We can handle any input by processing along its last dimension and reshaping to collapse all
     # other dimensions into one. We don't have to require inputs with shape [B, S, H] for example.
-    tsr_proc_shape = _collapse_shape_major_dimensions(hidden.shape)
+    tensor_proc_shape = _collapse_shape_major_dimensions(hidden.shape)
     # Build data structures with info that we need throughout the kernel
-    tile_info = build_rms_norm_quant_tile_info(tsr_proc_shape)
-    constants = build_rms_norm_quant_constants(tile_info, kargs.eps, tsr_proc_shape, dtype_mode=dtype_mode)
+    tile_info = build_rms_norm_quant_tile_info(tensor_proc_shape)
+    constants = build_rms_norm_quant_constants(
+        tile_info=tile_info, eps=kargs.eps, processing_shape=tensor_proc_shape, dtype_mode=dtype_mode
+    )
 
-    _validate_kernel_input(hidden, ln_w, input_dequant_scale, kargs, constants, pre_norm_gamma)
+    _validate_kernel_input(
+        hidden=hidden,
+        ln_w=ln_w,
+        input_scale=input_dequant_scale,
+        kargs=kargs,
+        constants=constants,
+        pre_norm_gamma=pre_norm_gamma,
+    )
 
     if kargs.is_row_quant():
         # Create the output tensor with the same shape as the input tensor but with the
@@ -218,7 +251,7 @@ def rmsnorm_quant_kernel(
     if has_residual:
         residual_out_hbm = nl.ndarray(hidden.shape, dtype=hidden.dtype, buffer=nl.shared_hbm)
         res_out_proc_shape = _collapse_shape_major_dimensions(hidden.shape)
-        res_tsr_hbm_view = residual.reshape(tsr_proc_shape)
+        res_tsr_hbm_view = residual.reshape(tensor_proc_shape)
         res_out_hbm_view = residual_out_hbm.reshape(res_out_proc_shape)
     else:
         residual_out_hbm = None
@@ -226,35 +259,35 @@ def rmsnorm_quant_kernel(
         res_out_hbm_view = None
 
     # Set the input and output shapes up based on an outer dimension and the dimension that we process along
-    in_tsr_hbm_view = hidden.reshape(tsr_proc_shape)
+    in_tsr_hbm_view = hidden.reshape(tensor_proc_shape)
     out_tsr_hbm_view = out_tsr_hbm.reshape(out_tsr_proc_shape)
 
     # Check if we were launched for SPMD and if so, call the code to do the appropriate sharding.
     # Otherwise, just do a single invocation of the kernel to process all the data.
     if is_launched_as_spmd():
         _rmsnorm_quant_sharded_kernel(
-            kargs,
-            in_tsr_hbm_view,
-            ln_w,
-            input_dequant_scale,
-            out_tsr_hbm_view,
-            pre_norm_gamma,
-            res_tsr_hbm_view,
-            res_out_hbm_view,
+            kargs=kargs,
+            in_tsr_hbm=in_tsr_hbm_view,
+            rmsn_gamma_hbm=ln_w,
+            in_sc_hbm=input_dequant_scale,
+            out_tsr_hbm=out_tsr_hbm_view,
+            pre_norm_gamma_hbm=pre_norm_gamma,
+            res_tsr_hbm=res_tsr_hbm_view,
+            res_out_hbm=res_out_hbm_view,
             dtype_mode=dtype_mode,
         )
     else:
         _rmsnorm_quant_single_core_kernel(
-            kargs,
-            tile_info,
-            constants,
-            in_tsr_hbm_view,
-            ln_w,
-            input_dequant_scale,
-            out_tsr_hbm_view,
-            pre_norm_gamma,
-            res_tsr_hbm_view,
-            res_out_hbm_view,
+            kargs=kargs,
+            tile_info=tile_info,
+            constants=constants,
+            in_tsr_hbm=in_tsr_hbm_view,
+            rmsn_gamma_hbm=ln_w,
+            in_sc_hbm=input_dequant_scale,
+            out_tsr_hbm=out_tsr_hbm_view,
+            pre_norm_gamma_hbm=pre_norm_gamma,
+            res_tsr_hbm=res_tsr_hbm_view,
+            res_out_hbm=res_out_hbm_view,
         )
 
     if has_residual:
@@ -265,7 +298,7 @@ def rmsnorm_quant_kernel(
 def _validate_kernel_input(
     hidden: nl.NkiTensor,
     ln_w: nl.NkiTensor,
-    input_sc: nl.NkiTensor,
+    input_scale: nl.NkiTensor,
     kargs: RmsNormQuantKernelArgs,
     constants: RMSNormQuantConstants,
     pre_norm_gamma: nl.NkiTensor = None,
@@ -276,14 +309,14 @@ def _validate_kernel_input(
     Args:
         hidden (nl.NkiTensor): Input hidden states tensor
         ln_w (nl.NkiTensor): Gamma multiplicative bias vector
-        input_sc (nl.NkiTensor): Input dequantization scale for static quant
+        input_scale (nl.NkiTensor): Input dequantization scale for static quant
         kargs (RmsNormQuantKernelArgs): Kernel configuration arguments
         constants (RMSNormQuantConstants): Kernel constants
         pre_norm_gamma (nl.NkiTensor): Optional pre-norm gamma vector
 
     Notes:
         - Input tensor must have at least 2 dimensions
-        - For static quant, input_sc must be provided with shape (128, 1)
+        - For static quant, input_scale must be provided with shape (128, 1)
         - For RMS norm, ln_w shape must be [H] or [1, H]
     """
     # We need at least 2 dimensions on the input.  If there are N dimensions, the outer dimensions are considered to be
@@ -294,10 +327,10 @@ def _validate_kernel_input(
     )
 
     if kargs.is_static_quant():
-        kernel_assert(input_sc != None, "input_dequant_scale must be provided for static quantization")
+        kernel_assert(input_scale != None, "input_dequant_scale must be provided for static quantization")
         kernel_assert(
-            input_sc.shape == (nl.tile_size.pmax, 1),
-            f"static input dequant scale shape must be broadcasted to (128, 1) but got {input_sc.shape}",
+            input_scale.shape == (nl.tile_size.pmax, 1),
+            f"static input dequant scale shape must be broadcasted to (128, 1) but got {input_scale.shape}",
         )
 
     if kargs.needs_rms_normalization():
@@ -416,6 +449,56 @@ def _load_and_invert_static_dequant_scale(
     nisa.reciprocal(data=in_scale_sbuf[: nl.tile_size.pmax, :1], dst=in_scale_sbuf[: nl.tile_size.pmax, :1])
 
 
+def _load_ahead_of_tiles(dst: nl.NkiTensor, src: nl.NkiTensor) -> None:
+    """
+    DMA a small tensor that the first tile needs (gamma, the static scale) through the Sync Engine's hardware DGE.
+
+    The tile loads go through the GpSimd's software DGE, and the compiler issues several of them ahead; on the same
+    queues a small load would wait for all of them.
+
+    Args:
+        dst (nl.NkiTensor): Destination in SBUF
+        src (nl.NkiTensor): Source on HBM
+    """
+    nisa.dma_copy(dst=dst, src=src, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+
+
+def _load_static_rsqrt_scale_and_bias(
+    in_scale_hbm: nl.NkiTensor,
+    constants: RMSNormQuantConstants,
+    eps: float,
+    ahead_of_tiles: bool = False,
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
+    """
+    Scale and bias of the RMS norm's rsqrt that fold the STATIC quant scale into the inverse RMS.
+
+    rsqrt(sum_sq * dq^2 / PD + eps * dq^2) = rsqrt(sum_sq / PD + eps) / dq for the dequant scale dq > 0, so the
+    rsqrt emits inverse_rms / dq and the normalized tile comes out already multiplied by the quant scale.
+
+    Args:
+        in_scale_hbm (nl.NkiTensor): [128, 1], Input dequant scale dq on HBM
+        constants (RMSNormQuantConstants): Kernel constants
+        eps (float): Epsilon of the RMS norm
+        ahead_of_tiles (bool): Load dq through ``_load_ahead_of_tiles`` instead of the queue of the tile loads
+
+    Returns:
+        tuple[nl.NkiTensor, nl.NkiTensor]: [128, 1] each, the rsqrt scale dq^2 / PD and bias eps * dq^2 in SBUF
+    """
+    dq_squared_sbuf = nl.ndarray((nl.tile_size.pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
+    if ahead_of_tiles:
+        _load_ahead_of_tiles(dst=dq_squared_sbuf[: nl.tile_size.pmax, :1], src=in_scale_hbm[: nl.tile_size.pmax, :1])
+    else:
+        nisa.dma_copy(src=in_scale_hbm[: nl.tile_size.pmax, :1], dst=dq_squared_sbuf[: nl.tile_size.pmax, :1])
+    nisa.tensor_tensor(dst=dq_squared_sbuf, data1=dq_squared_sbuf, data2=dq_squared_sbuf, op=nl.multiply)
+    rsqrt_scale_sbuf = nl.ndarray((nl.tile_size.pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(
+        dst=rsqrt_scale_sbuf, data=dq_squared_sbuf, op0=nl.multiply, operand0=1 / constants.proc_dim_size
+    )
+    rsqrt_bias_sbuf = nl.ndarray((nl.tile_size.pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=rsqrt_bias_sbuf, data=dq_squared_sbuf, op0=nl.multiply, operand0=eps)
+    return rsqrt_scale_sbuf, rsqrt_bias_sbuf
+
+
 def _load_input_tensor_tile(
     tile_info: RMSNormQuantTileInfo,
     constants: RMSNormQuantConstants,
@@ -507,6 +590,50 @@ def _store_tensor_tile_and_dequant_scales(
         )
 
 
+def _normalize_chunks(
+    constants: RMSNormQuantConstants,
+    num_p: int,
+    in_tile_sbuf: nl.NkiTensor,
+    gamma_loaded_sbuf: nl.NkiTensor,
+    inverse_rms_scale_sbuf: nl.NkiTensor,
+) -> None:
+    """
+    Multiply a tile in place by its inverse RMS and by gamma, ``_NORMALIZE_CHUNK`` columns per instruction.
+
+    The PE broadcasts gamma to every partition into PSUM, 512 columns per matmul, because the Vector Engine
+    reads its second operand from PSUM at the same rate as from SBUF and the tile stays in SBUF.
+
+    Args:
+        constants (RMSNormQuantConstants): Kernel constants
+        num_p (int): Rows of the tile
+        in_tile_sbuf (nl.NkiTensor): [ODT, PD], Tile in SBUF (modified in place)
+        gamma_loaded_sbuf (nl.NkiTensor): [1, PD], Gamma in SBUF
+        inverse_rms_scale_sbuf (nl.NkiTensor): [ODT, 1], Inverse RMS of each row
+    """
+    chunk = _NORMALIZE_CHUNK
+    matmul_cols = nl.tile_size.gemm_moving_fmax
+    for c_lo in range(0, constants.proc_dim_size, chunk):
+        c_size = min(chunk, constants.proc_dim_size - c_lo)
+        broadcasted_gamma_psum = nl.ndarray(shape=(num_p, chunk), dtype=nl.float32, buffer=nl.psum)
+        for m_lo in range(0, c_size, matmul_cols):
+            m_size = min(matmul_cols, c_size - m_lo)
+            nisa.nc_matmul(
+                dst=broadcasted_gamma_psum[0:num_p, m_lo : m_lo + m_size],
+                stationary=constants.pe_broadcast_ones_vector_sbuf[
+                    0 : constants.pe_broadcast_ones_vector_sbuf.shape[0], 0:num_p
+                ],
+                moving=gamma_loaded_sbuf[0:1, c_lo + m_lo : c_lo + m_lo + m_size],
+            )
+        nisa.scalar_tensor_tensor(
+            dst=in_tile_sbuf[0:num_p, c_lo : c_lo + c_size],
+            data=in_tile_sbuf[0:num_p, c_lo : c_lo + c_size],
+            op0=nl.multiply,
+            operand0=inverse_rms_scale_sbuf[0:num_p, 0:1],
+            op1=nl.multiply,
+            operand1=broadcasted_gamma_psum[0:num_p, 0:c_size],
+        )
+
+
 def _rms_normalize_tile(
     tile_info: RMSNormQuantTileInfo,
     constants: RMSNormQuantConstants,
@@ -515,6 +642,8 @@ def _rms_normalize_tile(
     gamma_hbm: nl.NkiTensor,
     squared_in_tsr_sbuf: nl.NkiTensor,
     inverse_rms_scale_sbuf: nl.NkiTensor,
+    rsqrt_scale_sbuf: nl.NkiTensor = None,
+    rsqrt_bias_sbuf: nl.NkiTensor = None,
 ) -> None:
     """
     Compute RMS normalization along the last dimension for a tile.
@@ -527,6 +656,8 @@ def _rms_normalize_tile(
         gamma_hbm (nl.NkiTensor): [1, PD], Gamma values on HBM
         squared_in_tsr_sbuf (nl.NkiTensor): [ODT, PD], Scratch buffer for squared values
         inverse_rms_scale_sbuf (nl.NkiTensor): [ODT, 1], Buffer for inverse RMS scale
+        rsqrt_scale_sbuf (nl.NkiTensor): [128, 1], Optional rsqrt scale per row instead of 1 / PD
+        rsqrt_bias_sbuf (nl.NkiTensor): [128, 1], Rsqrt bias per row instead of eps, with rsqrt_scale_sbuf
 
     Notes:
         - Computation is stored in place in in_tile_sbuf
@@ -534,11 +665,9 @@ def _rms_normalize_tile(
     """
     # Alias these to cut down on the verbosity in the code
     outer_dim_tile_size = tile_info.outer_dim_tile.tile_size
-    proc_dim_tile_size = tile_info.proc_dim_tile.tile_size
     outer_dim_offset = tile_info.outer_dim_tile.tile_size * outer_dim_tile_num
     num_p = min(outer_dim_tile_size, constants.outer_dim_size - outer_dim_offset)
 
-    # Load the gamma values
     gamma_loaded_sbuf = nl.ndarray((gamma_hbm.shape[0], gamma_hbm.shape[1]), gamma_hbm.dtype, buffer=nl.sbuf)
     nisa.dma_copy(
         dst=gamma_loaded_sbuf[0 : gamma_hbm.shape[0], 0 : gamma_hbm.shape[1]],
@@ -558,74 +687,30 @@ def _rms_normalize_tile(
     )
     # Calculate the reciprocal of the RMS, adding epsilon for numerical stability.
     # Store the result back in inverse_rms_scale_sbuf.
-    nisa.activation(
-        dst=inverse_rms_scale_sbuf[0:num_p, 0:1],
-        op=nl.rsqrt,
-        data=inverse_rms_scale_sbuf[0:num_p, 0:1],
-        bias=constants.rmsn_eps_bias_sbuf[0:num_p, 0:1],
-        scale=1 / constants.proc_dim_size,
+    if rsqrt_scale_sbuf != None:
+        nisa.activation(
+            dst=inverse_rms_scale_sbuf[0:num_p, 0:1],
+            op=nl.rsqrt,
+            data=inverse_rms_scale_sbuf[0:num_p, 0:1],
+            bias=rsqrt_bias_sbuf[0:num_p, 0:1],
+            scale=rsqrt_scale_sbuf[0:num_p, 0:1],
+        )
+    else:
+        nisa.activation(
+            dst=inverse_rms_scale_sbuf[0:num_p, 0:1],
+            op=nl.rsqrt,
+            data=inverse_rms_scale_sbuf[0:num_p, 0:1],
+            bias=constants.rmsn_eps_bias_sbuf[0:num_p, 0:1],
+            scale=1 / constants.proc_dim_size,
+        )
+
+    _normalize_chunks(
+        constants=constants,
+        num_p=num_p,
+        in_tile_sbuf=in_tile_sbuf,
+        gamma_loaded_sbuf=gamma_loaded_sbuf,
+        inverse_rms_scale_sbuf=inverse_rms_scale_sbuf,
     )
-
-    # Optimized processing: divide iterations into batches of 8
-    n_iters = tile_info.proc_dim_tile.tile_count
-    batch_count, remainder_count = divmod(n_iters, 8)
-
-    for batch_idx in range(batch_count):
-        for inner_idx in range(8):
-            proc_dim_tile_num = batch_idx * 8 + inner_idx
-            proc_dim_offset = tile_info.proc_dim_tile.tile_size * proc_dim_tile_num
-            num_f = min(proc_dim_tile_size, constants.proc_dim_size - proc_dim_offset)
-
-            # Allocate PSUM buffer for this tile only
-            broadcasted_gamma_psum = nl.ndarray(shape=(num_p, proc_dim_tile_size), dtype=nl.float32, buffer=nl.psum)
-
-            # Matrix multiply the ones vector by the gamma values to get the values broadcast across all partitions
-            nisa.nc_matmul(
-                dst=broadcasted_gamma_psum[0:num_p, 0:num_f],
-                stationary=constants.pe_broadcast_ones_vector_sbuf[
-                    0 : constants.pe_broadcast_ones_vector_sbuf.shape[0], 0:num_p
-                ],
-                moving=gamma_loaded_sbuf[0:1, proc_dim_offset : proc_dim_offset + num_f],
-            )
-
-            # Apply gamma and inverse_rms_scale
-            nisa.scalar_tensor_tensor(
-                dst=in_tile_sbuf[0:num_p, proc_dim_offset : proc_dim_offset + num_f],
-                data=in_tile_sbuf[0:num_p, proc_dim_offset : proc_dim_offset + num_f],
-                op0=nl.multiply,
-                operand0=inverse_rms_scale_sbuf[0:num_p, 0:1],
-                op1=nl.multiply,
-                operand1=broadcasted_gamma_psum[0:num_p, 0:num_f],
-            )
-
-    # Handle remainder tiles (if remainder_count > 0)
-    if remainder_count > 0:
-        for remainder_idx in range(remainder_count):
-            proc_dim_tile_num = batch_count * 8 + remainder_idx
-            proc_dim_offset = tile_info.proc_dim_tile.tile_size * proc_dim_tile_num
-            num_f = min(proc_dim_tile_size, constants.proc_dim_size - proc_dim_offset)
-
-            # Allocate PSUM buffer for this tile only
-            broadcasted_gamma_psum = nl.ndarray(shape=(num_p, proc_dim_tile_size), dtype=nl.float32, buffer=nl.psum)
-
-            # Matrix multiply the ones vector by the gamma values
-            nisa.nc_matmul(
-                dst=broadcasted_gamma_psum[0:num_p, 0:num_f],
-                stationary=constants.pe_broadcast_ones_vector_sbuf[
-                    0 : constants.pe_broadcast_ones_vector_sbuf.shape[0], 0:num_p
-                ],
-                moving=gamma_loaded_sbuf[0:1, proc_dim_offset : proc_dim_offset + num_f],
-            )
-
-            # Apply gamma and inverse_rms_scale
-            nisa.scalar_tensor_tensor(
-                dst=in_tile_sbuf[0:num_p, proc_dim_offset : proc_dim_offset + num_f],
-                data=in_tile_sbuf[0:num_p, proc_dim_offset : proc_dim_offset + num_f],
-                op0=nl.multiply,
-                operand0=inverse_rms_scale_sbuf[0:num_p, 0:1],
-                op1=nl.multiply,
-                operand1=broadcasted_gamma_psum[0:num_p, 0:num_f],
-            )
 
 
 def _row_quantize_tile(
@@ -732,6 +817,7 @@ def _static_quantize_tile(
     in_tile_sbuf: nl.NkiTensor,
     in_static_quant_scales_sbuf: nl.NkiTensor,
     out_tile_sbuf: nl.NkiTensor,
+    scale_folded: bool = False,
 ) -> None:
     """
     Compute static quantization for a tile using pre-computed scale.
@@ -741,22 +827,24 @@ def _static_quantize_tile(
         constants (RMSNormQuantConstants): Kernel constants
         outer_dim_tile_num (int): Current outer dimension tile index
         in_tile_sbuf (nl.NkiTensor): [ODT, PD], Input tile in SBUF
-        in_static_quant_scales_sbuf (nl.NkiTensor): [128, 1], Static quant scale in SBUF
+        in_static_quant_scales_sbuf (nl.NkiTensor): [128, 1], Static quant scale in SBUF (unused if scale_folded)
         out_tile_sbuf (nl.NkiTensor): [ODT, PD], Output quantized tile in SBUF
+        scale_folded (bool): The tile already carries the quant scale (folded into the RMS norm), only clip it
     """
     # Alias these to cut down on the verbosity in the code
     outer_dim_tile_size = tile_info.outer_dim_tile.tile_size
     outer_dim_offset = tile_info.outer_dim_tile.tile_size * outer_dim_tile_num
     num_p = min(outer_dim_tile_size, constants.outer_dim_size - outer_dim_offset)
 
-    nisa.tensor_scalar(
-        dst=in_tile_sbuf[:num_p, : constants.proc_dim_size],
-        data=in_tile_sbuf[:num_p, : constants.proc_dim_size],
-        op0=nl.multiply,
-        operand0=in_static_quant_scales_sbuf[:num_p, :1],
-        op1=nl.add,
-        operand1=constants.outer_dim_tile_zero_bias_vector_sbuf[:num_p, :1],
-    )
+    if not scale_folded:
+        nisa.tensor_scalar(
+            dst=in_tile_sbuf[:num_p, : constants.proc_dim_size],
+            data=in_tile_sbuf[:num_p, : constants.proc_dim_size],
+            op0=nl.multiply,
+            operand0=in_static_quant_scales_sbuf[:num_p, :1],
+            op1=nl.add,
+            operand1=constants.outer_dim_tile_zero_bias_vector_sbuf[:num_p, :1],
+        )
     nisa.tensor_scalar(
         dst=out_tile_sbuf[:num_p, : constants.proc_dim_size],
         data=in_tile_sbuf[:num_p, : constants.proc_dim_size],
@@ -776,6 +864,7 @@ def _quantize_tile(
     in_static_quant_scales_sbuf: nl.NkiTensor,
     out_tile_sbuf: nl.NkiTensor,
     out_row_dequant_scales_sbuf: nl.NkiTensor,
+    scale_folded: bool = False,
 ) -> None:
     """
     Dispatch to row or static quantization based on kernel arguments.
@@ -789,19 +878,27 @@ def _quantize_tile(
         in_static_quant_scales_sbuf (nl.NkiTensor): [128, 1], Static quant scale (or None)
         out_tile_sbuf (nl.NkiTensor): [ODT, PD], Output quantized tile in SBUF
         out_row_dequant_scales_sbuf (nl.NkiTensor): [ODT, 1], Row dequant scales (or None)
+        scale_folded (bool): STATIC only: the tile already carries the quant scale
     """
     if kargs.is_row_quant():
         _row_quantize_tile(
-            kargs, tile_info, constants, outer_dim_tile_num, in_tile_sbuf, out_tile_sbuf, out_row_dequant_scales_sbuf
+            kargs=kargs,
+            tile_info=tile_info,
+            constants=constants,
+            outer_dim_tile_num=outer_dim_tile_num,
+            in_tile_sbuf=in_tile_sbuf,
+            out_tile_sbuf=out_tile_sbuf,
+            out_dequant_scales_sbuf=out_row_dequant_scales_sbuf,
         )
     elif kargs.is_static_quant():  # pragma: no branch - quant type is asserted ROW or STATIC in __post_init__; reaching this elif means not ROW, so it is always STATIC
         _static_quantize_tile(
-            tile_info,
-            constants,
-            outer_dim_tile_num,
-            in_tile_sbuf,
-            in_static_quant_scales_sbuf,
-            out_tile_sbuf,
+            tile_info=tile_info,
+            constants=constants,
+            outer_dim_tile_num=outer_dim_tile_num,
+            in_tile_sbuf=in_tile_sbuf,
+            in_static_quant_scales_sbuf=in_static_quant_scales_sbuf,
+            out_tile_sbuf=out_tile_sbuf,
+            scale_folded=scale_folded,
         )
 
 
@@ -848,11 +945,67 @@ def _rmsnorm_quant_single_core_kernel(
     if has_pre_norm:
         pre_norm_gamma_hbm_view = pre_norm_gamma_hbm.reshape((1, constants.proc_dim_size))
 
-    if kargs.is_static_quant():
+    # The fast paths cover the RMS norm except ROW with a lower bound. One tile of STATIC, or of the fused residual
+    # add, stays on the per-tile loop below, which was faster for it.
+    num_tiles = tile_info.outer_dim_tile.tile_count
+    fast_norm = kargs.needs_rms_normalization() and not (kargs.is_row_quant() and kargs.has_lower_bound())
+    use_fused_fast = (
+        fast_norm and res_tsr_hbm != None and constants.proc_dim_size <= _FUSED_FAST_PATH_MAX_H and num_tiles >= 2
+    )
+    use_fast = (
+        fast_norm
+        and pre_norm_gamma_hbm == None
+        and res_tsr_hbm == None
+        and constants.proc_dim_size <= _FAST_PATH_MAX_H
+        and (kargs.is_row_quant() or num_tiles >= 2)
+    )
+
+    # STATIC with RMS norm folds the quant scale into the main norm's rsqrt (see _load_static_rsqrt_scale_and_bias),
+    # so only STATIC without RMS norm multiplies by the inverted dequant scale.
+    fold_static = kargs.is_static_quant() and kargs.needs_rms_normalization()
+    static_quant_scale_sbuf = None
+    rsqrt_scale_sbuf = None
+    rsqrt_bias_sbuf = None
+    if fold_static:
+        # Only the fused per-tile loop keeps the load of dq on the tiles' queue (up to 1.2% faster for it).
+        rsqrt_scale_sbuf, rsqrt_bias_sbuf = _load_static_rsqrt_scale_and_bias(
+            in_scale_hbm=in_sc_hbm,
+            constants=constants,
+            eps=kargs.eps,
+            ahead_of_tiles=res_tsr_hbm == None or use_fused_fast,
+        )
+    elif kargs.is_static_quant():
         static_quant_scale_sbuf = nl.ndarray((nl.tile_size.pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
         _load_and_invert_static_dequant_scale(in_sc_hbm, static_quant_scale_sbuf)
-    else:
-        static_quant_scale_sbuf = None
+
+    if use_fused_fast:
+        _rmsnorm_quant_fused_fast(
+            kargs=kargs,
+            tile_info=tile_info,
+            constants=constants,
+            in_tsr_hbm=in_tsr_hbm,
+            rmsn_gamma_hbm=rmsn_gamma_hbm_view,
+            out_tsr_hbm=out_tsr_hbm,
+            pre_norm_gamma_hbm=pre_norm_gamma_hbm_view if has_pre_norm else None,
+            res_tsr_hbm=res_tsr_hbm,
+            res_out_hbm=res_out_hbm,
+            rsqrt_scale_sbuf=rsqrt_scale_sbuf,
+            rsqrt_bias_sbuf=rsqrt_bias_sbuf,
+        )
+        return
+
+    if use_fast:
+        _rmsnorm_quant_fast(
+            kargs=kargs,
+            tile_info=tile_info,
+            constants=constants,
+            in_tsr_hbm=in_tsr_hbm,
+            rmsn_gamma_hbm=rmsn_gamma_hbm_view,
+            out_tsr_hbm=out_tsr_hbm,
+            rsqrt_scale_sbuf=rsqrt_scale_sbuf,
+            rsqrt_bias_sbuf=rsqrt_bias_sbuf,
+        )
+        return
 
     # The squared-values scratch (write-only) is shared across tiles when there are enough tiles per core
     # to amortize it; see _SHARED_SQUARED_SCRATCH_MIN_TILES. The effect is empirical (compiler placement).
@@ -895,18 +1048,24 @@ def _rmsnorm_quant_single_core_kernel(
         else:
             row_dequant_scales_tile_sbuf = None
 
-        _load_input_tensor_tile(tile_info, constants, in_tsr_hbm, outer_tile_num, in_tile_sbuf)
+        _load_input_tensor_tile(
+            tile_info=tile_info,
+            constants=constants,
+            in_tsr_hbm=in_tsr_hbm,
+            outer_dim_tile_num=outer_tile_num,
+            output_tile_sbuf=in_tile_sbuf,
+        )
 
         # --- Optional pre-norm: RMSNorm(hidden, pre_norm_gamma) ---
         if has_pre_norm:
             _rms_normalize_tile(
-                tile_info,
-                constants,
-                outer_tile_num,
-                in_tile_sbuf,
-                pre_norm_gamma_hbm_view,
-                squared_in_tsr_sbuf,
-                inverse_rms_scale_sbuf,
+                tile_info=tile_info,
+                constants=constants,
+                outer_dim_tile_num=outer_tile_num,
+                in_tile_sbuf=in_tile_sbuf,
+                gamma_hbm=pre_norm_gamma_hbm_view,
+                squared_in_tsr_sbuf=squared_in_tsr_sbuf,
+                inverse_rms_scale_sbuf=inverse_rms_scale_sbuf,
             )
 
         # --- Optional residual add ---
@@ -914,15 +1073,19 @@ def _rmsnorm_quant_single_core_kernel(
             outer_dim_offset = tile_info.outer_dim_tile.tile_size * outer_tile_num
             num_p = min(tile_info.outer_dim_tile.tile_size, constants.outer_dim_size - outer_dim_offset)
 
-            # Load residual tile
             res_tile_sbuf = nl.ndarray(
                 (tile_info.outer_dim_tile.tile_size, constants.proc_dim_size),
                 dtype=constants.compute_data_type,
                 buffer=nl.sbuf,
             )
-            _load_input_tensor_tile(tile_info, constants, res_tsr_hbm, outer_tile_num, res_tile_sbuf)
+            _load_input_tensor_tile(
+                tile_info=tile_info,
+                constants=constants,
+                in_tsr_hbm=res_tsr_hbm,
+                outer_dim_tile_num=outer_tile_num,
+                output_tile_sbuf=res_tile_sbuf,
+            )
 
-            # Residual add
             nisa.tensor_tensor(
                 dst=in_tile_sbuf[0:num_p, 0 : constants.proc_dim_size],
                 data1=in_tile_sbuf[0:num_p, 0 : constants.proc_dim_size],
@@ -930,7 +1093,6 @@ def _rmsnorm_quant_single_core_kernel(
                 op=nl.add,
             )
 
-            # Store residual_out to HBM
             nisa.dma_copy(
                 dst=res_out_hbm[outer_dim_offset : outer_dim_offset + num_p, 0 : constants.proc_dim_size],
                 src=in_tile_sbuf[0:num_p, 0 : constants.proc_dim_size],
@@ -939,35 +1101,762 @@ def _rmsnorm_quant_single_core_kernel(
         # --- Main RMSNorm (on the residual_out when fused, or on hidden when not) ---
         if kargs.needs_rms_normalization():
             _rms_normalize_tile(
-                tile_info,
-                constants,
-                outer_tile_num,
-                in_tile_sbuf,
-                rmsn_gamma_hbm_view,
-                squared_in_tsr_sbuf,
-                inverse_rms_scale_sbuf,
+                tile_info=tile_info,
+                constants=constants,
+                outer_dim_tile_num=outer_tile_num,
+                in_tile_sbuf=in_tile_sbuf,
+                gamma_hbm=rmsn_gamma_hbm_view,
+                squared_in_tsr_sbuf=squared_in_tsr_sbuf,
+                inverse_rms_scale_sbuf=inverse_rms_scale_sbuf,
+                rsqrt_scale_sbuf=rsqrt_scale_sbuf,
+                rsqrt_bias_sbuf=rsqrt_bias_sbuf,
             )
 
         _quantize_tile(
-            kargs,
-            tile_info,
-            constants,
-            outer_tile_num,
-            in_tile_sbuf,
-            static_quant_scale_sbuf,
-            quant_tile_sbuf,
-            row_dequant_scales_tile_sbuf,
+            kargs=kargs,
+            tile_info=tile_info,
+            constants=constants,
+            outer_dim_tile_num=outer_tile_num,
+            in_tile_sbuf=in_tile_sbuf,
+            in_static_quant_scales_sbuf=static_quant_scale_sbuf,
+            out_tile_sbuf=quant_tile_sbuf,
+            out_row_dequant_scales_sbuf=row_dequant_scales_tile_sbuf,
+            scale_folded=fold_static,
         )
 
         _store_tensor_tile_and_dequant_scales(
-            kargs,
-            tile_info,
-            constants,
-            outer_tile_num,
-            quant_tile_sbuf,
-            row_dequant_scales_tile_sbuf,
-            out_tsr_hbm,
+            kargs=kargs,
+            tile_info=tile_info,
+            constants=constants,
+            outer_dim_tile_num=outer_tile_num,
+            in_tile_sbuf=quant_tile_sbuf,
+            dequant_scales_tile_sbuf=row_dequant_scales_tile_sbuf,
+            out_tsr_hbm=out_tsr_hbm,
         )
+
+
+def _broadcast_gamma_to_sbuf(
+    constants: RMSNormQuantConstants,
+    num_p: int,
+    rmsn_gamma_hbm: nl.NkiTensor,
+) -> nl.NkiTensor:
+    """
+    Gamma on each of the first ``num_p`` partitions in SBUF, for ``tensor_tensor`` multiplies of whole tiles.
+
+    The PE broadcasts gamma into PSUM 512 columns per matmul, and the Vector Engine copies each
+    ``_GAMMA_BROADCAST_CHUNK`` columns to SBUF: the Scalar Engine starts on the first tile's squares meanwhile.
+
+    Args:
+        constants (RMSNormQuantConstants): Kernel constants
+        num_p (int): Partitions to fill
+        rmsn_gamma_hbm (nl.NkiTensor): [1, PD], RMS norm gamma on HBM
+
+    Returns:
+        nl.NkiTensor: [num_p, PD], Gamma broadcast in SBUF, in gamma's dtype
+    """
+    proc_dim = constants.proc_dim_size
+    gamma_row_sbuf = nl.ndarray((1, proc_dim), dtype=rmsn_gamma_hbm.dtype, buffer=nl.sbuf)
+    _load_ahead_of_tiles(dst=gamma_row_sbuf[0:1, 0:proc_dim], src=rmsn_gamma_hbm[0:1, 0:proc_dim])
+    gamma_sbuf = nl.ndarray((num_p, proc_dim), dtype=rmsn_gamma_hbm.dtype, buffer=nl.sbuf)
+    chunk = _GAMMA_BROADCAST_CHUNK
+    matmul_cols = nl.tile_size.gemm_moving_fmax
+    for c_lo in range(0, proc_dim, chunk):
+        c_size = min(chunk, proc_dim - c_lo)
+        gamma_psum = nl.ndarray((num_p, chunk), dtype=nl.float32, buffer=nl.psum)
+        for m_lo in range(0, c_size, matmul_cols):
+            m_size = min(matmul_cols, c_size - m_lo)
+            nisa.nc_matmul(
+                dst=gamma_psum[0:num_p, m_lo : m_lo + m_size],
+                stationary=constants.pe_broadcast_ones_vector_sbuf[0:1, 0:num_p],
+                moving=gamma_row_sbuf[0:1, c_lo + m_lo : c_lo + m_lo + m_size],
+            )
+        nisa.tensor_copy(
+            dst=gamma_sbuf[0:num_p, c_lo : c_lo + c_size],
+            src=gamma_psum[0:num_p, 0:c_size],
+            engine=nisa.vector_engine,
+        )
+    return gamma_sbuf
+
+
+def _multiply_tile_by_gamma(
+    constants: RMSNormQuantConstants,
+    num_p: int,
+    in_tile_sbuf: nl.NkiTensor,
+    gamma_sbuf: nl.NkiTensor,
+    gamma_row_sbuf: nl.NkiTensor,
+) -> None:
+    """
+    Multiply a tile in place by gamma: in one ``tensor_tensor`` with gamma broadcast in SBUF, else (a single tile,
+    where the broadcast would not pay off) ``_NORMALIZE_CHUNK`` columns per ``tensor_tensor`` with gamma broadcast
+    into PSUM by the PE.
+
+    Args:
+        constants (RMSNormQuantConstants): Kernel constants
+        num_p (int): Rows of the tile
+        in_tile_sbuf (nl.NkiTensor): [ODT, PD], Tile in SBUF (modified in place)
+        gamma_sbuf (nl.NkiTensor): [ODT, PD], Gamma broadcast in SBUF, or None
+        gamma_row_sbuf (nl.NkiTensor): [1, PD], Gamma in SBUF, used when gamma_sbuf is None
+    """
+    proc_dim = constants.proc_dim_size
+    if gamma_sbuf != None:
+        nisa.tensor_tensor(
+            dst=in_tile_sbuf[0:num_p, 0:proc_dim],
+            data1=in_tile_sbuf[0:num_p, 0:proc_dim],
+            data2=gamma_sbuf[0:num_p, 0:proc_dim],
+            op=nl.multiply,
+        )
+        return
+    chunk = _NORMALIZE_CHUNK
+    matmul_cols = nl.tile_size.gemm_moving_fmax
+    for c_lo in range(0, proc_dim, chunk):
+        c_size = min(chunk, proc_dim - c_lo)
+        gamma_psum = nl.ndarray((num_p, chunk), dtype=nl.float32, buffer=nl.psum)
+        for m_lo in range(0, c_size, matmul_cols):
+            m_size = min(matmul_cols, c_size - m_lo)
+            nisa.nc_matmul(
+                dst=gamma_psum[0:num_p, m_lo : m_lo + m_size],
+                stationary=constants.pe_broadcast_ones_vector_sbuf[0:1, 0:num_p],
+                moving=gamma_row_sbuf[0:1, c_lo + m_lo : c_lo + m_lo + m_size],
+            )
+        nisa.tensor_tensor(
+            dst=in_tile_sbuf[0:num_p, c_lo : c_lo + c_size],
+            data1=in_tile_sbuf[0:num_p, c_lo : c_lo + c_size],
+            data2=gamma_psum[0:num_p, 0:c_size],
+            op=nl.multiply,
+        )
+
+
+def _tile_inverse_rms(
+    constants: RMSNormQuantConstants,
+    num_p: int,
+    tile_sbuf: nl.NkiTensor,
+    squared_in_tsr_sbuf: nl.NkiTensor,
+    rsqrt_scale_sbuf: nl.NkiTensor = None,
+    rsqrt_bias_sbuf: nl.NkiTensor = None,
+    sum_sbuf: nl.NkiTensor = None,
+) -> nl.NkiTensor:
+    """
+    Inverse RMS of each row of a tile in SBUF, on the Scalar Engine.
+
+    With ``sum_sbuf``, the sum of squares and the rsqrt go through that buffer, shared by all tiles, and the result
+    is copied out. The next tile's squares then have to wait for the copy, which keeps each tile's rsqrt next to
+    its squares in the Scalar Engine queue instead of after the squares of all tiles.
+
+    Args:
+        constants (RMSNormQuantConstants): Kernel constants
+        num_p (int): Rows of the tile
+        tile_sbuf (nl.NkiTensor): [ODT, PD], Tile in SBUF
+        squared_in_tsr_sbuf (nl.NkiTensor): [ODT, PD], Write-only scratch for the squared values
+        rsqrt_scale_sbuf (nl.NkiTensor): [128, 1], Optional rsqrt scale per row instead of 1 / PD
+        rsqrt_bias_sbuf (nl.NkiTensor): [128, 1], Rsqrt bias per row instead of eps, with rsqrt_scale_sbuf
+        sum_sbuf (nl.NkiTensor): [ODT, 1], Optional buffer shared by all tiles for the sum and the rsqrt
+
+    Returns:
+        nl.NkiTensor: [ODT, 1], Inverse RMS (times the quant scale with the STATIC rsqrt scale and bias)
+    """
+    result_sbuf = nl.ndarray((tile_sbuf.shape[0], 1), dtype=nl.float32, buffer=nl.sbuf)
+    inverse_rms_scale_sbuf = result_sbuf if sum_sbuf == None else sum_sbuf
+    nisa.activation_reduce(
+        dst=squared_in_tsr_sbuf[0:num_p, 0 : constants.proc_dim_size],
+        op=nl.square,
+        data=tile_sbuf[0:num_p, 0 : constants.proc_dim_size],
+        reduce_op=nl.add,
+        reduce_res=inverse_rms_scale_sbuf[0:num_p, 0:1],
+        bias=constants.outer_dim_tile_zero_bias_vector_sbuf[0:num_p, 0:1],
+        scale=1.0,
+    )
+    if rsqrt_scale_sbuf != None:
+        nisa.activation(
+            dst=inverse_rms_scale_sbuf[0:num_p, 0:1],
+            op=nl.rsqrt,
+            data=inverse_rms_scale_sbuf[0:num_p, 0:1],
+            bias=rsqrt_bias_sbuf[0:num_p, 0:1],
+            scale=rsqrt_scale_sbuf[0:num_p, 0:1],
+        )
+    else:
+        nisa.activation(
+            dst=inverse_rms_scale_sbuf[0:num_p, 0:1],
+            op=nl.rsqrt,
+            data=inverse_rms_scale_sbuf[0:num_p, 0:1],
+            bias=constants.rmsn_eps_bias_sbuf[0:num_p, 0:1],
+            scale=1 / constants.proc_dim_size,
+        )
+    if sum_sbuf != None:
+        nisa.activation(
+            dst=result_sbuf[0:num_p, 0:1],
+            op=nl.copy,
+            data=sum_sbuf[0:num_p, 0:1],
+            bias=constants.outer_dim_tile_zero_bias_vector_sbuf[0:num_p, 0:1],
+            scale=1.0,
+        )
+    return result_sbuf
+
+
+def _load_tile_and_inverse_rms(
+    tile_info: RMSNormQuantTileInfo,
+    constants: RMSNormQuantConstants,
+    in_tsr_hbm: nl.NkiTensor,
+    outer_dim_tile_num: int,
+    squared_in_tsr_sbuf: nl.NkiTensor,
+    rsqrt_scale_sbuf: nl.NkiTensor = None,
+    rsqrt_bias_sbuf: nl.NkiTensor = None,
+    sum_sbuf: nl.NkiTensor = None,
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
+    """
+    Load one tile and compute the inverse RMS of its rows on the Scalar Engine.
+
+    Args:
+        tile_info (RMSNormQuantTileInfo): Tile configuration info
+        constants (RMSNormQuantConstants): Kernel constants
+        in_tsr_hbm (nl.NkiTensor): [OD, PD], Input tensor on HBM
+        outer_dim_tile_num (int): Outer dimension tile index
+        squared_in_tsr_sbuf (nl.NkiTensor): [ODT, PD], Write-only scratch for the squared values
+        rsqrt_scale_sbuf (nl.NkiTensor): [128, 1], Optional rsqrt scale per row instead of 1 / PD
+        rsqrt_bias_sbuf (nl.NkiTensor): [128, 1], Rsqrt bias per row instead of eps, with rsqrt_scale_sbuf
+        sum_sbuf (nl.NkiTensor): [ODT, 1], Optional buffer shared by all tiles (see _tile_inverse_rms)
+
+    Returns:
+        tuple[nl.NkiTensor, nl.NkiTensor]: [ODT, PD] input tile and [ODT, 1] inverse RMS in SBUF
+    """
+    tile_size = tile_info.outer_dim_tile.tile_size
+    num_p = min(tile_size, constants.outer_dim_size - tile_size * outer_dim_tile_num)
+    in_tile_sbuf = nl.ndarray((tile_size, constants.proc_dim_size), dtype=constants.compute_data_type, buffer=nl.sbuf)
+    _load_input_tensor_tile(
+        tile_info=tile_info,
+        constants=constants,
+        in_tsr_hbm=in_tsr_hbm,
+        outer_dim_tile_num=outer_dim_tile_num,
+        output_tile_sbuf=in_tile_sbuf,
+    )
+    inverse_rms_scale_sbuf = _tile_inverse_rms(
+        constants=constants,
+        num_p=num_p,
+        tile_sbuf=in_tile_sbuf,
+        squared_in_tsr_sbuf=squared_in_tsr_sbuf,
+        rsqrt_scale_sbuf=rsqrt_scale_sbuf,
+        rsqrt_bias_sbuf=rsqrt_bias_sbuf,
+        sum_sbuf=sum_sbuf,
+    )
+    return in_tile_sbuf, inverse_rms_scale_sbuf
+
+
+def _gamma_row_quantize_store_tile(
+    kargs: RmsNormQuantKernelArgs,
+    tile_info: RMSNormQuantTileInfo,
+    constants: RMSNormQuantConstants,
+    outer_dim_tile_num: int,
+    in_tile_sbuf: nl.NkiTensor,
+    inverse_rms_scale_sbuf: nl.NkiTensor,
+    gamma_sbuf: nl.NkiTensor,
+    gamma_row_sbuf: nl.NkiTensor,
+    abs_tile_sbuf: nl.NkiTensor,
+    out_tsr_hbm: nl.NkiTensor,
+    quant_on_scalar_engine: bool,
+) -> None:
+    """
+    ROW-quantize one loaded tile of the RMS norm without multiplying it by its inverse RMS.
+
+    With z = x * gamma, the normalized row is z * inverse_rms, its dequant scale
+    dq = max(max|z| * inverse_rms / FP8_max, min_dequant_scale) and its FP8 values z * (inverse_rms / dq). So the
+    Vector Engine multiplies the tile by gamma (``tensor_tensor``, gamma in SBUF) and takes max|z| without waiting
+    for the sum of squares, and the per-row quant scale inverse_rms / dq goes into the FP8 multiply.
+
+    Args:
+        kargs (RmsNormQuantKernelArgs): Kernel configuration arguments
+        tile_info (RMSNormQuantTileInfo): Tile configuration info
+        constants (RMSNormQuantConstants): Kernel constants
+        outer_dim_tile_num (int): Outer dimension tile index
+        in_tile_sbuf (nl.NkiTensor): [ODT, PD], Input tile in SBUF (modified in place)
+        inverse_rms_scale_sbuf (nl.NkiTensor): [ODT, 1], Inverse RMS of each row
+        gamma_sbuf (nl.NkiTensor): [ODT, PD], Gamma broadcast in SBUF, or None
+        gamma_row_sbuf (nl.NkiTensor): [1, PD], Gamma in SBUF, used when gamma_sbuf is None
+        abs_tile_sbuf (nl.NkiTensor): [ODT, PD], Write-only scratch for the absolute values
+        out_tsr_hbm (nl.NkiTensor): [OD, PDS], Output tensor on HBM
+        quant_on_scalar_engine (bool): Multiply into FP8 on the Scalar Engine instead of the Vector Engine
+    """
+    tile_size = tile_info.outer_dim_tile.tile_size
+    num_p = min(tile_size, constants.outer_dim_size - tile_size * outer_dim_tile_num)
+    proc_dim = constants.proc_dim_size
+    _multiply_tile_by_gamma(
+        constants=constants,
+        num_p=num_p,
+        in_tile_sbuf=in_tile_sbuf,
+        gamma_sbuf=gamma_sbuf,
+        gamma_row_sbuf=gamma_row_sbuf,
+    )
+    abs_max_sbuf = nl.ndarray((tile_size, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar_reduce(
+        dst=abs_tile_sbuf[0:num_p, 0:proc_dim],
+        data=in_tile_sbuf[0:num_p, 0:proc_dim],
+        op0=nl.abs,
+        operand0=0.0,
+        reduce_op=nl.maximum,
+        reduce_res=abs_max_sbuf[0:num_p, 0:1],
+    )
+    dequant_scales_sbuf = nl.ndarray((tile_size, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(
+        dst=dequant_scales_sbuf[0:num_p, 0:1],
+        data=abs_max_sbuf[0:num_p, 0:1],
+        op0=nl.multiply,
+        operand0=inverse_rms_scale_sbuf[0:num_p, 0:1],
+        op1=nl.multiply,
+        operand1=1 / constants.quant_data_type_range,
+    )
+    nisa.tensor_scalar(
+        dst=dequant_scales_sbuf[0:num_p, 0:1],
+        data=dequant_scales_sbuf[0:num_p, 0:1],
+        op0=nl.maximum,
+        operand0=constants.min_dequant_scale_value,
+    )
+    quant_scales_sbuf = nl.ndarray((tile_size, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.reciprocal(dst=quant_scales_sbuf[0:num_p, 0:1], data=dequant_scales_sbuf[0:num_p, 0:1])
+    nisa.tensor_tensor(
+        dst=quant_scales_sbuf[0:num_p, 0:1],
+        data1=quant_scales_sbuf[0:num_p, 0:1],
+        data2=inverse_rms_scale_sbuf[0:num_p, 0:1],
+        op=nl.multiply,
+    )
+    quant_tile_sbuf = nl.ndarray((tile_size, proc_dim), dtype=constants.quant_data_type, buffer=nl.sbuf)
+    if quant_on_scalar_engine:
+        nisa.activation(
+            dst=quant_tile_sbuf[0:num_p, 0:proc_dim],
+            op=nl.copy,
+            data=in_tile_sbuf[0:num_p, 0:proc_dim],
+            scale=quant_scales_sbuf[0:num_p, 0:1],
+            bias=constants.outer_dim_tile_zero_bias_vector_sbuf[0:num_p, 0:1],
+        )
+    else:
+        nisa.tensor_scalar(
+            dst=quant_tile_sbuf[0:num_p, 0:proc_dim],
+            data=in_tile_sbuf[0:num_p, 0:proc_dim],
+            op0=nl.multiply,
+            operand0=quant_scales_sbuf[0:num_p, 0:1],
+            engine=nisa.vector_engine,
+        )
+    _store_tensor_tile_and_dequant_scales(
+        kargs=kargs,
+        tile_info=tile_info,
+        constants=constants,
+        outer_dim_tile_num=outer_dim_tile_num,
+        in_tile_sbuf=quant_tile_sbuf,
+        dequant_scales_tile_sbuf=dequant_scales_sbuf,
+        out_tsr_hbm=out_tsr_hbm,
+    )
+
+
+def _gamma_static_quantize_store_tile(
+    kargs: RmsNormQuantKernelArgs,
+    tile_info: RMSNormQuantTileInfo,
+    constants: RMSNormQuantConstants,
+    outer_dim_tile_num: int,
+    in_tile_sbuf: nl.NkiTensor,
+    quant_inverse_rms_sbuf: nl.NkiTensor,
+    gamma_sbuf: nl.NkiTensor,
+    gamma_row_sbuf: nl.NkiTensor,
+    out_tsr_hbm: nl.NkiTensor,
+) -> None:
+    """
+    STATIC-quantize one loaded tile of the RMS norm: FP8 of clip(x * gamma * (inverse_rms / dq)).
+
+    The Vector Engine multiplies the tile by gamma (``tensor_tensor``, gamma in SBUF) without waiting for the sum
+    of squares, then by the per-row inverse_rms / dq with the upper clip in one ``tensor_scalar``, and applies the
+    lower clip while casting to FP8.
+
+    Args:
+        kargs (RmsNormQuantKernelArgs): Kernel configuration arguments
+        tile_info (RMSNormQuantTileInfo): Tile configuration info
+        constants (RMSNormQuantConstants): Kernel constants
+        outer_dim_tile_num (int): Outer dimension tile index
+        in_tile_sbuf (nl.NkiTensor): [ODT, PD], Input tile in SBUF (modified in place)
+        quant_inverse_rms_sbuf (nl.NkiTensor): [ODT, 1], Inverse RMS of each row divided by the dequant scale
+        gamma_sbuf (nl.NkiTensor): [ODT, PD], Gamma broadcast in SBUF, or None
+        gamma_row_sbuf (nl.NkiTensor): [1, PD], Gamma in SBUF, used when gamma_sbuf is None
+        out_tsr_hbm (nl.NkiTensor): [OD, PD], Output tensor on HBM
+    """
+    tile_size = tile_info.outer_dim_tile.tile_size
+    num_p = min(tile_size, constants.outer_dim_size - tile_size * outer_dim_tile_num)
+    proc_dim = constants.proc_dim_size
+    _multiply_tile_by_gamma(
+        constants=constants,
+        num_p=num_p,
+        in_tile_sbuf=in_tile_sbuf,
+        gamma_sbuf=gamma_sbuf,
+        gamma_row_sbuf=gamma_row_sbuf,
+    )
+    nisa.tensor_scalar(
+        dst=in_tile_sbuf[0:num_p, 0:proc_dim],
+        data=in_tile_sbuf[0:num_p, 0:proc_dim],
+        op0=nl.multiply,
+        operand0=quant_inverse_rms_sbuf[0:num_p, 0:1],
+        op1=nl.minimum,
+        operand1=constants.quant_data_type_range,
+    )
+    quant_tile_sbuf = nl.ndarray((tile_size, proc_dim), dtype=constants.quant_data_type, buffer=nl.sbuf)
+    nisa.tensor_scalar(
+        dst=quant_tile_sbuf[0:num_p, 0:proc_dim],
+        data=in_tile_sbuf[0:num_p, 0:proc_dim],
+        op0=nl.maximum,
+        operand0=-constants.quant_data_type_range,
+    )
+    _store_tensor_tile_and_dequant_scales(
+        kargs=kargs,
+        tile_info=tile_info,
+        constants=constants,
+        outer_dim_tile_num=outer_dim_tile_num,
+        in_tile_sbuf=quant_tile_sbuf,
+        dequant_scales_tile_sbuf=None,
+        out_tsr_hbm=out_tsr_hbm,
+    )
+
+
+def _gamma_for_tiles(
+    constants: RMSNormQuantConstants,
+    num_p: int,
+    num_tiles: int,
+    gamma_hbm: nl.NkiTensor,
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
+    """
+    Gamma for ``_multiply_tile_by_gamma``: broadcast into SBUF once for several tiles, else only its row in SBUF,
+    loaded on the queue of the single tile load, as there are no tile loads ahead of it.
+
+    Args:
+        constants (RMSNormQuantConstants): Kernel constants
+        num_p (int): Partitions of the broadcast
+        num_tiles (int): Tiles that use gamma
+        gamma_hbm (nl.NkiTensor): [1, PD], Gamma on HBM
+
+    Returns:
+        tuple[nl.NkiTensor, nl.NkiTensor]: [num_p, PD] broadcast in SBUF or None, and [1, PD] row in SBUF or None
+    """
+    if num_tiles >= 2:
+        return _broadcast_gamma_to_sbuf(constants=constants, num_p=num_p, rmsn_gamma_hbm=gamma_hbm), None
+    gamma_row_sbuf = nl.ndarray((1, constants.proc_dim_size), dtype=gamma_hbm.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(
+        dst=gamma_row_sbuf[0:1, 0 : constants.proc_dim_size],
+        src=gamma_hbm[0:1, 0 : constants.proc_dim_size],
+    )
+    return None, gamma_row_sbuf
+
+
+def _rmsnorm_quant_fast(
+    kargs: RmsNormQuantKernelArgs,
+    tile_info: RMSNormQuantTileInfo,
+    constants: RMSNormQuantConstants,
+    in_tsr_hbm: nl.NkiTensor,
+    rmsn_gamma_hbm: nl.NkiTensor,
+    out_tsr_hbm: nl.NkiTensor,
+    rsqrt_scale_sbuf: nl.NkiTensor = None,
+    rsqrt_bias_sbuf: nl.NkiTensor = None,
+) -> None:
+    """
+    RMS norm with ROW or STATIC quant of every tile, with two tiles in flight and, for 2 or more tiles, gamma
+    broadcast once into SBUF.
+
+    Each tile is loaded and its sum of squares and inverse RMS computed (Scalar Engine) before the previous tile
+    is quantized. The Vector Engine multiplies each tile by gamma without waiting for its inverse RMS, which only
+    enters the per-row quant scale, so the two engines work on the same tile at the same time. ROW with several
+    tiles does the FP8 multiply on the Scalar Engine, which then runs the next tile's squares and the current
+    tile's FP8 multiply while the Vector Engine multiplies and reduces. STATIC with few tiles keeps each tile's
+    rsqrt next to its squares (``_STATIC_ORDERED_RSQRT_MAX_TILES``).
+
+    Args:
+        kargs (RmsNormQuantKernelArgs): Kernel configuration arguments
+        tile_info (RMSNormQuantTileInfo): Tile configuration info
+        constants (RMSNormQuantConstants): Kernel constants
+        in_tsr_hbm (nl.NkiTensor): [OD, PD], Input tensor on HBM
+        rmsn_gamma_hbm (nl.NkiTensor): [1, PD], RMS norm gamma on HBM
+        out_tsr_hbm (nl.NkiTensor): [OD, PDS], Output tensor on HBM
+        rsqrt_scale_sbuf (nl.NkiTensor): [128, 1], STATIC: rsqrt scale that folds in the quant scale
+        rsqrt_bias_sbuf (nl.NkiTensor): [128, 1], STATIC: rsqrt bias that folds in the quant scale
+    """
+    tile_size = tile_info.outer_dim_tile.tile_size
+    num_tiles = tile_info.outer_dim_tile.tile_count
+    num_p = min(tile_size, constants.outer_dim_size)
+    gamma_sbuf, gamma_row_sbuf = _gamma_for_tiles(
+        constants=constants, num_p=num_p, num_tiles=num_tiles, gamma_hbm=rmsn_gamma_hbm
+    )
+    squared_in_tsr_sbuf = nl.ndarray((tile_size, constants.proc_dim_size), dtype=nl.float32, buffer=nl.sbuf)
+    abs_tile_sbuf = None
+    if kargs.is_row_quant():
+        abs_tile_sbuf = nl.ndarray(
+            (tile_size, constants.proc_dim_size), dtype=constants.compute_data_type, buffer=nl.sbuf
+        )
+
+    sum_sbuf = None
+    if (
+        kargs.is_static_quant()
+        and num_tiles <= _STATIC_ORDERED_RSQRT_MAX_TILES
+        and num_tiles * constants.proc_dim_size <= _STATIC_ORDERED_RSQRT_MAX_ELEMENTS
+    ):
+        sum_sbuf = nl.ndarray((tile_size, 1), dtype=nl.float32, buffer=nl.sbuf)
+    loaded = _load_tile_and_inverse_rms(
+        tile_info=tile_info,
+        constants=constants,
+        in_tsr_hbm=in_tsr_hbm,
+        outer_dim_tile_num=0,
+        squared_in_tsr_sbuf=squared_in_tsr_sbuf,
+        rsqrt_scale_sbuf=rsqrt_scale_sbuf,
+        rsqrt_bias_sbuf=rsqrt_bias_sbuf,
+        sum_sbuf=sum_sbuf,
+    )
+    for outer_tile_num in range(num_tiles):
+        next_loaded = None
+        if outer_tile_num + 1 < num_tiles:
+            next_loaded = _load_tile_and_inverse_rms(
+                tile_info=tile_info,
+                constants=constants,
+                in_tsr_hbm=in_tsr_hbm,
+                outer_dim_tile_num=outer_tile_num + 1,
+                squared_in_tsr_sbuf=squared_in_tsr_sbuf,
+                rsqrt_scale_sbuf=rsqrt_scale_sbuf,
+                rsqrt_bias_sbuf=rsqrt_bias_sbuf,
+                sum_sbuf=sum_sbuf,
+            )
+        if kargs.is_row_quant():
+            _gamma_row_quantize_store_tile(
+                kargs=kargs,
+                tile_info=tile_info,
+                constants=constants,
+                outer_dim_tile_num=outer_tile_num,
+                in_tile_sbuf=loaded[0],
+                inverse_rms_scale_sbuf=loaded[1],
+                gamma_sbuf=gamma_sbuf,
+                gamma_row_sbuf=gamma_row_sbuf,
+                abs_tile_sbuf=abs_tile_sbuf,
+                out_tsr_hbm=out_tsr_hbm,
+                quant_on_scalar_engine=num_tiles >= 2,
+            )
+        else:
+            _gamma_static_quantize_store_tile(
+                kargs=kargs,
+                tile_info=tile_info,
+                constants=constants,
+                outer_dim_tile_num=outer_tile_num,
+                in_tile_sbuf=loaded[0],
+                quant_inverse_rms_sbuf=loaded[1],
+                gamma_sbuf=gamma_sbuf,
+                gamma_row_sbuf=gamma_row_sbuf,
+                out_tsr_hbm=out_tsr_hbm,
+            )
+        loaded = next_loaded
+
+
+def _load_fused_tiles(
+    tile_info: RMSNormQuantTileInfo,
+    constants: RMSNormQuantConstants,
+    in_tsr_hbm: nl.NkiTensor,
+    res_tsr_hbm: nl.NkiTensor,
+    outer_dim_tile_num: int,
+    squared_in_tsr_sbuf: nl.NkiTensor,
+    has_pre_norm: bool,
+) -> tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]:
+    """
+    Load one tile of the input and of the residual; with the pre-norm, also compute the input rows' inverse RMS.
+
+    Args:
+        tile_info (RMSNormQuantTileInfo): Tile configuration info
+        constants (RMSNormQuantConstants): Kernel constants
+        in_tsr_hbm (nl.NkiTensor): [OD, PD], Input tensor on HBM
+        res_tsr_hbm (nl.NkiTensor): [OD, PD], Residual tensor on HBM
+        outer_dim_tile_num (int): Outer dimension tile index
+        squared_in_tsr_sbuf (nl.NkiTensor): [ODT, PD], Write-only scratch for the squared values
+        has_pre_norm (bool): Whether the input gets the pre-norm before the residual add
+
+    Returns:
+        tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]: [ODT, PD] input and residual tiles, and the [ODT, 1]
+            inverse RMS of the input rows (None without the pre-norm)
+    """
+    tile_size = tile_info.outer_dim_tile.tile_size
+    num_p = min(tile_size, constants.outer_dim_size - tile_size * outer_dim_tile_num)
+    in_tile_sbuf = nl.ndarray((tile_size, constants.proc_dim_size), dtype=constants.compute_data_type, buffer=nl.sbuf)
+    res_tile_sbuf = nl.ndarray((tile_size, constants.proc_dim_size), dtype=constants.compute_data_type, buffer=nl.sbuf)
+    _load_input_tensor_tile(
+        tile_info=tile_info,
+        constants=constants,
+        in_tsr_hbm=in_tsr_hbm,
+        outer_dim_tile_num=outer_dim_tile_num,
+        output_tile_sbuf=in_tile_sbuf,
+    )
+    _load_input_tensor_tile(
+        tile_info=tile_info,
+        constants=constants,
+        in_tsr_hbm=res_tsr_hbm,
+        outer_dim_tile_num=outer_dim_tile_num,
+        output_tile_sbuf=res_tile_sbuf,
+    )
+    pre_inverse_rms_sbuf = None
+    if has_pre_norm:
+        pre_inverse_rms_sbuf = _tile_inverse_rms(
+            constants=constants, num_p=num_p, tile_sbuf=in_tile_sbuf, squared_in_tsr_sbuf=squared_in_tsr_sbuf
+        )
+    return in_tile_sbuf, res_tile_sbuf, pre_inverse_rms_sbuf
+
+
+def _add_residual_and_store(
+    tile_info: RMSNormQuantTileInfo,
+    constants: RMSNormQuantConstants,
+    outer_dim_tile_num: int,
+    in_tile_sbuf: nl.NkiTensor,
+    res_tile_sbuf: nl.NkiTensor,
+    pre_inverse_rms_sbuf: nl.NkiTensor,
+    pre_gamma_sbuf: nl.NkiTensor,
+    res_out_hbm: nl.NkiTensor,
+) -> None:
+    """
+    in_tile = [RMSNorm(in_tile, pre_norm_gamma) +] residual, in place, and store it as the residual output.
+
+    The pre-norm rounds x * inverse_rms * gamma to bf16 before the add, as the per-tile loop does, so the residual
+    output is the same.
+
+    Args:
+        tile_info (RMSNormQuantTileInfo): Tile configuration info
+        constants (RMSNormQuantConstants): Kernel constants
+        outer_dim_tile_num (int): Outer dimension tile index
+        in_tile_sbuf (nl.NkiTensor): [ODT, PD], Input tile in SBUF (modified in place)
+        res_tile_sbuf (nl.NkiTensor): [ODT, PD], Residual tile in SBUF
+        pre_inverse_rms_sbuf (nl.NkiTensor): [ODT, 1], Inverse RMS of the input rows, None without the pre-norm
+        pre_gamma_sbuf (nl.NkiTensor): [ODT, PD], Pre-norm gamma broadcast in SBUF, None without the pre-norm
+        res_out_hbm (nl.NkiTensor): [OD, PD], Residual output tensor on HBM
+    """
+    tile_size = tile_info.outer_dim_tile.tile_size
+    outer_dim_offset = tile_size * outer_dim_tile_num
+    num_p = min(tile_size, constants.outer_dim_size - outer_dim_offset)
+    proc_dim = constants.proc_dim_size
+    if pre_inverse_rms_sbuf != None:
+        nisa.scalar_tensor_tensor(
+            dst=in_tile_sbuf[0:num_p, 0:proc_dim],
+            data=in_tile_sbuf[0:num_p, 0:proc_dim],
+            op0=nl.multiply,
+            operand0=pre_inverse_rms_sbuf[0:num_p, 0:1],
+            op1=nl.multiply,
+            operand1=pre_gamma_sbuf[0:num_p, 0:proc_dim],
+        )
+    nisa.tensor_tensor(
+        dst=in_tile_sbuf[0:num_p, 0:proc_dim],
+        data1=in_tile_sbuf[0:num_p, 0:proc_dim],
+        data2=res_tile_sbuf[0:num_p, 0:proc_dim],
+        op=nl.add,
+    )
+    nisa.dma_copy(
+        dst=res_out_hbm[outer_dim_offset : outer_dim_offset + num_p, 0:proc_dim],
+        src=in_tile_sbuf[0:num_p, 0:proc_dim],
+    )
+
+
+def _rmsnorm_quant_fused_fast(
+    kargs: RmsNormQuantKernelArgs,
+    tile_info: RMSNormQuantTileInfo,
+    constants: RMSNormQuantConstants,
+    in_tsr_hbm: nl.NkiTensor,
+    rmsn_gamma_hbm: nl.NkiTensor,
+    out_tsr_hbm: nl.NkiTensor,
+    pre_norm_gamma_hbm: nl.NkiTensor,
+    res_tsr_hbm: nl.NkiTensor,
+    res_out_hbm: nl.NkiTensor,
+    rsqrt_scale_sbuf: nl.NkiTensor = None,
+    rsqrt_bias_sbuf: nl.NkiTensor = None,
+) -> None:
+    """
+    Residual add (with the optional pre-norm), RMS norm and ROW or STATIC quant of 2 or more tiles, like
+    ``_rmsnorm_quant_fast``: gammas broadcast once into SBUF, two tiles in flight, and the gamma multiplies on the
+    Vector Engine without waiting for the inverse RMS.
+
+    Args:
+        kargs (RmsNormQuantKernelArgs): Kernel configuration arguments
+        tile_info (RMSNormQuantTileInfo): Tile configuration info
+        constants (RMSNormQuantConstants): Kernel constants
+        in_tsr_hbm (nl.NkiTensor): [OD, PD], Input tensor on HBM
+        rmsn_gamma_hbm (nl.NkiTensor): [1, PD], RMS norm gamma on HBM
+        out_tsr_hbm (nl.NkiTensor): [OD, PDS], Output tensor on HBM
+        pre_norm_gamma_hbm (nl.NkiTensor): [1, PD], Pre-norm gamma on HBM, or None
+        res_tsr_hbm (nl.NkiTensor): [OD, PD], Residual tensor on HBM
+        res_out_hbm (nl.NkiTensor): [OD, PD], Residual output tensor on HBM
+        rsqrt_scale_sbuf (nl.NkiTensor): [128, 1], STATIC: rsqrt scale that folds in the quant scale
+        rsqrt_bias_sbuf (nl.NkiTensor): [128, 1], STATIC: rsqrt bias that folds in the quant scale
+    """
+    tile_size = tile_info.outer_dim_tile.tile_size
+    num_tiles = tile_info.outer_dim_tile.tile_count
+    num_p = min(tile_size, constants.outer_dim_size)
+    has_pre_norm = pre_norm_gamma_hbm != None
+    pre_gamma_sbuf = None
+    if has_pre_norm:
+        pre_gamma_sbuf = _broadcast_gamma_to_sbuf(constants=constants, num_p=num_p, rmsn_gamma_hbm=pre_norm_gamma_hbm)
+    gamma_sbuf = _broadcast_gamma_to_sbuf(constants=constants, num_p=num_p, rmsn_gamma_hbm=rmsn_gamma_hbm)
+    squared_in_tsr_sbuf = nl.ndarray((tile_size, constants.proc_dim_size), dtype=nl.float32, buffer=nl.sbuf)
+    abs_tile_sbuf = None
+    if kargs.is_row_quant():
+        abs_tile_sbuf = nl.ndarray(
+            (tile_size, constants.proc_dim_size), dtype=constants.compute_data_type, buffer=nl.sbuf
+        )
+
+    loaded = _load_fused_tiles(
+        tile_info=tile_info,
+        constants=constants,
+        in_tsr_hbm=in_tsr_hbm,
+        res_tsr_hbm=res_tsr_hbm,
+        outer_dim_tile_num=0,
+        squared_in_tsr_sbuf=squared_in_tsr_sbuf,
+        has_pre_norm=has_pre_norm,
+    )
+    for outer_tile_num in range(num_tiles):
+        next_loaded = None
+        if outer_tile_num + 1 < num_tiles:
+            next_loaded = _load_fused_tiles(
+                tile_info=tile_info,
+                constants=constants,
+                in_tsr_hbm=in_tsr_hbm,
+                res_tsr_hbm=res_tsr_hbm,
+                outer_dim_tile_num=outer_tile_num + 1,
+                squared_in_tsr_sbuf=squared_in_tsr_sbuf,
+                has_pre_norm=has_pre_norm,
+            )
+        in_tile_sbuf = loaded[0]
+        tile_rows = min(tile_size, constants.outer_dim_size - tile_size * outer_tile_num)
+        _add_residual_and_store(
+            tile_info=tile_info,
+            constants=constants,
+            outer_dim_tile_num=outer_tile_num,
+            in_tile_sbuf=in_tile_sbuf,
+            res_tile_sbuf=loaded[1],
+            pre_inverse_rms_sbuf=loaded[2],
+            pre_gamma_sbuf=pre_gamma_sbuf,
+            res_out_hbm=res_out_hbm,
+        )
+        inverse_rms_scale_sbuf = _tile_inverse_rms(
+            constants=constants,
+            num_p=tile_rows,
+            tile_sbuf=in_tile_sbuf,
+            squared_in_tsr_sbuf=squared_in_tsr_sbuf,
+            rsqrt_scale_sbuf=rsqrt_scale_sbuf,
+            rsqrt_bias_sbuf=rsqrt_bias_sbuf,
+        )
+        if kargs.is_row_quant():
+            _gamma_row_quantize_store_tile(
+                kargs=kargs,
+                tile_info=tile_info,
+                constants=constants,
+                outer_dim_tile_num=outer_tile_num,
+                in_tile_sbuf=in_tile_sbuf,
+                inverse_rms_scale_sbuf=inverse_rms_scale_sbuf,
+                gamma_sbuf=gamma_sbuf,
+                gamma_row_sbuf=None,
+                abs_tile_sbuf=abs_tile_sbuf,
+                out_tsr_hbm=out_tsr_hbm,
+                quant_on_scalar_engine=True,
+            )
+        else:
+            _gamma_static_quantize_store_tile(
+                kargs=kargs,
+                tile_info=tile_info,
+                constants=constants,
+                outer_dim_tile_num=outer_tile_num,
+                in_tile_sbuf=in_tile_sbuf,
+                quant_inverse_rms_sbuf=inverse_rms_scale_sbuf,
+                gamma_sbuf=gamma_sbuf,
+                gamma_row_sbuf=None,
+                out_tsr_hbm=out_tsr_hbm,
+            )
+        loaded = next_loaded
 
 
 def _rmsnorm_quant_sharded_kernel(
@@ -1038,17 +1927,19 @@ def _rmsnorm_quant_sharded_kernel(
     tsr_proc_shape = _collapse_shape_major_dimensions(in_tile_shard_hbm.shape)
     # Build data structures with info that we need throughout the kernel
     tile_info = build_rms_norm_quant_tile_info(tsr_proc_shape)
-    constants = build_rms_norm_quant_constants(tile_info, kargs.eps, tsr_proc_shape, dtype_mode=dtype_mode)
+    constants = build_rms_norm_quant_constants(
+        tile_info=tile_info, eps=kargs.eps, processing_shape=tsr_proc_shape, dtype_mode=dtype_mode
+    )
 
     return _rmsnorm_quant_single_core_kernel(
-        kargs,
-        tile_info,
-        constants,
-        in_tile_shard_hbm,
-        rmsn_gamma_hbm,
-        in_sc_hbm,
-        out_tile_shard_hbm,
-        pre_norm_gamma_hbm,
-        res_tile_shard_hbm,
-        res_out_shard_hbm,
+        kargs=kargs,
+        tile_info=tile_info,
+        constants=constants,
+        in_tsr_hbm=in_tile_shard_hbm,
+        rmsn_gamma_hbm=rmsn_gamma_hbm,
+        in_sc_hbm=in_sc_hbm,
+        out_tsr_hbm=out_tile_shard_hbm,
+        pre_norm_gamma_hbm=pre_norm_gamma_hbm,
+        res_tsr_hbm=res_tile_shard_hbm,
+        res_out_hbm=res_out_shard_hbm,
     )

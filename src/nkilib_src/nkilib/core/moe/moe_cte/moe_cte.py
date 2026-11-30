@@ -16,13 +16,14 @@
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Optional
+from typing import Any
 
 import nki
 import nki.language as nl
 
 from ....experimental.moe.moe_cte.bwmm_shard_on_block_v2 import bwmm_shard_on_block as bwmm_shard_on_block_v2
 from ...utils.common_types import ActFnType, ExpertAffinityScaleMode, QuantizationType
+from ...utils.logging import get_logger
 from .bwmm_shard_on_block import bwmm_shard_on_block
 from .bwmm_shard_on_block_mx import bwmm_shard_on_block_mx, bwmm_shard_on_block_mx_v2
 from .bwmm_shard_on_I import (
@@ -31,6 +32,8 @@ from .bwmm_shard_on_I import (
     blockwise_mm_shard_intermediate_dropping,
 )
 from .moe_cte_utils import BlockShardStrategy, SkipMode
+
+logger = get_logger("moe_cte")
 
 
 class MoECTEImplementation(Enum):
@@ -94,8 +97,8 @@ class QuantizationConfig(nl.NKIObject):
         )
     """
 
-    gate_up_proj_scale: Optional[nl.NkiTensor] = None
-    down_proj_scale: Optional[nl.NkiTensor] = None
+    gate_up_proj_scale: nl.NkiTensor | None = None
+    down_proj_scale: nl.NkiTensor | None = None
 
 
 @dataclass
@@ -214,7 +217,7 @@ class ShardOnIConfig(nl.NKIObject):
     expert_affinity_multiply_on_I: bool = False
 
     # shard_on_i_hybrid parameters
-    num_static_block: Optional[int] = None
+    num_static_block: int | None = None
 
 
 # =============================================================================
@@ -276,72 +279,8 @@ class MoECTESpec(nl.NKIObject):
     """
 
     implementation: MoECTEImplementation
-    shard_on_block: Optional[ShardOnBlockConfig] = None
-    shard_on_I: Optional[ShardOnIConfig] = None
-
-
-@dataclass
-class MoECTEShardingSpecs(nl.NKIObject):
-    """
-    Internal specification with initialized defaults for MoE CTE kernel execution.
-
-    This class is used internally by moe_cte() to convert frozen, user-provided
-    MoECTESpec into a fully-initialized configuration. It ensures that the appropriate
-    config object (shard_on_block or shard_on_I) is populated with defaults based
-    on the selected implementation.
-
-    Users should not instantiate this class directly. Instead, create MoECTESpec
-    and pass it to moe_cte(), which handles the conversion internally.
-
-    Attributes:
-        implementation (MoECTEImplementation): Which implementation variant to use.
-            Copied from the input MoECTESpec.
-
-        shard_on_block (ShardOnBlockConfig, optional): Config for block-sharding implementations.
-            Initialized with ShardOnBlockConfig() defaults if the implementation is
-            shard_on_block, shard_on_block_mx or shard_on_block_mx_v2 and no config was provided.
-
-        shard_on_I (ShardOnIConfig, optional): Config for I-sharding implementations.
-            Initialized with ShardOnIConfig() defaults if the implementation is
-            shard_on_i, shard_on_i_hybrid, or shard_on_i_dropping and no config was provided.
-
-    Example:
-        # Internal usage within moe_cte():
-        def moe_cte(..., spec: MoECTESpec, ...):
-            sharding_spec = MoECTEShardingSpecs(spec)  # Converts and initializes defaults
-            if sharding_spec.implementation == MoECTEImplementation.shard_on_i:
-                cfg = sharding_spec.shard_on_I  # Guaranteed to be non-None
-                ...
-    """
-
-    implementation: MoECTEImplementation
-    shard_on_block: Optional[ShardOnBlockConfig] = None
-    shard_on_I: Optional[ShardOnIConfig] = None
-
-    def __init__(self, spec: MoECTESpec):
-        self.implementation = spec.implementation
-        self.shard_on_block = None
-        self.shard_on_I = None
-
-        if (
-            spec.implementation == MoECTEImplementation.shard_on_block
-            or spec.implementation == MoECTEImplementation.shard_on_block_mx
-            or spec.implementation == MoECTEImplementation.shard_on_block_mx_v2
-        ):
-            if spec.shard_on_block is None:
-                self.shard_on_block = ShardOnBlockConfig()
-            else:
-                self.shard_on_block = spec.shard_on_block
-
-        elif (
-            spec.implementation == MoECTEImplementation.shard_on_i
-            or spec.implementation == MoECTEImplementation.shard_on_i_hybrid
-            or spec.implementation == MoECTEImplementation.shard_on_i_dropping
-        ):
-            if spec.shard_on_I is None:
-                self.shard_on_I = ShardOnIConfig()
-            else:
-                self.shard_on_I = spec.shard_on_I
+    shard_on_block: ShardOnBlockConfig | None = None
+    shard_on_I: ShardOnIConfig | None = None
 
 
 @nki.jit
@@ -354,31 +293,31 @@ def moe_cte(
     block_to_expert: nl.NkiTensor,
     block_size: int,
     spec: MoECTESpec,
-    conditions: Optional[nl.NkiTensor] = None,
-    gate_and_up_proj_bias: Optional[nl.NkiTensor] = None,
-    down_proj_bias: Optional[nl.NkiTensor] = None,
-    quantization_config: Optional[QuantizationConfig] = None,
-    gate_up_proj_scale: Optional[nl.NkiTensor] = None,
-    down_proj_scale: Optional[nl.NkiTensor] = None,
-    gate_up_activations_T: Optional[nl.NkiTensor] = None,
-    down_activations: Optional[nl.NkiTensor] = None,
+    conditions: nl.NkiTensor | None = None,
+    gate_and_up_proj_bias: nl.NkiTensor | None = None,
+    down_proj_bias: nl.NkiTensor | None = None,
+    quantization_config: QuantizationConfig | None = None,
+    gate_up_proj_scale: nl.NkiTensor | None = None,
+    down_proj_scale: nl.NkiTensor | None = None,
+    gate_up_activations_T: nl.NkiTensor | None = None,
+    down_activations: nl.NkiTensor | None = None,
     activation_function: ActFnType = ActFnType.SiLU,
-    skip_dma: Optional[SkipMode] = None,
+    skip_dma: SkipMode | None = None,
     compute_dtype: Any = nl.bfloat16,
     is_tensor_update_accumulating: bool = True,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.POST_SCALE,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
     # Per-expert STATIC_MX input scales. The per-expert weight scales reuse the existing
     # gate_up_proj_scale / down_proj_scale tensors (gate/up packed [E, 2, 1], down [E, 1]).
-    gate_up_in_scale: Optional[nl.NkiTensor] = None,
-    down_in_scale: Optional[nl.NkiTensor] = None,
+    gate_up_in_scale: nl.NkiTensor | None = None,
+    down_in_scale: nl.NkiTensor | None = None,
     # shard_on_block_mx only: [1, 1] int32 expert-parallel rank of this instance; required on the
     # packed-affinity path (the kernel derives its global expert base as ep_rank * E_local on-device).
-    ep_rank: Optional[nl.NkiTensor] = None,
-    accumulation_dtype=None,
+    ep_rank: nl.NkiTensor | None = None,
+    accumulation_dtype: nl.DType | None = None,
     skip_gate_proj: bool = False,
 ):
     """
@@ -386,6 +325,11 @@ def moe_cte(
 
     Dispatches to appropriate implementation based on spec.implementation. Supports multiple
     sharding strategies and quantization modes for different hardware targets.
+    shard_on_block, shard_on_i, shard_on_i_hybrid and shard_on_i_dropping are labeled TRN2 variants in
+    MoECTEImplementation, and shard_on_block_mx and shard_on_block_mx_v2 are labeled MxFP4/MxFP8 TRN3 variants.
+    The kernels do not check the platform. Some assert the shard count, and the hybrid kernel requires exactly 2 shards.
+    This entry point does not dispatch shard_on_i_mx or shard_on_i_mx_hybrid.
+    TODO: Specify intended usage range
 
     Dimensions:
         T: Total number of input tokens
@@ -405,8 +349,9 @@ def moe_cte(
         block_size (int): Number of tokens per block
         spec (MoECTESpec): Implementation selection and configuration
         conditions (nl.NkiTensor, optional): [N+1], Block padding indicators (HYBRID, BLOCK_MX)
-        gate_and_up_proj_bias (nl.NkiTensor, optional): Bias for gate/up projections
-        down_proj_bias (nl.NkiTensor, optional): Bias for down projection
+        gate_and_up_proj_bias (nl.NkiTensor, optional): [E, 2, I_TP], Bias for gate/up projections.
+            MX implementations use their own layouts (see the shard_on_i_mx and shard_on_block_mx kernels)
+        down_proj_bias (nl.NkiTensor, optional): [E, H], Bias for down projection
         quantization_config (QuantizationConfig, optional): Quantization scales configuration
         gate_up_proj_scale (nl.NkiTensor, optional): Direct scale tensor for gate/up weights.
             Takes precedence over quantization_config. Use for MX quantization to avoid
@@ -415,8 +360,8 @@ def moe_cte(
         down_proj_scale (nl.NkiTensor, optional): Direct scale tensor for down weights.
             Takes precedence over quantization_config. Under STATIC_MX this instead
             carries the per-expert down weight scale as [E, 1].
-        gate_up_activations_T (nl.NkiTensor, optional): Storage for gate/up activations
-        down_activations (nl.NkiTensor, optional): Storage for down activations
+        gate_up_activations_T (nl.NkiTensor, optional): [N, 2, I_TP, B], Written only by shard_on_i_hybrid, if provided. The other implementations ignore it. Set to None.
+        down_activations (nl.NkiTensor, optional): [N, B, H], Written only by shard_on_i_hybrid, if provided. The other implementations ignore it. Set to None.
         activation_function (ActFnType): Activation function type (default: SiLU)
         skip_dma (SkipMode): DMA skip configuration
         compute_dtype (nki.dtype): Data type for computations (default: bfloat16)
@@ -426,10 +371,22 @@ def moe_cte(
         gate_clamp_lower_limit (float, optional): Lower clamp for gate projection
         up_clamp_upper_limit (float, optional): Upper clamp for up projection
         up_clamp_lower_limit (float, optional): Lower clamp for up projection
-        gate_up_in_scale, down_in_scale (nl.NkiTensor, optional): Per-expert STATIC_MX
-            input quant scales for the gate/up and down projections respectively.
-            Only used by shard_on_block_mx under STATIC_MX. (The matching weight
+        gate_up_in_scale (nl.NkiTensor, optional): [E, 1] or [E] (one scalar per expert), Per-expert STATIC_MX
+            input quant scale for the gate/up projection.
+            Only used by shard_on_block_mx and shard_on_block_mx_v2 under STATIC_MX. (The matching weight
             dequant scales reuse gate_up_proj_scale / down_proj_scale.)
+        down_in_scale (nl.NkiTensor, optional): [E, 1] or [E] (one scalar per expert), Per-expert STATIC_MX
+            input quant scale for the down projection.
+            Only used by shard_on_block_mx and shard_on_block_mx_v2 under STATIC_MX. (The matching weight
+            dequant scales reuse gate_up_proj_scale / down_proj_scale.)
+        ep_rank (nl.NkiTensor, optional): [1, 1] int32, Expert-parallel rank of this instance. Only used by
+            shard_on_block_mx and shard_on_block_mx_v2, where it is required on the packed-affinity path
+            (expert_affinities_masked is None).
+        accumulation_dtype (nki.dtype, optional): Data type of the cross-block accumulation of partial outputs in shard_on_i.
+            For shard_on_i_hybrid and shard_on_i_dropping it only sets the on-chip partial and reduction dtype.
+            Defaults to the dtype of hidden_states when None.
+        skip_gate_proj (bool): Skip the gate projection and compute only the up projection (default: False).
+            Currently not forwarded to any kernel by this entry point.
 
     Returns:
         output (nl.NkiTensor): Expert-processed token representations in HBM
@@ -462,7 +419,7 @@ def moe_cte(
         skip_dma = SkipMode(False, False)
 
     sharding_spec = MoECTEShardingSpecs(spec)
-    print(f"spec: {sharding_spec}")
+    logger.info(f"spec: {sharding_spec}")
 
     # Extract quantization scales: direct params take precedence over config
     if gate_up_proj_scale is None or down_proj_scale is None:
@@ -473,7 +430,7 @@ def moe_cte(
             down_proj_scale = quant_cfg.down_proj_scale
 
     if sharding_spec.implementation == MoECTEImplementation.shard_on_block:
-        print(f"bwmm_shard_block_branch")
+        logger.info(f"bwmm_shard_block_branch")
         cfg = sharding_spec.shard_on_block or ShardOnBlockConfig()
         if cfg.non_overlapping_shards:
             return bwmm_shard_on_block_v2(
@@ -529,7 +486,7 @@ def moe_cte(
         )
 
     elif sharding_spec.implementation == MoECTEImplementation.shard_on_i:
-        print(f"bwmm_shard_I_branch")
+        logger.info(f"bwmm_shard_I_branch")
         cfg = sharding_spec.shard_on_I or ShardOnIConfig()
         return blockwise_mm_baseline_shard_intermediate(
             hidden_states=hidden_states,
@@ -558,7 +515,7 @@ def moe_cte(
         )
 
     elif sharding_spec.implementation == MoECTEImplementation.shard_on_i_hybrid:
-        print(f"bwmm_shard_I_hybrid_branch")
+        logger.info(f"bwmm_shard_I_hybrid_branch")
         cfg = sharding_spec.shard_on_I or ShardOnIConfig()
         return blockwise_mm_baseline_shard_intermediate_hybrid(
             conditions=conditions,
@@ -660,3 +617,67 @@ def moe_cte(
             gate_up_in_scale=gate_up_in_scale,
             down_in_scale=down_in_scale,
         )
+
+
+@dataclass
+class MoECTEShardingSpecs(nl.NKIObject):
+    """
+    Internal specification with initialized defaults for MoE CTE kernel execution.
+
+    This class is used internally by moe_cte() to convert frozen, user-provided
+    MoECTESpec into a fully-initialized configuration. It ensures that the appropriate
+    config object (shard_on_block or shard_on_I) is populated with defaults based
+    on the selected implementation.
+
+    Users should not instantiate this class directly. Instead, create MoECTESpec
+    and pass it to moe_cte(), which handles the conversion internally.
+
+    Attributes:
+        implementation (MoECTEImplementation): Which implementation variant to use.
+            Copied from the input MoECTESpec.
+
+        shard_on_block (ShardOnBlockConfig, optional): Config for block-sharding implementations.
+            Initialized with ShardOnBlockConfig() defaults if the implementation is
+            shard_on_block, shard_on_block_mx or shard_on_block_mx_v2 and no config was provided.
+
+        shard_on_I (ShardOnIConfig, optional): Config for I-sharding implementations.
+            Initialized with ShardOnIConfig() defaults if the implementation is
+            shard_on_i, shard_on_i_hybrid, or shard_on_i_dropping and no config was provided.
+
+    Example:
+        # Internal usage within moe_cte():
+        def moe_cte(..., spec: MoECTESpec, ...):
+            sharding_spec = MoECTEShardingSpecs(spec)  # Converts and initializes defaults
+            if sharding_spec.implementation == MoECTEImplementation.shard_on_i:
+                cfg = sharding_spec.shard_on_I  # Guaranteed to be non-None
+                ...
+    """
+
+    implementation: MoECTEImplementation
+    shard_on_block: ShardOnBlockConfig | None = None
+    shard_on_I: ShardOnIConfig | None = None
+
+    def __init__(self, spec: MoECTESpec):
+        self.implementation = spec.implementation
+        self.shard_on_block = None
+        self.shard_on_I = None
+
+        if (
+            spec.implementation == MoECTEImplementation.shard_on_block
+            or spec.implementation == MoECTEImplementation.shard_on_block_mx
+            or spec.implementation == MoECTEImplementation.shard_on_block_mx_v2
+        ):
+            if spec.shard_on_block is None:
+                self.shard_on_block = ShardOnBlockConfig()
+            else:
+                self.shard_on_block = spec.shard_on_block
+
+        elif (
+            spec.implementation == MoECTEImplementation.shard_on_i
+            or spec.implementation == MoECTEImplementation.shard_on_i_hybrid
+            or spec.implementation == MoECTEImplementation.shard_on_i_dropping
+        ):
+            if spec.shard_on_I is None:
+                self.shard_on_I = ShardOnIConfig()
+            else:
+                self.shard_on_I = spec.shard_on_I

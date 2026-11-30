@@ -21,15 +21,16 @@ def mla_decode_attention_torch_ref(
     q_absorbed_sbuf: torch.Tensor,  # [P_MAX, n_latent_tiles, n_tokens, n_heads]
     q_pe_sbuf: torch.Tensor,  # [P_MAX, n_tokens, n_heads]
     kv_cache: torch.Tensor,  # [n_blocks, 1, block_size, kv_row_dim]
-    kv_row_cur: torch.Tensor,  # [n_tokens, kv_row_dim]
+    kv_row_cur: torch.Tensor | None,  # [n_tokens, kv_row_dim]
     prior_rows: torch.Tensor,  # [P_MAX, n_tokens, n_prior_tiles] int32
     prior_key_pos: torch.Tensor,  # [P_MAX, n_tokens, n_prior_tiles] fp32
     prior_rows_natural: torch.Tensor,  # [P_MAX, n_tokens, n_prior_tiles] uint32
     positions: torch.Tensor,  # [n_tokens] int32
-    out_absorb_w: torch.Tensor,  # [n_heads, v_head_dim, kv_lora_rank]
-    o_proj_w: torch.Tensor,  # [n_heads * v_head_dim, hidden]
+    out_absorb_w: torch.Tensor | None,  # [n_heads, v_head_dim, kv_lora_rank]
+    o_proj_w: torch.Tensor | None,  # [n_heads * v_head_dim, hidden]
     n_prior: int,
     softmax_scale: float,
+    softmax_stats: bool = False,
 ) -> dict[str, torch.Tensor]:
     """
     Reference for the MLA decode attention core over indexer-selected prior keys.
@@ -44,7 +45,7 @@ def mla_decode_attention_torch_ref(
 
     Returns:
         ``output_0``, ``[n_tokens, hidden]``, this rank's attention-block output before the cross-rank
-        all-reduce.
+        all-reduce. With ``softmax_stats``, the softmax partial instead, see ``_softmax_stats_partial``.
     """
 
     """
@@ -55,7 +56,7 @@ def mla_decode_attention_torch_ref(
     del prior_rows
 
     p_max, n_latent_tiles, n_tokens, n_heads = q_absorbed_sbuf.shape
-    kv_lora_rank = out_absorb_w.shape[2]
+    kv_lora_rank = n_latent_tiles * p_max if softmax_stats else out_absorb_w.shape[2]
     qk_rope_dim = kv_cache.shape[3] - kv_lora_rank
     out_dtype = q_absorbed_sbuf.dtype
 
@@ -69,6 +70,9 @@ def mla_decode_attention_torch_ref(
     key_pos = _to_key_order(prior_key_pos, n_prior).float()
 
     cache_rows = kv_cache.reshape(-1, kv_cache.shape[3]).float()
+    if softmax_stats:
+        keep = key_pos < positions.float().unsqueeze(1)
+        return _softmax_stats_partial(q_absorbed, q_pe, cache_rows[rows], keep, qk_rope_dim, softmax_scale)
     keys = torch.cat([cache_rows[rows], kv_row_cur.float().unsqueeze(1)], dim=1)
     k_pe, kv_latent = keys[..., :qk_rope_dim], keys[..., qk_rope_dim:]
 
@@ -88,6 +92,36 @@ def mla_decode_attention_torch_ref(
     output = attn.reshape(n_tokens, -1) @ o_proj_w.float()
 
     return {"output_0": output.to(out_dtype)}
+
+
+def _softmax_stats_partial(
+    q_absorbed: torch.Tensor,  # [n_tokens, n_heads, kv_lora_rank]
+    q_pe: torch.Tensor,  # [n_tokens, n_heads, qk_rope_dim]
+    keys: torch.Tensor,  # [n_tokens, n_prior, kv_row_dim]
+    keep: torch.Tensor,  # [n_tokens, n_prior] bool
+    qk_rope_dim: int,
+    softmax_scale: float,
+) -> dict[str, torch.Tensor]:
+    """
+    The softmax-stats partial over the kept selected keys, in float64 since both outputs are fp32.
+
+    Returns ``output_0``, the normalized latent output ``[n_tokens, n_heads, kv_lora_rank]``, and ``output_1``, the
+    ``[2, n_tokens, n_heads]`` max and ``sum(exp(score - max))``. A token with no kept key gets zeros and a max of -inf.
+    """
+
+    q_absorbed, q_pe, keys = q_absorbed.double(), q_pe.double(), keys.double()
+    k_pe, kv_latent = keys[..., :qk_rope_dim], keys[..., qk_rope_dim:]
+    scores = softmax_scale * (
+        torch.einsum("thc,tsc->ths", q_absorbed, kv_latent) + torch.einsum("thr,tsr->ths", q_pe, k_pe)
+    )
+    scores = scores.masked_fill(~keep.unsqueeze(1), float("-inf"))
+
+    score_max = scores.amax(dim=-1)
+    weights = torch.exp(scores - score_max.nan_to_num(neginf=0.0).unsqueeze(-1))
+    exp_sum = weights.sum(dim=-1)
+    # A kept key's sum is at least the max key's exp(0) = 1, so the clamp only zeroes an empty token's latent.
+    latent_out = torch.einsum("ths,tsc->thc", weights, kv_latent) / exp_sum.clamp(min=1.0).unsqueeze(-1)
+    return {"output_0": latent_out.float(), "output_1": torch.stack([score_max, exp_sum]).float()}
 
 
 def _to_key_order(table: torch.Tensor, n_prior: int) -> torch.Tensor:

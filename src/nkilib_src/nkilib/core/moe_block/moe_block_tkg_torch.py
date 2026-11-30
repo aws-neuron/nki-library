@@ -17,8 +17,6 @@
 Composes rmsnorm, router_topk, and moe_tkg subkernel torch refs.
 """
 
-from typing import Optional
-
 import numpy as np
 import torch
 
@@ -62,7 +60,7 @@ def moe_block_tkg_torch_ref(
     up_clamp_upper_limit=None,
     up_clamp_lower_limit=None,
     router_mm_dtype=None,
-    hidden_actual: Optional[int] = None,
+    hidden_actual: int | None = None,
     skip_router_logits: bool = False,
     is_all_expert: bool = False,
     rank_id=None,

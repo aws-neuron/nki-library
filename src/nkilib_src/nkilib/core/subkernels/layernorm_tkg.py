@@ -14,8 +14,6 @@
 
 """LayerNorm subkernel optimized for token generation (TKG) inference with LNC sharding support."""
 
-from typing import Optional, Tuple
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -23,7 +21,7 @@ from ..utils.allocator import SbufManager
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import get_verified_program_sharding_info
 from ..utils.logging import get_logger
-from ..utils.tiled_range import TiledRange
+from ..utils.tiled_range import TiledRange, TiledRangeIterator
 from .norm_tkg_utils import (
     load_gamma_to_sbuf,
     load_input_to_sbuf,
@@ -34,6 +32,9 @@ from .norm_tkg_utils import (
 # Heuristic threshold for sharding on BxS to halve computation at the cost of extra local collective
 SHARDING_THRESHOLD = 10
 
+# Core count (LNC size) for which BxS sharding is enabled
+_BXS_SHARDING_LNC_SIZE = 2
+
 # Tile size for BxS dimension processing
 BxS_FULL_TILE_SIZE = 512
 
@@ -42,11 +43,11 @@ def layernorm_tkg(
     input: nl.NkiTensor,
     gamma: nl.NkiTensor,
     output: nl.NkiTensor,
-    beta: Optional[nl.NkiTensor] = None,
+    beta: nl.NkiTensor | None = None,
     eps: float = 1e-6,
     shard_on_h: bool = False,
     use_heap_memory: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     """
     LayerNorm implementation optimized for inference token generation (decoding) phase.
@@ -137,10 +138,10 @@ def _layernorm_tkg_shard_on_bxs(
     input_view: nl.NkiTensor,
     gamma_view: nl.NkiTensor,
     output_view: nl.NkiTensor,
-    beta_view: Optional[nl.NkiTensor],
+    beta_view: nl.NkiTensor | None,
     eps: float = 1e-6,
     use_heap_memory: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     """
     LayerNorm with sharding on the BxS dimension.
@@ -161,7 +162,7 @@ def _layernorm_tkg_shard_on_bxs(
     Returns:
         None: Results written to output_view.
     """
-    BxS, H, H0, H1 = validate_shapes(input_view, gamma_view, output_view)
+    BxS, H, H0, H1 = validate_shapes(input_view=input_view, gamma_view=gamma_view, output_view=output_view)
 
     alloc_tensor = sbm.alloc_heap if use_heap_memory else sbm.alloc_stack
 
@@ -174,7 +175,7 @@ def _layernorm_tkg_shard_on_bxs(
     _, lnc, shard_id = get_verified_program_sharding_info("layernorm_tkg", (0, 1))
 
     num_shards = lnc
-    do_shard = num_shards == 2 and BxS > SHARDING_THRESHOLD and BxS % lnc == 0
+    do_shard = num_shards == _BXS_SHARDING_LNC_SIZE and BxS > SHARDING_THRESHOLD and BxS % lnc == 0
     if not do_shard:
         num_shards, shard_id = 1, 0
 
@@ -224,10 +225,10 @@ def _layernorm_tkg_shard_on_h(
     input_view: nl.NkiTensor,
     gamma_view: nl.NkiTensor,
     output_view: nl.NkiTensor,
-    beta_view: Optional[nl.NkiTensor],
+    beta_view: nl.NkiTensor | None,
     eps: float = 1e-6,
     use_heap_memory: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     """
     LayerNorm with sharding on the H (hidden) dimension.
@@ -248,7 +249,9 @@ def _layernorm_tkg_shard_on_h(
     Returns:
         None: Results written to output_view.
     """
-    BxS, H, H0, H1, shard_H, shard_H1 = validate_shapes_shard_on_h(input_view, gamma_view, output_view)
+    BxS, H, H0, H1, shard_H, shard_H1 = validate_shapes_shard_on_h(
+        input_view=input_view, gamma_view=gamma_view, output_view=output_view
+    )
 
     if output_view.buffer == nl.sbuf:
         output_sb_view = output_view
@@ -300,11 +303,11 @@ def _process_layernorm_tile(
     input_sb_view: nl.NkiTensor,
     gamma_sb_view: nl.NkiTensor,
     output_sb_view: nl.NkiTensor,
-    beta_sb_view: Optional[nl.NkiTensor],
+    beta_sb_view: nl.NkiTensor | None,
     zero_bias_view: nl.NkiTensor,
     eps_view: nl.NkiTensor,
     matmul_reduction_const_view: nl.NkiTensor,
-    bxs_tile: Tuple,
+    bxs_tile: TiledRangeIterator,
     hidden_actual: int,
     shard_on_h: bool,
     use_heap_memory: bool = False,
@@ -324,7 +327,7 @@ def _process_layernorm_tile(
         zero_bias_view (NkiTensor): [H0, 1], Zero bias for activation ops.
         eps_view (NkiTensor): [H0, 1], Epsilon value for numerical stability.
         matmul_reduction_const_view (NkiTensor): [H0, H0], Constant matrix for reduction (1/H).
-        bxs_tile (Tuple): Tile information containing index and size.
+        bxs_tile (TiledRangeIterator): Tile information containing index and size.
         hidden_actual (int): Actual hidden dimension size for mean calculation.
         shard_on_h (bool): If True, exchange partial sums between cores.
         use_heap_memory (bool): If True, allocate on heap; otherwise on stack.
@@ -346,7 +349,7 @@ def _process_layernorm_tile(
 
     kernel_assert(
         input_sb_view.shape == output_sb_view.shape,
-        "Input and output tensor shapes must match for LayerNorm processing",
+        f"Input and output tensor shapes must match for LayerNorm processing ({input_sb_view.shape=}, {output_sb_view.shape=})",
     )
     H0, BxS, H1 = input_sb_view.shape
 
@@ -415,7 +418,7 @@ def _process_layernorm_tile(
             (H0, BxS),
             dtype=inter_dtype,
             buffer=nl.psum,
-            address=(0, 1 * nl.tile_size.psum_fmax * 4),
+            address=(0, 1 * nl.tile_size.psum_bank_fmax * 4),
         )
 
     # Complete mean(x^2) via matmul with 1/H constant
@@ -497,7 +500,7 @@ def _process_layernorm_tile(
 def _layernorm_tkg_impl(
     input: nl.NkiTensor,
     gamma: nl.NkiTensor,
-    beta: Optional[nl.NkiTensor],
+    beta: nl.NkiTensor | None,
     output: nl.NkiTensor,
     num_H_shards: int,
     hidden_actual: int,

@@ -17,8 +17,8 @@
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.misc.gather import gather
-from nkilib_src.nkilib.experimental.misc.gather_torch import gather_torch_ref
+from nkilib.experimental.misc.gather import gather
+from nkilib.experimental.misc.gather_torch import gather_torch_ref
 
 from test.utils.common_dataclasses import CompilerArgs, Platforms
 from test.utils.pytest_parametrize import pytest_parametrize
@@ -45,13 +45,13 @@ def _output_tensors(kernel_input):
 
 PARAM_NAMES = "bs_slen, dim_size, top_k, dtype"
 TEST_PARAMS = [
-    (128, 512, 2, nl.bfloat16),
-    (128, 512, 2, nl.float32),
+    pytest.param(128, 512, 2, nl.bfloat16, marks=pytest.mark.fast),
+    pytest.param(128, 512, 2, nl.float32, marks=pytest.mark.fast),
     (256, 2048, 8, nl.bfloat16),
     (512, 1024, 4, nl.float32),
-    (1024, 4096, 2, nl.bfloat16),
-    (4096, 2880, 4, nl.bfloat16),
-    (4096, 2880, 4, nl.float32),
+    pytest.param(1024, 4096, 2, nl.bfloat16, marks=pytest.mark.fast),
+    pytest.param(4096, 2880, 4, nl.bfloat16, marks=pytest.mark.fast),
+    pytest.param(4096, 2880, 4, nl.float32, marks=pytest.mark.fast),
 ]
 
 
@@ -60,7 +60,6 @@ TEST_PARAMS = [
 class TestGatherKernel:
     """Test class for gather kernel."""
 
-    @pytest.mark.fast
     @pytest_parametrize(PARAM_NAMES, TEST_PARAMS)
     def test_gather(self, test_manager: Orchestrator, platform_target: Platforms, bs_slen, dim_size, top_k, dtype):
         is_bf16 = dtype == nl.bfloat16

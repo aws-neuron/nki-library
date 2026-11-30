@@ -63,8 +63,8 @@ import pytest
 import torch
 import torch.distributed as dist
 from nki.collectives import ReplicaGroup
-from nkilib_src.nkilib.experimental.collectives.distributed_adapter import get_pg
-from nkilib_src.nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.gpt_oss_decode_layer_dp_tp_ep import (
+from nkilib.experimental.collectives.distributed_adapter import get_pg
+from nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.gpt_oss_decode_layer_dp_tp_ep import (
     gpt_oss_decode_layer_dp_tp_ep_kernel,
 )
 

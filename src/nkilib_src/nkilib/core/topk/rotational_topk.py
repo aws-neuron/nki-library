@@ -18,7 +18,7 @@ Uses multi-stage rotation and reduction optimized for NeuronCore architecture.
 """
 
 from enum import Enum
-from typing import Optional, Tuple
+from typing import Any, Callable
 
 import nki
 import nki.isa as nisa
@@ -26,18 +26,20 @@ import nki.language as nl
 
 from ..max.cascaded_max_utils import predicated_folded_load, unfolded_store
 from ..utils.kernel_assert import kernel_assert
-from ..utils.kernel_helpers import get_verified_program_sharding_info
+from ..utils.kernel_helpers import get_ceil_aligned_size, get_verified_program_sharding_info
 from ..utils.rotation_matrix import build_rotation_matrix
 from .rotational_topk_utils import (
     HW_PARAMS,
     RotationalTopkConfig,
     TopkConfig,
+    _get_dtype_finite_max,
+    _rank_sort,
+    _rank_sort_supported,
     build_stage_offsets,
     build_unfold_matrix,
     chunked_nc_n_gather,
     create_rotational_topk_config,
     create_topk_config,
-    get_ceil_aligned_size,
     insert,
     naive_scanning_topk,
     pe_unfold_supported,
@@ -50,23 +52,20 @@ from .rotational_topk_utils import (
     validate_topk_input,
 )
 
-
-class SupportedTopkMethods(Enum):
-    """Enumeration of supported top-k algorithm methods."""
-
-    SCANNING = 0
-    CASCADED = 1
-    ROTATIONAL = 2
+# One row with an even vocab_size from this size on runs as the two halves of the row (see _rotational_topk_halves)
+_HALVES_MIN_VOCAB = 24576
 
 
 @nki.jit
-def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Find the k largest elements along the last dimension using rotational algorithm.
 
     This kernel implements a multi-stage rotational reduction algorithm that efficiently
     finds top-k elements by rotating local maxima across stages and accumulating results.
     The algorithm is optimized for NeuronCore architecture with support for LNC sharding.
+
+    TODO: Specify intended usage range
 
     Dimensions:
         B: Batch size
@@ -92,6 +91,9 @@ def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> Tuple[nl
         - HW constraints:
             * vocab_size/n_stages must be <= 2^14 (DVE instruction limit)
         - Supports tiling over BxS dimension when BxS > 128
+        - One row with an even vocab_size of at least _HALVES_MIN_VOCAB runs as the two halves of the row in one
+          tile, then a rank sort of their merged candidates (see _rotational_topk_halves); its output is sorted
+          whatever config.sorted says
         - Tested range: vocab_size up to 151,936, k up to 2,048, batch up to 1,024
 
     Pseudocode:
@@ -102,6 +104,10 @@ def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> Tuple[nl
         # Handle single-stage case
         if n_stages == 1:
             return naive_scanning_topk(inp, config.topk_config)
+
+        # One long row: the two halves of the row as the two rows of one tile
+        if halves_config is not None:
+            return _rotational_topk_halves(inp, config, halves_config)
 
         # Multi-stage rotational algorithm per tile
         value, global_index = _topk_rotated_core(inp, config, n_programs, program_id)
@@ -116,14 +122,17 @@ def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> Tuple[nl
 
         return topk_values, topk_indices
     """
-    validate_topk_input(inp, n_fold=config.n_stages, local_top_k_per_stage=config.local_top_k_per_stage)
+    validate_topk_input(inp=inp, n_fold=config.n_stages, local_top_k_per_stage=config.local_top_k_per_stage)
     validate_config(config.topk_config)
 
     # Query runtime shard info (replaces the old config.update_shard_info() call).
     # prg_id and n_prgs must come from the NKI runtime context inside the kernel,
     # not from config construction time outside the kernel.
     shard_info = get_verified_program_sharding_info("topk", (0, 1), 2)
-    kernel_assert(shard_info[1] == config.n_prgs or config.BxS == 1, "n_prgs mismatch")
+    kernel_assert(
+        shard_info[1] == config.n_prgs or config.BxS == 1,
+        f"n_prgs mismatch ({shard_info[1]=}, {config.n_prgs=}, {config.BxS=})",
+    )
     if config.BxS > 1:
         n_prgs = shard_info[1]
         prg_id = shard_info[2]
@@ -151,8 +160,7 @@ def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> Tuple[nl
         idx_sb = nl.ndarray((tile_rows, true_k), dtype=index_dtype, buffer=nl.sbuf)
         nisa.iota(idx_sb, [[1, true_k]], offset=0)
 
-        n_full_tiles = BxS // tile_rows
-        remainder = BxS % tile_rows
+        n_full_tiles, remainder = divmod(BxS, tile_rows)
         for tile_idx in nl.affine_range(n_full_tiles):
             nisa.dma_copy(dst=topk_indices[nl.ds(tile_idx * tile_rows, tile_rows), :], src=idx_sb)
         if remainder > 0:
@@ -183,6 +191,10 @@ def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> Tuple[nl
         topk_values, topk_indices = naive_scanning_topk(inp=inp, topk_config=runtime_topk_config)
         return topk_values, topk_indices
 
+    halves_config = _halves_config(config, inp.dtype)
+    if halves_config is not None:
+        return _rotational_topk_halves(inp, config, halves_config)
+
     topk_values = nl.ndarray(output_shape, dtype=inp.dtype, buffer=nl.shared_hbm)
     topk_indices = nl.ndarray(output_shape, dtype=index_dtype, buffer=nl.shared_hbm)
 
@@ -206,7 +218,7 @@ def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> Tuple[nl
     rotation_f32 = nl.ndarray((total_partition_dim, total_partition_dim), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=rotation_f32, src=rotation, engine=nisa.vector_engine)
     if use_pe_reshape:
-        unfold_sel = build_unfold_matrix(n_stages, tile_size, inp.dtype)
+        unfold_sel = build_unfold_matrix(n_stages=n_stages, bxs_size=tile_size, dtype=inp.dtype)
         if inp.dtype == nl.float32:
             unfold_sel_f32 = unfold_sel
         else:
@@ -221,7 +233,7 @@ def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> Tuple[nl
         offset=0,
     )
 
-    stage_offsets = build_stage_offsets(n_stages, tile_size, stage_free_size)
+    stage_offsets = build_stage_offsets(n_stages=n_stages, bxs_size=tile_size, stage_free_size=stage_free_size)
 
     # Stage offsets on the Scalar engine (idle in the preamble) so the in-order Vector queue does
     # not hold the first max8 behind the index table, which is only needed by the first gather.
@@ -249,7 +261,7 @@ def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> Tuple[nl
         tile_batch_start = lnc_batch_start + tile_idx * tile_size
         tile_batch_end = min(tile_batch_start + tile_size, min(lnc_batch_start + config.per_lnc_BxS, BxS))
 
-        value, global_index = _topk_rotated_core(
+        value, global_index, last_index_rotation = _topk_rotated_core(
             inp=inp,
             config=config,
             batch_start=tile_batch_start,
@@ -266,26 +278,27 @@ def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> Tuple[nl
         if sorted_flag:
             if use_pe_reshape:
                 flat_value, flat_index = unfold_with_pe(
-                    value,
-                    global_index,
-                    unfold_sel,
-                    unfold_sel_f32,
-                    n_stages,
-                    flat_value_buf[sbuf_slice, :],
-                    flat_index_buf[sbuf_slice, :],
+                    value=value,
+                    global_index=global_index,
+                    sel=unfold_sel,
+                    sel_f32=unfold_sel_f32,
+                    n_stages=n_stages,
+                    flat_value=flat_value_buf[sbuf_slice, :],
+                    flat_index=flat_index_buf[sbuf_slice, :],
                 )
             else:
-                flat_value = reshape_with_dma(value, config.n_stages, dtype=inp.dtype)
-                flat_index = reshape_with_dma(global_index, config.n_stages, dtype=index_dtype)
+                flat_value = reshape_with_dma(src=value, fold_factor=config.n_stages, dtype=inp.dtype)
+                flat_index = reshape_with_dma(src=global_index, fold_factor=config.n_stages, dtype=index_dtype)
 
-            trimmed_val, trimmed_idx = sort(
-                flat_value,
-                flat_index,
-                true_k,
-                sort_val_buf[sbuf_slice, :],
-                sort_idx_buf[sbuf_slice, :],
-                sort_gidx_buf[sbuf_slice, :],
-            )
+            # Up to _RANK_SORT_MAX_ROWS rows: rank the candidates of each row on all 128 partitions instead of
+            # ceil(k / 8) dependent max8 passes.
+            sort_bufs = (sort_val_buf[sbuf_slice, :], sort_idx_buf[sbuf_slice, :], sort_gidx_buf[sbuf_slice, :])
+            if _rank_sort_supported(tile_bxs, flat_value.shape[1], true_k):
+                trimmed_val, trimmed_idx = _rank_sort(
+                    flat_value, flat_index, true_k, *sort_bufs, after=last_index_rotation
+                )
+            else:
+                trimmed_val, trimmed_idx = sort(flat_value, flat_index, true_k, *sort_bufs)
             nisa.dma_copy(dst=topk_indices[hbm_slice, :true_k], src=trimmed_idx[sbuf_slice, :true_k])
             nisa.dma_copy(dst=topk_values[hbm_slice, :true_k], src=trimmed_val[sbuf_slice, :true_k])
         else:
@@ -293,20 +306,194 @@ def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> Tuple[nl
             nisa.tensor_copy(dst=global_index_int, src=global_index)
 
             unfolded_store(
-                global_index_int[:, :],
-                topk_indices,
+                sbuf=global_index_int[:, :],
+                data_hbm=topk_indices,
                 fold_factor=config.n_stages,
                 batch_start=tile_batch_start,
                 batch_end=tile_batch_end,
             )
             unfolded_store(
-                value[:, :],
-                topk_values,
+                sbuf=value[:, :],
+                data_hbm=topk_values,
                 fold_factor=config.n_stages,
                 batch_start=tile_batch_start,
                 batch_end=tile_batch_end,
             )
 
+    return topk_values, topk_indices
+
+
+class SupportedTopkMethods(Enum):
+    """Enumeration of supported top-k algorithm methods."""
+
+    SCANNING = 0
+    CASCADED = 1
+    ROTATIONAL = 2
+
+
+def _halves_config(config: RotationalTopkConfig, dtype: nl.DType) -> RotationalTopkConfig | None:
+    """
+    Configuration of the two-row problem that _rotational_topk_halves splits a one-row input into.
+
+    Returns None when the split does not apply: more than one row, an odd vocab_size or one below _HALVES_MIN_VOCAB,
+    a dtype without a known finite range, or half geometry whose 2 * n candidates the TensorE un-fold or the rank
+    sort cannot take.
+
+    Args:
+        config (RotationalTopkConfig): Configuration of the one-row problem
+        dtype (nl.DType): Data type of the input tensor (config.inp_dtype may be a numpy dtype)
+
+    Returns:
+        RotationalTopkConfig | None: Configuration for a [2, vocab_size / 2] input, or None
+    """
+    vocab_size = config.vocab_size
+    half_vocab, vocab_remainder = divmod(vocab_size, 2)
+    k = config.orig_k
+    if config.BxS != 1 or vocab_remainder != 0 or vocab_size < _HALVES_MIN_VOCAB or k >= half_vocab:
+        return None
+    if _get_dtype_finite_max(dtype) is None:
+        return None
+    half_topk_config = create_topk_config(
+        inp_shape=(2, 1, half_vocab), inp_dtype=config.inp_dtype, k=k, sorted=True, num_programs=1
+    )
+    half_config = create_rotational_topk_config(inp_shape=(2, half_vocab), topk_config=half_topk_config)
+    n_candidates = half_config.n_stages * half_config.local_top_k_per_stage
+    if (
+        half_config.n_stages < 2
+        or half_config.tile_size != 2
+        or half_config.n_bxs_tiles != 1
+        or not pe_unfold_supported(half_config.n_stages, half_config.local_top_k_per_stage)
+        or not _rank_sort_supported(1, 2 * n_candidates, k)
+    ):
+        return None
+    return half_config
+
+
+def _rotational_topk_halves(
+    inp: nl.NkiTensor, config: RotationalTopkConfig, half_config: RotationalTopkConfig
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
+    """
+    Top-k of one row as the two halves of the row in one tile, then a rank sort of their merged candidates.
+
+    The halves are reduced side by side on twice the partitions, so each stage's max8 and match_replace8 cover half
+    as many elements. Their n candidates each, with indices into the whole row, are un-folded and merged into one
+    row by 0/1 selection matmuls, and _rank_sort sorts the k largest of the 2 * n.
+
+    The 0/1 matmuls of the stages, the un-fold and the merge multiply every candidate but one by zero, and zero
+    times an infinity is NaN. A row that is -inf except for a few values would then reach -inf candidates on more
+    partitions than as one row, so the input is clamped to the finite range of its dtype first: the result is
+    exact whenever the k largest values are finite (and above the folded load's padding value), and +inf comes
+    back as the largest finite value.
+
+    Args:
+        inp (nl.NkiTensor): [1, V], Input row in HBM
+        config (RotationalTopkConfig): Configuration of the one-row problem
+        half_config (RotationalTopkConfig): Configuration of the two-half problem, from _halves_config
+
+    Returns:
+        Tuple[nl.NkiTensor, nl.NkiTensor]: A tuple containing:
+            - topk_values: [1, k], Top-k values, sorted
+            - topk_indices: [1, k], Indices of the top-k values in the row
+    """
+    true_k = config.orig_k
+    index_dtype = config.topk_config.index_dtype
+    half_vocab = half_config.vocab_size
+    n_stages = half_config.n_stages
+    local_k = half_config.local_top_k_per_stage
+    stage_free_size = half_config.stage_free_size
+    n_partitions = 2 * n_stages
+    n_candidates = n_stages * local_k  # per half
+
+    rotation = build_rotation_matrix(n_stages, 2, dtype=inp.dtype)
+    rotation_f32 = nl.ndarray((n_partitions, n_partitions), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=rotation_f32, src=rotation, engine=nisa.vector_engine)
+    unfold_sel = build_unfold_matrix(n_stages, 2, inp.dtype)
+    if inp.dtype == nl.float32:
+        unfold_sel_f32 = unfold_sel
+    else:
+        unfold_sel_f32 = nl.ndarray((n_partitions, n_partitions), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=unfold_sel_f32, src=unfold_sel, engine=nisa.vector_engine)
+
+    # Index table: position in the stage, plus the stage's offset in its half, plus the half's offset in the row
+    # (half h holds partitions [h * n_stages, (h + 1) * n_stages)), so the stages gather indices into the whole row
+    indices = nl.ndarray((n_partitions, stage_free_size + n_candidates), dtype=nl.float32)
+    nisa.iota(dst=indices[:, nl.ds(0, stage_free_size)], pattern=[[1, stage_free_size]], offset=0)
+    partition = nl.ndarray((n_partitions, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(dst=partition, pattern=[[0, 1]], offset=0, channel_multiplier=1)
+    half_offsets = nl.ndarray((n_partitions, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(
+        dst=half_offsets,
+        data=partition,
+        op0=nl.greater_equal,
+        operand0=float(n_stages),
+        op1=nl.multiply,
+        operand1=float(half_vocab),
+    )
+    offsets = nl.ndarray((n_partitions, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_tensor(
+        dst=offsets, data1=build_stage_offsets(n_stages, 2, stage_free_size), data2=half_offsets, op=nl.add
+    )
+    nisa.tensor_scalar(
+        dst=indices[:, nl.ds(0, stage_free_size)],
+        data=indices[:, nl.ds(0, stage_free_size)],
+        op0=nl.add,
+        operand0=offsets,
+        engine=nisa.scalar_engine,
+    )
+
+    # Buffers for after the stages, allocated before them (see rotational_topk)
+    sort_padded_k = get_ceil_aligned_size(true_k, HW_PARAMS.dve_max_alus)
+    sort_val_buf = nl.ndarray((1, sort_padded_k), dtype=inp.dtype, buffer=nl.sbuf)
+    sort_idx_buf = nl.ndarray((1, sort_padded_k), dtype=nl.uint32, buffer=nl.sbuf)
+    sort_gidx_buf = nl.ndarray((1, sort_padded_k), dtype=nl.uint32, buffer=nl.sbuf)
+    flat_value = nl.ndarray((2, n_candidates), dtype=inp.dtype, buffer=nl.sbuf)
+    flat_index = nl.ndarray((2, n_candidates), dtype=nl.float32, buffer=nl.sbuf)
+
+    value, global_index, last_index_rotation = _topk_rotated_core(
+        inp=inp.reshape((2, half_vocab)),
+        config=half_config,
+        batch_start=0,
+        batch_end=2,
+        rotation=rotation,
+        rotation_f32=rotation_f32,
+        indices=indices,
+        finite_max=_get_dtype_finite_max(inp.dtype),
+    )
+
+    unfold_with_pe(value, global_index, unfold_sel, unfold_sel_f32, n_stages, flat_value, flat_index)
+
+    # Merge the halves into one row of 2 * n candidates, half h in columns [h * n, (h + 1) * n)
+    sel_iota = nl.ndarray((2, 2), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(dst=sel_iota, pattern=[[-1, 2]], offset=0, channel_multiplier=1)
+    sel_f32 = nl.ndarray((2, 2), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=sel_f32, data=sel_iota, op0=nl.equal, operand0=0.0)
+    if inp.dtype == nl.float32:
+        sel = sel_f32
+    else:
+        sel = nl.ndarray((2, 2), dtype=inp.dtype, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=sel, src=sel_f32)
+    merged_value_ps = nl.ndarray((1, 2 * n_candidates), dtype=nl.float32, buffer=nl.psum)
+    merged_index_ps = nl.ndarray((1, 2 * n_candidates), dtype=nl.float32, buffer=nl.psum)
+    for half in nl.static_range(2):
+        nisa.nc_matmul(
+            merged_value_ps[:, nl.ds(half * n_candidates, n_candidates)], sel[0:2, half : half + 1], flat_value
+        )
+    for half in nl.static_range(2):
+        nisa.nc_matmul(
+            merged_index_ps[:, nl.ds(half * n_candidates, n_candidates)], sel_f32[0:2, half : half + 1], flat_index
+        )
+    merged_value = nl.ndarray((1, 2 * n_candidates), dtype=inp.dtype, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=merged_value, src=merged_value_ps, engine=nisa.scalar_engine)
+    merged_index = nl.ndarray((1, 2 * n_candidates), dtype=nl.uint32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=merged_index, src=merged_index_ps, engine=nisa.scalar_engine)
+
+    sorted_value, sorted_index = _rank_sort(
+        merged_value, merged_index, true_k, sort_val_buf, sort_idx_buf, sort_gidx_buf, after=last_index_rotation
+    )
+    topk_values = nl.ndarray((1, true_k), dtype=inp.dtype, buffer=nl.shared_hbm)
+    topk_indices = nl.ndarray((1, true_k), dtype=index_dtype, buffer=nl.shared_hbm)
+    nisa.dma_copy(dst=topk_indices[0:1, 0:true_k], src=sorted_index[0:1, 0:true_k])
+    nisa.dma_copy(dst=topk_values[0:1, 0:true_k], src=sorted_value[0:1, 0:true_k])
     return topk_values, topk_indices
 
 
@@ -318,7 +505,8 @@ def _topk_rotated_core(
     rotation: nl.NkiTensor,
     rotation_f32: nl.NkiTensor,
     indices: nl.NkiTensor,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+    finite_max: float | None = None,
+) -> tuple[nl.NkiTensor, nl.NkiTensor, nisa.NkiInstruction | None]:
     """
     Core rotational top-k algorithm implementation.
 
@@ -332,15 +520,22 @@ def _topk_rotated_core(
         config (RotationalTopkConfig): Configuration with algorithm parameters
         batch_start (int): Start index for batch tile
         batch_end (int): End index for batch tile
+        rotation (nl.NkiTensor): [N, N], Rotation matrix in the input dtype
+        rotation_f32 (nl.NkiTensor): [N, N], Rotation matrix in fp32, for the indices
+        indices (nl.NkiTensor): [N, stage_free_size + n_stages * local_top_k_per_stage], Index table (fp32)
+        finite_max (float | None): When set, the loaded input is clamped to [-finite_max, finite_max]
 
     Returns:
-        Tuple[nl.NkiTensor, nl.NkiTensor]: A tuple containing:
+        Tuple[nl.NkiTensor, nl.NkiTensor, nisa.NkiInstruction | None]: A tuple containing:
             - value: [total_partition_dim, local_top_k_per_stage], Top-k values
             - global_index: [total_partition_dim, local_top_k_per_stage], Global indices
+            - last_index_rotation: The last stage rotation's index matmul (None with one stage), for scheduling
 
     Pseudocode:
         # Initialize buffers with on-chip index generation
         values = folded_load(inp, n_stages)
+        if finite_max is not None:
+            values = clamp(values, -finite_max, finite_max)
         indices = iota(0..stage_free_size) + stage_offsets
         rotation_matrix = load_circulant_permutation(n_stages, BxS)
 
@@ -355,7 +550,7 @@ def _topk_rotated_core(
                 values[:, offset:offset+local_top_k] = rotated_vals
                 indices[:, offset:offset+local_top_k] = rotated_idx
 
-        return local_vals, global_idx
+        return local_vals, global_idx, last rotated_idx matmul
     """
     n_stages = config.n_stages
     local_top_k_per_stage = config.local_top_k_per_stage
@@ -387,6 +582,16 @@ def _topk_rotated_core(
     indices = indices[0:valid_pdim, :]
     rotation = rotation[0:valid_pdim, 0:valid_pdim]
     rotation_f32 = rotation_f32[0:valid_pdim, 0:valid_pdim]
+    if finite_max is not None:
+        nisa.tensor_scalar(
+            dst=values[:, 0:stage_free_size],
+            data=values[:, 0:stage_free_size],
+            op0=nl.maximum,
+            operand0=-finite_max,
+            op1=nl.minimum,
+            operand1=finite_max,
+            engine=nisa.vector_engine,
+        )
 
     # Per-stage (vals, local inds, global index) tensors alternate by stage parity so stage i's
     # match_replace8 does not WAR-wait on stage i-1's gather, nor stage i+1's max8 on stage i's rotation.
@@ -394,6 +599,7 @@ def _topk_rotated_core(
     stage_inds = nl.ndarray((valid_pdim, 2 * local_top_k_per_stage), dtype=HW_PARAMS.index_dtype, buffer=nl.sbuf)
     stage_gidx = nl.ndarray((valid_pdim, 2 * local_top_k_per_stage), dtype=indices.dtype, buffer=nl.sbuf)
 
+    last_index_rotation = None
     for stage_idx in nl.static_range(n_stages):
         offset = stage_free_size + (local_top_k_per_stage * stage_idx)
         parity_slice = nl.ds((stage_idx % 2) * local_top_k_per_stage, local_top_k_per_stage)
@@ -415,10 +621,10 @@ def _topk_rotated_core(
             # so the next stage's max8 input is ready early.
             rotate(dst=rotated, tensor=value, rotation_matrix=rotation)
             insert(tensor=values, values=rotated, offset=offset)
-            rotate(dst=rotated_index, tensor=global_index, rotation_matrix=rotation_f32)
+            last_index_rotation = rotate(dst=rotated_index, tensor=global_index, rotation_matrix=rotation_f32)
             insert(tensor=indices, values=rotated_index, offset=offset)
 
-    return value, global_index
+    return value, global_index, last_index_rotation
 
 
 SUPPORTED_TOPK_METHOD_MAPPING = {
@@ -427,7 +633,7 @@ SUPPORTED_TOPK_METHOD_MAPPING = {
 }
 
 
-def _kernel(fn):
+def _kernel(fn: Callable):
     """
     Decorator to create kernel wrapper with grid support.
 
@@ -444,8 +650,8 @@ def _kernel(fn):
     class Wrapper:
         __name__: str = "topk_kernel"
 
-        def __getitem__(self, grid):
-            def launcher(*args, **kw):
+        def __getitem__(self, grid: int | None):
+            def launcher(*args: Any, **kw: Any):
                 return fn(*args, **kw, lnc=grid)
 
             return launcher
@@ -459,8 +665,8 @@ def topk(
     k: int,
     sorted_flag: bool = True,
     method: SupportedTopkMethods = SupportedTopkMethods.ROTATIONAL,
-    lnc: Optional[int] = None,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+    lnc: int | None = None,
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Find the k largest elements along the last dimension of input tensor.
 

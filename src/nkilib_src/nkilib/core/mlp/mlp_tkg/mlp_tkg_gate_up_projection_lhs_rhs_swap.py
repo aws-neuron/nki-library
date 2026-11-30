@@ -17,7 +17,7 @@
 import nki.isa as nisa
 import nki.language as nl
 
-from ...utils.allocator import SbufManager
+from ...utils.allocator import SbufManager, sizeinbytes
 from ...utils.interleave_copy import interleave_copy
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import div_ceil, resolve_fp8_e4m3_dtype
@@ -28,6 +28,9 @@ from .mlp_tkg_constants import (
     MLPTKGConstantsGateUpTileCounts,
 )
 from .mlp_tkg_utils import _load_transposed_tile
+
+# Bytes per PSUM element (fp32). _psum_fmax counts fp32 elements per bank, so bank byte addresses scale by this.
+_PSUM_ELEMENT_SIZE_BYTES = sizeinbytes(nl.float32)
 
 
 def gate_up_projection_lhs_rhs_swap(
@@ -91,12 +94,21 @@ def gate_up_projection_lhs_rhs_swap(
     is_bias = bias is not None and dims.shard_id == 0
 
     if is_bias:
-        _load_transposed_tile(bias, bias_tile, I, I0, f"{op_name}_b", sbm)
+        _load_transposed_tile(
+            src_tensor=bias, dst_tile=bias_tile, total_size=I, tile_size=I0, op_name=f"{op_name}_b", sbm=sbm
+        )
 
     # ---------- Load dequant scale ----------
     if params.quant_params.is_quant_row():
         dequant_scale_1d = dequant_scale.select(dim=0, index=0)
-        _load_transposed_tile(dequant_scale_1d, dequant_tile, I, I0, f"{op_name}_dq", sbm)
+        _load_transposed_tile(
+            src_tensor=dequant_scale_1d,
+            dst_tile=dequant_tile,
+            total_size=I,
+            tile_size=I0,
+            op_name=f"{op_name}_dq",
+            sbm=sbm,
+        )
     # For 'up' projection, offset weight index to avoid anti-dependencies with gate weights.
     # The kernel shares weight tiles as a ring buffer so up weights load after gate weights.
     weight_base_idx = div_ceil(H, tiles.HTile) % num_allocated_w_tile if "up" in op_name else 0
@@ -110,14 +122,13 @@ def gate_up_projection_lhs_rhs_swap(
             dtype=nl.float32,
             name=f"{op_name}_{sbm.get_name_prefix()}_psum_{psum_idx}",
             buffer=nl.psum,
-            address=None if sbm.is_auto_alloc() else (0, psum_idx * dims._psum_fmax * 4),
+            address=None if sbm.is_auto_alloc() else (0, psum_idx * dims._psum_fmax * _PSUM_ELEMENT_SIZE_BYTES),
         )
         result_psums.append(result_psum)
 
     # ---------- Matrix multiplication ----------
     # Gate Up Projection
     for hidden_tiles in TiledRange(H, tiles.HTile):
-        # Compute start offset
         h_start_offset = hidden_tiles.index * (tiles.HTile // H0)
 
         # Load weight tile [HTile, I] → SBUF layout [H0, HTile/H0, I]
@@ -126,7 +137,6 @@ def gate_up_projection_lhs_rhs_swap(
         weight_view = weight.reshape_dim(dim=0, shape=(H0, dims.H1_shard)).slice(
             dim=1, start=h_start_offset, end=h_start_offset + h1_size
         )
-        # Slice weight tile for this hidden tile
         weight_sb_tile_slice = weight_tiles[weight_idx].slice(dim=1, start=0, end=h1_size).slice(dim=2, start=0, end=I)
 
         nisa.dma_copy(
@@ -148,7 +158,6 @@ def gate_up_projection_lhs_rhs_swap(
 
     # ---------- Accumulate partial PSUMs to output ----------
     for i_tile in TiledRange(I, I0):
-        # Set tile view for dequant tile
         dequant_tile_view = None
         if params.quant_params.is_quant():
             dequant_tile_view = dequant_tile.slice(dim=0, start=0, end=i_tile.size)
@@ -207,8 +216,19 @@ def run_gate_up_projection_lhs_rhs_swap(
     This is the `else` branch of `process_gate_up_projection` when
     `params.use_tkg_gate_up_proj_column_tiling` is False.
 
+    Args:
+        hidden (nl.NkiTensor): Hidden tensor, sliced along its T dim from T_offset to T_offset + dims.T.
+        output (nl.NkiTensor): Not read or written in this function.
+        params (MLPParameters): MLP parameters. Provide the Gate and Up weights, quantization and tiling options.
+        dims (MLPTKGConstantsDimensionSizes): Dimension sizes of the MLP.
+        sbm (SbufManager): SBUF manager used for allocations.
+        T_offset (int): Start offset along the T dim of hidden.
+        share_memory_scope (bool): Passed to the Gate/Up tile calculation. When True, or when sbm is auto-allocating, the old sharding shape is used.
+
     Returns:
         tiles, gate_sb_view, up_sb_view, gate_up_recv
+
+        tuple: tiles is an MLPTKGConstantsGateUpTileCounts. gate_sb_view and up_sb_view are fp32 SBUF tensors of shape (I0, ceil(I / I0), T), where gate_sb_view is None when params.skip_gate_proj is set. gate_up_recv is the fp32 receive buffer, None unless dims.num_shards > 1.
     """
     gate_w, up_w = params.gate_proj_weights_tensor, params.up_proj_weights_tensor
     gate_b, up_b, gate_w_scale, up_w_scale = prepare_gate_up_bias_and_scale(params, dims)
@@ -333,12 +353,12 @@ def run_gate_up_projection_lhs_rhs_swap(
     for i_tile in TiledRange(dims.I, I_tiling_size):
         I_start = i_tile.start_offset
         I_end = i_tile.end_offset
-        num_total_128_I_tiles = div_ceil(i_tile.size, dims.I0)
+        num_total_I0_tiles = div_ceil(i_tile.size, dims.I0)
 
         up_w_view = up_w_h_sharded.slice(dim=1, start=I_start, end=I_end)
         up_b_view = up_b.slice(dim=0, start=I_start, end=I_end) if up_b is not None else None
         i1_start = I_start // dims.I0
-        i1_end = i1_start + num_total_128_I_tiles
+        i1_end = i1_start + num_total_I0_tiles
         up_out_view = up_sb_view.slice(dim=1, start=i1_start, end=i1_end)
 
         if not params.skip_gate_proj:

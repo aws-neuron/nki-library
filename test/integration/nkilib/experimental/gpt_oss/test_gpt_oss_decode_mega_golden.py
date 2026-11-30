@@ -127,8 +127,8 @@ from .mxfp4_dense_adapter import (
 # signatures agree except for optional params a variant may not carry (only c128
 # takes the packed metadata), so the refs align to the loaded entry.
 _GIGA_VARIANTS = {
-    "c128": "nkilib_src.nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.gpt_oss_decode_layer_dp_tp_ep",
-    "c512": "nkilib_src.nkilib.models.gpt_oss.c512_giga_kernel.experimental.gpt_oss.gpt_oss_decode_layer_dp_tp_ep",
+    "c128": "nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.gpt_oss_decode_layer_dp_tp_ep",
+    "c512": "nkilib.models.gpt_oss.c512_giga_kernel.experimental.gpt_oss.gpt_oss_decode_layer_dp_tp_ep",
 }
 # Comma-separated selection; unknown names fail loudly at parametrize time (below).
 _GIGA_SEL = [v.strip() for v in os.environ.get("VLLM_NEURON_MEGA_GIGA", "c128").split(",") if v.strip()]
@@ -170,6 +170,11 @@ _SHARE_LAYER_INPUTS = _env_enabled("VLLM_NEURON_MEGA_SHARE_LAYER_INPUTS")
 _INPUT_CACHE_DIR = os.environ.get("VLLM_NEURON_MEGA_INPUT_CACHE_DIR", "").strip()
 _INPUT_CACHE_TAG = os.environ.get("VLLM_NEURON_MEGA_INPUT_CACHE_TAG", "default")
 _REUSE_INPUT_ARTIFACTS = os.environ.get("VLLM_NEURON_MEGA_REUSE_INPUT_ARTIFACTS", "").strip()
+# Hardware-hold budget of the capture in seconds, passed as InferenceArgs.hold_budget_seconds; unset keeps the
+# harness default. A full-scale profile that saves every rank's outputs can need far longer than the default.
+_HOLD_BUDGET_SECONDS = (
+    int(os.environ["MEGA_HOLD_BUDGET_SECONDS"]) if os.environ.get("MEGA_HOLD_BUDGET_SECONDS") else None
+)
 
 # Runtime env vars forwarded to every worker process (the harness passes only
 # InferenceArgs.env_vars through; ambient env does not reach the workers).
@@ -515,7 +520,8 @@ _SWIGLU_ALPHA = 1.702
 _GATE_CLAMP_UPPER = 7.0
 _UP_CLAMP_UPPER = 8.0
 _UP_CLAMP_LOWER = -6.0
-_BLOCK_LEN = 128  # block (page) size; matches the production decode configuration
+# KV page size; 128 = the production decode configuration. MEGA_KV_BLOCK_LEN=<n> overrides it for experiments.
+_BLOCK_LEN = int(os.environ.get("MEGA_KV_BLOCK_LEN", "128"))
 _SLIDING_WINDOW = 128  # real 20B SWA window (even layers)
 _P_MAX = 128  # attention kernel partition-tile size (S_ctx must be a multiple)
 _MX = nl.float4_e2m1fn_x4
@@ -2275,6 +2281,7 @@ class TestGptOssMegaDecodeGolden:
                 enable_determinism_check=False,
                 profile_all_ranks=_env_enabled("VLLM_NEURON_MEGA_PROFILE_ALL_RANKS"),
                 env_vars=_WORKER_ENV or None,
+                hold_budget_seconds=_HOLD_BUDGET_SECONDS,
             ),
             profile_only=_SKIP_GOLDEN,
             input_artifacts_directory=_REUSE_INPUT_ARTIFACTS or None,

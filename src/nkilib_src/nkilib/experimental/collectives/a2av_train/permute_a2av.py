@@ -27,6 +27,9 @@ from .a2av_train_utils import (
     _A2AV_METADATA_NUM_ROWS,
     _LNC2_CORE_IDS,
     _exclusive_cumsum_u32,
+    _mask_indices_past_count,
+    _prefixed_name,
+    _received_tile_loop_bounds,
     _start_count_exchange,
     _validate_metadata_extent,
     _validate_packed_indices_counts,
@@ -99,47 +102,128 @@ def _load_expert_counts_and_rank_totals(
     return expert_counts_sb, rank_counts_hbm
 
 
-def _gather_expert_rows(
+def _gather_received_expert_rows(
     source_buffer: nl.NkiTensor,
     row_indices: nl.NkiTensor,
     expert_buffer: nl.NkiTensor,
-    source_ready=None,
-    indices_ready=None,
+    total_rows_sb,
+    zero_tail: bool,
 ) -> None:
-    """Gather source-major receive rows into expert-major order."""
+    """Gather the received source-major rows into expert-major order.
+
+    Only the received 128-row tiles are copied, so the cost follows the receive count
+    rather than the capacity. Program ``p`` of ``P`` copies tiles ``p, p + P, ...``; every
+    program runs the same number of iterations, and a tile past the received rows is a
+    padding iteration that copies nothing. The rows of the last partial tile past the
+    receive count get zeros. With ``zero_tail`` the rows past it are zero, else they are
+    not written. A capacity fragment (``C % 128 != 0``) is copied with static bounds, its
+    columns split across the programs.
+
+    The loop bodies carry no explicit dependency edges: an edge from outside a dynamic
+    loop into its body does not compile. The caller's barriers on the source buffer and
+    the indices, and the zeroing barrier on the expert buffer, order these accesses.
+    """
     rows, hidden = expert_buffer.shape
     source_rows = source_buffer.shape[0]
     num_programs = nl.num_programs(axes=0) if nl.program_ndim() != 0 else 1
     program_id = nl.program_id(axis=0) if nl.program_ndim() != 0 else 0
-    num_tiles = div_ceil(rows, TILE_SIZE)
-    tiles_per_program = div_ceil(num_tiles, num_programs)
-    first_tile = program_id * tiles_per_program
     indices_2d = row_indices.reshape((rows, 1))
-    for tile_offset in nl.sequential_range(tiles_per_program):
-        tile_index = min(first_tile + tile_offset, num_tiles - 1)
-        if first_tile + tile_offset < num_tiles:
-            start = tile_index * TILE_SIZE
-            end = min(start + TILE_SIZE, rows)
-            tile_rows = end - start
+    bound_reg, in_fragment_reg = _received_tile_loop_bounds(total_rows_sb, rows, num_programs)
+
+    if zero_tail:
+        zero_tile = nl.ndarray((TILE_SIZE, hidden), dtype=expert_buffer.dtype, buffer=nl.sbuf)
+        nisa.memset(dst=zero_tile, value=0)
+        zero_stores = []
+        full_tiles = rows // TILE_SIZE
+        for tile_idx in nl.affine_range(full_tiles):
+            if tile_idx % num_programs == program_id:
+                start = tile_idx * TILE_SIZE
+                zero_stores.append(nisa.dma_copy(dst=expert_buffer[start : start + TILE_SIZE, :], src=zero_tile))
+        if rows % TILE_SIZE:
+            # Each program zeros the capacity-fragment columns its fragment gather writes.
+            kernel_assert(hidden % num_programs == 0, f"H={hidden} must split across {num_programs} programs")
+            columns = hidden // num_programs
+            start = full_tiles * TILE_SIZE
+            zero_stores.append(
+                nisa.dma_copy(
+                    dst=expert_buffer[start:rows, program_id * columns : (program_id + 1) * columns],
+                    src=zero_tile[0 : rows - start, 0:columns],
+                )
+            )
+        zeros_ready = nisa.core_barrier(expert_buffer, _LNC2_CORE_IDS)
+        for store in zero_stores:
+            zeros_ready.depends_on(store)
+
+    def _gather(indices_sb, store_dst, col_start, columns, num_rows):
+        _mask_indices_past_count(indices_sb, total_rows_sb, source_rows)
+        payload = nl.ndarray((TILE_SIZE, columns), dtype=source_buffer.dtype, buffer=nl.sbuf)
+        # Rows whose index is out of bounds are skipped and keep these zeros.
+        nisa.memset(dst=payload, value=0)
+        nisa.dma_copy(
+            dst=payload,
+            src=source_buffer.ap(
+                pattern=[[hidden, TILE_SIZE], [1, columns]],
+                offset=col_start,
+                vector_offset=indices_sb,
+                indirect_dim=0,
+            ),
+            oob_mode=oob_mode.skip,
+        )
+        # A padding tile past the capacity is skipped.
+        nisa.dma_copy(dst=store_dst, src=payload[0:num_rows, :], oob_mode=oob_mode.skip)
+
+    def _gather_tile(row_offset):
+        indices_sb = nl.ndarray((TILE_SIZE, 1), dtype=nl.uint32, buffer=nl.sbuf)
+        nisa.memset(dst=indices_sb, value=source_rows)
+        nisa.dma_copy(
+            dst=indices_sb,
+            src=indices_2d.ap(
+                pattern=[[1, TILE_SIZE], [1, 1]],
+                offset=program_id * TILE_SIZE,
+                scalar_offset=row_offset,
+                indirect_dim=0,
+            ),
+            oob_mode=oob_mode.skip,
+        )
+        _gather(
+            indices_sb,
+            expert_buffer.ap(
+                pattern=[[hidden, TILE_SIZE], [1, hidden]],
+                offset=program_id * TILE_SIZE * hidden,
+                scalar_offset=row_offset,
+                indirect_dim=0,
+            ),
+            0,
+            hidden,
+            TILE_SIZE,
+        )
+
+    capacity_full_rows = rows // TILE_SIZE * TILE_SIZE
+    # A capacity under one tile has no full tiles; the fragment gather below covers it.
+    if capacity_full_rows:
+        nl.fori_loop(0, bound_reg, _gather_tile, step=num_programs * TILE_SIZE)
+
+    fragment_rows = rows - capacity_full_rows
+    if fragment_rows:
+        # A scalar-offset DMA that crosses the capacity end is skipped whole, so the final
+        # capacity fragment is copied with static bounds, each program taking its columns.
+        kernel_assert(hidden % num_programs == 0, f"H={hidden} must split across {num_programs} programs")
+        columns = hidden // num_programs
+        col_start = program_id * columns
+
+        def _gather_capacity_fragment(_):
             indices_sb = nl.ndarray((TILE_SIZE, 1), dtype=nl.uint32, buffer=nl.sbuf)
             nisa.memset(dst=indices_sb, value=source_rows)
-            indices_read = nisa.dma_copy(dst=indices_sb[:tile_rows, :], src=indices_2d[start:end, :])
-            if indices_ready is not None:
-                indices_read.depends_on(indices_ready)
-            data_sb = nl.ndarray((TILE_SIZE, hidden), dtype=source_buffer.dtype, buffer=nl.sbuf)
-            payload_read = nisa.dma_copy(
-                dst=data_sb,
-                src=source_buffer.ap(
-                    pattern=[[hidden, TILE_SIZE], [1, hidden]],
-                    offset=0,
-                    vector_offset=indices_sb,
-                    indirect_dim=0,
-                ),
-                oob_mode=oob_mode.skip,
+            nisa.dma_copy(dst=indices_sb[0:fragment_rows, :], src=indices_2d[capacity_full_rows:rows, :])
+            _gather(
+                indices_sb,
+                expert_buffer[capacity_full_rows:rows, col_start : col_start + columns],
+                col_start,
+                columns,
+                fragment_rows,
             )
-            if source_ready is not None:
-                payload_read.depends_on(source_ready)
-            nisa.dma_copy(dst=expert_buffer[start:end, :], src=data_sb[:tile_rows, :])
+
+        nl.fori_loop(0, in_fragment_reg, _gather_capacity_fragment)
 
 
 @nki.jit
@@ -149,6 +233,12 @@ def permute_a2av(
     send_counts: nl.NkiTensor,
     recv_capacity: int,
     replica_group: ReplicaGroup,
+    graph_owned_buffers: bool = False,
+    zero_tail: bool = True,
+    given_regroup_indices: nl.NkiTensor = None,
+    *,
+    name_prefix: str = "",
+    read_ready_gate: bool = False,
 ) -> tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]:
     """Gather and exchange routed rows into a local-expert-major buffer.
 
@@ -157,7 +247,9 @@ def permute_a2av(
         ``8 <= EP <= 128`` and ``1 <= NLE <= 128``. One count exchange and one
         rank-level A2AV transfer all expert segments together. A local gather
         then places the received source-major rows in local-expert-major order.
-        With ``NLE == 1``, the local gather reduces to a contiguous copy.
+        With ``NLE == 1``, the local gather reduces to a contiguous copy,
+        which aligned graph-owned outputs can skip. Only the received rows
+        are copied, so the copy cost follows the receive count.
 
     Dimensions:
         N: Number of routed rows on the local rank.
@@ -171,17 +263,45 @@ def permute_a2av(
             permutation in destination-major order. Each destination segment
             must be grouped by local expert according to ``send_counts``.
         send_counts (nl.NkiTensor): ``[EP, NLE]`` int32/uint32 rows sent to
-            each destination-local-expert pair. The full matrix must sum to
-            ``N``.
+            each destination-local-expert pair. The matrix sums to ``S <= N``:
+            only the first ``S`` entries of ``packed_source_indices`` are sent
+            (a partial-prefix send, such as one round of a chunked dispatch;
+            ``S`` may be zero). The other ``N - S`` entries are not sent but
+            must still complete the permutation of ``[0, N)``.
         recv_capacity (int): Static row capacity of the expert-major output.
             The runtime receive total must fit this capacity, and the capacity
             must be below ``2**24`` so float32 prefix scans remain exact.
         replica_group (ReplicaGroup): EP replica group.
+        graph_owned_buffers (bool): True receives directly into an aligned
+            graph-owned output for NLE == 1. False retains eager staging;
+            unaligned capacities and NLE > 1 retain their copy or gather.
+        zero_tail (bool): Zero the rows of ``recv_data`` past the receive count.
+            Callers that never read those rows can pass False to skip zeroing the
+            capacity; the rows past the count in the last partial 128-row tile, and
+            in a few more tiles up to the copy loop's bound (none for an aligned
+            graph-owned output, which skips the copy), are still written with
+            zeros, and the rest are undefined.
+        given_regroup_indices (nl.NkiTensor, optional): int32 ``[recv_capacity]``
+            permutation returned as ``regroup_indices`` by an earlier call with the same send counts on
+            every rank, such as the forward dispatch of the same routing. With
+            ``NLE > 1`` it replaces building the permutation; the returned
+            ``regroup_indices`` and ``bwmm_counts`` are then int32 ``[1]``
+            placeholders.
+        name_prefix (str): Prefix for every internal buffer and instruction
+            name. Give each call a distinct prefix to call the kernel more than
+            once in one trace. Without a prefix the names are as before: buffers
+            that had no name stay unnamed, so the compiled kernel is unchanged.
+        read_ready_gate (bool): Read the NLE > 1 rendezvous buffer once after
+            the all-reduce writes it. neuronx-cc can place an HBM buffer that
+            is written and never read at the address of a buffer that is live
+            during the write, and the write then clobbers that buffer. The
+            default leaves the compiled kernel unchanged.
 
     Returns:
         recv_data (nl.NkiTensor): ``[recv_capacity, H]``. Active rows are
             local-expert-major, with sources contiguous inside each expert;
-            unused tail rows are zero.
+            unused tail rows are zero, or undefined past the last partial tile
+            without ``zero_tail``.
         metadata (nl.NkiTensor): ``[4, EP]`` uint32 logical rank-level send
             and receive counts/displacements, measured in elements.
         recv_counts (nl.NkiTensor): ``[EP, NLE]`` uint32 rows received from
@@ -198,14 +318,15 @@ def permute_a2av(
         ``packed_source_indices``.
         ``N`` and ``recv_capacity`` must be below ``2**24`` so float32 prefix
         scans remain exact. The internal receive allocation is rounded to a
-        full 128-row tile before copying into the exact returned capacity.
+        full 128-row tile. Aligned graph-owned NLE == 1 outputs alias this
+        allocation; other outputs retain the copy or expert gather.
 
     Pseudocode:
         Exchange the ``[EP, NLE]`` count matrix once.
         Reduce expert counts to rank totals and pack rows by destination.
         A2AV all expert segments once using rank totals and displacements.
         Build inverse row indices and padded expert counts in the same launch.
-        Gather the source-major receive rows into the expert-major output.
+        Gather the received source-major rows into the expert-major output.
         Return expert-major rows, rank metadata, receive counts and layout metadata.
     """
     N, H = hidden_states.shape
@@ -249,12 +370,13 @@ def permute_a2av(
         EP,
         replica_group,
         counts_per_peer=NLE,
+        name_prefix=name_prefix,
     )
     _, send_rank_counts_hbm = _load_expert_counts_and_rank_totals(
         send_counts,
         EP,
         NLE,
-        hbm_name="packed_send_rank_counts",
+        hbm_name=f"{name_prefix}packed_send_rank_counts",
     )
     _validate_packed_indices_counts(
         packed_source_indices,
@@ -271,7 +393,7 @@ def permute_a2av(
         (N, H),
         dtype=dtype,
         buffer=nl.shared_hbm,
-        name="packed_dispatch_send",
+        name=f"{name_prefix}packed_dispatch_send",
     )
     pack_stores = []
     for tile_idx in nl.affine_range(num_tiles):
@@ -311,62 +433,55 @@ def permute_a2av(
         recv_expert_counts_hbm,
         EP,
         NLE,
-        hbm_name="packed_recv_rank_counts",
+        hbm_name=f"{name_prefix}packed_recv_rank_counts",
     )
     recv_rank_counts_sb, recv_rank_displs_sb = _exclusive_cumsum_u32(
         recv_rank_counts_hbm,
         EP,
     )
-    if NLE == 1:
-        recv_total_rows_sb = nl.ndarray((1, 1), dtype=nl.uint32, buffer=nl.sbuf)
-        nisa.tensor_tensor(
-            dst=recv_total_rows_sb,
-            data1=recv_rank_displs_sb[0:1, EP - 1 : EP],
-            data2=recv_rank_counts_sb[0:1, EP - 1 : EP],
-            op=nl.add,
-        )
-        recv_full_tile_rows_sb = nl.ndarray((1, 1), dtype=nl.uint32, buffer=nl.sbuf)
+    # Receive totals, and the first row of the partial last tile.
+    recv_total_rows_sb = nl.ndarray((1, 1), dtype=nl.uint32, buffer=nl.sbuf)
+    nisa.tensor_tensor(
+        dst=recv_total_rows_sb,
+        data1=recv_rank_displs_sb[0:1, EP - 1 : EP],
+        data2=recv_rank_counts_sb[0:1, EP - 1 : EP],
+        op=nl.add,
+    )
+    recv_full_tile_rows_sb = nl.ndarray((1, 1), dtype=nl.uint32, buffer=nl.sbuf)
+    nisa.tensor_scalar(
+        dst=recv_full_tile_rows_sb,
+        data=recv_total_rows_sb,
+        op0=nl.right_shift,
+        operand0=7,
+    )
+    nisa.tensor_scalar(
+        dst=recv_full_tile_rows_sb,
+        data=recv_full_tile_rows_sb,
+        op0=nl.left_shift,
+        operand0=7,
+    )
+    recv_total_rows_reg = nisa.register_alloc()
+    nisa.register_load(recv_total_rows_reg, recv_total_rows_sb)
+    recv_capacity_full_rows = recv_capacity // TILE_SIZE * TILE_SIZE
+    recv_capacity_tail_rows = recv_capacity - recv_capacity_full_rows
+    if recv_capacity_tail_rows:
+        recv_in_capacity_tail_sb = nl.ndarray((1, 1), dtype=nl.uint32, buffer=nl.sbuf)
         nisa.tensor_scalar(
-            dst=recv_full_tile_rows_sb,
+            dst=recv_in_capacity_tail_sb,
             data=recv_total_rows_sb,
-            op0=nl.right_shift,
-            operand0=7,
+            op0=nl.greater,
+            operand0=recv_capacity_full_rows,
         )
-        nisa.tensor_scalar(
-            dst=recv_full_tile_rows_sb,
-            data=recv_full_tile_rows_sb,
-            op0=nl.left_shift,
-            operand0=7,
-        )
-        recv_tail_rows_sb = nl.ndarray((1, 1), dtype=nl.uint32, buffer=nl.sbuf)
-        nisa.tensor_tensor(
-            dst=recv_tail_rows_sb,
-            data1=recv_total_rows_sb,
-            data2=recv_full_tile_rows_sb,
-            op=nl.subtract,
-        )
-        recv_total_rows_reg = nisa.register_alloc()
-        nisa.register_load(recv_total_rows_reg, recv_total_rows_sb)
-        recv_tail_rows_reg = nisa.register_alloc()
-        nisa.register_load(recv_tail_rows_reg, recv_tail_rows_sb)
-        recv_capacity_full_rows = recv_capacity // TILE_SIZE * TILE_SIZE
-        recv_capacity_tail_rows = recv_capacity - recv_capacity_full_rows
-        if recv_capacity_tail_rows:
-            recv_in_capacity_tail_sb = nl.ndarray((1, 1), dtype=nl.uint32, buffer=nl.sbuf)
-            nisa.tensor_scalar(
-                dst=recv_in_capacity_tail_sb,
-                data=recv_total_rows_sb,
-                op0=nl.greater,
-                operand0=recv_capacity_full_rows,
-            )
-            recv_in_capacity_tail_reg = nisa.register_alloc()
-            nisa.register_load(recv_in_capacity_tail_reg, recv_in_capacity_tail_sb)
+        recv_in_capacity_tail_reg = nisa.register_alloc()
+        nisa.register_load(recv_in_capacity_tail_reg, recv_in_capacity_tail_sb)
+    else:
+        recv_in_capacity_tail_reg = None
 
     metadata_hbm = nl.ndarray(
         (_A2AV_METADATA_NUM_ROWS, EP),
         dtype=nl.uint32,
         buffer=nl.shared_hbm,
-        name="packed_dispatch_meta",
+        name=f"{name_prefix}packed_dispatch_meta",
     )
     metadata_writes = _write_packed_a2av_v_metadata(
         metadata_hbm,
@@ -383,7 +498,7 @@ def permute_a2av(
         (recv_hbm_capacity, H),
         dtype=dtype,
         buffer=nl.shared_hbm,
-        name="packed_dispatch_recv",
+        name=f"{name_prefix}packed_dispatch_recv",
     )
     zero_tile = nl.ndarray(
         (TILE_SIZE, H),
@@ -391,39 +506,52 @@ def permute_a2av(
         buffer=nl.sbuf,
     )
     nisa.memset(dst=zero_tile, value=0)
+    # The expert-major gather reads only received rows, so with several local experts the
+    # internal receive buffer is not zeroed.
     zero_stores = []
-    if NLE > 1:
-        for tile_idx in nl.affine_range(recv_hbm_capacity // TILE_SIZE):
-            if tile_idx % num_programs == program_id:
-                tile_start = tile_idx * TILE_SIZE
-                zero_stores.append(
-                    nisa.dma_copy(
-                        dst=recv_hbm[tile_start : tile_start + TILE_SIZE, :],
-                        src=zero_tile,
+    if NLE == 1:
+        # Zero the returned capacity (with zero_tail) and only the partial receive tile.
+        direct_recv = graph_owned_buffers and recv_capacity_tail_rows == 0
+        if direct_recv:
+            recv_data = recv_hbm
+        else:
+            recv_data = nl.ndarray(
+                (recv_capacity, H),
+                dtype=dtype,
+                buffer=nl.shared_hbm,
+                **_prefixed_name(name_prefix, "packed_dispatch_out"),
+            )
+        if zero_tail:
+            capacity_zero_stores = []
+            for tile_idx in nl.affine_range(div_ceil(recv_capacity, TILE_SIZE)):
+                if tile_idx % num_programs == program_id:
+                    tile_start = tile_idx * TILE_SIZE
+                    tile_end = min(tile_start + TILE_SIZE, recv_capacity)
+                    capacity_zero_stores.append(
+                        nisa.dma_copy(
+                            dst=recv_data[tile_start:tile_end, :],
+                            src=zero_tile[0 : tile_end - tile_start, :],
+                        )
                     )
-                )
-    else:
-        # Parent NLE=1 path: zero the returned capacity and only the partial receive tile.
-        recv_data = nl.ndarray((recv_capacity, H), dtype=dtype, buffer=nl.shared_hbm)
-        for tile_idx in nl.affine_range(div_ceil(recv_capacity, TILE_SIZE)):
-            if tile_idx % num_programs == program_id:
-                tile_start = tile_idx * TILE_SIZE
-                tile_end = min(tile_start + TILE_SIZE, recv_capacity)
-                nisa.dma_copy(
-                    dst=recv_data[tile_start:tile_end, :],
-                    src=zero_tile[0 : tile_end - tile_start, :],
-                )
-        nisa.core_barrier(recv_data, _LNC2_CORE_IDS)
+            if direct_recv:
+                # recv_data is the A2A-v destination: the transfer waits for these zeros.
+                zero_stores.extend(capacity_zero_stores)
+            else:
+                capacity_zeros_ready = nisa.core_barrier(recv_data, _LNC2_CORE_IDS)
+                for store in capacity_zero_stores:
+                    capacity_zeros_ready.depends_on(store)
 
-        def _zero_recv_tail(_):
+        # Zero the tile holding the last received row. Without a partial tile this is the
+        # tile past the received rows, which the copy does not read (an aligned graph-owned
+        # output returns it as rows past the count), or past the capacity, skipped.
+        zero_stores.append(
             nisa.dma_copy(
                 dst=recv_hbm.ap(pattern=[[H, TILE_SIZE], [1, H]], scalar_offset=recv_full_tile_rows_sb, indirect_dim=0),
                 src=zero_tile,
                 oob_mode=oob_mode.skip,
-                name="zero_recv_partial_tile",
+                name=f"{name_prefix}zero_recv_partial_tile",
             )
-
-        nl.fori_loop(0, recv_tail_rows_reg, _zero_recv_tail, step=TILE_SIZE)
+        )
 
     send_ready = nisa.core_barrier(send_hbm, _LNC2_CORE_IDS)
     send_ready.depends_on(packed_ready)
@@ -435,9 +563,13 @@ def permute_a2av(
         metadata_ready.depends_on(write)
 
     if NLE > 1:
-        # Rendezvous after each rank's packed payload, receive zeros, and metadata.
-        gate_src = nl.ndarray((2, 1), dtype=nl.float32, buffer=nl.shared_hbm, name="dispatch_ready_gate_src")
-        gate_dst = nl.ndarray((2, 1), dtype=nl.float32, buffer=nl.shared_hbm, name="dispatch_ready_gate_dst")
+        # Rendezvous after each rank's packed payload and metadata are ready.
+        gate_src = nl.ndarray(
+            (2, 1), dtype=nl.float32, buffer=nl.shared_hbm, name=f"{name_prefix}dispatch_ready_gate_src"
+        )
+        gate_dst = nl.ndarray(
+            (2, 1), dtype=nl.float32, buffer=nl.shared_hbm, name=f"{name_prefix}dispatch_ready_gate_dst"
+        )
         gate_value = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.memset(dst=gate_value, value=1.0)
         gate_store = nisa.dma_copy(dst=gate_src[program_id : program_id + 1, :], src=gate_value)
@@ -448,11 +580,15 @@ def permute_a2av(
             dsts=[gate_dst],
             replica_group=replica_group,
             op=nl.add,
-            name="dispatch_ready_gate",
+            name=f"{name_prefix}dispatch_ready_gate",
         )
         gate.depends_on(gate_ready)
         gate_complete = nisa.core_barrier(gate_dst, _LNC2_CORE_IDS)
         gate_complete.depends_on(gate)
+        if read_ready_gate:
+            gate_read = nl.ndarray((2, 1), dtype=nl.float32, buffer=nl.sbuf)
+            gate_read_copy = nisa.dma_copy(dst=gate_read, src=gate_dst)
+            gate_read_copy.depends_on(gate_complete)
 
     transfer = ncc.all_to_all_v(
         srcs=[send_hbm],
@@ -461,7 +597,7 @@ def permute_a2av(
         metadata_tensor=metadata_hbm,
         recv_counts_known=True,
         has_rdispls=True,
-        name="packed_dispatch",
+        name=f"{name_prefix}packed_dispatch",
     )
     if NLE > 1:
         transfer.depends_on(send_ready, zero_ready, metadata_ready, gate_complete)
@@ -474,22 +610,42 @@ def permute_a2av(
         (EP, NLE),
         dtype=nl.uint32,
         buffer=nl.shared_hbm,
+        **_prefixed_name(name_prefix, "packed_dispatch_recv_counts"),
     )
     if program_id == 0:
         nisa.dma_copy(
             dst=recv_expert_counts_out,
             src=recv_expert_counts_hbm,
         )
-    if NLE > 1:
+    reuse_regroup_indices = NLE > 1 and given_regroup_indices is not None
+    gather_indices = given_regroup_indices
+    if reuse_regroup_indices:
+        kernel_assert(
+            tuple(given_regroup_indices.shape) == (recv_capacity,),
+            f"given_regroup_indices must be [{recv_capacity}], got {tuple(given_regroup_indices.shape)}",
+        )
+        kernel_assert(
+            given_regroup_indices.dtype in (nl.int32, nl.uint32),
+            f"given_regroup_indices must be int32 or uint32, got {given_regroup_indices.dtype}",
+        )
+    if NLE > 1 and not reuse_regroup_indices:
         regroup_indices, bwmm_counts = _build_packed_regroup_indices(
             recv_expert_counts_hbm,
             recv_capacity,
             num_programs,
             program_id,
+            name_prefix=name_prefix,
         )
+        # Each core must see the complete map before reading another core's rows.
+        nisa.core_barrier(regroup_indices, _LNC2_CORE_IDS)
+        gather_indices = regroup_indices
     else:
-        regroup_indices_2d = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.shared_hbm)
-        bwmm_counts_2d = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.shared_hbm)
+        regroup_indices_2d = nl.ndarray(
+            (1, 1), dtype=nl.int32, buffer=nl.shared_hbm, **_prefixed_name(name_prefix, "packed_regroup_indices")
+        )
+        bwmm_counts_2d = nl.ndarray(
+            (1, 1), dtype=nl.int32, buffer=nl.shared_hbm, **_prefixed_name(name_prefix, "packed_bwmm_counts")
+        )
         if program_id == 0:
             value = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
             nisa.memset(dst=value, value=0)
@@ -497,16 +653,22 @@ def permute_a2av(
             nisa.memset(dst=value, value=recv_capacity)
             nisa.dma_copy(dst=bwmm_counts_2d, src=value)
         regroup_indices = regroup_indices_2d.reshape((1,))
+        nisa.core_barrier(regroup_indices, _LNC2_CORE_IDS)
         bwmm_counts = bwmm_counts_2d.reshape((1,))
-    # Each core must see the complete map before reading another core's rows.
-    indices_ready = nisa.core_barrier(regroup_indices, _LNC2_CORE_IDS)
     if NLE > 1:
         recv_data = nl.ndarray(
             (recv_capacity, H),
             dtype=dtype,
             buffer=nl.shared_hbm,
+            **_prefixed_name(name_prefix, "packed_dispatch_out"),
         )
-        _gather_expert_rows(recv_hbm, regroup_indices, recv_data, receive_ready, indices_ready)
+        _gather_received_expert_rows(
+            recv_hbm,
+            gather_indices,
+            recv_data,
+            recv_total_rows_sb,
+            zero_tail,
+        )
     else:
         # Parent NLE=1 path: copy only the received prefix.
         copy_columns = H // num_programs if H % num_programs == 0 else H
@@ -527,10 +689,11 @@ def permute_a2av(
                     indirect_dim=0,
                 ),
                 oob_mode=oob_mode.skip,
-                name="copy_recv_tile",
+                name=f"{name_prefix}copy_recv_tile",
             )
 
-        nl.fori_loop(0, recv_total_rows_reg, _copy_recv_tile, step=TILE_SIZE)
+        if not direct_recv and recv_capacity_full_rows > 0:
+            nl.fori_loop(0, recv_total_rows_reg, _copy_recv_tile, step=TILE_SIZE)
         if recv_capacity_tail_rows:
             # A scalar OOB DMA skips the whole tile, so copy the final capacity fragment explicitly.
 
@@ -538,7 +701,7 @@ def permute_a2av(
                 nisa.dma_copy(
                     dst=recv_data[recv_capacity_full_rows:recv_capacity, :],
                     src=recv_hbm[recv_capacity_full_rows:recv_capacity, :],
-                    name="copy_recv_capacity_tail",
+                    name=f"{name_prefix}copy_recv_capacity_tail",
                 )
 
             nl.fori_loop(0, recv_in_capacity_tail_reg, _copy_recv_capacity_tail)
@@ -548,6 +711,7 @@ def permute_a2av(
         (_A2AV_METADATA_NUM_ROWS, EP),
         dtype=nl.uint32,
         buffer=nl.shared_hbm,
+        **_prefixed_name(name_prefix, "packed_dispatch_meta_out"),
     )
     if program_id == 0:
         nisa.dma_copy(dst=metadata_out, src=metadata_hbm)

@@ -38,22 +38,25 @@ so workers never inherit stale prior-session state.
 """
 
 import contextlib
+import hashlib
+import ipaddress
 import json
 import logging
 import math
 import os
 import random
+import re
 import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Callable, Generator, Iterator, Self
+from typing import Callable, Generator, Iterator, Mapping, Self, assert_never
 
 from filelock import FileLock
 
 from .common_dataclasses import PYTEST_XDIST_WORKER_ENV, Platforms, ResolvedHost, is_xdist_worker
-from .exceptions import FleetEmptyError, RequestTooLargeError
+from .exceptions import FleetEmptyError, IncompatibleDeploymentsError, RequestTooLargeError
 
 logger = logging.getLogger(__name__)
 
@@ -61,13 +64,67 @@ logger = logging.getLogger(__name__)
 # claimed as one unit; at or below it, every host (multi-node member or not) is claimed alone.
 MULTINODE_CORE_THRESHOLD = 128
 
+# Multi-node execution runs one process on every host of a complete deployment and uses each host
+# whole, for deployments of these sizes at this LNC only.
+SUPPORTED_GROUP_MEMBER_COUNTS = frozenset({4})
+SUPPORTED_GROUP_LNC_CONFIG = 2
+
+# One label of a host name (RFC 1123): 1 to 63 letters, digits and hyphens, starting and ending with a letter or digit.
+_HOST_NAME_LABEL = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+# Most characters a host name may have (RFC 1123), its dots included.
+_MAX_HOST_NAME_LENGTH = 253
+
+
+def _is_host_name(value: str) -> bool:
+    """Whether ``value`` is a host name: dot-separated labels (see ``_HOST_NAME_LABEL``), 253 characters at most.
+
+    Resolving a name encodes it label by label first, which fails, with a ``ValueError`` rather than an ``OSError``, on
+    an empty label or one of more than 63 characters; any other name resolves or not as the network says.
+    """
+    return len(value) <= _MAX_HOST_NAME_LENGTH and all(
+        _HOST_NAME_LABEL.fullmatch(label) is not None for label in value.split(".")
+    )
+
+
+def is_collective_address(value: object) -> bool:
+    """Whether ``value`` can be a host's collective address: an IP address literal, or a host name of dot-separated
+    labels of 1 to 63 letters, digits and hyphens, each starting and ending with a letter or digit, 253 characters at
+    most.
+
+    Nothing else can name a peer, and anything else (whitespace, quotes, ``$``, backticks) could change the shell
+    command that starts a capture with the address. An IPv6 literal with a zone is not one either: the zone names an
+    interface of a single host, and the address parser accepts any text in it.
+    """
+    if not isinstance(value, str):
+        return False
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return _is_host_name(value)
+    return not (isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None)
+
 
 class PlacementRejection(Enum):
-    """Capacity constraints that prevent placing a request on a host unit."""
+    """Why a request cannot be placed on a host unit: a capacity constraint, or a multi-node
+    deployment that multi-node execution cannot use for the request."""
 
     UNSPLITTABLE = "unsplittable"
     TOO_SMALL = "too_small"
     MEMBER_TOO_SMALL = "member_too_small"
+    UNSUPPORTED_LNC_CONFIG = "unsupported_lnc_config"
+    INCONSISTENT_MEMBER_RANKS = "inconsistent_member_ranks"
+    UNSUPPORTED_GROUP_SIZE = "unsupported_group_size"
+    MISSING_COLLECTIVE_ADDRESS = "missing_collective_address"
+    INVALID_COLLECTIVE_ADDRESS = "invalid_collective_address"
+    INCOMPLETE_DEPLOYMENT = "incomplete_deployment"
+    PARTIAL_NODE = "partial_node"
+
+    @property
+    def is_confirmed_incompatibility(self) -> bool:
+        """True if the unit's recorded facts rule it out for the request until those facts change.
+        False only for an incomplete deployment, which can still become usable as its missing hosts
+        join the pool."""
+        return self is not PlacementRejection.INCOMPLETE_DEPLOYMENT
 
 
 def validate_core_request(num_physical_cores_needed: int, lnc_config: int) -> None:
@@ -176,7 +233,8 @@ class HostUnit(ABC):
         cores. Returns ``UNSPLITTABLE`` if the ranks do not divide by the member count,
         ``TOO_SMALL`` if the members' total capacity is below the request, and
         ``MEMBER_TOO_SMALL`` if the total suffices but some member is below its share. Ignores
-        availability and unknown capacity (see ``can_serve``)."""
+        availability and unknown capacity (see ``can_serve``). A multi-node deployment adds its
+        own requirements (see ``HostGroup.placement_rejection``)."""
         share = per_member_physical_cores(num_physical_cores_needed, len(self), lnc_config=lnc_config)
         if share is None:
             return PlacementRejection.UNSPLITTABLE
@@ -221,7 +279,8 @@ class HostRecord(HostUnit):
     request (needed cores are always >= 1) rather than risking a divide-by-zero in ranking.
 
     ``resolved.logical_host_*`` records the multi-node deployment the host belongs to when its
-    tooling reports one; those keys are absent from the row for a single-node host."""
+    tooling reports one; those keys are absent from the row for a single-node host. Likewise
+    ``resolved.collective_address`` is written only when one is known."""
 
     resolved: ResolvedHost
     work_queue_depth: int = 0
@@ -240,6 +299,8 @@ class HostRecord(HostUnit):
             row["logical_host_id"] = self.resolved.logical_host_id
             row["logical_host_rank"] = self.resolved.logical_host_rank
             row["logical_host_size"] = self.resolved.logical_host_size
+        if self.resolved.collective_address is not None:
+            row["collective_address"] = self.resolved.collective_address
         return row
 
     @classmethod
@@ -264,6 +325,7 @@ class HostRecord(HostUnit):
                 logical_host_id=raw.get("logical_host_id"),
                 logical_host_rank=raw.get("logical_host_rank"),
                 logical_host_size=raw.get("logical_host_size"),
+                collective_address=raw.get("collective_address"),
             ),
             work_queue_depth=raw.get("work_queue_depth", 0),
             available=raw.get("available", False),
@@ -278,6 +340,72 @@ class HostRecord(HostUnit):
 
     def snapshot(self) -> Self:
         return replace(self)
+
+
+@dataclass(frozen=True)
+class ClaimedMember:
+    """One host of a claimed multi-node deployment as the host state recorded it: its alias, its rank within the
+    deployment, its physical-core capacity, and the address peers use for collective traffic with it (as recorded,
+    so an IPv6 literal carries no brackets).
+
+    Construction raises ``ValueError`` unless the address is an IP address literal or a host name (see
+    ``is_collective_address``), so no other value is carried into the commands that start a capture.
+    """
+
+    host_id: str
+    rank: int
+    num_physical_cores: int
+    collective_address: str
+
+    def __post_init__(self) -> None:
+        if not is_collective_address(self.collective_address):
+            raise ValueError(
+                f"Host {self.host_id} records collective address {self.collective_address!r}, which is not an IP "
+                "address or host name"
+            )
+
+
+@dataclass(frozen=True)
+class ClaimedDeployment:
+    """The recorded facts of a whole multi-node deployment, frozen when it is claimed.
+
+    Being a snapshot, it is unaffected by later refreshes of the host state: an execution attempt bound to it
+    keeps the membership, ranks, capacities and collective addresses it was claimed with. ``members`` lists every
+    host of the deployment in rank order, so ``members[k]`` holds rank ``k``; construction raises ``ValueError``
+    otherwise.
+    """
+
+    deployment_id: str
+    members: tuple[ClaimedMember, ...]
+
+    def __post_init__(self) -> None:
+        ranks = [member.rank for member in self.members]
+        if not ranks or ranks != list(range(len(ranks))):
+            raise ValueError(f"Deployment {self.deployment_id} must list its hosts by rank from 0, got ranks {ranks}")
+
+    @property
+    def member_ids(self) -> tuple[str, ...]:
+        """The members' aliases in rank order."""
+        return tuple(member.host_id for member in self.members)
+
+    @property
+    def root(self) -> ClaimedMember:
+        """The rank-0 member, the root of a collective over the deployment."""
+        return self.members[0]
+
+    @property
+    def fingerprint(self) -> str:
+        """A digest of the deployment id and of every member's alias, rank, physical cores and collective address.
+        It changes when any of those facts changes and only then, so comparing it with an earlier snapshot's tells
+        whether the deployment is still recorded as it was; availability and queue depth do not enter it."""
+        facts = [
+            self.deployment_id,
+            [
+                [member.host_id, member.rank, member.num_physical_cores, member.collective_address]
+                for member in self.members
+            ],
+        ]
+        return hashlib.sha256(json.dumps(facts).encode()).hexdigest()
 
 
 @dataclass
@@ -304,6 +432,237 @@ class HostGroup(HostUnit):
 
     def snapshot(self) -> Self:
         return replace(self, members=tuple(replace(rec) for rec in self.members))
+
+    @property
+    def deployment_size(self) -> int | None:
+        """The deployment's host count as its members report it, or None if they do not all report
+        the same one."""
+        sizes = {rec.resolved.logical_host_size for rec in self.members}
+        return sizes.pop() if len(sizes) == 1 else None
+
+    def claimed_deployment(self) -> ClaimedDeployment:
+        """The members' recorded deployment facts, frozen for an execution attempt to bind (see
+        ``ClaimedDeployment``). A claimed group always has them: the multi-node placement rules accept only a
+        deployment its members' records describe whole (see ``placement_rejection``).
+
+        Raises ``ValueError`` unless the members record one deployment of exactly their number of hosts, a rank
+        and a collective address each, every address an IP address or host name, and are ordered by rank from 0."""
+        deployment_id = self.primary.resolved.logical_host_id
+        if deployment_id is None or any(rec.resolved.logical_host_id != deployment_id for rec in self.members):
+            raise ValueError(f"Hosts {list(self.member_ids)} do not record one multi-node deployment")
+        size = self.deployment_size
+        if size != len(self):
+            recorded = "differing host counts" if size is None else f"{size} hosts"
+            raise ValueError(f"Deployment {deployment_id} records {recorded}, but the group has {len(self)}")
+        members: list[ClaimedMember] = []
+        for rec in self.members:
+            rank, address = rec.resolved.logical_host_rank, rec.resolved.collective_address
+            if rank is None or address is None:
+                raise ValueError(
+                    f"Host {rec.resolved.ssh_host} of deployment {deployment_id} records no rank or no collective address"
+                )
+            members.append(ClaimedMember(rec.resolved.ssh_host, rank, rec.resolved.num_physical_cores, address))
+        return ClaimedDeployment(deployment_id, tuple(members))
+
+    def placement_rejection(self, num_physical_cores_needed: int, *, lnc_config: int = 1) -> PlacementRejection | None:
+        """Why multi-node execution cannot run the request on this deployment, or None if it can.
+        It runs one process on every host of a complete deployment and uses each host whole, so
+        the first unmet requirement, checked in this order, is returned:
+          * the request is at ``SUPPORTED_GROUP_LNC_CONFIG`` (``UNSUPPORTED_LNC_CONFIG``);
+          * the members report one deployment size and distinct ranks below it
+            (``INCONSISTENT_MEMBER_RANKS``);
+          * that size is in ``SUPPORTED_GROUP_MEMBER_COUNTS`` (``UNSUPPORTED_GROUP_SIZE``);
+          * every member has a collective address (``MISSING_COLLECTIVE_ADDRESS``) that is an IP
+            address or host name (``INVALID_COLLECTIVE_ADDRESS``; see ``is_collective_address``);
+          * every host of the deployment is in the pool (``INCOMPLETE_DEPLOYMENT``). Checked after
+            the facts that more hosts could not change, so only a deployment that may still become
+            usable is reported incomplete;
+          * the capacity rules of ``HostUnit.placement_rejection``;
+          * no member has more physical cores than its share (``PARTIAL_NODE``).
+        Like the capacity rules, ignores availability and unknown capacity."""
+        if lnc_config != SUPPORTED_GROUP_LNC_CONFIG:
+            return PlacementRejection.UNSUPPORTED_LNC_CONFIG
+        size = self.deployment_size
+        ranks = [rec.resolved.logical_host_rank for rec in self.members]
+        if (
+            size is None
+            or len(set(ranks)) != len(ranks)
+            or not all(rank is not None and 0 <= rank < size for rank in ranks)
+        ):
+            return PlacementRejection.INCONSISTENT_MEMBER_RANKS
+        if size not in SUPPORTED_GROUP_MEMBER_COUNTS:
+            return PlacementRejection.UNSUPPORTED_GROUP_SIZE
+        if any(rec.resolved.collective_address is None for rec in self.members):
+            return PlacementRejection.MISSING_COLLECTIVE_ADDRESS
+        if not all(is_collective_address(rec.resolved.collective_address) for rec in self.members):
+            return PlacementRejection.INVALID_COLLECTIVE_ADDRESS
+        if len(self) < size:
+            return PlacementRejection.INCOMPLETE_DEPLOYMENT
+        capacity_rejection = super().placement_rejection(num_physical_cores_needed, lnc_config=lnc_config)
+        if capacity_rejection is not None:
+            return capacity_rejection
+        # Exact: the capacity rules above accepted an even split of the ranks over the members.
+        share = num_physical_cores_needed // len(self)
+        if any(rec.resolved.num_physical_cores > share for rec in self.members):
+            return PlacementRejection.PARTIAL_NODE
+        return None
+
+
+def _supported_group_sizes() -> str:
+    return " or ".join(str(size) for size in sorted(SUPPORTED_GROUP_MEMBER_COUNTS))
+
+
+def _deployment_rejection_detail(
+    deployment: HostGroup, rejection: PlacementRejection, num_physical_cores_needed: int, lnc_config: int
+) -> str:
+    """Why ``deployment`` cannot serve the request, as one deployment's entry in an error."""
+    share = num_physical_cores_needed // len(deployment)
+    match rejection:
+        case PlacementRejection.UNSUPPORTED_LNC_CONFIG:
+            return f"multi-node execution needs lnc_config={SUPPORTED_GROUP_LNC_CONFIG}, not {lnc_config}"
+        case PlacementRejection.INCONSISTENT_MEMBER_RANKS:
+            facts = ", ".join(
+                f"{rec.resolved.ssh_host} rank {rec.resolved.logical_host_rank} of {rec.resolved.logical_host_size}"
+                for rec in deployment
+            )
+            return f"its hosts do not hold distinct ranks of one deployment size ({facts})"
+        case PlacementRejection.UNSUPPORTED_GROUP_SIZE:
+            return (
+                f"it has {deployment.deployment_size} hosts, but multi-node execution needs "
+                f"{_supported_group_sizes()} hosts"
+            )
+        case PlacementRejection.MISSING_COLLECTIVE_ADDRESS:
+            missing = [rec.resolved.ssh_host for rec in deployment if rec.resolved.collective_address is None]
+            return f"no collective address is recorded for {', '.join(missing)}"
+        case PlacementRejection.INVALID_COLLECTIVE_ADDRESS:
+            invalid = [
+                f"{rec.resolved.ssh_host} ({rec.resolved.collective_address!r})"
+                for rec in deployment
+                if not is_collective_address(rec.resolved.collective_address)
+            ]
+            return f"the collective address recorded for {', '.join(invalid)} is not an IP address or host name"
+        case PlacementRejection.INCOMPLETE_DEPLOYMENT:
+            return f"{len(deployment)} of its {deployment.deployment_size} hosts are in the pool"
+        case PlacementRejection.UNSPLITTABLE:
+            ranks = num_physical_cores_needed // lnc_config
+            return f"its {len(deployment)} hosts cannot evenly split {ranks} logical ranks"
+        case PlacementRejection.TOO_SMALL:
+            total = deployment.total_physical_cores
+            return f"its {total} physical cores are fewer than the {num_physical_cores_needed} needed"
+        case PlacementRejection.MEMBER_TOO_SMALL:
+            small = [rec.resolved.ssh_host for rec in deployment if rec.resolved.num_physical_cores < share]
+            return f"hosts below their {share}-core share: {', '.join(small)}"
+        case PlacementRejection.PARTIAL_NODE:
+            return f"the request would use {share} physical cores of each host; multi-node execution uses whole hosts"
+        case _:
+            assert_never(rejection)
+
+
+@dataclass(frozen=True)
+class DeploymentRejection:
+    """One request's finding, made after it claimed a multi-node deployment, that the deployment cannot run it.
+
+    ``fingerprint`` is the claimed deployment's ``ClaimedDeployment.fingerprint`` and ``reason`` says why it cannot run
+    the request. A request passes its findings keyed by the unit id each deployment was claimed as
+    (``HostUnit.host_id``). Its claims, eligibility queries and diagnoses then skip a deployment for as long as the host
+    state records it with the facts it was claimed with, and consider it afresh once its fingerprint changes."""
+
+    fingerprint: str
+    reason: str
+
+
+def _standing_rejection(
+    unit: HostUnit, rejected_deployments: Mapping[str, DeploymentRejection]
+) -> DeploymentRejection | None:
+    """The request's rejection of ``unit`` if it still holds: ``unit`` is a multi-node deployment the request rejected
+    while it was recorded exactly as it is now. Only call it for a unit whose placement rules accept the request (see
+    ``placement_rejection``), as only such a unit has the facts of a whole deployment to compare."""
+    rejection = rejected_deployments.get(unit.host_id)
+    if rejection is None or not isinstance(unit, HostGroup):
+        return None
+    return rejection if rejection.fingerprint == unit.claimed_deployment().fingerprint else None
+
+
+def _claimable_units(
+    units: list[HostUnit],
+    platform: Platforms,
+    num_physical_cores_needed: int,
+    lnc_config: int,
+    rejected_deployments: Mapping[str, DeploymentRejection],
+) -> list[HostUnit]:
+    """The units of ``units`` a claim may pick: those that can serve the request (see ``HostUnit.can_serve``) and that
+    the request has not rejected as they are recorded now (see ``_standing_rejection``)."""
+    return [
+        unit
+        for unit in units
+        if unit.can_serve(platform, num_physical_cores_needed, lnc_config=lnc_config)
+        and _standing_rejection(unit, rejected_deployments) is None
+    ]
+
+
+def _may_serve(
+    unit: HostUnit,
+    platform: Platforms,
+    num_physical_cores_needed: int,
+    lnc_config: int,
+    rejected_deployments: Mapping[str, DeploymentRejection],
+) -> bool:
+    """Whether ``unit`` may serve the request once the facts that can change do: the availability of its members, a
+    member's capacity that is not probed yet, and the hosts a deployment is still missing.
+
+    It may unless it has no member on ``platform`` or its recorded facts rule it out: a placement rejection that is a
+    confirmed incompatibility (see ``PlacementRejection.is_confirmed_incompatibility``), or the request's rejection of it
+    as it is recorded now (see ``_standing_rejection``). Raises ``ValueError``, as ``HostUnit.can_serve`` does, for a
+    unit with a member on ``platform`` that mixes platforms."""
+    if not any(rec.resolved.host_type == platform for rec in unit):
+        return False
+    if unit.host_type != platform:
+        return False
+    if any(rec.resolved.num_physical_cores <= 0 for rec in unit):
+        return True
+    rejection = unit.placement_rejection(num_physical_cores_needed, lnc_config=lnc_config)
+    if rejection is None:
+        return _standing_rejection(unit, rejected_deployments) is None
+    return not rejection.is_confirmed_incompatibility
+
+
+def _confirmed_deployment_rejections(
+    units: list[HostUnit],
+    platform: Platforms,
+    num_physical_cores_needed: int,
+    lnc_config: int,
+    rejected_deployments: Mapping[str, DeploymentRejection],
+) -> dict[str, str] | None:
+    """Why each multi-node deployment on ``platform`` cannot serve the request, keyed by deployment
+    id, if at least one such deployment exists and no unit on ``platform`` could ever serve it;
+    None otherwise.
+
+    A unit counts as unable only when its capacity is known and either its placement rejection is a
+    confirmed incompatibility or the request has rejected it as it is recorded now (see
+    ``_standing_rejection``), whatever its availability. So a deployment still missing hosts, a
+    unit with an unprobed member, or a single host large enough to serve the request (even an
+    unavailable one) leaves the request satisfiable."""
+    reasons: dict[str, str] = {}
+    for unit in units:
+        if not any(rec.resolved.host_type == platform for rec in unit):
+            continue
+        if any(rec.resolved.num_physical_cores <= 0 for rec in unit):
+            return None
+        rejection = unit.placement_rejection(num_physical_cores_needed, lnc_config=lnc_config)
+        if rejection is None:
+            standing = _standing_rejection(unit, rejected_deployments)
+            if standing is None:
+                return None
+            reason = standing.reason
+        elif not rejection.is_confirmed_incompatibility:
+            return None
+        elif isinstance(unit, HostGroup):
+            reason = _deployment_rejection_detail(unit, rejection, num_physical_cores_needed, lnc_config)
+        else:
+            continue  # a single host too small for the request
+        # Only a group gets here, and its members share the deployment id it was formed from.
+        reasons[unit.primary.resolved.logical_host_id or unit.host_id] = reason
+    return reasons or None
 
 
 def _reserve(unit: HostUnit, num_physical_cores: int) -> None:
@@ -333,7 +692,8 @@ def _host_units(hosts: list[HostRecord], num_physical_cores_needed: int) -> list
     At or below ``MULTINODE_CORE_THRESHOLD`` every host is its own unit. Above it, hosts sharing a
     ``logical_host_id`` form one ``HostGroup`` (their members are not offered individually) and the
     rest stay single. A group with fewer pooled members than its reported ``logical_host_size`` is
-    still offered (the store logs it; see ``HostStateStore._units``)."""
+    still a unit, rejected as incomplete by its placement rules (the store also logs it; see
+    ``HostStateStore._units``)."""
     if num_physical_cores_needed <= MULTINODE_CORE_THRESHOLD:
         return list(hosts)
 
@@ -370,8 +730,8 @@ class HostState:
 
     Limitation: the ceiling bounds a single host only, so it is not applied to a request above
     ``MULTINODE_CORE_THRESHOLD`` when the platform has a multi-node deployment in the pool (which
-    may serve it); such a request never fails fast on size and instead waits out the claim
-    deadline if nothing can serve it.
+    may serve it). Such a request fails fast only once nothing in the pool could ever serve it (see
+    ``HostStateStore.claim_least_busy``); otherwise it waits out the claim deadline.
     """
 
     hosts: list[HostRecord]
@@ -561,6 +921,8 @@ class HostStateStore:
         exclude: set[str] | None = None,
         *,
         lnc_config: int = 1,
+        rejected_deployments: Mapping[str, DeploymentRejection] | None = None,
+        never_claim: set[str] | None = None,
     ) -> HostUnit | None:
         """Atomically select the best-fit available unit for ``platform`` that can serve a
         request needing ``num_physical_cores_needed`` physical cores, reserve those cores on
@@ -575,9 +937,11 @@ class HostStateStore:
         Eligibility: every member available, matching platform, every member's capacity known
         (positive), the request's logical ranks (``num_physical_cores_needed // lnc_config``)
         divisible by the member count, and every member's ``num_physical_cores`` at least its
-        even share of the request (see ``HostUnit.placement_rejection``). A deployment with fewer
-        pooled members than its reported size is still a candidate when those rules hold.
-        Every member is charged the full request, not its share.
+        even share of the request (see ``HostUnit.placement_rejection``). A multi-node deployment
+        must also suit multi-node execution: complete, consistently ranked, of a supported size,
+        with every collective address known, at ``SUPPORTED_GROUP_LNC_CONFIG``, and used whole by
+        the request (see ``HostGroup.placement_rejection``). Every member is charged the full
+        request, not its share.
 
         Ranking: minimum POST-placement load ratio ``(work_queue_depth + needed) /
         num_physical_cores``, averaged over the unit's members — the ratio the unit WOULD have
@@ -591,28 +955,55 @@ class HostStateStore:
         instead of re-picking the same unit. If every eligible unit is excluded, the full
         eligible set is used so a unit is still returned.
 
+        ``rejected_deployments`` holds the multi-node deployments THIS request found unable to run
+        it after claiming them (see ``DeploymentRejection``), keyed by unit id. Unlike an excluded
+        unit, a rejected deployment is never picked while it is recorded with the facts it was
+        rejected with; once they change it is eligible again.
+
+        ``never_claim`` holds hosts this request must not use at all. Unlike the soft ``exclude``, it
+        is a hard filter on eligibility: a unit with any member in it is skipped even when it would be
+        the best pick, and it stays out of the fall-back to the full eligible set, so it is never
+        returned. If every otherwise-eligible unit is ruled out, nothing is reserved and the claim
+        returns None as if no unit matched.
+
         Returns None if no eligible unit matches (the caller waits/retries). When nothing is
         claimable, raises ``RequestTooLargeError`` if the request needs more cores than the
         fleet's largest provisionable host for the platform (an impossible ask no wait can
         satisfy), else ``FleetEmptyError`` if the platform is poisoned — both unretriable. The
         ceiling check is skipped above ``MULTINODE_CORE_THRESHOLD`` when the platform has a
-        multi-node deployment in the pool (see ``HostState``).
+        multi-node deployment in the pool (see ``HostState``). Above the threshold it raises
+        ``IncompatibleDeploymentsError``, naming each deployment's reason, when the platform has a
+        deployment, is not under capacity and no unit on it could ever serve the request: every
+        deployment's placement rejection is a confirmed incompatibility or the request has rejected
+        it as it is recorded now, and every single host is too small, whatever their availability.
+        Anything that might still serve it (a deployment missing hosts, a unit of unknown capacity,
+        a busy unit that fits) keeps the caller waiting, as does an under-capacity platform, whose
+        missing hosts may form a deployment that fits.
 
         Raises ``ValueError`` if a candidate multi-node deployment with a member on ``platform``
         mixes platforms (see ``HostUnit.can_serve``), or if the request is not a positive whole
         number of ``lnc_config`` logical ranks (see ``validate_core_request``)."""
         validate_core_request(num_physical_cores_needed, lnc_config)
         excluded: set[str] = exclude or set()
+        rejections: Mapping[str, DeploymentRejection] = rejected_deployments or {}
+        ruled_out: set[str] = never_claim or set()
         claimed: list[HostUnit] = []  # used as Box for return
 
         def _claim(state: HostState) -> HostState | None:
             if platform in state.under_capacity:
                 return None  # too few of the expected hosts up; withhold as if none available
 
+            # Dropping ruled-out units here keeps the busy fall-back below from bringing them back.
             eligible = [
                 unit
-                for unit in self._units(state.hosts, num_physical_cores_needed)
-                if unit.can_serve(platform, num_physical_cores_needed, lnc_config=lnc_config)
+                for unit in _claimable_units(
+                    self._units(state.hosts, num_physical_cores_needed),
+                    platform,
+                    num_physical_cores_needed,
+                    lnc_config,
+                    rejections,
+                )
+                if not any(rec.resolved.ssh_host in ruled_out for rec in unit)
             ]
             if not eligible:
                 return None  # no claimable unit; no write
@@ -645,6 +1036,20 @@ class HostStateStore:
             )
         if platform in state.poisoned:
             raise FleetEmptyError(f"Fleet is perpetually empty for platform {platform.value}.")
+        if num_physical_cores_needed > MULTINODE_CORE_THRESHOLD and platform not in state.under_capacity:
+            reasons = _confirmed_deployment_rejections(
+                _host_units(state.hosts, num_physical_cores_needed),
+                platform,
+                num_physical_cores_needed,
+                lnc_config,
+                rejections,
+            )
+            if reasons:
+                raise IncompatibleDeploymentsError(
+                    f"a request needing {num_physical_cores_needed} physical cores at lnc_config={lnc_config} "
+                    f"on platform {platform.value}",
+                    reasons,
+                )
         return None
 
     def get_all_linked_hosts(self, logical_node_id: str) -> list[HostRecord] | None:
@@ -726,11 +1131,11 @@ class HostStateStore:
         self._update(_mutate)
 
     def record_probed_hosts(self, probed: list[ResolvedHost]) -> None:
-        """Persist probed capacity and multi-node deployment onto the EXISTING rows they name,
-        in one locked write. Each field follows ``apply_resolved``'s refresh rule: a positive core
-        count replaces the stored one (0/unknown never clobbers it), and a reported deployment
-        replaces the stored one (an unreported one leaves it intact). The row's platform comes
-        from the store, not the probe.
+        """Persist probed capacity, multi-node deployment and collective address onto the EXISTING
+        rows they name, in one locked write. Each field follows ``apply_resolved``'s refresh rule: a
+        positive core count replaces the stored one (0/unknown never clobbers it), and a reported
+        deployment or address replaces the stored one (an unreported one leaves it intact). The
+        row's platform comes from the store, not the probe.
 
         Participant-safe: unlike ``apply_resolved`` this never adds or removes hosts, nor touches
         availability, ``work_queue_depth`` or fleet metadata, so a host that was not probed (or
@@ -768,14 +1173,20 @@ class HostStateStore:
         return [rec.resolved.ssh_host for rec in state.hosts if rec.resolved.host_type == platform] if state else []
 
     def eligible_host_aliases(
-        self, platform: Platforms, num_physical_cores_needed: int, *, lnc_config: int = 1
+        self,
+        platform: Platforms,
+        num_physical_cores_needed: int,
+        *,
+        lnc_config: int = 1,
+        rejected_deployments: Mapping[str, DeploymentRejection] | None = None,
     ) -> set[str]:
         """One identifier per unit currently eligible to serve a ``num_physical_cores_needed``
         request on ``platform``: the unit's ``host_id`` (its primary's alias). Uses the same
-        partition (``_host_units``) and predicate (``can_serve``, platform not under-capacity)
-        that ``claim_least_busy`` selects from. The retry loop records a busy claim by this id,
-        which excludes the whole unit from the next claim, and compares its busy set against
-        this to know when every eligible unit has been tried-and-busy so it can re-rotate.
+        partition (``_host_units``) and predicate (``can_serve``, platform not under-capacity, not
+        among ``rejected_deployments`` as recorded now) that ``claim_least_busy`` selects from. The
+        retry loop records a busy claim by this id, which excludes the whole unit from the next
+        claim, and compares its busy set against this to know when every eligible unit has been
+        tried-and-busy so it can re-rotate.
 
         Raises ``ValueError`` like ``claim_least_busy`` for a relevant mixed-platform
         deployment or an invalid request."""
@@ -785,20 +1196,64 @@ class HostStateStore:
             return set()
         return {
             unit.host_id
-            for unit in self._units(state.hosts, num_physical_cores_needed)
-            if unit.can_serve(platform, num_physical_cores_needed, lnc_config=lnc_config)
+            for unit in _claimable_units(
+                self._units(state.hosts, num_physical_cores_needed),
+                platform,
+                num_physical_cores_needed,
+                lnc_config,
+                rejected_deployments or {},
+            )
         }
 
-    def explain_unclaimable(self, platform: Platforms, num_physical_cores_needed: int, *, lnc_config: int = 1) -> str:
+    def host_aliases_that_may_serve(
+        self,
+        platform: Platforms,
+        num_physical_cores_needed: int,
+        *,
+        lnc_config: int = 1,
+        rejected_deployments: Mapping[str, DeploymentRejection] | None = None,
+    ) -> set[str]:
+        """One identifier per unit that may serve a ``num_physical_cores_needed`` request on ``platform`` once the facts
+        that can change do (see ``_may_serve``): the ids of ``eligible_host_aliases``, plus those of the units whose
+        members are not all available, that have a member whose capacity is not probed yet, or that are deployments
+        still missing hosts. A unit whose recorded facts rule it out is not among them, and nor is a deployment among
+        ``rejected_deployments`` as it is recorded now. A pool whose unavailable hosts become claimable again once they
+        are re-resolved compares the units a request has ruled out against this to know whether waiting could still
+        bring back a unit to try.
+
+        Raises ``ValueError`` like ``eligible_host_aliases``."""
+        validate_core_request(num_physical_cores_needed, lnc_config)
+        state = self.read()
+        if state is None or platform in state.under_capacity:
+            return set()
+        return {
+            unit.host_id
+            for unit in self._units(state.hosts, num_physical_cores_needed)
+            if _may_serve(unit, platform, num_physical_cores_needed, lnc_config, rejected_deployments or {})
+        }
+
+    def explain_unclaimable(
+        self,
+        platform: Platforms,
+        num_physical_cores_needed: int,
+        *,
+        lnc_config: int = 1,
+        rejected_deployments: Mapping[str, DeploymentRejection] | None = None,
+    ) -> str:
         """Human-readable reason no host of ``platform`` could serve a
         ``num_physical_cores_needed`` request, for the terminal error. Distinguishes a
         genuine fleet-wide failure from a request simply too large for any host:
           * no host of this platform exists in the pool at all; else
           * a per-reason breakdown over matching units (any member on ``platform``) — the same
             candidates ``claim_least_busy`` selects from: unavailable / with unknown capacity
-            (a member reporting 0 cores) / whose host count cannot evenly split the request's
-            logical ranks / too small in total (with the largest available core count) / with a
-            member below its even per-host share. Each unit is counted under exactly one reason.
+            (a member reporting 0 cores) / a multi-node deployment multi-node execution cannot use
+            (wrong LNC, inconsistent ranks, unsupported size, unknown collective address, missing
+            hosts) / whose host count cannot evenly split the request's logical ranks / too small
+            in total (with the largest available core count) / with a member below its even
+            per-host share / a deployment the request would use only partly / a deployment the
+            request rejected after claiming it, as it is recorded now (with the request's reasons;
+            see ``rejected_deployments`` of ``claim_least_busy``). Each unit is counted under
+            exactly one reason.
 
         Raises ``ValueError`` for an invalid request (see ``validate_core_request``)."""
         validate_core_request(num_physical_cores_needed, lnc_config)
@@ -811,18 +1266,56 @@ class HostStateStore:
         claimable = [unit for unit in matching if unit.is_claimable]
         unknown_capacity = [unit for unit in claimable if any(rec.resolved.num_physical_cores <= 0 for rec in unit)]
         rejected: dict[PlacementRejection, list[HostUnit]] = defaultdict(list)
+        rejected_by_request: list[DeploymentRejection] = []
         for unit in claimable:
             if any(rec.resolved.num_physical_cores <= 0 for rec in unit):
                 continue
             reason = unit.placement_rejection(num_physical_cores_needed, lnc_config=lnc_config)
             if reason is not None:
                 rejected[reason].append(unit)
+            elif (standing := _standing_rejection(unit, rejected_deployments or {})) is not None:
+                rejected_by_request.append(standing)
         num_ranks = num_physical_cores_needed // lnc_config
         reasons: list[str] = []
         if unavailable:
             reasons.append(f"{len(unavailable)} unavailable")
         if unknown_capacity:
             reasons.append(f"{len(unknown_capacity)} with unknown capacity")
+        if rejected[PlacementRejection.UNSUPPORTED_LNC_CONFIG]:
+            reasons.append(
+                f"{len(rejected[PlacementRejection.UNSUPPORTED_LNC_CONFIG])} needing "
+                f"lnc_config={SUPPORTED_GROUP_LNC_CONFIG} for multi-node execution"
+            )
+        if rejected[PlacementRejection.INCONSISTENT_MEMBER_RANKS]:
+            reasons.append(
+                f"{len(rejected[PlacementRejection.INCONSISTENT_MEMBER_RANKS])} whose hosts do not report "
+                f"distinct ranks of one deployment size"
+            )
+        if rejected[PlacementRejection.UNSUPPORTED_GROUP_SIZE]:
+            reasons.append(
+                f"{len(rejected[PlacementRejection.UNSUPPORTED_GROUP_SIZE])} of an unsupported size "
+                f"(multi-node execution needs {_supported_group_sizes()} hosts)"
+            )
+        if rejected[PlacementRejection.MISSING_COLLECTIVE_ADDRESS]:
+            reasons.append(
+                f"{len(rejected[PlacementRejection.MISSING_COLLECTIVE_ADDRESS])} with a host whose collective "
+                f"address is unknown"
+            )
+        if rejected[PlacementRejection.INVALID_COLLECTIVE_ADDRESS]:
+            reasons.append(
+                f"{len(rejected[PlacementRejection.INVALID_COLLECTIVE_ADDRESS])} with a host whose collective "
+                f"address is not an IP address or host name"
+            )
+        if rejected[PlacementRejection.INCOMPLETE_DEPLOYMENT]:
+            # In pool order, each distinct shortfall once.
+            shortfalls = dict.fromkeys(
+                f"{len(unit)} of {unit.primary.resolved.logical_host_size}"
+                for unit in rejected[PlacementRejection.INCOMPLETE_DEPLOYMENT]
+            )
+            reasons.append(
+                f"{len(rejected[PlacementRejection.INCOMPLETE_DEPLOYMENT])} incomplete "
+                f"({', '.join(shortfalls)} hosts in the pool)"
+            )
         for size in sorted({len(unit) for unit in rejected[PlacementRejection.UNSPLITTABLE]}):
             count = sum(1 for unit in rejected[PlacementRejection.UNSPLITTABLE] if len(unit) == size)
             reasons.append(f"{count} whose {size} hosts cannot evenly split {num_ranks} logical ranks")
@@ -835,6 +1328,17 @@ class HostStateStore:
             count = sum(1 for unit in rejected[PlacementRejection.MEMBER_TOO_SMALL] if len(unit) == size)
             share = num_physical_cores_needed // size
             reasons.append(f"{count} with a host below its {share}-core share")
+        for size in sorted({len(unit) for unit in rejected[PlacementRejection.PARTIAL_NODE]}):
+            count = sum(1 for unit in rejected[PlacementRejection.PARTIAL_NODE] if len(unit) == size)
+            share = num_physical_cores_needed // size
+            reasons.append(
+                f"{count} whose hosts have more than their {share}-core share (multi-node execution uses whole hosts)"
+            )
+        if rejected_by_request:
+            reasons.append(
+                f"{len(rejected_by_request)} ruled out by this request after being claimed "
+                f"({'; '.join(rejection.reason for rejection in rejected_by_request)})"
+            )
         breakdown = ", ".join(reasons) if reasons else "reason unknown"
         return (
             f"needing {num_physical_cores_needed} physical cores - of {len(matching)} matching candidates: {breakdown}"
@@ -913,9 +1417,9 @@ class OwnerHostStateStore(HostStateStore):
 
             A host's ``num_physical_cores`` is refreshed from the resolution when the source
             reports a positive value (a re-probe can fill in a previously-unknown capacity), but a
-            0/unknown report never clobbers an already-known count. Its multi-node deployment is
-            refreshed on the same terms: a reported one wins, an unreported one leaves the stored
-            one intact.
+            0/unknown report never clobbers an already-known count. Its multi-node deployment and
+            collective address are refreshed on the same terms: a reported one wins, an unreported
+            one leaves the stored one intact.
             """
             resolved_by_alias = {host.ssh_host: host for host in resolved}
 
@@ -956,10 +1460,11 @@ class OwnerHostStateStore(HostStateStore):
 
 
 def _refresh_probed_fields(rec: HostRecord, probed: ResolvedHost) -> bool:
-    """Refresh ``rec``'s capacity and multi-node deployment from ``probed`` (in place) and return
-    whether anything changed. A positive core count replaces the stored one; a reported deployment
-    replaces the stored one. A 0/unknown count or an unreported deployment leaves the stored value
-    intact. Never touches platform, availability or depth."""
+    """Refresh ``rec``'s capacity, multi-node deployment and collective address from ``probed`` (in
+    place) and return whether anything changed. A positive core count replaces the stored one; a
+    reported deployment or address replaces the stored one. A 0/unknown count or an unreported
+    deployment or address leaves the stored value intact. Never touches platform, availability or
+    depth."""
     current = rec.resolved
     updated = current
     if probed.num_physical_cores > 0:
@@ -971,6 +1476,8 @@ def _refresh_probed_fields(rec: HostRecord, probed: ResolvedHost) -> bool:
             logical_host_rank=probed.logical_host_rank,
             logical_host_size=probed.logical_host_size,
         )
+    if probed.collective_address is not None:
+        updated = replace(updated, collective_address=probed.collective_address)
     rec.resolved = updated
     return updated != current
 

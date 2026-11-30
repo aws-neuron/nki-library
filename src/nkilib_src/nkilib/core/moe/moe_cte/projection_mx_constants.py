@@ -25,8 +25,8 @@ NUM_QUADRANTS_IN_SBUF = 4
 SBUF_QUADRANT_SIZE = 32
 
 # Trn3 quantization block shape for MXFP4/8
-_q_height = 8
-_q_width = 4
+_Q_HEIGHT = 8
+_Q_WIDTH = 4
 
 # MX general dtype mapping
 MX_UNPACKED_DTYPES = [nl.float8_e4m3fn, nl.float8_e5m2]
@@ -71,10 +71,10 @@ MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM = 512  # 128P x 4F
 # Gate/up indices
 GATE_FUSED_IDX, UP_FUSED_IDX = 0, 1
 
-# Constants for projections (the new NKI FE will implicitly set values to -1 if we use nl API, so hardcode here)
-_pmax = 128  # sbuf max partition dim
-_psum_fmax = 512  # psum max free dim (elts in fp32)
-_psum_bmax = 8  # psum max bank dim
+# Constants for projections
+_P_MAX = nl.tile_size.pmax  # sbuf max partition dim
+_PSUM_F_MAX = nl.tile_size.psum_bank_fmax  # psum max free dim (elts in fp32)
+_PSUM_BMAX = 8  # psum max bank dim
 
 
 @dataclass
@@ -111,22 +111,22 @@ class ProjConfig(nl.NKIObject):
     name_prefix: str = ""
 
     def check_shapes(self):
-        kernel_assert(self.H % _pmax == 0, f"H={self.H} must be divisible by num partitions ({_pmax})")
+        kernel_assert(self.H % _P_MAX == 0, f"H={self.H} must be divisible by num partitions ({_P_MAX})")
         kernel_assert(self.H1 % self.n_prgs == 0, f"H1={self.H1=} must be disible by num shards ({self.n_prgs})")
         kernel_assert(
-            self.H1_sharded % _q_width == 0,
-            f"We currently require H1_sharded={self.H1_sharded} to be divisible by {_q_width}",
+            self.H1_sharded % _Q_WIDTH == 0,
+            f"We currently require H1_sharded={self.H1_sharded} to be divisible by {_Q_WIDTH}",
         )
 
         kernel_assert(
-            self.r_I512_tile % _q_width == 0,
-            f"MX MLP Proj requires I512 tile remainder ({self.r_I512_tile}) to be divisible by {_q_width} for x4 tiling",
+            self.r_I512_tile % _Q_WIDTH == 0,
+            f"MX MLP Proj requires I512 tile remainder ({self.r_I512_tile}) to be divisible by {_Q_WIDTH} for x4 tiling",
         )
 
         if self.out_p_offset != 0:
-            kernel_assert(0 <= self.out_p_offset < _pmax, f"MX4 Proj illegal {self.out_p_offset=}")
+            kernel_assert(0 <= self.out_p_offset < _P_MAX, f"MX4 Proj illegal {self.out_p_offset=}")
             kernel_assert(
-                self.out_p_offset % 32 == 0,
+                self.out_p_offset % SBUF_QUADRANT_SIZE == 0,
                 f"MX4 Proj requires output partition offset starting at SB quadrants, got {self.out_p_offset=}",
             )
             kernel_assert(
@@ -136,29 +136,29 @@ class ProjConfig(nl.NKIObject):
 
     # Compute intermediate shapes / dims
     def __post_init__(self):
-        self.H0 = _pmax
-        self.H1 = self.H // _pmax
+        self.H0 = _P_MAX
+        self.H1 = self.H // _P_MAX
         self.H1_sharded = self.H1 // self.n_prgs
 
         self.H_sharded = self.H // self.n_prgs
 
         # Get tiling info
-        self.n_H512_tile_sharded = self.H1_sharded // _q_width
+        self.n_H512_tile_sharded = self.H1_sharded // _Q_WIDTH
 
         self.n_H512_tile = self.n_H512_tile_sharded * self.n_prgs
-        I512_tiling_info = divmod(self.I, _pmax * _q_width)
+        I512_tiling_info = divmod(self.I, _P_MAX * _Q_WIDTH)
         self.n_I512_tile = I512_tiling_info[0]  # Deprecated: should not need this in the new FE, use n_total_I512_tile
         self.r_I512_tile = I512_tiling_info[1]  # Deprecated: should not need this in the new FE, use n_total_I512_tile
         self.n_total_I512_tile = self.n_I512_tile + (self.r_I512_tile > 0)
         self.n_par_r_I512_tile = (
-            self.r_I512_tile // _q_width
+            self.r_I512_tile // _Q_WIDTH
         )  # num partitions for remainder I512 tile (set to fill consec. 4-elt seq on the free dim)
 
-        self.BxS_tile_sz = min(self.BxS, _psum_fmax * 2 // _q_width)  # double psum elts because out is in bf16
+        self.BxS_tile_sz = min(self.BxS, _PSUM_F_MAX * 2 // _Q_WIDTH)  # double psum elts because out is in bf16
 
         # H tile size for down projection based on matmul_mx constraints
         # Use 2x psum_fmax (1024) if H_sharded is divisible, else use psum_fmax (512)
-        self.H_tile_size = 2 * _psum_fmax if self.H_sharded % (2 * _psum_fmax) == 0 else _psum_fmax
+        self.H_tile_size = 2 * _PSUM_F_MAX if self.H_sharded % (2 * _PSUM_F_MAX) == 0 else _PSUM_F_MAX
         self.n_H_tile_sharded = self.H_sharded // self.H_tile_size
 
         if self.force_lnc1:

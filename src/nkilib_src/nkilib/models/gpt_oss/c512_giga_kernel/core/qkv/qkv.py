@@ -57,11 +57,10 @@ def _attach_qk_norm_weights(cfg, q_gamma, k_gamma, q_beta, k_beta):
     cfg.k_beta_norm_weights = k_beta
 
 
-@nki.jit(
-    debug_kernel=True,
-    show_compiler_tb=True,
-    experimental_flags="skip-non-top-level-shared-hbm-check",
-)
+# NKI >=0.7.0b1 removed the debug_kernel / show_compiler_tb / experimental_flags kwargs from
+# nki.jit (they were not relocated onto CompileConfig). The shared-hbm check they used to skip is
+# now satisfied by the private_hbm collective-source migration instead.
+@nki.jit
 def qkv(
     input: nl.NkiTensor,
     fused_qkv_weights: nl.NkiTensor,

@@ -19,8 +19,8 @@ from dataclasses import dataclass
 import nki.isa as nisa
 import nki.language as nl
 import numpy as np
-from nkilib_src.nkilib.core.utils.tiled_tensor import TiledTensor
-from nkilib_src.nkilib.experimental.primitives.matmul_loop_nest import matmul_loop_nest
+from nkilib.core.utils.tiled_tensor import TiledTensor
+from nkilib.experimental.primitives.matmul_loop_nest import matmul_loop_nest
 
 from test.integration.nkilib.utils.tensor_generators import gaussian_tensor_generator
 from test.utils.common_dataclasses import CompilerArgs, Platforms
@@ -43,7 +43,7 @@ def alloc_tiled_psum(shape, tile_size, dtype=nl.float32, num_banks=None):
     return TiledTensor.alloc(grid=grid, tile_size=tile_size, dtype=dtype, buffer=nl.psum, num_banks=n_banks)
 
 
-# ── NKIObject callback classes for parser mode ───────────────────────
+# ── Stateful NKIObject callback classes ─────────────────────────────
 
 
 @dataclass

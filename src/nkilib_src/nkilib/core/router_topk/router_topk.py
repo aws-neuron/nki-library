@@ -283,8 +283,7 @@ def router_topk(
     num_t_tiles = kernel_helpers.div_ceil(
         T_local, ST_F_MAX
     )  # returns minimum value of 1 (i.e. we will have at least 1 tile)
-    num_t_whole_tiles = T_local // ST_F_MAX
-    t_remainder = T_local % ST_F_MAX
+    num_t_whole_tiles, t_remainder = divmod(T_local, ST_F_MAX)
     t_tile_size = T_local if (T_local < ST_F_MAX) else ST_F_MAX  # Used when num_t_tiles==1 (i.e. not tiling)
 
     # Check that input data types match
@@ -348,7 +347,7 @@ def router_topk(
             internal_x_sb_layout = XSBLayout__128_Hdiv128_T__3
         else:  # x_hbm_layout==1
             internal_x_sb_layout = XSBLayout_tp102__0
-        x_sb = router_topk_input_x_load(x, hbm_layout=x_hbm_layout, sb_layout=internal_x_sb_layout)
+        x_sb = router_topk_input_x_load(x=x, hbm_layout=x_hbm_layout, sb_layout=internal_x_sb_layout)
     else:  # 'x' is already in SB.
         x_sb = x
 
@@ -496,12 +495,20 @@ def router_topk(
         if num_t_whole_tiles > 0:
             nisa.dma_copy(
                 src=router_logits_sb[:t_p_dim, :num_t_whole_tiles, :E],
-                dst=_hbm_tiled_store_view(router_logits, T_offset, num_t_whole_tiles, t_p_dim),
+                dst=_hbm_tiled_store_view(
+                    tensor=router_logits, T_offset=T_offset, num_t_whole_tiles=num_t_whole_tiles, t_p_dim=t_p_dim
+                ),
             )
         if t_remainder > 0:
             nisa.dma_copy(
                 src=router_logits_sb[:t_remainder, num_t_whole_tiles, :E],
-                dst=_hbm_remainder_store_view(router_logits, T_offset, num_t_whole_tiles, t_p_dim, t_remainder),
+                dst=_hbm_remainder_store_view(
+                    tensor=router_logits,
+                    T_offset=T_offset,
+                    num_t_whole_tiles=num_t_whole_tiles,
+                    t_p_dim=t_p_dim,
+                    t_remainder=t_remainder,
+                ),
             )
 
     """Configure Pipeline Flags."""
@@ -568,10 +575,10 @@ def router_topk(
 
         for t_tile in tiled_range.TiledRange(T_local, ST_F_MAX):
             compute_activation(
-                expert_affinities_full_sb,
-                router_logits_sb,
-                t_tile,
-                act_fn,
+                dst_tensor=expert_affinities_full_sb,
+                input_tensor=router_logits_sb,
+                t_tile=t_tile,
+                act_fn=act_fn,
                 complete_activation=True,
                 input_dtype=input_dtype,
             )
@@ -583,12 +590,23 @@ def router_topk(
             if num_t_whole_tiles > 0:
                 nisa.dma_copy(
                     src=expert_affinities_full_sb[:t_p_dim, :num_t_whole_tiles, :E],
-                    dst=_hbm_tiled_store_view(expert_affinities, T_offset, num_t_whole_tiles, t_p_dim),
+                    dst=_hbm_tiled_store_view(
+                        tensor=expert_affinities,
+                        T_offset=T_offset,
+                        num_t_whole_tiles=num_t_whole_tiles,
+                        t_p_dim=t_p_dim,
+                    ),
                 )
             if t_remainder > 0:
                 nisa.dma_copy(
                     src=expert_affinities_full_sb[:t_remainder, num_t_whole_tiles, :E],
-                    dst=_hbm_remainder_store_view(expert_affinities, T_offset, num_t_whole_tiles, t_p_dim, t_remainder),
+                    dst=_hbm_remainder_store_view(
+                        tensor=expert_affinities,
+                        T_offset=T_offset,
+                        num_t_whole_tiles=num_t_whole_tiles,
+                        t_p_dim=t_p_dim,
+                        t_remainder=t_remainder,
+                    ),
                 )
 
             if n_prgs > 1:
@@ -737,12 +755,20 @@ def router_topk(
         if num_t_whole_tiles > 0:
             nisa.dma_copy(
                 src=router_indexes_topk_sb[:t_p_dim, :num_t_whole_tiles, :k],
-                dst=_hbm_tiled_store_view(expert_index, T_offset, num_t_whole_tiles, t_p_dim),
+                dst=_hbm_tiled_store_view(
+                    tensor=expert_index, T_offset=T_offset, num_t_whole_tiles=num_t_whole_tiles, t_p_dim=t_p_dim
+                ),
             )
         if t_remainder > 0:
             nisa.dma_copy(
                 src=router_indexes_topk_sb[:t_remainder, num_t_whole_tiles, :k],
-                dst=_hbm_remainder_store_view(expert_index, T_offset, num_t_whole_tiles, t_p_dim, t_remainder),
+                dst=_hbm_remainder_store_view(
+                    tensor=expert_index,
+                    T_offset=T_offset,
+                    num_t_whole_tiles=num_t_whole_tiles,
+                    t_p_dim=t_p_dim,
+                    t_remainder=t_remainder,
+                ),
             )
     """ACT2 -- Activation Function on top-K values, tensor declarations."""
 
@@ -778,16 +804,16 @@ def router_topk(
                 # (expert_affinities_eager_out provided) tiles the store over T, so any T is fine.
                 kernel_assert(
                     (not return_eager_affi or expert_affinities_eager_out is not None or (T <= PE_COLUMN_TILE_128)),
-                    "return_eager_affi without an HBM output (SBUF [T,k]) requires T <= 128",
+                    f"return_eager_affi without an HBM output (SBUF [T,k]) requires T <= 128 ({T=})",
                 )
                 # Compute complete activation, optionally preserving intermediates
                 compute_activation(
-                    expert_affinities_topk_sb,
-                    router_logits_topk_sb,
-                    t_tile,
-                    act_fn,
-                    router_logits_topk_negmax_sb if act_fn == RouterActFnType.SOFTMAX else None,
-                    router_logits_topk_exp_sum_sb if act_fn == RouterActFnType.SOFTMAX else None,
+                    dst_tensor=expert_affinities_topk_sb,
+                    input_tensor=router_logits_topk_sb,
+                    t_tile=t_tile,
+                    act_fn=act_fn,
+                    negmax_sb=router_logits_topk_negmax_sb if act_fn == RouterActFnType.SOFTMAX else None,
+                    exp_sum_sb=router_logits_topk_exp_sum_sb if act_fn == RouterActFnType.SOFTMAX else None,
                     complete_activation=True,
                     return_intermediates=(act_fn == RouterActFnType.SOFTMAX),
                     input_dtype=input_dtype,
@@ -796,12 +822,12 @@ def router_topk(
             elif act_fn == RouterActFnType.SOFTMAX:
                 # Compute partial activation only
                 compute_activation(
-                    expert_affinities_topk_sb,
-                    router_logits_topk_sb,
-                    t_tile,
-                    act_fn,
-                    router_logits_topk_negmax_sb,
-                    router_logits_topk_exp_sum_sb,
+                    dst_tensor=expert_affinities_topk_sb,
+                    input_tensor=router_logits_topk_sb,
+                    t_tile=t_tile,
+                    act_fn=act_fn,
+                    negmax_sb=router_logits_topk_negmax_sb,
+                    exp_sum_sb=router_logits_topk_exp_sum_sb,
                     complete_activation=False,
                     input_dtype=input_dtype,
                 )
@@ -967,7 +993,7 @@ def router_topk(
                 if expert_affin_in_sb:
                     kernel_assert(
                         T <= PE_COLUMN_TILE_128,
-                        "If expert_affin_in_sb, then T must be <=128",
+                        f"If expert_affin_in_sb, then T must be <=128 ({T=})",
                     )
                     if shard_on_tokens:
                         # With shard_on_tokens, local data copy is deferred until after sendrecv
@@ -1077,12 +1103,23 @@ def router_topk(
             if num_t_whole_tiles > 0:
                 nisa.dma_copy(
                     src=expert_affinities_one_hot_scattered_sb[:t_p_dim, :num_t_whole_tiles, :E],
-                    dst=_hbm_tiled_store_view(expert_affinities, T_offset, num_t_whole_tiles, t_p_dim),
+                    dst=_hbm_tiled_store_view(
+                        tensor=expert_affinities,
+                        T_offset=T_offset,
+                        num_t_whole_tiles=num_t_whole_tiles,
+                        t_p_dim=t_p_dim,
+                    ),
                 )
             if t_remainder > 0:
                 nisa.dma_copy(
                     src=expert_affinities_one_hot_scattered_sb[:t_remainder, num_t_whole_tiles, :E],
-                    dst=_hbm_remainder_store_view(expert_affinities, T_offset, num_t_whole_tiles, t_p_dim, t_remainder),
+                    dst=_hbm_remainder_store_view(
+                        tensor=expert_affinities,
+                        T_offset=T_offset,
+                        num_t_whole_tiles=num_t_whole_tiles,
+                        t_p_dim=t_p_dim,
+                        t_remainder=t_remainder,
+                    ),
                 )
 
             if n_prgs > 1:
@@ -1151,20 +1188,29 @@ def router_topk(
             if num_t_whole_tiles > 0:
                 nisa.dma_copy(
                     src=expert_affinities_topk_sb[:t_p_dim, :num_t_whole_tiles, :k],
-                    dst=_hbm_tiled_store_view(expert_affinities_eager_out, T_offset, num_t_whole_tiles, t_p_dim),
+                    dst=_hbm_tiled_store_view(
+                        tensor=expert_affinities_eager_out,
+                        T_offset=T_offset,
+                        num_t_whole_tiles=num_t_whole_tiles,
+                        t_p_dim=t_p_dim,
+                    ),
                 )
             if t_remainder > 0:
                 nisa.dma_copy(
                     src=expert_affinities_topk_sb[:t_remainder, num_t_whole_tiles, :k],
                     dst=_hbm_remainder_store_view(
-                        expert_affinities_eager_out, T_offset, num_t_whole_tiles, t_p_dim, t_remainder
+                        tensor=expert_affinities_eager_out,
+                        T_offset=T_offset,
+                        num_t_whole_tiles=num_t_whole_tiles,
+                        t_p_dim=t_p_dim,
+                        t_remainder=t_remainder,
                     ),
                 )
             outputs.append(expert_affinities_eager_out)
         elif shard_on_tokens:
             kernel_assert(
                 T <= PE_COLUMN_TILE_128,
-                "If return_eager_affi with shard_on_tokens, then T must be <=128",
+                f"If return_eager_affi with shard_on_tokens, then T must be <=128 ({T=})",
             )
             expert_affinities_topk_full = nl.ndarray((T, k), dtype=nl.float32, buffer=nl.sbuf)
             eager_affi_send = nl.ndarray((T_sendrecv_size, k), dtype=nl.float32, buffer=nl.sbuf)
@@ -1220,7 +1266,7 @@ def router_topk(
     return outputs
 
 
-def _hbm_tiled_store_view(tensor, T_offset, num_t_whole_tiles, t_p_dim):
+def _hbm_tiled_store_view(tensor: nl.NkiTensor, T_offset: int, num_t_whole_tiles: int, t_p_dim: int):
     """Create a native NkiTensor view for tiled HBM store: slice -> reshape -> permute.
 
     Transforms tensor[T, X] to view compatible with SBUF layout [t_p_dim, num_tiles, X].
@@ -1236,7 +1282,9 @@ def _hbm_tiled_store_view(tensor, T_offset, num_t_whole_tiles, t_p_dim):
     )
 
 
-def _hbm_remainder_store_view(tensor, T_offset, num_t_whole_tiles, t_p_dim, t_remainder):
+def _hbm_remainder_store_view(
+    tensor: nl.NkiTensor, T_offset: int, num_t_whole_tiles: int, t_p_dim: int, t_remainder: int
+):
     """Create a native NkiTensor view for remainder HBM store: slice -> expand_dim.
 
     Shape transformations:
@@ -1253,7 +1301,9 @@ def _hbm_remainder_store_view(tensor, T_offset, num_t_whole_tiles, t_p_dim, t_re
     ).expand_dim(dim=1)
 
 
-def router_topk_input_x_load(x: nl.NkiTensor, hbm_layout=XHBMLayout_H_T__0, sb_layout=XSBLayout_tp2013__1):
+def router_topk_input_x_load(
+    x: nl.NkiTensor, hbm_layout: int = XHBMLayout_H_T__0, sb_layout: int = XSBLayout_tp2013__1
+):
     """
     Load input tensor x from HBM to SBUF with specified layout transformations.
 
@@ -1543,7 +1593,7 @@ def router_topk_input_x_load(x: nl.NkiTensor, hbm_layout=XHBMLayout_H_T__0, sb_l
     return x_sb
 
 
-def router_topk_input_w_load(w: nl.NkiTensor, x_sb_layout):
+def router_topk_input_w_load(w: nl.NkiTensor, x_sb_layout: int):
     """
     Load weight tensor w from HBM to SBUF with layout matching x tensor.
 
@@ -1569,11 +1619,16 @@ def router_topk_input_w_load(w: nl.NkiTensor, x_sb_layout):
     """
     H, E = w.shape
     num_h_tiles = H // P_MAX
-    num_h_tiles_by_2 = num_h_tiles // 2
+    num_h_half_tiles = num_h_tiles // 2
 
     w_sb = None
 
-    if x_sb_layout not in [0, 1, 2, 3]:  # pragma: no cover - arg validation
+    if x_sb_layout not in [
+        XSBLayout_tp102__0,
+        XSBLayout_tp2013__1,
+        XSBLayout_tp201__2,
+        XSBLayout__128_Hdiv128_T__3,
+    ]:  # pragma: no cover - arg validation
         kernel_assert(
             False,
             f"router_topk_input_w_load only x_sb_layout=0,1,2,3 are supported. Specified layout value: {x_sb_layout}",
@@ -1633,12 +1688,12 @@ def router_topk_input_w_load(w: nl.NkiTensor, x_sb_layout):
 
     elif x_sb_layout == XSBLayout_tp2013__1:
         # First, understand the above diagram for x_sb_layout==0.
-        # x_sb_layout==1 shrinks the H-tile size by half (num_h_tiles_by_2) and introduces an additional
+        # x_sb_layout==1 shrinks the H-tile size by half (num_h_half_tiles) and introduces an additional
         # dimension of 2 on the H dimension.
         # num_h_tiles = nht = H/128
-        # num_h_tiles_by_2 = nht2 = nht/2 = H/256
+        # num_h_half_tiles = nht2 = nht/2 = H/256
 
-        # HBM tensor shape [H,E] reshaped (new view) as [2, 128, num_h_tiles_by_2, E]
+        # HBM tensor shape [H,E] reshaped (new view) as [2, 128, num_h_half_tiles, E]
         # In other words, this is similar to x_sb_layout=0 except the H dimension is further divided into 2 halves.
         # Within each half, we take the same view as x_sb_layout=0 but each H-Tile contains half as many rows.
 
@@ -1687,7 +1742,7 @@ def router_topk_input_w_load(w: nl.NkiTensor, x_sb_layout):
         # │        H-1      │
         # └─────────────────┘
         #
-        # Total: 2 halves × 128 H-Tiles, each H-Tile containing num_h_tiles_by_2×E elements
+        # Total: 2 halves × 128 H-Tiles, each H-Tile containing num_h_half_tiles×E elements
 
         # SBUF layout [128, 2, nht2, E] where halves are in separate dim-1 slices.
         # But returned as [128, H/128, E] (see below).
@@ -1705,29 +1760,33 @@ def router_topk_input_w_load(w: nl.NkiTensor, x_sb_layout):
         # └─────────────┴─────────────┴─────────────┴───┘ └─────────────────┴─────────────────┴─────────────────┴───┘
         #
         # Each P-dim row contains one HBM H-Tile from Half-a followed by one HBM H-Tile from Half-b.
-        # As we move down one column of SBUF we get H data with a stride of num_h_tiles_by_2, which matches the
+        # As we move down one column of SBUF we get H data with a stride of num_h_half_tiles, which matches the
         #   the stride of the corresponding 'x' layout.
 
         w_sb = nl.ndarray((P_MAX, num_h_tiles, E), dtype=w.dtype, buffer=nl.sbuf)
         if num_h_tiles % 2 == 0:
             # Balanced: single vectorized reshape+permute DMA
-            w_reshape = w.reshape((2, P_MAX, num_h_tiles_by_2, E))
-            w_sb_4d = w_sb.reshape((P_MAX, 2, num_h_tiles_by_2, E))
+            w_reshape = w.reshape((2, P_MAX, num_h_half_tiles, E))
+            w_sb_4d = w_sb.reshape((P_MAX, 2, num_h_half_tiles, E))
             nisa.dma_copy(
                 src=w_reshape.permute([1, 0, 2, 3]),
                 dst=w_sb_4d,
             )
         else:
             # Unbalanced: load each half with correct stride to match x layout
-            h2_first = num_h_tiles_by_2  # floor(num_h_tiles / 2)
-            h2_second = num_h_tiles - h2_first
-            # Half 0: [h2_first * P_MAX, E] -> [P_MAX, h2_first, E]
-            w_half0_view = w.slice(dim=0, start=0, end=h2_first * P_MAX).reshape_dim(dim=0, shape=[P_MAX, h2_first])
-            w_sb_half0 = w_sb.slice(dim=1, start=0, end=h2_first)
+            h_first_half_tiles = num_h_half_tiles  # floor(num_h_tiles / 2)
+            h_second_half_tiles = num_h_tiles - h_first_half_tiles
+            # Half 0: [h_first_half_tiles * P_MAX, E] -> [P_MAX, h_first_half_tiles, E]
+            w_half0_view = w.slice(dim=0, start=0, end=h_first_half_tiles * P_MAX).reshape_dim(
+                dim=0, shape=[P_MAX, h_first_half_tiles]
+            )
+            w_sb_half0 = w_sb.slice(dim=1, start=0, end=h_first_half_tiles)
             nisa.dma_copy(src=w_half0_view, dst=w_sb_half0)
-            # Half 1: [h2_second * P_MAX, E] -> [P_MAX, h2_second, E]
-            w_half1_view = w.slice(dim=0, start=h2_first * P_MAX, end=H).reshape_dim(dim=0, shape=[P_MAX, h2_second])
-            w_sb_half1 = w_sb.slice(dim=1, start=h2_first, end=num_h_tiles)
+            # Half 1: [h_second_half_tiles * P_MAX, E] -> [P_MAX, h_second_half_tiles, E]
+            w_half1_view = w.slice(dim=0, start=h_first_half_tiles * P_MAX, end=H).reshape_dim(
+                dim=0, shape=[P_MAX, h_second_half_tiles]
+            )
+            w_sb_half1 = w_sb.slice(dim=1, start=h_first_half_tiles, end=num_h_tiles)
             nisa.dma_copy(src=w_half1_view, dst=w_sb_half1)
 
     else:  # x_sb_layout = 2,3
@@ -1784,15 +1843,15 @@ def router_topk_input_w_load(w: nl.NkiTensor, x_sb_layout):
 
 
 def compute_activation(
-    dst_tensor,
-    input_tensor,
+    dst_tensor: nl.NkiTensor,
+    input_tensor: nl.NkiTensor,
     t_tile: tiled_range.TiledRangeIterator,
-    act_fn,
-    negmax_sb=None,
-    exp_sum_sb=None,
-    complete_activation=False,
-    return_intermediates=False,
-    input_dtype=nl.float32,
+    act_fn: RouterActFnType,
+    negmax_sb: nl.NkiTensor | None = None,
+    exp_sum_sb: nl.NkiTensor | None = None,
+    complete_activation: bool = False,
+    return_intermediates: bool = False,
+    input_dtype: nl.DType = nl.float32,
 ) -> None:
     """
     Compute activation function intermediates and optionally complete activation result.

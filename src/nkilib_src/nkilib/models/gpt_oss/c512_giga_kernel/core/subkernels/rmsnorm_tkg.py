@@ -21,6 +21,7 @@ import nki.language as nl
 
 from ..utils.allocator import SbufManager, sizeinbytes
 from ..utils.common_types import MoEBlockIOLayout
+from ..utils.dma_names import dma_name, inst_name
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
 from ..utils.logging import get_logger
@@ -111,11 +112,13 @@ def rmsnorm_tkg(
         nisa.dma_copy(
             dst=input_raw_sb,
             src=input.reshape((_pmax, H_free * T))[:, : H_free * T].reshape((_pmax, H_free, T)),
+            name=dma_name("tin_raw_load"),
         )
         input_perm_sb = nl.ndarray((_pmax, T, H_free), dtype=input.dtype, buffer=nl.sbuf, name="tin_perm")
         nisa.tensor_copy(
             dst=input_perm_sb,
             src=input_raw_sb.permute(dims=[0, 2, 1]),
+            name=inst_name("tin_perm_copy"),
         )
         input_view = input_perm_sb
 
@@ -247,10 +250,15 @@ def _rmsnorm_tkg_shard_on_bxs(
                 send_to_rank=1 - shard_id,
                 recv_from_rank=1 - shard_id,
                 pipe_id=0,
+                name=inst_name(f"{sbm.get_name_prefix()}rmsnorm_bxs_sendrecv"),
             )
     else:
         output_hbm_view_sharded = output_view.slice(dim=1, start=shard_id * shard_size, end=(shard_id + 1) * shard_size)
-        nisa.dma_copy(dst=output_hbm_view_sharded, src=output_view_sharded)
+        nisa.dma_copy(
+            dst=output_hbm_view_sharded,
+            src=output_view_sharded,
+            name=dma_name(f"{sbm.get_name_prefix()}rmsnorm_bxs_out_store"),
+        )
         if use_heap_memory:
             sbm.pop_heap()  # dealloc output_sb
 
@@ -322,7 +330,11 @@ def _rmsnorm_tkg_shard_on_h(
         output_view = output_sb_view
     else:
         output_hbm_view_sharded = output_view.slice(dim=2, start=shard_id * shard_H1, end=(shard_id + 1) * shard_H1)
-        nisa.dma_copy(dst=output_hbm_view_sharded, src=output_sb_view)
+        nisa.dma_copy(
+            dst=output_hbm_view_sharded,
+            src=output_sb_view,
+            name=dma_name(f"{sbm.get_name_prefix()}rmsnorm_h_out_store"),
+        )
 
 
 def _process_rmsnorm_tile(
@@ -374,7 +386,12 @@ def _process_rmsnorm_tile(
     # Compute x^2 for RMS calculation
     rmsnorm_square = alloc_tensor(shape=(H0, BxS, H1), dtype=inter_dtype, buffer=nl.sbuf)
     num_allocated_tensor += 1
-    nisa.activation(rmsnorm_square[...], op=nl.square, data=input_sb_view)
+    nisa.activation(
+        rmsnorm_square[...],
+        op=nl.square,
+        data=input_sb_view,
+        name=inst_name(f"{sbm.get_name_prefix()}rms_square_b{bxs_tile.index}"),
+    )
 
     # Reduce along H1 dimension to compute sum(x^2)
     rmsnorm_reduced_square = alloc_tensor(
@@ -383,7 +400,13 @@ def _process_rmsnorm_tile(
         buffer=nl.sbuf,
     )
     num_allocated_tensor += 1
-    nisa.tensor_reduce(rmsnorm_reduced_square[...], nl.add, rmsnorm_square[...], axis=2)
+    nisa.tensor_reduce(
+        rmsnorm_reduced_square[...],
+        nl.add,
+        rmsnorm_square[...],
+        axis=2,
+        name=inst_name(f"{sbm.get_name_prefix()}rms_reduce_b{bxs_tile.index}"),
+    )
 
     if shard_on_h:
         _, _, shard_id = get_verified_program_sharding_info("rmsnorm_tkg", (0, 1))
@@ -400,6 +423,7 @@ def _process_rmsnorm_tile(
             send_to_rank=1 - shard_id,
             recv_from_rank=1 - shard_id,
             pipe_id=0,
+            name=inst_name(f"{sbm.get_name_prefix()}rms_partial_sendrecv_b{bxs_tile.index}"),
         )
 
         # Combine partial sums: full_sq = local_sq + remote_sq
@@ -408,6 +432,7 @@ def _process_rmsnorm_tile(
             rmsnorm_reduced_square[...],
             remote_reduced_square[...],
             nl.add,
+            name=inst_name(f"{sbm.get_name_prefix()}rms_partial_add_b{bxs_tile.index}"),
         )
 
     # Apply gamma scaling: input * gamma
@@ -419,6 +444,7 @@ def _process_rmsnorm_tile(
         input_sb_view,
         gamma_sb_view,
         nl.multiply,
+        name=inst_name(f"{sbm.get_name_prefix()}rms_gamma_mul_b{bxs_tile.index}"),
     )
 
     # Complete reduction across H0 dimension using matmul
@@ -430,6 +456,7 @@ def _process_rmsnorm_tile(
         stationary=matmul_reduction_const_view,
         moving=rmsnorm_reduced_square,
         dst=final_reduced,
+        name=inst_name(f"{sbm.get_name_prefix()}rms_matmul_reduce_b{bxs_tile.index}"),
     )
 
     # Compute normalization factor: 1/sqrt(mean(x^2) + eps)
@@ -440,6 +467,7 @@ def _process_rmsnorm_tile(
         data=final_reduced[...],
         scale=hidden_scale,
         bias=eps_view,
+        name=inst_name(f"{sbm.get_name_prefix()}rms_rsqrt_b{bxs_tile.index}"),
     )
 
     # Final RMSNorm: (input * gamma) * normalization_factor
@@ -449,6 +477,7 @@ def _process_rmsnorm_tile(
         gamma_mult_view,
         reduced_view,
         nl.multiply,
+        name=inst_name(f"{sbm.get_name_prefix()}rms_norm_mul_b{bxs_tile.index}"),
     )
 
     if use_heap_memory:
@@ -534,7 +563,12 @@ def rmsnorm_tkg_th(
             .permute(dims=[1, 0, 2])
         )
         gamma_sb_view = gamma_sb.reshape_dim(dim=1, shape=[num_H_shards, H2])
-        nisa.dma_copy(dst=gamma_sb_view, src=gamma_hbm_view, dge_mode=_DGE_MODE_NONE)
+        nisa.dma_copy(
+            dst=gamma_sb_view,
+            src=gamma_hbm_view,
+            dge_mode=_DGE_MODE_NONE,
+            name=dma_name(f"{sbm.get_name_prefix()}rmsnorm_th_gamma_load"),
+        )
         gamma_shard_view = (
             gamma_sb.reshape_dim(dim=1, shape=[num_H_shards, H2])
             .slice(dim=1, start=shard_id, end=shard_id + 1)
@@ -552,7 +586,12 @@ def rmsnorm_tkg_th(
         )
         # Broadcast [1, H_per_shard] → [T0, H_per_shard]
         gamma_hbm_broadcast = gamma_hbm_flat.expand_dim(dim=0).broadcast(dim=0, size=T0)
-        nisa.dma_copy(dst=gamma_flat_sb, src=gamma_hbm_broadcast, dge_mode=_DGE_MODE_NONE)
+        nisa.dma_copy(
+            dst=gamma_flat_sb,
+            src=gamma_hbm_broadcast,
+            dge_mode=_DGE_MODE_NONE,
+            name=dma_name(f"{sbm.get_name_prefix()}rmsnorm_th_gamma_flat_load"),
+        )
 
         # Temp buffer for tensor_copy permute before pe_transpose
         cx4_perm_buf = alloc_tensor(
@@ -584,7 +623,12 @@ def rmsnorm_tkg_th(
 
         # --- Step 1: Contiguous load [tile_T, H] from HBM to SBUF ---
         input_hbm_tile = input_hbm.slice(dim=0, start=t_tile.start_offset, end=t_tile.end_offset)
-        nisa.dma_copy(dst=tile_buf, src=input_hbm_tile, dge_mode=_DGE_MODE_NONE)
+        nisa.dma_copy(
+            dst=tile_buf,
+            src=input_hbm_tile,
+            dge_mode=_DGE_MODE_NONE,
+            name=dma_name(f"{sbm.get_name_prefix()}rmsnorm_th_input_load_t{t_tile.index}"),
+        )
 
         # --- Step 2: RMSNorm in [tile_T, H] layout ---
         # Compute x^2 and reduce along H: [tile_T, H] -> [tile_T, 1]
@@ -594,10 +638,18 @@ def rmsnorm_tkg_th(
             data=tile_buf,
             reduce_op=nl.add,
             reduce_res=tile_red,
+            name=inst_name(f"{sbm.get_name_prefix()}th_actreduce_t{t_tile.index}"),
         )
 
         # Normalization factor: 1/sqrt(mean(x^2) + eps)
-        nisa.activation(tile_red, op=nl.rsqrt, data=tile_red, scale=hidden_scale, bias=eps)
+        nisa.activation(
+            tile_red,
+            op=nl.rsqrt,
+            data=tile_red,
+            scale=hidden_scale,
+            bias=eps,
+            name=inst_name(f"{sbm.get_name_prefix()}th_rsqrt_t{t_tile.index}"),
+        )
 
         # input * normalization_factor for this shard's H slice
         input_shard = tile_buf.slice(dim=1, start=H_shard_start, end=H_shard_start + H_per_shard)  # [T_tile, H_shard]
@@ -607,6 +659,7 @@ def rmsnorm_tkg_th(
             input_shard,
             op0=nl.multiply,
             operand0=tile_red,
+            name=inst_name(f"{sbm.get_name_prefix()}th_norm_mul_t{t_tile.index}"),
         )
 
         if not use_contiguous_x4:
@@ -622,6 +675,7 @@ def rmsnorm_tkg_th(
                 dtype=input_hbm.dtype,
                 sbm=sbm,
                 psum_bank_base=t_tile.index * _psum_banks_per_tile_rmsnorm,
+                name_tag=f"th_std_t{t_tile.index}",
             )
 
             # Step 4: Apply gamma in [H0, H2, tile_T] layout
@@ -631,6 +685,7 @@ def rmsnorm_tkg_th(
                 dst,
                 gamma_broadcast,
                 nl.multiply,
+                name=inst_name(f"{sbm.get_name_prefix()}th_std_gamma_mul_t{t_tile.index}"),
             )
         else:
             # --- Contiguous x4 path ---
@@ -645,6 +700,7 @@ def rmsnorm_tkg_th(
                 norm_result_shard,
                 gamma_tile,
                 nl.multiply,
+                name=inst_name(f"{sbm.get_name_prefix()}th_cx4_gamma_mul_t{t_tile.index}"),
             )
 
             # Step 3b: Reshape [T, n_H512, 128, 4] and permute dims 1↔2 → [T, 128, n_H512, 4]
@@ -655,6 +711,7 @@ def rmsnorm_tkg_th(
             nisa.tensor_copy(
                 dst=perm_dst_4d,
                 src=src_4d.permute(dims=[0, 2, 1, 3]),
+                name=inst_name(f"{sbm.get_name_prefix()}th_cx4_perm_copy_t{t_tile.index}"),
             )
 
             # Step 3c: pe_transpose [T, 128, n_H512*4] → [128(P), tile_T, n_H512*4]
@@ -669,6 +726,7 @@ def rmsnorm_tkg_th(
                 dtype=input_hbm.dtype,
                 sbm=sbm,
                 psum_bank_base=t_tile.index * _psum_banks_per_tile_rmsnorm,
+                name_tag=f"th_cx4_t{t_tile.index}",
             )
 
             # Copy transposed tile [128, tile_T, n_H512*4] → output [128, n_H512*4, tile_T]
@@ -677,6 +735,7 @@ def rmsnorm_tkg_th(
             nisa.tensor_copy(
                 dst=out_tile,
                 src=xpose_out_tile.permute(dims=[0, 2, 1]),
+                name=inst_name(f"{sbm.get_name_prefix()}th_cx4_out_copy_t{t_tile.index}"),
             )
 
     # Cleanup (reverse allocation order)
@@ -774,12 +833,12 @@ def _rmsnorm_tkg_llama_impl(
     # Load eps
     eps_sb = alloc_tensor(shape=(H0, 1), dtype=inter_dtype, buffer=nl.sbuf)
     num_allocated_tensor += 1
-    nisa.memset(eps_sb, value=eps)
+    nisa.memset(eps_sb, value=eps, name=inst_name(f"{sbm.get_name_prefix()}rms_eps_memset"))
 
     # Load matmul reduction const
     matmul_reduction_const = alloc_tensor(shape=(H0, H0), dtype=inter_dtype, buffer=nl.sbuf)
     num_allocated_tensor += 1
-    nisa.memset(matmul_reduction_const, value=1.0)
+    nisa.memset(matmul_reduction_const, value=1.0, name=inst_name(f"{sbm.get_name_prefix()}rms_mm_const_memset"))
 
     for bxs_tile in TiledRange(BxS, BxS_FULL_TILE_SIZE):
         input_sb_view_tile = input_sb_view.slice(
@@ -889,7 +948,12 @@ def _rmsnorm_tkg_dloc(
     # Load gamma [1, H] -> [tile_size, H] replicated across partition dim
     gamma_sb = sbm.alloc_heap((tile_size, H), dtype=gamma.dtype, buffer=nl.sbuf)
     gamma_hbm_view = gamma.broadcast(dim=0, size=tile_size)
-    nisa.dma_copy(dst=gamma_sb, src=gamma_hbm_view, dge_mode=_DGE_MODE_NONE)
+    nisa.dma_copy(
+        dst=gamma_sb,
+        src=gamma_hbm_view,
+        dge_mode=_DGE_MODE_NONE,
+        name=dma_name(f"{sbm.get_name_prefix()}rmsnorm_dloc_gamma_load"),
+    )
 
     output_hbm_view = output_hbm
     output_sb_view = output_sb
@@ -900,7 +964,12 @@ def _rmsnorm_tkg_dloc(
 
         # --- Load [tile_size, H] from HBM ---
         input_tile = input_hbm_view.slice(dim=0, start=t_start, end=t_start + tile_size)
-        nisa.dma_copy(dst=tile_buf, src=input_tile, dge_mode=_DGE_MODE_NONE)
+        nisa.dma_copy(
+            dst=tile_buf,
+            src=input_tile,
+            dge_mode=_DGE_MODE_NONE,
+            name=dma_name(f"{sbm.get_name_prefix()}rmsnorm_dloc_input_load_t{tile_idx}"),
+        )
 
         # --- RMSNorm compute in [tile_size, H] layout ---
         # Square + reduce along H: [tile_size, H] -> [tile_size, 1]
@@ -910,10 +979,18 @@ def _rmsnorm_tkg_dloc(
             data=tile_buf,
             reduce_op=nl.add,
             reduce_res=reduced_sq,
+            name=inst_name(f"{sbm.get_name_prefix()}dloc_actreduce_t{tile_idx}"),
         )
 
         # rsqrt(mean(x^2) + eps): [tile_size, 1]
-        nisa.activation(reduced_sq[...], op=nl.rsqrt, data=reduced_sq[...], scale=hidden_scale, bias=eps)
+        nisa.activation(
+            reduced_sq[...],
+            op=nl.rsqrt,
+            data=reduced_sq[...],
+            scale=hidden_scale,
+            bias=eps,
+            name=inst_name(f"{sbm.get_name_prefix()}dloc_rsqrt_t{tile_idx}"),
+        )
 
         # x * (1/rms) * gamma: [tile_size, H]
         nisa.tensor_scalar(
@@ -921,22 +998,29 @@ def _rmsnorm_tkg_dloc(
             tile_buf[...],
             op0=nl.multiply,
             operand0=reduced_sq,
+            name=inst_name(f"{sbm.get_name_prefix()}dloc_norm_mul_t{tile_idx}"),
         )
         nisa.tensor_tensor(
             tile_buf[...],
             tile_buf[...],
             gamma_sb[...],
             nl.multiply,
+            name=inst_name(f"{sbm.get_name_prefix()}dloc_gamma_mul_t{tile_idx}"),
         )
 
         # --- Output 1: HBM store [tile_size, H] (no layout change needed) ---
         output_tile = output_hbm_view.slice(dim=0, start=t_start, end=t_start + tile_size)
-        nisa.dma_copy(dst=output_tile, src=tile_buf, dge_mode=_DGE_MODE_NONE)
+        nisa.dma_copy(
+            dst=output_tile,
+            src=tile_buf,
+            dge_mode=_DGE_MODE_NONE,
+            name=dma_name(f"{sbm.get_name_prefix()}rmsnorm_dloc_out_store_t{tile_idx}"),
+        )
 
         # --- Output 2: Transpose [tile_size, H] -> [H0, tile_size, H1] into output_sb ---
         src_3d = tile_buf.reshape_dim(dim=1, shape=[H0, H1])  # [tile_size, H0, H1]
         dst_3d = output_sb_view.slice(dim=1, start=sb_t_start, end=sb_t_start + tile_size)
-        pe_transpose(src=src_3d, dst=dst_3d, tile_size=H0, dtype=input_hbm.dtype, sbm=sbm)
+        pe_transpose(src=src_3d, dst=dst_3d, tile_size=H0, dtype=input_hbm.dtype, sbm=sbm, name_tag=f"dloc_t{tile_idx}")
 
     sbm.pop_heap()  # gamma_sb
     sbm.pop_heap()  # square_sb
@@ -945,7 +1029,7 @@ def _rmsnorm_tkg_dloc(
 
     # --- HBM barrier: both cores must finish writing before downstream reads ---
     if lnc > 1:
-        nisa.core_barrier(output_hbm, (0, 1))
+        nisa.core_barrier(output_hbm, (0, 1), name=inst_name(f"{sbm.get_name_prefix()}dloc_core_barrier"))
 
     # --- Optional: sync SBUF output across cores (single core already holds all of T) ---
     if sync_output and lnc > 1:
@@ -958,6 +1042,7 @@ def _rmsnorm_tkg_dloc(
             send_to_rank=1 - shard_id,
             recv_from_rank=1 - shard_id,
             pipe_id=0,
+            name=inst_name(f"{sbm.get_name_prefix()}dloc_sync_sendrecv"),
         )
 
     sbm.close_scope()

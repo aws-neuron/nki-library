@@ -16,15 +16,15 @@
 Comprehensive tests for Cross Entropy forward kernel.
 
 Tests the cross_entropy_forward kernel with hardcoded optimal PB (positions_per_batch)
-and CS (chunk_size) parameters across 5 model vocabularies (88 total tests, 9 fast).
+and CS (chunk_size) parameters across 5 model vocabularies (88 total tests).
 """
 
 import ml_dtypes
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.loss import cross_entropy_forward
-from nkilib_src.nkilib.experimental.loss.cross_entropy_torch import cross_entropy_forward_torch_ref
+from nkilib.experimental.loss import cross_entropy_forward
+from nkilib.experimental.loss.cross_entropy_torch import cross_entropy_forward_torch_ref
 
 from test.utils.common_dataclasses import CompilerArgs, Platforms
 from test.utils.pytest_parametrize import pytest_parametrize, tag_params
@@ -42,7 +42,10 @@ _ABBREVS = {"model": "m", "dtype_str": "dt"}
 # fmt: off
 # ── Switch Transformers V=32,128 ──
 SWITCH_FAST = [
-    pytest.param(1,  1,     32128, "bfloat16",  1, 32128, marks=pytest.mark.fast),
+    pytest.param(1,  1,     32128, "bfloat16",  1, 32128, marks=[
+        pytest.mark.fast,
+        pytest.mark.keep_fast(reason="only fast row with chunk_size > _MASK_TILE_COLS: 4 mask sub-tiles, last partial"),
+    ]),
 ]
 SWITCH_FULL = [
     (4,  4096,  32128, "bfloat16", 64, 32128),
@@ -168,17 +171,17 @@ ALL_PARAMS = (
 @pytest_marks(["loss", "cross_entropy", "sweep"])
 class TestCrossEntropyForwardSweep:
     """
-    Comprehensive tests for Cross Entropy forward kernel - 88 total tests (9 marked as fast).
+    Comprehensive tests for Cross Entropy forward kernel - 88 total tests.
 
     Tests the cross_entropy_forward kernel with hardcoded optimal PB (positions_per_batch)
     and CS (chunk_size) parameters determined from optimization analysis.
 
-    Kernel sweep tests (88 tests total, 9 fast tests for pre-commit):
-    - Switch Transformers: V=32,128 (2 fast + 22 full = 24 tests)
-    - DeepSeek V3: V=129,280 (2 fast + 17 full = 19 tests)
-    - Qwen3-8B: V=151,936 (2 fast + 14 full = 16 tests)
-    - GPT-OSS 20B: V=201,088 (1 fast + 13 full = 14 tests)
-    - Llama 4 Maverick: V=202,408 (2 fast + 13 full = 15 tests)
+    Kernel sweep tests (88 tests total):
+    - Switch Transformers: V=32,128 (24 tests)
+    - DeepSeek V3: V=129,280 (19 tests)
+    - Qwen3-8B: V=151,936 (16 tests)
+    - GPT-OSS 20B: V=201,088 (14 tests)
+    - Llama 4 Maverick: V=202,408 (15 tests)
     """
 
     @staticmethod
@@ -219,13 +222,13 @@ class TestCrossEntropyForwardSweep:
         def output_tensors(kernel_input):
             return {
                 "loss_hbm": np.zeros((num_positions,), dtype=numpy_dtype),
-                "lse_state_hbm": np.zeros((num_positions,), dtype=numpy_dtype),
+                "lse_state_hbm": np.zeros((num_positions, 2), dtype=np.float32),
             }
 
         framework = UnitTestFramework(
             test_manager=test_manager,
             kernel_entry=cross_entropy_forward,
-            torch_ref=torch_ref_wrapper(cross_entropy_forward_torch_ref, preserve_lower_precision=True),
+            torch_ref=torch_ref_wrapper(cross_entropy_forward_torch_ref),
             kernel_input_generator=input_generator,
             output_tensor_descriptor=output_tensors,
         )
@@ -234,4 +237,81 @@ class TestCrossEntropyForwardSweep:
             compiler_args=CompilerArgs(platform_target=platform_target),
             rtol=1e-2 if dtype_str == "bfloat16" else 1e-5,
             atol=1e-2 if dtype_str == "bfloat16" else 1e-5,
+        )
+
+
+# Margins (target logit minus log-sum-exp of the others) cycled over positions. 6 and 8 are past the bf16
+# cliff, 20 past the fp32 cliff: there the naive loss = lse - z_t rounds to exactly 0.
+MARGINS = [-4.0, 0.0, 4.0, 6.0, 8.0, 12.0, 20.0]
+
+
+# Common offset of all logits: keeps the log-sum-exp over the non-target logits at 1.5 rather than 0, so that
+# lse_state_hbm can be compared relatively.
+LOGIT_BASE = 1.5
+
+
+def generate_margin_inputs(num_positions: int, V: int, numpy_dtype):
+    """Non-target logits all equal LOGIT_BASE - log(V - 1), so their lse is LOGIT_BASE; target = LOGIT_BASE + margin."""
+    logits = np.full((num_positions, V), LOGIT_BASE - np.log(V - 1), dtype=np.float32)
+    targets = ((np.arange(num_positions) * 37) % V).astype(np.int32)
+    margins = np.array([MARGINS[p % len(MARGINS)] for p in range(num_positions)], dtype=np.float32)
+    logits[np.arange(num_positions), targets] = LOGIT_BASE + margins
+    return {"logits_hbm": logits.astype(numpy_dtype), "targets_hbm": targets}
+
+
+@pytest_marks(["loss", "cross_entropy", "numerics"])
+class TestCrossEntropyForwardMargin:
+    """Loss must stay exact (softplus(-margin)) when the target dominates; see MARGINS."""
+
+    @pytest_parametrize(
+        "V, dtype_str, PB, CS",
+        [
+            (4000, "bfloat16", 64, 4000),
+            pytest.param(4000, "float32", 64, 4000, marks=pytest.mark.fast),
+            # targets land in both chunks; second chunk is partial
+            pytest.param(4000, "bfloat16", 64, 2048, marks=pytest.mark.fast),
+            # 64 positions in batches of 48: the last batch gathers 16 target logits
+            (4000, "bfloat16", 48, 4000),
+        ],
+        abbrevs={"dtype_str": "dt"},
+    )
+    def test_cross_entropy_forward_margin(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        V: int,
+        dtype_str: str,
+        PB: int,
+        CS: int,
+    ):
+        numpy_dtype = _NUMPY_DTYPE.get(dtype_str, np.float32)
+        nki_dtype = _NKI_DTYPE.get(dtype_str, nl.bfloat16)
+        num_positions = 64
+
+        def input_generator(test_config):
+            inputs = generate_margin_inputs(num_positions, V, numpy_dtype)
+            inputs["positions_per_batch"] = PB
+            inputs["chunk_size"] = CS
+            inputs["dtype"] = nki_dtype
+            return inputs
+
+        def output_tensors(kernel_input):
+            return {
+                "loss_hbm": np.zeros((num_positions,), dtype=numpy_dtype),
+                "lse_state_hbm": np.zeros((num_positions, 2), dtype=np.float32),
+            }
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=cross_entropy_forward,
+            torch_ref=torch_ref_wrapper(cross_entropy_forward_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensors,
+        )
+        # atol is tiny on purpose: at margin 20 the loss is 2e-9 and must be compared relatively.
+        framework.run_test(
+            test_config=None,
+            compiler_args=CompilerArgs(platform_target=platform_target),
+            rtol=2e-2,
+            atol=1e-12,
         )

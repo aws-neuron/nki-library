@@ -19,7 +19,7 @@ scenarios where the active sequence length is small (typically 8 or smaller).
 
 import math
 from dataclasses import dataclass
-from typing import Any, Optional, Tuple
+from typing import Any
 
 import nki
 import nki.isa as nisa
@@ -31,6 +31,7 @@ from ..utils.common_types import DtypeMode
 from ..utils.cross_partition_copy import cross_partition_copy
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil, is_trn3_b1, resolve_fp8_e4m3_dtype
+from ..utils.logging import get_logger
 from ..utils.stream_shuffle_broadcast import (
     stream_shuffle_broadcast,
 )
@@ -48,8 +49,25 @@ from .attention_tkg_utils import (
 )
 from .gen_mask_tkg import gen_mask_tkg
 
+logger = get_logger("attention_tkg")
+
 _MAX_D_HEAD = 512
 _MAX_S_PRIOR_ACCURATE_ROPE = 2**17
+# select_reduce lowers a source with one element per partition as a scalar, which it rejects.
+_SELECT_REDUCE_MIN_FREE = 2
+# Smallest block_len at which block KV loads K by DMA transpose, on the 2-byte path and under fp8_dpair.
+_DMA_TRANSPOSE_MIN_BLOCK_LEN = 8
+# Cached tokens per core (batches x prior positions) from which the fp8 d-pair K load pays off on trn2 (measured).
+_DPAIR_MIN_TOKENS_PER_CORE = 64 * 1024
+# Prior positions per core from which the hardware-DGE mask load pays off on trn2 without fp8_dpair (measured).
+_MASK_HWDGE_MIN_S_PRIOR = 64 * 1024
+# Query columns per core (batches x q heads x active tokens) below which a pre-generated mask loads one contiguous
+# row per s_prior tile and is transposed on the PE (_load_mask_rows_transposed); measured on trn2.
+_MASK_ROW_TRANSPOSE_MAX_COLS = 16
+# Prior positions per core from which the row load pays off on trn2 (measured).
+_MASK_ROW_TRANSPOSE_MIN_S_PRIOR = 8 * 1024
+# Batches per core up to which the row load pays off on trn2 (measured).
+_MASK_ROW_TRANSPOSE_MAX_BATCHES = 2
 
 
 _MIN_FLOAT32 = float(np.finfo(np.float32).min)
@@ -63,6 +81,8 @@ _MAX_FLOAT32 = float(np.finfo(np.float32).max)
 # to the output.
 INACTIVE_BLOCK_IDX = np.int32(-1)
 
+_logger = get_logger("attention_tkg")
+
 
 @nki.jit
 def attention_tkg(
@@ -75,18 +95,19 @@ def attention_tkg(
     out: nl.NkiTensor,
     cfg: AttnTKGConfig,
     sbm: SbufManager,
-    inv_freqs: Optional[nl.NkiTensor] = None,
-    rope_pos_ids: Optional[nl.NkiTensor] = None,
-    start_pos_ids: Optional[nl.NkiTensor] = None,
-    sink: Optional[nl.NkiTensor] = None,
-    active_blocks_table: Optional[nl.NkiTensor] = None,
-    k_out: Optional[nl.NkiTensor] = None,
-    cp_softmax_stats_out: Optional[dict] = None,
-    DBG_TENSORS: Optional[tuple] = None,
-    max_context_len: Optional[nl.NkiTensor] = None,
+    inv_freqs: nl.NkiTensor | None = None,
+    rope_pos_ids: nl.NkiTensor | None = None,
+    start_pos_ids: nl.NkiTensor | None = None,
+    sink: nl.NkiTensor | None = None,
+    active_blocks_table: nl.NkiTensor | None = None,
+    k_out: nl.NkiTensor | None = None,
+    cp_softmax_stats_out: dict | None = None,
+    DBG_TENSORS: tuple | None = None,
+    max_context_len: nl.NkiTensor | None = None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
-) -> Tuple[nl.NkiTensor, Optional[nl.NkiTensor]]:
-    """Attention specifically optimized for token-gen (where s_active is small). Can optionally fuse RoPE at the start.
+    active_mask: nl.NkiTensor | None = None,
+) -> tuple[nl.NkiTensor, nl.NkiTensor | None]:
+    """Attention specifically optimized for token-gen, where s_active is small (d_head <= 512, and d_head > 128 must be a multiple of 128). s_active <= 7 is the intended range and is not enforced. Can optionally fuse RoPE at the start.
     Please refer to attention_tkg_torch.attention_tkg_torch for an equivalent torch implementation.
 
     NOTE: KV cache can have a batch size larger than B when kernel caller decides to add an extra buffer batch
@@ -173,6 +194,16 @@ def attention_tkg(
       max_context_len: Optional scalar tensor for dynamic FA early exit. Shape [1], dtype int32.
                       When provided, the FA loop exits early after processing ceil(max_context_len / tile_size)
                       tiles instead of all tiles. Requires block KV cache and use_pos_id=True.
+      active_mask (Optional[nl.NkiTensor]): Optional active mask tensor. Shape
+                  [s_active (key), B, H, s_active (query)], same dtype as `mask`.
+                  Supplying it (with use_pos_id False) is what lets the kernel append the active KV
+                  under a pre-generated `mask`: appending moves the active tokens off the prior tail, so
+                  `mask` must then describe prior validity for all s_prior slots and carry no active
+                  section, and this argument carries the active section separately. Not needed when
+                  use_pos_id is True (`mask` already is the active mask). When use_pos_id is False and
+                  this is None the kernel cannot append and overwrites the window tail instead (see the
+                  append derivation below). With use_pos_id False, supplying it for a config that cannot
+                  append is an error; with use_pos_id True it is unused.
       dtype_mode: Quantization dtype policy for the SBUF K/V tile allocations.
                   When ``k_prior.dtype`` / ``v_prior.dtype`` is concrete
                   (``nl.float8_e4m3`` or ``nl.float8_e4m3fn``), the kernel uses
@@ -358,10 +389,20 @@ def attention_tkg(
     """
 
     TC = TileConstants.get_tile_constants()
-    atp = _compute_tile_params(cfg, TC, q, k_prior, v_prior, k_active, v_active, active_blocks_table, dtype_mode)
+    atp = _compute_tile_params(
+        cfg=cfg,
+        TC=TC,
+        q=q,
+        k_prior=k_prior,
+        v_prior=v_prior,
+        k_active=k_active,
+        v_active=v_active,
+        active_blocks_table=active_blocks_table,
+        dtype_mode=dtype_mode,
+    )
     # Initialize batch-dependent fields with full per-NC batch (before any batch tiling)
     # This is used to set up the debug tensor shapes.
-    _update_atp_for_batch_tile(atp, atp.bs_per_nc, TC, cfg)
+    _update_atp_for_batch_tile(atp=atp, tile_bs=atp.bs_per_nc, TC=TC, cfg=cfg)
     bufs = AttnInternalBuffers()
 
     # Validate cp_softmax_stats_out when return_cp_softmax_stats is enabled
@@ -370,34 +411,79 @@ def attention_tkg(
             cp_softmax_stats_out is not None, "cp_softmax_stats_out dict is required when return_cp_softmax_stats=True"
         )
 
+    # Validated here rather than at its use site: _load_active_mask_to_append_tile slices axis 1 by batch,
+    # so a wrong rank slices silently instead of raising.
+    if active_mask != None:
+        expected_active_mask_shape = (cfg.s_active, cfg.bs, cfg.q_head, cfg.s_active)
+        kernel_assert(
+            tuple(active_mask.shape) == expected_active_mask_shape,
+            f"active_mask must be [s_active, B, H, s_active] = {expected_active_mask_shape}, got "
+            f"{tuple(active_mask.shape)}",
+        )
+        kernel_assert(
+            active_mask.dtype == mask.dtype,
+            f"active_mask dtype {active_mask.dtype} must match mask dtype {mask.dtype}",
+        )
+
     if atp.is_block_kv:
         _setup_block_kv_cache(
-            k_prior,
-            v_prior,
-            k_active,
-            v_active,
-            active_blocks_table,
-            atp,
-            cfg,
-            TC,
-            sbm,
-            bufs,
+            k_prior=k_prior,
+            v_prior=v_prior,
+            k_active=k_active,
+            v_active=v_active,
+            active_blocks_table=active_blocks_table,
+            atp=atp,
+            cfg=cfg,
+            TC=TC,
+            sbm=sbm,
+            bufs=bufs,
+        )
+
+    # Appending is always correct, so it is derived here rather than requested. Must follow
+    # _setup_block_kv_cache: the swapped-PV predicate reads the resized atp.block_len.
+    append_unsupported_reason = _append_active_kv_unsupported_reason(
+        cfg=cfg,
+        atp=atp,
+        sbm=sbm,
+        TC=TC,
+        active_mask=active_mask,
+        max_context_len=max_context_len,
+        DBG_TENSORS=DBG_TENSORS,
+    )
+    atp.append_active_kv = append_unsupported_reason == None
+    if append_unsupported_reason != None:
+        # A supplied active_mask makes `mask` prior-only, so the overwrite would mask the active tokens with prior bits.
+        kernel_assert(
+            cfg.use_pos_id or active_mask == None,
+            f"active_mask was supplied, so `mask` must be prior-only, but this config cannot append the active KV "
+            f"because {append_unsupported_reason}. Pass a mask whose tail holds the active section and no active_mask.",
+        )
+        # The fallback is the pre-existing tail overwrite, which silently drops the last s_active prior slots
+        # once full. A pre-generated mask without active_mask is today's default caller, so only that logs at info.
+        (_logger.info if not cfg.use_pos_id and active_mask == None else _logger.warn)(
+            f"attention_tkg is overwriting the last {cfg.s_active} slots of the prior window instead "
+            f"of appending the active KV, because {append_unsupported_reason}. A caller whose window "
+            f"is full loses that many real prior tokens with no error."
         )
 
     if DBG_TENSORS:
-        _setup_debug_tensors(DBG_TENSORS, atp, TC, bufs)
+        _setup_debug_tensors(DBG_TENSORS=DBG_TENSORS, atp=atp, TC=TC, bufs=bufs)
 
     bufs.one_vec = sbm.alloc_stack(
         (TC.p_max, 1), dtype=atp.io_type, buffer=nl.sbuf, align=4
-    )  # align to 4 bytes to prevent race condition (TODO: fix properly in NKILIB-876)
+    )  # align to 4 bytes to prevent race condition
     nisa.memset(bufs.one_vec, value=1.0)
 
     # Load position IDs (needed for RoPE and mask generation)
-    _load_position_ids(rope_pos_ids, start_pos_ids, atp, cfg, TC, sbm, bufs)
+    _load_position_ids(
+        rope_pos_ids=rope_pos_ids, start_pos_ids=start_pos_ids, atp=atp, cfg=cfg, TC=TC, sbm=sbm, bufs=bufs
+    )
 
     # Step 0. Optional RoPE
     if cfg.fuse_rope:
-        _perform_rope(q, k_active, inv_freqs, k_out, atp, cfg, TC, sbm, bufs)
+        _perform_rope(
+            q=q, k_active=k_active, inv_freqs=inv_freqs, k_out=k_out, atp=atp, cfg=cfg, TC=TC, sbm=sbm, bufs=bufs
+        )
     else:
         kernel_assert(
             cfg.qk_in_sb,
@@ -407,15 +493,26 @@ def attention_tkg(
         bufs.k_active_sb = k_active
 
     # Row-tiling needs Q replicated across all partition halves; both MM1 paths then read bufs.q_sb.
-    _replicate_q_for_row_tiling(bufs, atp, cfg, TC, sbm)
+    _replicate_q_for_row_tiling(bufs=bufs, atp=atp, cfg=cfg, TC=TC, sbm=sbm)
+
+    # fp8_dpair MM1 contracts the even and the odd d_head values separately, so Q (in both row-tile halves)
+    # and the stitched active K need their d_head axis split by parity onto d_head // 2 partitions.
+    if atp.fp8_dpair:
+        dpair_sel = _d_head_parity_selection(cfg.d_head, atp.qk_row_tile_factor)
+        bufs.q_dpair_sb = _split_d_head_parity(
+            bufs.q_sb, atp.bs_full * atp.s_active_qh, dpair_sel, sbm, "q_dpair", n_copies=atp.qk_row_tile_factor
+        )
+        bufs.k_active_dpair_sb = _split_d_head_parity(
+            bufs.k_active_sb, atp.bs_full * cfg.s_active, dpair_sel, sbm, "k_dpair"
+        )
 
     # Compute batch tiling parameters
     _, batch_tile_size = uses_batch_tiling(
-        atp.bs_per_nc,
-        cfg.q_head,
-        cfg.s_active,
-        atp.fa_tile_s_prior,
-        sbm.is_auto_alloc(),
+        bs_per_nc=atp.bs_per_nc,
+        q_head=cfg.q_head,
+        s_active=cfg.s_active,
+        fa_tile_s_prior=atp.fa_tile_s_prior,
+        is_auto_alloc=sbm.is_auto_alloc(),
         dtype_size=sizeinbytes(atp.io_type),
         qk_swapped=atp.qk_swapped,
     )
@@ -463,13 +560,15 @@ def attention_tkg(
             tile_batch_offset=tile_batch_offset,
             global_batch_offset=atp.bs_prg_id * atp.bs_per_nc + tile_batch_offset,
         )
-        _update_atp_for_batch_tile(atp, tile_bs, TC, cfg)
+        _update_atp_for_batch_tile(atp=atp, tile_bs=tile_bs, TC=TC, cfg=cfg)
 
         # Open scope for this batch tile's buffers (FA running buffers, etc.)
         sbm.open_scope()
 
         if atp.use_online_softmax:
-            _allocate_online_softmax_buffers(atp, cfg, sbm, bufs, is_dynamic=(num_non_last_tiles_reg is not None))
+            _allocate_online_softmax_buffers(
+                atp=atp, cfg=cfg, sbm=sbm, bufs=bufs, is_dynamic=(num_non_last_tiles_reg is not None)
+            )
 
         # Flash Attention loop - iterates over tiles of s_prior
         # When use_fa=False, num_fa_tiles=1 so this is a single iteration
@@ -487,7 +586,7 @@ def attention_tkg(
             dynamic_tile_offset_f32 = nl.ndarray((TC.p_max, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.memset(dynamic_tile_offset_f32, value=float(nc_start_offset))
 
-            def _process_non_last_tile(_):
+            def _process_non_last_tile(_: nisa.VirtualRegister):
                 fa_ctx = FATileContext(
                     fa_tile_idx=0,  # placeholder, not used for branching in dynamic path
                     tile_s_prior=atp.fa_tile_s_prior,
@@ -500,21 +599,22 @@ def attention_tkg(
 
                 sbm.open_scope()
                 _execute_fa_tile_body(
-                    active_blocks_table,
-                    mask,
-                    k_prior,
-                    v_prior,
-                    v_active,
-                    out,
-                    sink,
-                    DBG_TENSORS,
-                    atp,
-                    cfg,
-                    TC,
-                    sbm,
-                    bufs,
-                    fa_ctx,
-                    btc,
+                    active_blocks_table=active_blocks_table,
+                    mask=mask,
+                    active_mask=active_mask,
+                    k_prior=k_prior,
+                    v_prior=v_prior,
+                    v_active=v_active,
+                    out=out,
+                    sink=sink,
+                    DBG_TENSORS=DBG_TENSORS,
+                    atp=atp,
+                    cfg=cfg,
+                    TC=TC,
+                    sbm=sbm,
+                    bufs=bufs,
+                    fa_ctx=fa_ctx,
+                    btc=btc,
                 )
                 sbm.close_scope()
 
@@ -537,65 +637,67 @@ def attention_tkg(
             nl.fori_loop(0, num_non_last_tiles_reg, _process_non_last_tile)
 
             # Static last tile
-            last_fa_ctx = _compute_fa_tile_context(atp.num_fa_tiles - 1, atp, TC)
+            last_fa_ctx = _compute_fa_tile_context(fa_tile_idx=atp.num_fa_tiles - 1, atp=atp, TC=TC)
             last_fa_ctx.dynamic_tile_offset_sbuf = dynamic_tile_offset_sbuf
             last_fa_ctx.dynamic_tile_offset_f32 = dynamic_tile_offset_f32
 
             sbm.open_scope()
             _execute_fa_tile_body(
-                active_blocks_table,
-                mask,
-                k_prior,
-                v_prior,
-                v_active,
-                out,
-                sink,
-                DBG_TENSORS,
-                atp,
-                cfg,
-                TC,
-                sbm,
-                bufs,
-                last_fa_ctx,
-                btc,
+                active_blocks_table=active_blocks_table,
+                mask=mask,
+                active_mask=active_mask,
+                k_prior=k_prior,
+                v_prior=v_prior,
+                v_active=v_active,
+                out=out,
+                sink=sink,
+                DBG_TENSORS=DBG_TENSORS,
+                atp=atp,
+                cfg=cfg,
+                TC=TC,
+                sbm=sbm,
+                bufs=bufs,
+                fa_ctx=last_fa_ctx,
+                btc=btc,
             )
             sbm.close_scope()
         else:
             # Original static FA loop
             for fa_tile_idx in range(atp.num_fa_tiles):
-                fa_ctx = _compute_fa_tile_context(fa_tile_idx, atp, TC)
+                fa_ctx = _compute_fa_tile_context(fa_tile_idx=fa_tile_idx, atp=atp, TC=TC)
 
                 sbm.open_scope()
                 _execute_fa_tile_body(
-                    active_blocks_table,
-                    mask,
-                    k_prior,
-                    v_prior,
-                    v_active,
-                    out,
-                    sink,
-                    DBG_TENSORS,
-                    atp,
-                    cfg,
-                    TC,
-                    sbm,
-                    bufs,
-                    fa_ctx,
-                    btc,
+                    active_blocks_table=active_blocks_table,
+                    mask=mask,
+                    active_mask=active_mask,
+                    k_prior=k_prior,
+                    v_prior=v_prior,
+                    v_active=v_active,
+                    out=out,
+                    sink=sink,
+                    DBG_TENSORS=DBG_TENSORS,
+                    atp=atp,
+                    cfg=cfg,
+                    TC=TC,
+                    sbm=sbm,
+                    bufs=bufs,
+                    fa_ctx=fa_ctx,
+                    btc=btc,
                 )
                 sbm.close_scope()
 
         # Final normalization and store for the online-softmax path (FA or sharded non-FA)
         if atp.use_online_softmax:
             _finalize_and_store(
-                sink,
-                out,
-                atp,
-                cfg,
-                TC,
-                sbm,
-                bufs,
-                btc,
+                sink=sink,
+                out=out,
+                atp=atp,
+                cfg=cfg,
+                TC=TC,
+                sbm=sbm,
+                bufs=bufs,
+                btc=btc,
                 cp_softmax_stats_out=cp_softmax_stats_out,
                 DBG_TENSORS=DBG_TENSORS,
             )
@@ -606,22 +708,153 @@ def attention_tkg(
     return out, k_out
 
 
+def _append_active_kv_unsupported_reason(
+    cfg: "AttnTKGConfig",
+    atp: "AttnTileParams",
+    sbm: SbufManager,
+    TC: "TileConstants",
+    active_mask: nl.NkiTensor | None,
+    max_context_len: nl.NkiTensor | None,
+    DBG_TENSORS: tuple | None,
+) -> str | None:
+    """Why the active-KV append path is unavailable for this config, or None if it is available.
+
+    Appending the active KV (attending curr_sprior + s_active positions instead of overwriting the
+    window tail) is always the correct behaviour, so the kernel appends whenever the path is
+    implemented; this is the single place that decides "is it implemented for this config?". Called
+    from the entry point after _setup_block_kv_cache because the swapped-PV predicate reads the resized
+    atp.block_len. Each branch returns a reason fragment rather than a bool, so the caller can compose a
+    fallback message naming which path forced the overwrite.
+    """
+    if not (cfg.use_pos_id or active_mask != None):
+        return (
+            f"a pre-generated mask (use_pos_id={cfg.use_pos_id}) carries no active section, so the active "
+            f"mask must arrive through the active_mask argument, which was not supplied"
+        )
+    # Mirrors the codegen predicate (`max_context_len is not None and atp.use_fa`): with FA off the
+    # argument builds nothing, so refusing would only cost usability. use_fa is set before this runs.
+    if max_context_len != None and atp.use_fa:
+        return f"the dynamic FA early exit (max_context_len={max_context_len}) does not implement it"
+    if DBG_TENSORS != None:
+        return (
+            f"DBG_TENSORS ({len(DBG_TENSORS)} tensors) are sized from the prior s_prior tile count and would "
+            f"not cover the appended tile"
+        )
+    # _tile_sum_reduction keeps one fp32 PSUM column per s_prior tile of the FA tile, within one bank.
+    if atp.fa_n_sprior_tile + 1 > TC.psum_f_max:
+        return (
+            f"the softmax sum reduction holds one PSUM column per s_prior tile, and {atp.fa_n_sprior_tile} prior "
+            f"tiles plus the appended one exceed psum_fmax ({TC.psum_f_max})"
+        )
+    # The appended tile adds a p_max tile to each batch's qk / qk_io_type / mask buffers, which batch tiling is not
+    # sized for, and CP softmax-stats export assumes one batch tile: append only where neither variant batch-tiles.
+    tiled = [
+        uses_batch_tiling(
+            bs_per_nc=atp.bs_per_nc,
+            q_head=cfg.q_head,
+            s_active=cfg.s_active,
+            fa_tile_s_prior=atp.fa_tile_s_prior + extra,
+            is_auto_alloc=True,
+            dtype_size=sizeinbytes(atp.io_type),
+            qk_swapped=atp.qk_swapped,
+        )[0]
+        for extra in (0, TC.p_max)
+    ]
+    if any(tiled):
+        return (
+            f"batch tiling (bs_per_nc={atp.bs_per_nc}, q_head={cfg.q_head}, s_active={cfg.s_active}, "
+            f"fa_tile_s_prior={atp.fa_tile_s_prior}) would have to be resized for the appended tile"
+        )
+    pv_dense_factor, pv_col_tile_factor = _pv_array_tiling_factors(
+        atp=atp, cfg=cfg, TC=TC, fa_tile_s_prior=atp.fa_tile_s_prior
+    )
+    if pv_dense_factor != 1 or pv_col_tile_factor != 1:
+        return (
+            f"PV s_prior array tiling (pv_dense_factor={pv_dense_factor}, pv_col_tile_factor="
+            f"{pv_col_tile_factor}, d_head={cfg.d_head}, fa_tile_s_prior={atp.fa_tile_s_prior}) packs several "
+            f"s_prior tiles into one PE pass, so the appended tile would have to join their diagonal/banded "
+            f"PSUM accumulation"
+        )
+    # Ask the dispatch itself, per FA tile: it is looked up at call time, so a caller-installed gate is honoured.
+    fa_tiles = [_compute_fa_tile_context(fa_tile_idx=i, atp=atp, TC=TC) for i in range(atp.num_fa_tiles)]
+    # With the built-in gate this is never True: swapped PV needs block KV, d_head=64 and fa_tile_s_prior >= 8192,
+    # which the PV array-tiling check above has already refused. Only a caller-installed gate reaches the return.
+    if any(
+        _use_pv_swapped_layout(atp=atp, cfg=cfg, sbm=sbm, fa_ctx=fa_ctx, TC=TC) for fa_ctx in fa_tiles
+    ):  # pragma: no branch
+        return (
+            f"the swapped column-tiled PV layout (d_head={cfg.d_head}, block_len={atp.block_len}, "
+            f"curr_sprior={cfg.curr_sprior}, sprior_n_prgs={atp.sprior_n_prgs}, out_in_sb={cfg.out_in_sb}) is "
+            f"reached independently of the QK swap, so extend the append there rather than removing this branch"
+        )
+    return None
+
+
+def _d_head_parity_selection(d_head: int, n_copies: int) -> nl.NkiTensor:
+    """Selection matrix for _split_d_head_parity: [d_head, 2 * n_copies * (d_head // 2)] bfloat16 whose block for
+    parity p (columns p * n_copies * (d_head // 2) onwards) has sel[k, i * (d_head // 2) + j] = 1 iff k == 2 * j + p.
+
+    Built once per kernel call, by one iota into a buffer that nothing reuses, before anything it could wait on: the
+    iota runs on GpSimd, so a wait there would also hold back the K/V gathers queued behind it.
+    """
+    d_half = d_head // 2
+    n_cols = 2 * n_copies * d_half
+    sel_idx = nl.ndarray((d_head, n_cols), dtype=nl.int32, buffer=nl.sbuf, name="dpair_sel_idx")
+    # sel_idx[k, (p, i, j)] = k - p - 2 * j, so it is 0 exactly where k == 2 * j + p
+    nisa.iota(dst=sel_idx, pattern=[[-1, 2], [0, n_copies], [-2, d_half]], offset=0, channel_multiplier=1)
+    sel = nl.ndarray((d_head, n_cols), dtype=nl.bfloat16, buffer=nl.sbuf, name="dpair_sel")
+    nisa.tensor_scalar(dst=sel, data=sel_idx, op0=nl.equal, operand0=0)
+    return sel
+
+
+def _split_d_head_parity(
+    src_sb: nl.NkiTensor, n_cols: int, sel: nl.NkiTensor, sbm: SbufManager, name: str, n_copies: int = 1
+) -> nl.NkiTensor:
+    """Split src_sb's d_head axis by parity for AttnTileParams.fp8_dpair.
+
+    Returns [n_copies * (d_head // 2), 2 * n_cols] in src_sb.dtype, whose element
+    (i * (d_head // 2) + j, p * n_cols + c) is src_sb[2 * j + p, c] for src_sb [d_head, >= n_cols]: the even then the
+    odd d_head rows, repeated in each of the n_copies partition blocks (row tiling contracts both blocks). sel comes
+    from _d_head_parity_selection with at least n_copies copies.
+
+    Crossing partitions needs the PE or a DMA. A selection matmul does it on chip, since a DMA through HBM put
+    the first MM1 behind a slow round trip. sel_p^T @ src_sb holds one product with 1.0 per output, accumulated in
+    fp32: exact for bf16 and fp8 inputs.
+    """
+    d_head = src_sb.shape[0]
+    d_half = d_head // 2
+    n_rows = n_copies * d_half
+    sel_block = sel.shape[1] // 2
+    TC = TileConstants.get_tile_constants()
+    dst = sbm.alloc_stack((n_rows, 2 * n_cols), dtype=src_sb.dtype, buffer=nl.sbuf, name=f"{name}_sb")
+    for parity in range(2):
+        sel_parity = sel[:, parity * sel_block : parity * sel_block + n_rows]
+        for col_start in range(0, n_cols, TC.psum_f_max):
+            n_chunk = min(TC.psum_f_max, n_cols - col_start)
+            split_psum = nl.ndarray((n_rows, n_chunk), dtype=nl.float32, buffer=nl.psum)
+            nisa.nc_matmul(split_psum, stationary=sel_parity, moving=src_sb[:, col_start : col_start + n_chunk])
+            dst_start = parity * n_cols + col_start
+            nisa.tensor_copy(dst=dst[:, dst_start : dst_start + n_chunk], src=split_psum)
+    return dst
+
+
 def _execute_fa_tile_body(
-    active_blocks_table,
-    mask,
-    k_prior,
-    v_prior,
-    v_active,
-    out,
-    sink,
-    DBG_TENSORS,
-    atp,
-    cfg,
-    TC,
-    sbm,
-    bufs,
-    fa_ctx,
-    btc,
+    active_blocks_table: nl.NkiTensor | None,
+    mask: nl.NkiTensor,
+    active_mask: nl.NkiTensor | None,
+    k_prior: nl.NkiTensor,
+    v_prior: nl.NkiTensor,
+    v_active: nl.NkiTensor,
+    out: nl.NkiTensor,
+    sink: nl.NkiTensor | None,
+    DBG_TENSORS: tuple | None,
+    atp: 'AttnTileParams',
+    cfg: AttnTKGConfig,
+    TC: 'TileConstants',
+    sbm: SbufManager,
+    bufs: 'AttnInternalBuffers',
+    fa_ctx: 'FATileContext',
+    btc: 'BatchTileContext',
 ):
     """Execute one FA tile iteration (the function calls inside the FA loop)."""
     # Load active blocks table for this FA tile and batch tile (block KV only)
@@ -629,29 +862,66 @@ def _execute_fa_tile_body(
         # The swap path's MM1 K-load also needs a fold-major index table (additionally_emit_fold_major) alongside
         # the batch-major one the V-load consumes. Unswapped uses batch-major only.
         _load_and_reshape_active_blk_table(
-            active_blocks_table, atp, sbm, bufs, btc, fa_ctx, additionally_emit_fold_major=atp.qk_swapped
+            active_blk_table=active_blocks_table,
+            atp=atp,
+            sbm=sbm,
+            bufs=bufs,
+            btc=btc,
+            fa_ctx=fa_ctx,
+            additionally_emit_fold_major=atp.qk_swapped,
         )
     # Allocate QK and mask buffers
-    _allocate_qk_buffers(atp, TC, sbm, bufs, fa_ctx)
+    _allocate_qk_buffers(atp=atp, TC=TC, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx)
     # Load mask for this FA tile
-    _load_mask(mask, atp, cfg, TC, sbm, bufs, fa_ctx, btc)
+    _load_mask(mask=mask, active_mask=active_mask, atp=atp, cfg=cfg, TC=TC, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx, btc=btc)
     # Step 1. Matmult 1 of KQ^T (and optional K_prior transpose)
     if atp.qk_swapped:
-        _compute_kq_matmul_and_max_swapped(k_prior, sink, DBG_TENSORS, atp, cfg, TC, sbm, bufs, fa_ctx, btc)
+        _compute_kq_matmul_and_max_swapped(
+            k_prior=k_prior,
+            sink=sink,
+            DBG_TENSORS=DBG_TENSORS,
+            atp=atp,
+            cfg=cfg,
+            TC=TC,
+            sbm=sbm,
+            bufs=bufs,
+            fa_ctx=fa_ctx,
+            btc=btc,
+        )
         # Step 2. Fold sink into the fused per-position max and update the FA running max
-        _fold_sink_and_update_max_swapped(sink, atp, cfg, TC, sbm, bufs, fa_ctx, btc)
+        _fold_sink_and_update_max_swapped(
+            sink=sink, atp=atp, cfg=cfg, TC=TC, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx, btc=btc
+        )
         # Step 3+4. Exp(KQ^T - max(KQ^T)) with fused sum reduction, then transpose for PV
-        _compute_exp_sum_and_transpose_swapped(sink, DBG_TENSORS, atp, cfg, TC, sbm, bufs, fa_ctx, btc)
+        _compute_exp_sum_and_transpose_swapped(
+            sink=sink, DBG_TENSORS=DBG_TENSORS, atp=atp, cfg=cfg, TC=TC, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx, btc=btc
+        )
     else:
-        _compute_qk_matmul(k_prior, DBG_TENSORS, atp, cfg, TC, sbm, bufs, fa_ctx, btc)
+        _compute_qk_matmul(
+            k_prior=k_prior,
+            DBG_TENSORS=DBG_TENSORS,
+            atp=atp,
+            cfg=cfg,
+            TC=TC,
+            sbm=sbm,
+            bufs=bufs,
+            fa_ctx=fa_ctx,
+            btc=btc,
+        )
         # Step 2. Cascaded max reduce of KQ^T (includes FA running max update)
-        _cascaded_max_reduce(sink, DBG_TENSORS, atp, cfg, TC, sbm, bufs, fa_ctx, btc)
+        _cascaded_max_reduce(
+            sink=sink, DBG_TENSORS=DBG_TENSORS, atp=atp, cfg=cfg, TC=TC, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx, btc=btc
+        )
         # Step 3. Exp(KQ^T - max(KQ^T))
-        _compute_exp_qk(DBG_TENSORS, atp, cfg, TC, sbm, bufs, fa_ctx, btc)
+        _compute_exp_qk(DBG_TENSORS=DBG_TENSORS, atp=atp, cfg=cfg, TC=TC, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx, btc=btc)
         # Step 4. Cascaded sum reduction of exp
-        _cascaded_sum_reduction(sink, DBG_TENSORS, atp, cfg, TC, sbm, bufs, fa_ctx, btc)
+        _cascaded_sum_reduction(
+            sink=sink, DBG_TENSORS=DBG_TENSORS, atp=atp, cfg=cfg, TC=TC, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx, btc=btc
+        )
     # Step 5. Matmult 2 of (exp @ V)^T and store output
-    _compute_pv_matmul_and_store(v_prior, v_active, out, atp, cfg, TC, sbm, bufs, fa_ctx, btc)
+    _compute_pv_matmul_and_store(
+        v_prior=v_prior, v_active=v_active, out=out, atp=atp, cfg=cfg, TC=TC, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx, btc=btc
+    )
 
 
 OOB_MODE_SKIP = nisa.oob_mode.skip  # FIXME: needs to be instantiated externally from kernel
@@ -704,9 +974,9 @@ def _normalize_output_divide_by_running_sum(
 
     Kernel steps:
         1. reciprocal:  sum_recip[s_active_bqh_tile, n_bsq_tiles] = 1/sum[s_active_bqh_tile, n_bsq_tiles]
-        2. sum_recip_bc[d_tile_size, n_d_tiles * s_active_bqh] =
+        2. sum_reciprocal_broadcast[d_tile_size, n_d_tiles * s_active_bqh] =
               _s_active_bqh_tile_transpose_broadcast_d_tiled(sum_recip)
-        3. multiply:    output[d_tile_size, n_d_tiles * s_active_bqh] *= sum_recip_bc
+        3. multiply:    output[d_tile_size, n_d_tiles * s_active_bqh] *= sum_reciprocal_broadcast
 
     Args:
         bufs: Internal buffers containing:
@@ -724,16 +994,16 @@ def _normalize_output_divide_by_running_sum(
     )
 
     # Transpose and broadcast sum_recip to [d_tile_size, n_d_tiles * s_active_bqh] for final normalization
-    sum_recip_bc = sbm.alloc_stack(
+    sum_reciprocal_broadcast = sbm.alloc_stack(
         (atp.d_tile_size, atp.n_d_tiles * atp.s_active_bqh), dtype=atp.inter_type, buffer=nl.sbuf
     )
-    _s_active_bqh_tile_transpose_broadcast_d_tiled(bufs.running_sum, sum_recip_bc, atp, TC)
+    _s_active_bqh_tile_transpose_broadcast_d_tiled(src=bufs.running_sum, dst=sum_reciprocal_broadcast, atp=atp, TC=TC)
 
-    # Normalize: running_output *= sum_recip_bc
+    # Normalize: running_output *= sum_reciprocal_broadcast
     nisa.tensor_tensor(
         bufs.running_output,
         bufs.running_output,
-        sum_recip_bc,
+        sum_reciprocal_broadcast,
         op=nl.multiply,
     )
 
@@ -783,9 +1053,9 @@ class AttnTileParams(nl.NKIObject):
     # DMA transpose optimization flag
     use_dma_transpose: bool = None
     """Whether to use indirect DMA transpose for block KV loading (the batched path that reshapes
-    k_prior into 4-d tiles). True when d_head<=128 and dtype is 2 bytes. When False (d_head>128,
-    FP8 without fp8_packed, or 1-byte dtype), block KV uses nc_transpose and flat KV non-FP8
-    uses dma_transpose directly per d-tile."""
+    k_prior into 4-d tiles). True when d_head<=128 and dtype is 2 bytes, or for unpacked FP8 under
+    AttnTileParams.fp8_dpair. When False (d_head>128, other FP8 without fp8_packed, or 1-byte dtype),
+    block KV uses nc_transpose and flat KV non-FP8 uses dma_transpose directly per d-tile."""
 
     qk_swapped: bool = None
     """Whether the QK swapped layout path is active. Enabled by default on compatible shapes
@@ -825,9 +1095,10 @@ class AttnTileParams(nl.NKIObject):
     """Total number of TileConstants.p_max-sized tiles across the post-sharded s_prior dimension. Equals ceil(AttnTileParams.s_prior / TileConstants.p_max)."""
 
     qk_row_tile_factor: int = None
-    """Row-tiling factor for d_head=64 block KV with DMA transpose. When 2, two K positions are
-    packed per 128-partition column (using both halves of the partition dim), enabling row-tiled
-    matmul with two nc_matmul calls per tile. 1 otherwise (standard single-matmul path)."""
+    """Row-tiling factor for d_head=64 block KV with DMA transpose and for AttnTileParams.fp8_dpair. When 2, two
+    K positions are packed per 128-partition column (using both halves of the partition dim), enabling row-tiled
+    matmul with two nc_matmul calls per tile (four under fp8_dpair, one per d_head parity). 1 otherwise
+    (standard single-matmul path)."""
 
     # d_head tiling parameters (for d_head > p_max)
     n_d_tiles: int = None
@@ -849,8 +1120,8 @@ class AttnTileParams(nl.NKIObject):
 
     use_v_dma_skipping: bool = False
     """Whether to use DMA skipping for V load (block KV). DMA skipping currently doesn't help since we become gpsimd/compute bound
-    in the majority of configurations, and it adds an extra memset. In addition, DMA batching does not currently support DMA skipping
-    (uCode-407). In future we can flip this switch.
+    in the majority of configurations, and it adds an extra memset. In addition, DMA batching does not currently support DMA skipping.
+    In future we can flip this switch.
     """
 
     # Flash attention parameters
@@ -928,6 +1199,26 @@ class AttnTileParams(nl.NKIObject):
     max_negated: bool = None
     """Whether the max values are stored negated (for exp computation optimization with sink)."""
 
+    append_active_kv: bool = False
+    """Whether to attend the prior window in full and give the active KV its own extra s_prior tile,
+    instead of overwriting the last AttnTKGConfig.s_active slots. Derived by the attention_tkg entry
+    point (see _append_active_kv_unsupported_reason), not copied from the config; everything downstream
+    reads this internal field."""
+
+    fp8_dpair: bool = False
+    """Whether unpacked FP8 block-KV K is loaded with the indirect DMA transpose of its bfloat16 view, replacing
+    the PE transposes and their PSUM evictions. Each bfloat16 element holds the fp8 values of an even/odd d_head
+    pair, and row tiling packs two K positions per column: k_sb is [2 * (d_head // 2), s_prior // 2] bfloat16 with
+    the position parity as the partition half. MM1 contracts the even and then the odd d_head values of each half
+    against bufs.q_dpair_sb. Set by _setup_block_kv_cache, which lists the conditions."""
+
+    mask_dge_mode: nisa.dge_mode = nisa.dge_mode.unknown
+    """DGE mode of the pre-generated mask loads in the [P_MAX, n_sprior_tile] layout, issued by
+    AttnTileParams.mask_dma_engine: unknown (the default queue), or hwdge on the Sync engine. Set by
+    _setup_block_kv_cache; flat KV keeps the default."""
+    mask_dma_engine: nisa.engine = nisa.engine.unknown
+    """Engine that issues the pre-generated mask loads; see AttnTileParams.mask_dge_mode."""
+
 
 @dataclass
 class AttnInternalBuffers(nl.NKIObject):
@@ -940,8 +1231,10 @@ class AttnInternalBuffers(nl.NKIObject):
     # Core attention tensors
     qk: nl.NkiTensor = None
     """QK^T result buffer.
-      Regular: [TileConstants.p_max (s_prior), FATileContext.tile_n_sprior * AttnTileParams.s_active_bqh].
-      Swapped: [p_max (s_active_bqh), n_bsq_tiles * tile_n_sprior * p_max (s_prior)]."""
+      Regular: [TileConstants.p_max (s_prior), n_sprior_total * AttnTileParams.s_active_bqh].
+      Swapped: [p_max (s_active_bqh), n_bsq_tiles * n_sprior_total * p_max (s_prior)].
+      n_sprior_total is _tile_totals()'s tile count, i.e. the prior tiles plus the appended active-KV tile
+      when AttnTileParams.append_active_kv is set."""
 
     qk_io_type: nl.NkiTensor = None
     """QK buffer in AttnTileParams.io_type (e.g., bfloat16) for matmuls. Same shape as qk, stores exp(QK - max) after softmax."""
@@ -966,7 +1259,10 @@ class AttnInternalBuffers(nl.NKIObject):
     """Query tensor in SBUF after optional RoPE. Shape [AttnTKGConfig.d_head, AttnTileParams.bs_full * AttnTileParams.s_active_qh]. Scaled by 1/sqrt(AttnTKGConfig.d_head) if fuse_rope."""
 
     k_active_sb: nl.NkiTensor = None
-    """Active key tensor in SBUF after optional RoPE. Shape [AttnTKGConfig.d_head, AttnTileParams.bs_full * AttnTKGConfig.s_active]."""
+    """Active key tensor in SBUF after optional RoPE. Shape [AttnTileParams.d_tile_size,
+    AttnTileParams.n_d_tiles * AttnTileParams.bs_full * AttnTKGConfig.s_active], d-tile outermost on the
+    free axis (it collapses to [d_head, bs_full * s_active] when n_d_tiles == 1). Already shaped as a
+    matmul stationary operand, which is what lets the appended active-KV tile take it directly."""
 
     pos_ids_sb: nl.NkiTensor = None
     """Position IDs broadcasted to all partitions for RoPE/mask generation. Shape [TileConstants.p_max, AttnTileParams.bs_per_nc * AttnTKGConfig.s_active]."""
@@ -975,7 +1271,9 @@ class AttnInternalBuffers(nl.NKIObject):
     """Per-query SWA window start positions broadcasted to all partitions. Shape [TileConstants.p_max, AttnTileParams.bs * AttnTKGConfig.s_active]. None when SWA is disabled."""
 
     mask_sb: nl.NkiTensor = None
-    """Attention mask in SBUF. Shape [TileConstants.p_max, FATileContext.tile_n_sprior * AttnTileParams.s_active_bqh]. Values: 1 for valid, 0 for masked."""
+    """Attention mask in SBUF. Shape [TileConstants.p_max, n_sprior_total * AttnTileParams.s_active_bqh],
+    where n_sprior_total is _tile_totals()'s tile count (prior tiles plus the appended active-KV tile under
+    AttnTileParams.append_active_kv). Values: 1 for valid, 0 for masked."""
 
     one_vec: nl.NkiTensor = None
     """Vector of ones for sum reduction via matmul. Shape [TileConstants.p_max, 1]."""
@@ -1036,6 +1334,17 @@ class AttnInternalBuffers(nl.NKIObject):
     running_output: nl.NkiTensor = None
     """Running accumulated PV output across FA tiles. Shape [AttnTKGConfig.d_head, AttnTileParams.s_active_bqh]. Normalized at end."""
 
+    q_dpair_sb: nl.NkiTensor = None
+    """q_sb with its d_head axis split by parity, for AttnTileParams.fp8_dpair. Shape
+    [AttnTileParams.qk_row_tile_factor * (AttnTKGConfig.d_head // 2), 2 * AttnTileParams.bs_full *
+    AttnTileParams.s_active_qh]: element (i * (d_head // 2) + j, p * bs_full * s_active_qh + c) is q_sb[2 * j + p, c],
+    repeated in each row-tile partition half."""
+
+    k_active_dpair_sb: nl.NkiTensor = None
+    """k_active_sb with its d_head axis split by parity, for AttnTileParams.fp8_dpair stitching. Shape
+    [AttnTKGConfig.d_head // 2, 2 * AttnTileParams.bs_full * AttnTKGConfig.s_active]: element
+    (j, p * bs_full * s_active + c) is k_active_sb[2 * j + p, c]."""
+
 
 @dataclass
 class FATileContext(nl.NKIObject):
@@ -1072,6 +1381,25 @@ class FATileContext(nl.NKIObject):
     dynamic_tile_offset_f32: nl.NkiTensor = None
     """SBUF (P_MAX, 1) float32 version of dynamic_tile_offset_sbuf for gen_mask_tkg iota bias."""
 
+    n_sprior_append: int = 0
+    """Extra TileConstants.p_max-sized s_prior tiles appended after the prior tiles to hold the active
+    KV (0 or 1). Non-zero only under AttnTileParams.append_active_kv, on the last FA tile of the
+    program that owns the active tokens. FATileContext.tile_s_prior and FATileContext.tile_n_sprior
+    stay the PRIOR extents, so KV-load code needs no change; buffers and the softmax reduction use the
+    totals from _tile_totals()."""
+
+
+def _tile_totals(fa_ctx: FATileContext, TC: TileConstants) -> tuple[int, int]:
+    """Return (tile_s_prior, tile_n_sprior) including the appended active-KV tile.
+
+    Everything that sizes or indexes the qk / mask / qk_io_type buffers, and every softmax reduction
+    over the s_prior axis, must use these. Everything that loads prior KV must use fa_ctx directly.
+    """
+    return (
+        fa_ctx.tile_s_prior + fa_ctx.n_sprior_append * TC.p_max,
+        fa_ctx.tile_n_sprior + fa_ctx.n_sprior_append,
+    )
+
 
 def _compute_fa_tile_context(fa_tile_idx: int, atp: AttnTileParams, TC: TileConstants) -> FATileContext:
     """Compute the context for a specific FA tile.
@@ -1096,12 +1424,17 @@ def _compute_fa_tile_context(fa_tile_idx: int, atp: AttnTileParams, TC: TileCons
         tile_s_prior = atp.fa_tile_s_prior
         tile_n_sprior = atp.fa_n_sprior_tile
 
+    # The active KV rides on the same tile the tail overwrite used to target: last FA tile of the
+    # program that owns it.
+    owns_active_kv = is_last_fa_tile and atp.sprior_prg_id == atp.sprior_n_prgs - 1
+
     return FATileContext(
         fa_tile_idx=fa_tile_idx,
         tile_s_prior=tile_s_prior,
         tile_n_sprior=tile_n_sprior,
         tile_offset=tile_offset,
         is_last_fa_tile=is_last_fa_tile,
+        n_sprior_append=1 if (atp.append_active_kv and owns_active_kv) else 0,
     )
 
 
@@ -1136,8 +1469,7 @@ def _update_atp_for_batch_tile(atp: AttnTileParams, tile_bs: int, TC: TileConsta
     """
     atp.bs = tile_bs
     atp.s_active_bqh = atp.bs * atp.s_active_qh  # flattened dim of [bs, q_heads, s_active] for this batch tile
-    atp.s_active_bqh_remainder = atp.s_active_bqh % TC.p_max
-    atp.n_bsq_full_tiles = atp.s_active_bqh // TC.p_max
+    atp.n_bsq_full_tiles, atp.s_active_bqh_remainder = divmod(atp.s_active_bqh, TC.p_max)
     atp.n_bsq_tiles = atp.n_bsq_full_tiles + (atp.s_active_bqh_remainder > 0)
     atp.s_active_bqh_tile = TC.p_max if atp.n_bsq_tiles > 1 else atp.s_active_bqh
     atp.batch_interleave_degree = min(atp.bs, TC.psum_b_max)  # PSUM bank interleaving across batches
@@ -1158,12 +1490,12 @@ Initialization functions
 def _compute_tile_params(
     cfg: AttnTKGConfig,
     TC: TileConstants,
-    q,
-    k_prior,
-    v_prior,
-    k_active,
-    v_active,
-    active_blocks_table,
+    q: nl.NkiTensor,
+    k_prior: nl.NkiTensor,
+    v_prior: nl.NkiTensor,
+    k_active: nl.NkiTensor,
+    v_active: nl.NkiTensor,
+    active_blocks_table: nl.NkiTensor | None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
 ) -> AttnTileParams:
     """Compute tiling and dimension parameters from configuration."""
@@ -1372,15 +1704,17 @@ def _compute_tile_params(
     #     running buffers.
     atp.sync_softmax_per_fa_tile = atp.sprior_n_prgs == 1
 
+    # atp.append_active_kv is left at its default here and set by the entry point (attention_tkg) once
+    # _setup_block_kv_cache has run, since the append decision reads the resized atp.block_len.
     return atp
 
 
 def _setup_block_kv_cache(
-    k_prior,
-    v_prior,
-    k_active,
-    v_active,
-    active_blocks_table,
+    k_prior: nl.NkiTensor,
+    v_prior: nl.NkiTensor,
+    k_active: nl.NkiTensor,
+    v_active: nl.NkiTensor,
+    active_blocks_table: nl.NkiTensor,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
@@ -1398,8 +1732,8 @@ def _setup_block_kv_cache(
     # Active blocks table is int32 with INACTIVE_BLOCK_IDX (-1) for invalid/padding blocks.
     # When use_dma_transpose is enabled, we convert to uint32
     # When use_dma_transpose is disabled, int32 indices with -1 enable oob_mode.skip in dma_copy.
-    if active_blocks_table.dtype != nl.int32:
-        print(
+    if active_blocks_table.dtype != nl.int32:  # pragma: no cover - argument validation warning
+        logger.warn(
             f"WARNING: active_blocks_table dtype is {active_blocks_table.dtype}, not int32. "
             f"Use int32 with -1 for OOB indices to take advantage of DMA skipping."
         )
@@ -1489,8 +1823,39 @@ def _setup_block_kv_cache(
     # and small block_len leads to too many folds per batch.
     # fp8_packed always uses DMA transpose (no PE transpose fallback for packed layout).
     if not cfg.fp8_packed:
-        if (block_len < 8) or (block_len <= 16 and cfg.d_head <= 16 and atp.bs < 4 and atp.n_prgs == 2):
+        if (block_len < _DMA_TRANSPOSE_MIN_BLOCK_LEN) or (
+            block_len <= 16 and cfg.d_head <= 16 and atp.bs < 4 and atp.n_prgs == 2
+        ):
             atp.use_dma_transpose = False
+
+    """Unpacked fp8 K on trn2 with a large KV cache per core: DMA-transpose its bfloat16 view (pairs of adjacent
+    d_head values) instead of loading it as bfloat16 and transposing it on the PE. The PE transposes and their
+    PSUM evictions bound long-context decode: at TP 64, batch 16 and 128K context (Llama 3 70B) they took 883 us
+    of PE time in a 1686 us call. Same block_len floor as the 2-byte path. It always row-tiles (two K positions
+    per 128-partition column), which needs auto allocation for the second PSUM tile and an even block_len.
+    """
+    atp.fp8_dpair = (
+        nisa.get_nc_version() == nisa.nc_version.gen3
+        and atp.bs_per_nc * atp.s_prior >= _DPAIR_MIN_TOKENS_PER_CORE
+        and atp.is_fp8_kv
+        and not cfg.fp8_packed
+        and cfg.d_head == TC.p_max
+        and block_len >= _DMA_TRANSPOSE_MIN_BLOCK_LEN
+        and block_len % 2 == 0
+        and sbm.is_auto_alloc()
+    )
+    if atp.fp8_dpair:
+        atp.use_dma_transpose = True
+
+    """The pre-generated mask loads go on the Sync engine's hardware DGE queue under fp8_dpair, and on trn2 from
+    _MASK_HWDGE_MIN_S_PRIOR prior positions per core. The [P_MAX, n_sprior_tile] permute makes each load one small
+    descriptor per s_prior tile and partition; on the default GpSimd software queue those run in order with the K/V
+    gathers and delay the next FA tile's K/V loads. Other calls keep the default queue: their Sync queue carries
+    latency-bound transfers that the mask would delay (bfloat16 KV at batch 4 and 32K context ran 5% slower with it).
+    """
+    if atp.fp8_dpair or (nisa.get_nc_version() == nisa.nc_version.gen3 and atp.s_prior >= _MASK_HWDGE_MIN_S_PRIOR):
+        atp.mask_dge_mode = nisa.dge_mode.hwdge
+        atp.mask_dma_engine = nisa.engine.sync
 
     # assign to atp (can't do directly because function return value cannot be assigned to object)
     atp.block_len = block_len
@@ -1500,7 +1865,8 @@ def _setup_block_kv_cache(
     # Manual PSUM allocation does not currently reserve separate banks for the row tiles.
     atp.qk_row_tile_factor = (
         2
-        if (sbm.is_auto_alloc() and cfg.d_head == 64 and atp.use_dma_transpose and atp.block_len >= _min_block_len)
+        if atp.fp8_dpair
+        or (sbm.is_auto_alloc() and cfg.d_head == 64 and atp.use_dma_transpose and atp.block_len >= _min_block_len)
         else 1
     )
     k_new_cache_shape = (k_prior.shape[0] * blk_cache_resize_factor, atp.block_len * cfg.d_head)
@@ -1536,22 +1902,25 @@ def _allocate_qk_buffers(
     """Allocate core QK buffers for the current FA tile.
 
     Create KQ^T result mloc for all batches (filled with -INF for masking)
-    The tensor has shape [p_max, tile_n_sprior * bs * s_active_qh], where on the free dimension, there are
-      tile_n_sprior tiles, each tile contains bs number of subtiles, and each subtile is s_active_qh in length.
+    The tensor has shape [p_max, n_sprior_total * bs * s_active_qh], where on the free dimension, there are
+      n_sprior_total tiles, each tile contains bs number of subtiles, and each subtile is s_active_qh in length.
       I.e., the s_active_qh tiles are interleaved by batch on the free dimension.
     The cascaded max reduce later on will do a strided access on the free dimension.
 
-    Uses fa_ctx.tile_n_sprior which is the actual tile size (may be smaller for last FA tile).
-    """
+    Sizes come from _tile_totals, NOT from FATileContext.tile_n_sprior: under
+    AttnTileParams.append_active_kv the appended active-KV tile is one more p_max tile these buffers must
+    hold. FATileContext.tile_n_sprior is the PRIOR tile count and would under-allocate by a tile.
 
-    # Layouts:
-    #   unswapped: bufs.qk and mask are [s_prior, s_active_bqh]  (free = fa_tile_n_sprior * s_active_bqh)
-    #   QK_SWAP : bufs.qk and mask are [s_active_bqh, s_prior]  (free = n_bsq_tiles * fa_tile_n_sprior * p_max),
-    #   bufs.qk_io_type is [s_prior, s_active_bqh] (PV input), which is the unswapped free size in both paths.
-    io_free = fa_ctx.tile_n_sprior * atp.s_active_bqh
+    Layouts (n_sprior_total = prior tiles + the appended active-KV tile):
+    unswapped: bufs.qk and mask are [s_prior, s_active_bqh]  (free = n_sprior_total * s_active_bqh)
+    QK_SWAP : bufs.qk and mask are [s_active_bqh, s_prior]  (free = n_bsq_tiles * n_sprior_total * p_max),
+    bufs.qk_io_type is [s_prior, s_active_bqh] (PV input), which is the unswapped free size in both paths.
+    """
+    _, n_sprior_total = _tile_totals(fa_ctx, TC)
+    io_free = n_sprior_total * atp.s_active_bqh
     if atp.qk_swapped:
-        n_bsq_tiles = (atp.s_active_bqh + TC.p_max - 1) // TC.p_max
-        qk_free = n_bsq_tiles * fa_ctx.tile_n_sprior * TC.p_max
+        n_bsq_tiles = div_ceil(atp.s_active_bqh, TC.p_max)
+        qk_free = n_bsq_tiles * n_sprior_total * TC.p_max
     else:
         qk_free = io_free
     bufs.qk = sbm.alloc_stack((TC.p_max, qk_free), dtype=atp.inter_type)
@@ -1634,7 +2003,7 @@ def _gather_and_compute_global_running_max_and_sum(
     sbm: SbufManager,
     bufs: AttnInternalBuffers,
     local_running_max: nl.NkiTensor,
-    sink_values: Optional[nl.NkiTensor] = None,
+    sink_values: nl.NkiTensor | None = None,
 ):
     """Exchange the local [max | sum] pack with the other core in one sendrecv and reconstruct the
     global max and global running sum (folding in the sink if present).
@@ -1680,7 +2049,12 @@ def _gather_and_compute_global_running_max_and_sum(
         )
 
     # correction_factor = exp(local_max - global_max), rescales the local sum and output.
-    _update_correction_factor(atp, bufs.correction_factor, bufs.running_max, local_running_max)
+    _update_correction_factor(
+        atp=atp,
+        correction_factor=bufs.correction_factor,
+        curr_running_max=bufs.running_max,
+        prev_running_max=local_running_max,
+    )
 
     # remote_max := exp(remote_max - global_max), the remote-sum rescale factor.
     for i_bsq_tile in range(atp.n_bsq_tiles):
@@ -1773,7 +2147,12 @@ def _update_running_max(
         )
 
         # Local correction only. Global sync (for sharded) happens in _finalize_and_store.
-        _update_correction_factor(atp, bufs.correction_factor, bufs.running_max, prev_running_max)
+        _update_correction_factor(
+            atp=atp,
+            correction_factor=bufs.correction_factor,
+            curr_running_max=bufs.running_max,
+            prev_running_max=prev_running_max,
+        )
 
         sbm.close_scope()
 
@@ -1852,7 +2231,9 @@ def _accumulate_output(
         correction_factor_bc = sbm.alloc_stack(
             (atp.d_tile_size, atp.n_d_tiles * atp.s_active_bqh), dtype=atp.inter_type, buffer=nl.sbuf
         )
-        _s_active_bqh_tile_transpose_broadcast_d_tiled(bufs.correction_factor, correction_factor_bc, atp, TC)
+        _s_active_bqh_tile_transpose_broadcast_d_tiled(
+            src=bufs.correction_factor, dst=correction_factor_bc, atp=atp, TC=TC
+        )
 
         # Now apply: running_output = running_output * correction_factor_bc + exp_v
         nisa.tensor_tensor(
@@ -1871,7 +2252,7 @@ def _accumulate_output(
 
 
 def _finalize_and_store(
-    sink,
+    sink: nl.NkiTensor | None,
     out: nl.NkiTensor,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
@@ -1879,8 +2260,8 @@ def _finalize_and_store(
     sbm: SbufManager,
     bufs: AttnInternalBuffers,
     btc: BatchTileContext,
-    cp_softmax_stats_out=None,
-    DBG_TENSORS=None,
+    cp_softmax_stats_out: dict[str, Any] | None = None,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None = None,
 ):
     """Finalize flash attention output: sync softmax across NCs (if sharded), normalize by running
     sum and store to HBM.
@@ -1920,7 +2301,7 @@ def _finalize_and_store(
             sink_values = sbm.alloc_stack(
                 (atp.s_active_bqh_tile, atp.n_bsq_tiles), dtype=atp.inter_type, buffer=nl.sbuf
             )
-            _prep_sink(sink, sink_values, atp, cfg, TC, sbm, btc)
+            _prep_sink(sink_hbm=sink, result=sink_values, atp=atp, cfg=cfg, TC=TC, sbm=sbm, btc=btc)
 
         # 1. Save local_max (used as prev when computing c_local = exp(local_max - global_max)
         #    and for rescaling running_sum / running_output to the global scale).
@@ -1930,13 +2311,17 @@ def _finalize_and_store(
         # 2. Single cross-NC exchanging BOTH local max and local sum in one sendrecv,
         #    fold sink into the global max, produce the global running_sum and
         #    correction_factor = exp(local - global).
-        _gather_and_compute_global_running_max_and_sum(atp, cfg, sbm, bufs, local_running_max, sink_values=sink_values)
+        _gather_and_compute_global_running_max_and_sum(
+            atp=atp, cfg=cfg, sbm=sbm, bufs=bufs, local_running_max=local_running_max, sink_values=sink_values
+        )
 
         # 3. Rescale running_output by c_local (broadcast to [d_tile_size, n_d_tiles * s_active_bqh]).
         correction_factor_bc = sbm.alloc_stack(
             (atp.d_tile_size, atp.n_d_tiles * atp.s_active_bqh), dtype=atp.inter_type, buffer=nl.sbuf
         )
-        _s_active_bqh_tile_transpose_broadcast_d_tiled(bufs.correction_factor, correction_factor_bc, atp, TC)
+        _s_active_bqh_tile_transpose_broadcast_d_tiled(
+            src=bufs.correction_factor, dst=correction_factor_bc, atp=atp, TC=TC
+        )
         nisa.tensor_tensor(
             bufs.running_output,
             bufs.running_output,
@@ -1950,21 +2335,36 @@ def _finalize_and_store(
     # running_max / running_sum captures the final global values. Batch-tiling case
     # (bs != bs_per_nc) is handled by the zero-fill fallback in _cascaded_*.
     if DBG_TENSORS is not None and atp.bs == atp.bs_per_nc:
-        _store_dbg_qk_max(bufs.running_max, atp.max_negated, "finalize", atp, TC, sbm, bufs)
-        _store_dbg_exp_sum(bufs.running_sum, "finalize", atp, TC, sbm, bufs)
+        _store_dbg_qk_max(
+            src=bufs.running_max,
+            max_is_negated=atp.max_negated,
+            name_suffix="finalize",
+            atp=atp,
+            TC=TC,
+            sbm=sbm,
+            bufs=bufs,
+        )
+        _store_dbg_exp_sum(src=bufs.running_sum, name_suffix="finalize", atp=atp, TC=TC, sbm=sbm, bufs=bufs)
 
     # CP: export stats; non-CP: normalize output
     if cp_softmax_stats_out is not None:
         _copy_and_export_softmax_stats(
-            cp_softmax_stats_out, bufs.running_max, bufs.running_sum, atp.max_negated, atp, TC
+            cp_softmax_stats_out=cp_softmax_stats_out,
+            max_src=bufs.running_max,
+            sum_src=bufs.running_sum,
+            max_negated=atp.max_negated,
+            atp=atp,
+            TC=TC,
         )
     else:
-        _normalize_output_divide_by_running_sum(bufs, atp, cfg, TC, sbm)
+        _normalize_output_divide_by_running_sum(bufs=bufs, atp=atp, cfg=cfg, TC=TC, sbm=sbm)
     sbm.close_scope()
-    _gather_and_store_output(out, bufs.running_output, atp, cfg, sbm, btc)
+    _gather_and_store_output(out=out, res=bufs.running_output, atp=atp, cfg=cfg, sbm=sbm, btc=btc)
 
 
-def _load_and_broadcast_pos_ids(pos_ids, atp, cfg, TC, sbm, name):
+def _load_and_broadcast_pos_ids(
+    pos_ids: nl.NkiTensor, atp: AttnTileParams, cfg: AttnTKGConfig, TC: TileConstants, sbm: SbufManager, name: str
+):
     """Load position IDs and broadcast onto all 128 partitions (for TensorScalarPtr).
 
     Shared helper for loading both rope_pos_ids and start_pos_ids, which follow
@@ -1982,8 +2382,8 @@ def _load_and_broadcast_pos_ids(pos_ids, atp, cfg, TC, sbm, name):
 
 
 def _load_position_ids(
-    rope_pos_ids,
-    start_pos_ids,
+    rope_pos_ids: nl.NkiTensor | None,
+    start_pos_ids: nl.NkiTensor | None,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
@@ -1999,15 +2399,124 @@ def _load_position_ids(
             "To generate mask or fuse rope, rope_pos_ids tensor must be provided",
         )
     else:
-        bufs.pos_ids_sb = _load_and_broadcast_pos_ids(rope_pos_ids, atp, cfg, TC, sbm, "rope_pos_ids_load")
+        bufs.pos_ids_sb = _load_and_broadcast_pos_ids(
+            pos_ids=rope_pos_ids, atp=atp, cfg=cfg, TC=TC, sbm=sbm, name="rope_pos_ids_load"
+        )
 
     bufs.start_pos_sb = None
     if start_pos_ids is not None:
-        bufs.start_pos_sb = _load_and_broadcast_pos_ids(start_pos_ids, atp, cfg, TC, sbm, "start_pos_ids_load")
+        bufs.start_pos_sb = _load_and_broadcast_pos_ids(
+            pos_ids=start_pos_ids, atp=atp, cfg=cfg, TC=TC, sbm=sbm, name="start_pos_ids_load"
+        )
+
+
+def _load_active_mask_to_append_tile(
+    active_mask: nl.NkiTensor,
+    atp: AttnTileParams,
+    cfg: AttnTKGConfig,
+    TC: TileConstants,
+    bufs: AttnInternalBuffers,
+    fa_ctx: FATileContext,
+    btc: BatchTileContext,
+):
+    """Fill the appended active-KV mask tile: partition j of that tile is active token j (QK-swap: key j
+    is free column j, see _load_active_mask_to_append_tile_swapped).
+
+    No block shuffle applies — the appended tile is laid out by the kernel, not gathered from the
+    paged cache, so the mapping is the identity. Partitions >= s_active stay 0, which forces their
+    scores to -inf when the QK PSUM is flushed.
+    """
+    _, n_sprior_total = _tile_totals(fa_ctx, TC)
+    if atp.qk_swapped:
+        _load_active_mask_to_append_tile_swapped(
+            active_mask=active_mask, atp=atp, cfg=cfg, TC=TC, bufs=bufs, n_sprior_total=n_sprior_total, btc=btc
+        )
+        return
+    mask_tile = (
+        (bufs.mask_sb)
+        .reshape((TC.p_max, n_sprior_total, atp.bs, cfg.q_head, cfg.s_active))
+        .select(1, n_sprior_total - 1)
+    )
+    nisa.memset(mask_tile, value=0)
+    # active_mask is [s_active, bs_full, q_head, s_active]; take this batch tile's slice.
+    active_mask_view = (active_mask).slice(1, start=btc.global_batch_offset, end=btc.global_batch_offset + atp.bs)
+    nisa.dma_copy(
+        (mask_tile).slice(0, start=0, end=cfg.s_active),
+        active_mask_view,
+        name=f"active_mask_append_tile_bt{btc.batch_tile_idx}",
+    )
+
+
+def _load_active_mask_to_append_tile_swapped(
+    active_mask: nl.NkiTensor,
+    atp: AttnTileParams,
+    cfg: AttnTKGConfig,
+    TC: TileConstants,
+    bufs: AttnInternalBuffers,
+    n_sprior_total: int,
+    btc: BatchTileContext,
+):
+    """QK-swap layout of the appended mask tile: partition (batch, q_head, query), free key.
+
+    The appended tile is the last p_max columns of each bsq tile; columns >= s_active stay 0.
+    """
+    batches_per_psum = TC.p_max // atp.s_active_qh
+    bsq_tile_size = n_sprior_total * TC.p_max
+    # active_mask is [key, bs_full, q_head, query]: flatten (batch, q_head, query) and put it on partitions.
+    n_rows = active_mask.shape[1] * active_mask.shape[2] * active_mask.shape[3]
+    active_mask_by_row = (active_mask).reshape((cfg.s_active, n_rows))
+    for i_bsq in range(atp.n_bsq_tiles):
+        append_offset = (i_bsq + 1) * bsq_tile_size - TC.p_max
+        mask_tile = (bufs.mask_sb).slice(1, start=append_offset, end=append_offset + TC.p_max)
+        nisa.memset(mask_tile, value=0)
+        row_start = (btc.global_batch_offset + i_bsq * batches_per_psum) * atp.s_active_qh
+        nisa.dma_copy(
+            (mask_tile).slice(1, start=0, end=cfg.s_active),
+            active_mask_by_row.slice(1, start=row_start, end=row_start + TC.p_max).permute([1, 0]),
+            name=f"active_mask_append_tile_swap_bsq{i_bsq}_bt{btc.batch_tile_idx}",
+        )
+
+
+def _load_mask_rows_transposed(
+    rows_hbm: nl.NkiTensor,
+    dst: nl.NkiTensor,
+    n_sprior_tiles: int,
+    n_cols: int,
+    TC: TileConstants,
+    sbm: SbufManager,
+    name: str,
+    dge_mode: nisa.dge_mode,
+    engine: nisa.engine,
+) -> None:
+    """Load a pre-generated mask tile, rows_hbm [n_sprior_tiles, P_MAX, n_cols] with each row contiguous in HBM,
+    into dst [P_MAX, n_sprior_tiles, n_cols]: one DMA element per row, then one PE transpose per column.
+
+    Loading straight into dst order makes every (partition, tile) pair its own n_cols-byte DMA element: 8,192
+    one-byte elements per 8K FA tile at batch 1, which took 6.7 us of DMA-engine time on trn2. The transposes run
+    in bfloat16, which holds every uint8 value exactly.
+    """
+    sbm.open_scope()
+    rows_sb = sbm.alloc_stack(
+        (n_sprior_tiles, TC.p_max * n_cols), dtype=rows_hbm.dtype, buffer=nl.sbuf, name=f"{name}_rows"
+    )
+    nisa.dma_copy(
+        dst=rows_sb.reshape_dim(1, [TC.p_max, n_cols]), src=rows_hbm, dge_mode=dge_mode, engine=engine, name=name
+    )
+    rows_bf16 = sbm.alloc_stack(
+        (n_sprior_tiles, TC.p_max * n_cols), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"{name}_rows_bf16"
+    )
+    nisa.tensor_copy(dst=rows_bf16, src=rows_sb, engine=nisa.vector_engine)
+    rows_by_col = rows_bf16.reshape_dim(1, [TC.p_max, n_cols])
+    for col in range(n_cols):
+        col_psum = nl.ndarray((TC.p_max, n_sprior_tiles), dtype=nl.bfloat16, buffer=nl.psum)
+        nisa.nc_transpose(col_psum, rows_by_col.select(2, col))
+        nisa.tensor_copy(dst=dst.select(2, col), src=col_psum, engine=nisa.vector_engine)
+    sbm.close_scope()
 
 
 def _load_mask(
-    mask,
+    mask: nl.NkiTensor,
+    active_mask: nl.NkiTensor | None,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
@@ -2020,6 +2529,8 @@ def _load_mask(
     fa_tile_n_sprior = fa_ctx.tile_n_sprior
     fa_tile_offset = fa_ctx.tile_offset
     is_dynamic_mask = fa_ctx.dynamic_tile_offset_sbuf is not None
+    # The prior mask covers only the prior tiles; the appended active-KV tile is filled separately.
+    _, n_sprior_total = _tile_totals(fa_ctx, TC)
 
     # If we don't use pos_id, mask is already generated outside of kernel. Otherwise, generate prior mask in kernel and
     # load active mask at the end of the generated mask.
@@ -2041,7 +2552,9 @@ def _load_mask(
                 .reshape_dim(0, [n_bsq_tiles, TC.p_max])
                 .permute([1, 0, 2])
             )
-            mask_sb_view = bufs.mask_sb.reshape_dim(1, [n_bsq_tiles, fa_ctx.tile_s_prior])
+            mask_sb_view = bufs.mask_sb.reshape_dim(1, [n_bsq_tiles, n_sprior_total * TC.p_max]).slice(
+                2, start=0, end=fa_ctx.tile_s_prior
+            )
             nisa.dma_copy(
                 dst=mask_sb_view,
                 src=mask_hbm_view,
@@ -2056,35 +2569,100 @@ def _load_mask(
                 .slice(dim=1, start=bqh_offset, end=bqh_offset + atp.s_active_bqh)
             )
 
-            # Strided-MM1 flat KV uses [P_MAX, n_sprior_tile] HBM order, so
-            # reshape directly into SBUF order. Block KV and non-strided flat KV
-            # use [n_sprior_tile, P_MAX] HBM order, so reshape and permute into
-            # [P_MAX, n_sprior_tile] SBUF order.
+            """Strided-MM1 flat KV uses [P_MAX, n_sprior_tile] HBM order, so
+            reshape directly into SBUF order. Block KV and non-strided flat KV
+            use [n_sprior_tile, P_MAX] HBM order, so reshape and permute into
+            [P_MAX, n_sprior_tile] SBUF order.
+            """
             if cfg.strided_mm1 and not atp.is_block_kv:
                 mask_hbm_view = mask_hbm_view.reshape_dim(0, [TC.p_max, fa_tile_n_sprior])
             else:
                 mask_hbm_view = mask_hbm_view.reshape_dim(0, [fa_tile_n_sprior, TC.p_max]).permute([1, 0, 2])
 
-            mask_sb_view = bufs.mask_sb.reshape_dim(1, [fa_tile_n_sprior, atp.s_active_bqh])
-            nisa.dma_copy(
-                dst=mask_sb_view,
-                src=mask_hbm_view,
-                name=f"{sbm.get_name_prefix()}mask_load_pregenerated_fa{fa_ctx.fa_tile_idx}_bt{btc.batch_tile_idx}",
+            mask_sb_view = bufs.mask_sb.reshape_dim(1, [n_sprior_total, atp.s_active_bqh])
+            if fa_ctx.n_sprior_append > 0:
+                mask_sb_view = mask_sb_view.slice(1, start=0, end=fa_tile_n_sprior)
+            mask_load_name = (
+                f"{sbm.get_name_prefix()}mask_load_pregenerated_fa{fa_ctx.fa_tile_idx}_bt{btc.batch_tile_idx}"
+            )
+            """On trn2 with fewer than _MASK_ROW_TRANSPOSE_MAX_COLS query columns, at most
+            _MASK_ROW_TRANSPOSE_MAX_BATCHES batches and at least _MASK_ROW_TRANSPOSE_MIN_S_PRIOR prior positions per
+            core, load one row per s_prior tile and transpose it on chip instead. The rows are contiguous in HBM when
+            no other core shares the batch (bs_n_prgs == 1) and the batch is not tiled. From 16 columns, the
+            per-column transposes cost more than the DMA saves (Qwen3 32B, TP 8, batch 8, 9K context: 13% slower at
+            64 columns); at 4 or 8 batches per core the row load gained at most 5% and could lose (Gemma 3 27B, TP 32,
+            batch 4, 32K context, bfloat16 KV: 1.8% slower), and below 8K prior positions per core its changes,
+            -5.5% to +1.3%, were mostly within the run-to-run noise. The row load goes on the default queue, except
+            under fp8_dpair, where it keeps atp.mask_dge_mode: without fp8_dpair the Sync hardware DGE queue made it
+            slower (Qwen3 32B, TP 64, batch 1, 128K context, bfloat16 KV: 1.6% slower than the plain load), and under
+            fp8_dpair the default queue did (Gemma 3 27B, TP 32, batch 2, 128K context, fp8 KV: 7% slower).
+            """
+            if (
+                nisa.get_nc_version() == nisa.nc_version.gen3
+                and not (cfg.strided_mm1 and not atp.is_block_kv)
+                and not is_dynamic_mask
+                and atp.bs_n_prgs == 1
+                and full_s_active_bqh == atp.s_active_bqh
+                and atp.s_active_bqh < _MASK_ROW_TRANSPOSE_MAX_COLS
+                and atp.s_prior >= _MASK_ROW_TRANSPOSE_MIN_S_PRIOR
+                and atp.bs_per_nc <= _MASK_ROW_TRANSPOSE_MAX_BATCHES
+                and fa_tile_n_sprior <= TC.p_max
+                and sizeinbytes(mask.dtype) == 1
+                and sbm.is_auto_alloc()
+            ):
+                mask_rows_hbm = (
+                    mask.reshape((cfg.curr_sprior, atp.s_active_bqh))
+                    .slice(dim=0, start=fa_tile_offset, end=fa_tile_offset + fa_ctx.tile_s_prior)
+                    .reshape_dim(0, [fa_tile_n_sprior, TC.p_max])
+                )
+                _load_mask_rows_transposed(
+                    mask_rows_hbm,
+                    mask_sb_view,
+                    fa_tile_n_sprior,
+                    atp.s_active_bqh,
+                    TC,
+                    sbm,
+                    mask_load_name,
+                    atp.mask_dge_mode if atp.fp8_dpair else nisa.dge_mode.unknown,
+                    atp.mask_dma_engine if atp.fp8_dpair else nisa.engine.unknown,
+                )
+            else:
+                nisa.dma_copy(
+                    dst=mask_sb_view,
+                    src=mask_hbm_view,
+                    dge_mode=atp.mask_dge_mode,
+                    engine=atp.mask_dma_engine,
+                    name=mask_load_name,
+                )
+        if fa_ctx.n_sprior_append > 0:
+            _load_active_mask_to_append_tile(
+                active_mask=active_mask, atp=atp, cfg=cfg, TC=TC, bufs=bufs, fa_ctx=fa_ctx, btc=btc
             )
     else:
-        # In-kernel mask generation supports both flat and block KV cache
-        # atp.block_len is 0 for flat KV cache, adjusted block_len for block KV cache.
-        # The swap path uses the s_active_bqh-partition layout ([p_max, n_bsq_tiles, s_prior]); the
-        # default path uses the s_prior-partition 5D layout ([p_max, n_sprior_tile, bs, q_head, s_active]).
+        """In-kernel mask generation supports both flat and block KV cache
+        atp.block_len is 0 for flat KV cache, adjusted block_len for block KV cache.
+        The swap path uses the s_active_bqh-partition layout ([p_max, n_bsq_tiles, s_prior]); the
+        default path uses the s_prior-partition 5D layout ([p_max, n_sprior_tile, bs, q_head, s_active]).
+        """
         if atp.qk_swapped:
             n_bsq_tiles = atp.s_active_bqh // TC.p_max
-            bufs.mask_sb = bufs.mask_sb.reshape((TC.p_max, n_bsq_tiles, fa_ctx.tile_s_prior))
+            mask_out_view = bufs.mask_sb.reshape((TC.p_max, n_bsq_tiles, n_sprior_total * TC.p_max)).slice(
+                2, start=0, end=fa_ctx.tile_s_prior
+            )
         else:
-            bufs.mask_sb = bufs.mask_sb.reshape((TC.p_max, fa_tile_n_sprior, atp.bs, cfg.q_head, cfg.s_active))
+            mask_out_view = bufs.mask_sb.reshape((TC.p_max, n_sprior_total, atp.bs, cfg.q_head, cfg.s_active))
+            if fa_ctx.n_sprior_append > 0:
+                # gen_mask_tkg zeroes and fills exactly what it is handed, so hand it the prior tiles only.
+                mask_out_view = mask_out_view.slice(1, start=0, end=fa_tile_n_sprior)
 
-        # For FA, only load active mask on the last FA tile and last NC
-        # For non-FA, load active mask on the last NC (sprior_prg_id == sprior_n_prgs - 1)
-        load_active_mask = (atp.sprior_prg_id == atp.sprior_n_prgs - 1) and fa_ctx.is_last_fa_tile
+        """For FA, only load active mask on the last FA tile and last NC; for non-FA, on the last NC
+        (sprior_prg_id == sprior_n_prgs - 1). Appending moves the active mask off the prior tail into its
+        own tile, so gen_mask_tkg must not place it: the prior mask has to describe all curr_sprior slots
+        as prior.
+        """
+        load_active_mask = (
+            (atp.sprior_prg_id == atp.sprior_n_prgs - 1) and fa_ctx.is_last_fa_tile and not atp.append_active_kv
+        )
 
         # Slice pos_ids_sb to the batch tile's portion
         pos_ids_offset = btc.tile_batch_offset * cfg.s_active
@@ -2100,7 +2678,7 @@ def _load_mask(
         # and is_s_prior_sharded=False.
         gen_mask_tkg(
             pos_ids=pos_ids_tile,
-            mask_out=bufs.mask_sb,
+            mask_out=mask_out_view,
             bs=atp.bs,
             q_head=cfg.q_head,
             s_active=cfg.s_active,
@@ -2118,14 +2696,19 @@ def _load_mask(
             transposed_out=atp.qk_swapped,
         )
         sbm.set_name_prefix(sbm_prefix)
-        bufs.mask_sb = bufs.mask_sb.reshape(bufs.qk.shape)
+
+        if fa_ctx.n_sprior_append > 0:
+            # use_pos_id: `mask` IS the active mask ([s_active, B, H, s_active]).
+            _load_active_mask_to_append_tile(
+                active_mask=mask, atp=atp, cfg=cfg, TC=TC, bufs=bufs, fa_ctx=fa_ctx, btc=btc
+            )
 
 
 def _perform_rope(
-    q,
-    k_active,
-    inv_freqs,
-    k_out,
+    q: nl.NkiTensor,
+    k_active: nl.NkiTensor,
+    inv_freqs: nl.NkiTensor,
+    k_out: nl.NkiTensor | None,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
@@ -2161,16 +2744,25 @@ def _perform_rope(
 
     # Compute RoPE coefficients, then apply (while loading) onto Q and K_active (only last NC handles K_active)
     cos, sin = _rope(
-        inv_freqs_sb,
-        bufs.pos_ids_sb,
+        inv_freqs=inv_freqs_sb,
+        pos_ids=bufs.pos_ids_sb,
         bs=atp.bs_per_nc,
         s_a=cfg.s_active,
         d_head=cfg.d_head,
         sbm=sbm,
     )
-    _apply_rope(q, cos, sin, bufs.q_sb, cfg, sbm=sbm, name_suffix="q")
+    _apply_rope(x_inp=q, cos=cos, sin=sin, x_embed=bufs.q_sb, cfg=cfg, sbm=sbm, name_suffix="q")
     if cfg.k_out_in_sb or (atp.sprior_prg_id == atp.sprior_n_prgs - 1):
-        _apply_rope(k_active, cos, sin, bufs.k_active_sb, cfg, ignore_heads=True, sbm=sbm, name_suffix="k_active")
+        _apply_rope(
+            x_inp=k_active,
+            cos=cos,
+            sin=sin,
+            x_embed=bufs.k_active_sb,
+            cfg=cfg,
+            ignore_heads=True,
+            sbm=sbm,
+            name_suffix="k_active",
+        )
         # Store K to the second output if not kOutInSB; otherwise we already write to it via name alias to k_active_sb
         if not cfg.k_out_in_sb and k_out is not None:
             k_active_sb_view = (bufs.k_active_sb).reshape_dim(1, [cfg.bs, cfg.s_active])
@@ -2185,13 +2777,16 @@ def _perform_rope(
     sbm.close_scope()
 
 
-def _replicate_q_for_row_tiling(bufs, atp, cfg, TC, sbm):
+def _replicate_q_for_row_tiling(
+    bufs: AttnInternalBuffers, atp: AttnTileParams, cfg: AttnTKGConfig, TC: TileConstants, sbm: SbufManager
+):
     """Row-tiling (qk_row_tile_factor == 2, d_head == 64) contracts Q against both partition halves of
     K, so Q must be present in both halves. bufs.q_sb comes in with d_head partitions filled; copy it
     into a 2*d_head-partition buffer and replicate the second half via cross_partition_copy. No-op when
-    qk_row_tile_factor == 1. Shared by the swap and unswapped MM1 paths (both read bufs.q_sb).
+    qk_row_tile_factor == 1, and under AttnTileParams.fp8_dpair, which row-tiles d_head // 2 partitions and reads
+    bufs.q_dpair_sb, built with both halves. Shared by the swap and unswapped MM1 paths (both read bufs.q_sb).
     """
-    if atp.qk_row_tile_factor <= 1:
+    if atp.qk_row_tile_factor <= 1 or atp.fp8_dpair:
         return
     kernel_assert(
         atp.qk_row_tile_factor == 2,
@@ -2215,9 +2810,70 @@ Main computation blocks
 """
 
 
+def _append_active_qk_matmul(
+    atp: AttnTileParams,
+    cfg: AttnTKGConfig,
+    TC: TileConstants,
+    sbm: SbufManager,
+    bufs: AttnInternalBuffers,
+    fa_ctx: FATileContext,
+    btc: BatchTileContext,
+    i_b: int,
+    per_batch_interleave_degree: int,
+):
+    """MM1 for the appended active-KV tile: qk[append_tile, i_b] = K_active^T @ Q, masked to -inf.
+
+    Independent of the k_prior SBUF layout (block vs flat, packed fp8, row tiling, DMA batching),
+    because k_active_sb is already [d_tile, n_d_tiles * bs_full * s_active] — exactly a matmul
+    stationary operand. Partition j of the tile is active token j; partitions >= s_active are left at
+    -inf by the mask.
+    """
+    _, n_sprior_total = _tile_totals(fa_ctx, TC)
+    append_idx = n_sprior_total - 1
+    global_b = btc.global_batch_offset + i_b
+
+    # s_active partitions, not p_max: the matmul writes exactly that many and reading further would hit
+    # PSUM this kernel never wrote. Bank: first past the prior MM1's per-batch budget, so they overlap.
+    append_bank = per_batch_interleave_degree % TC.psum_b_max
+    qk_psum = nl.ndarray(
+        (cfg.s_active, atp.s_active_qh),
+        dtype=nl.float32,
+        buffer=nl.psum,
+        address=None if sbm.is_auto_alloc() else (0, append_bank * TC.psum_f_max_bytes),
+    )
+    for i_d in range(atp.n_d_tiles):
+        # Row tiling replicates Q into the upper partition half; the first d_tile_size partitions are
+        # the contraction operand in every case.
+        k_active_pos = i_d * atp.bs_full * cfg.s_active + global_b * cfg.s_active
+        q_sb_pos = i_d * atp.bs_full * atp.s_active_qh + global_b * atp.s_active_qh
+        nisa.nc_matmul(
+            qk_psum,
+            stationary=(bufs.k_active_sb)
+            .slice(0, start=0, end=atp.d_tile_size)
+            .slice(1, start=k_active_pos, end=k_active_pos + cfg.s_active),
+            moving=(bufs.q_sb)
+            .slice(0, start=0, end=atp.d_tile_size)
+            .slice(1, start=q_sb_pos, end=q_sb_pos + atp.s_active_qh),
+        )
+
+    # qk / mask free layout is [s_prior tile][batch][s_active_qh], so this batch's slice of the appended
+    # tile is one contiguous run. Slice it directly; the reshape/slice/select chain the verifier rejects.
+    free_off = append_idx * atp.bs * atp.s_active_qh + i_b * atp.s_active_qh
+    qk_sb_view = (bufs.qk).slice(1, start=free_off, end=free_off + atp.s_active_qh)
+    mask_sb_view = (bufs.mask_sb).slice(1, start=free_off, end=free_off + atp.s_active_qh)
+    # Every partition starts at -inf, so the s_active rows the mask rejects and the p_max - s_active
+    # rows that hold no token are both excluded, and no unwritten PSUM is ever read.
+    nisa.memset(qk_sb_view, value=-np.inf)
+    nisa.tensor_copy_predicated(
+        src=qk_psum,
+        dst=(qk_sb_view).slice(0, start=0, end=cfg.s_active),
+        predicate=(mask_sb_view).slice(0, start=0, end=cfg.s_active),
+    )
+
+
 def _compute_qk_matmul(
-    k_prior,
-    DBG_TENSORS,
+    k_prior: nl.NkiTensor,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
@@ -2231,6 +2887,16 @@ def _compute_qk_matmul(
     fa_tile_n_sprior = fa_ctx.tile_n_sprior
     fa_tile_offset = fa_ctx.tile_offset
     is_last_fa_tile = fa_ctx.is_last_fa_tile
+
+    # qk / mask restricted to the prior tiles. Identical to the whole buffer unless an active-KV tile
+    # is appended, in which case that tile is flushed by _append_active_qk_matmul instead.
+    if fa_ctx.n_sprior_append == 0:
+        qk_prior = bufs.qk
+        mask_prior = bufs.mask_sb
+    else:
+        _prior_free = fa_tile_n_sprior * atp.s_active_bqh
+        qk_prior = (bufs.qk).slice(1, start=0, end=_prior_free)
+        mask_prior = (bufs.mask_sb).slice(1, start=0, end=_prior_free)
 
     # Use per-tile s_prior for batch interleave calculation
     # For block KV with PE transpose path, each batch also accumulates k_loaded buffers across folds.
@@ -2251,9 +2917,9 @@ def _compute_qk_matmul(
     elif cfg.tp_k_prior and atp.is_fp8_kv:
         sbuf_usage_per_batch += TC.psum_b_max * cfg.d_head * sizeinbytes(atp.k_prior_load_type)
     batch_interleave_degree_safe = _get_safe_batch_interleave_degree(
-        sbuf_usage_per_batch,
-        atp.batch_interleave_degree,
-        sbm,
+        space_needed_per_batch=sbuf_usage_per_batch,
+        max_batch_interleave_degree=atp.batch_interleave_degree,
+        sbm=sbm,
     )
 
     # Maximum multi-buffer degree inside a batch is 8 (banks) // bs (multi-buffer degree on the current scope)
@@ -2269,9 +2935,19 @@ def _compute_qk_matmul(
     k_prior_4d = None
     k_dma_batch_n_folds = 1
     k_dma_batch_n_batches = 1
+    # DMA-transpose row width in 2-byte elements, which is also k_sb's partition count. An fp8_dpair K position
+    # is d_head // 2 bfloat16 elements, each an even/odd d_head pair of fp8 values; row tiling packs two positions.
+    k_row_width = (cfg.d_head // 2 if atp.fp8_dpair else cfg.d_head) * atp.qk_row_tile_factor
     if atp.is_block_kv and atp.use_dma_transpose:
         # Pre-compute for dma_transpose path: reshape k_prior into 4-d tile for indirect transpose.
-        if cfg.fp8_packed:
+        if atp.fp8_dpair:
+            # Reinterpret fp8 [N, block_len * d_head] as bf16 [N, block_len // 2, 2 * (d_head // 2)]
+            k_block_len_dma = atp.block_len
+            k_block_len_row_tiled = k_block_len_dma // atp.qk_row_tile_factor
+            k_prior_4d = bufs.k_prior_reshaped.view(nl.bfloat16).reshape(
+                (bufs.k_prior_reshaped.shape[0], 1, k_block_len_row_tiled, k_row_width)
+            )
+        elif cfg.fp8_packed:
             # Reinterpret fp8 [N, elems_fp8] as bf16 [N, elems_fp8 // 2]
             k_prior_bf16 = bufs.k_prior_reshaped.view(nl.bfloat16)
             k_block_len_dma = bufs.k_prior_reshaped.shape[1] // (cfg.d_head * 2)
@@ -2297,7 +2973,7 @@ def _compute_qk_matmul(
         #    generation optimization lands. Raise to 64 once that CR merges.
         k_dma_batch_cap = 64 if nisa.get_nc_version() >= nisa.nc_version.gen4 else 32
         k_dma_batch_n_folds, k_dma_batch_n_batches = _compute_dma_batch_params(
-            num_folds_this_tile, atp.bs, k_block_len_dma, cap=k_dma_batch_cap, sbm=sbm
+            num_folds=num_folds_this_tile, bs=atp.bs, granularity=k_block_len_dma, cap=k_dma_batch_cap, sbm=sbm
         )
 
     k_sb_shared = None
@@ -2313,8 +2989,8 @@ def _compute_qk_matmul(
             if (i_b % k_dma_batch_n_batches) == 0:
                 _k_sb_free_per_batch = num_folds_this_tile * k_block_len_row_tiled * TC.p_max
                 k_sb_shared = sbm.alloc_stack(
-                    (cfg.d_head * atp.qk_row_tile_factor, _k_sb_free_per_batch * k_dma_batch_n_batches),
-                    dtype=nl.bfloat16 if cfg.fp8_packed else _k_sb_dtype,
+                    (k_row_width, _k_sb_free_per_batch * k_dma_batch_n_batches),
+                    dtype=atp.k_prior_load_type,
                     buffer=nl.sbuf,
                     align=32,
                 )
@@ -2331,8 +3007,8 @@ def _compute_qk_matmul(
             )
         elif atp.use_dma_transpose:
             k_sb = sbm.alloc_stack(
-                (cfg.d_head * atp.qk_row_tile_factor, fa_tile_s_prior // atp.qk_row_tile_factor),
-                dtype=_k_sb_dtype,
+                (k_row_width, fa_tile_s_prior // atp.qk_row_tile_factor),
+                dtype=atp.k_prior_load_type,
                 buffer=nl.sbuf,
                 align=32,
             )
@@ -2388,12 +3064,12 @@ def _compute_qk_matmul(
                         src=k_prior_4d.ap(
                             [
                                 [
-                                    k_block_len_row_tiled * cfg.d_head * atp.qk_row_tile_factor,
+                                    k_block_len_row_tiled * k_row_width,
                                     TC.p_max * k_dma_batch_size,
                                 ],
                                 [1, 1],
-                                [cfg.d_head * atp.qk_row_tile_factor, k_block_len_row_tiled],
-                                [1, cfg.d_head * atp.qk_row_tile_factor],
+                                [k_row_width, k_block_len_row_tiled],
+                                [1, k_row_width],
                             ],
                             offset=0,
                             vector_offset=blks_u32,
@@ -2415,8 +3091,12 @@ def _compute_qk_matmul(
                     # Can be removed for max perf since the NaN result is not copied back, and
                     # the SBUF value stays as -inf after softmax masking. Having memset helps debug if
                     # we enable NaN runtime error for issues elsewhere in graph.
-                    # NOTE: Commented out for performance, re-enable for NaN debug purposes
-                    # nisa.memset(k_loaded, value=0)
+                    # NOTE: Skipped on the static path for performance; re-enable there for NaN debug purposes.
+                    # The dynamic (max_context_len) path needs it: k_loaded is otherwise defined only by the
+                    # oob_mode.skip DMA inside the dynamic loop, and the compiler cannot spill such a tensor
+                    # without a define outside the loop under SBUF pressure.
+                    if fa_ctx.dynamic_tile_offset_sbuf is not None:
+                        nisa.memset(k_loaded, value=0)
                     nisa.dma_copy(
                         dst=k_loaded,
                         # TODO: Port to NkiTensor once dynamic vector_offset is supported
@@ -2435,20 +3115,20 @@ def _compute_qk_matmul(
 
                     # Transpose to [d_tile_size, blk_len * 128blks] per d_tile
                     # Explicitly group transposes that can share a single psum bank to allow compiler to fuse to a 1024-free-dim PSUM.
-                    transpose_grp_size = min(
+                    transpose_group_size = min(
                         8, atp.block_len
                     )  # FIXME: parameterize this value 8 to psum free_dim size // data size
                     kernel_assert(
-                        atp.block_len % transpose_grp_size == 0,
+                        atp.block_len % transpose_group_size == 0,
                         (
                             "Internal error: If block length is greater than 8, then it needs to be a multiple of 8 to allow tiling transpose. "
                             f"Instead got block length of {atp.block_len}."
                         ),
                     )
-                    num_transpose_grps = atp.block_len // transpose_grp_size
-                    for tp_grp_i in range(num_transpose_grps):
-                        for tp_j_in_grp in range(transpose_grp_size):
-                            blk_len_i = tp_grp_i * transpose_grp_size + tp_j_in_grp
+                    num_transpose_groups = atp.block_len // transpose_group_size
+                    for tp_group_i in range(num_transpose_groups):
+                        for tp_j_in_group in range(transpose_group_size):
+                            blk_len_i = tp_group_i * transpose_group_size + tp_j_in_group
                             for i_d in range(atp.n_d_tiles):
                                 d_src_offset = blk_len_i * cfg.d_head + i_d * atp.d_tile_size
                                 tp_psum = nl.ndarray(
@@ -2459,7 +3139,7 @@ def _compute_qk_matmul(
                                     if sbm.is_auto_alloc()
                                     else (
                                         0,
-                                        (tp_j_in_grp % per_batch_interleave_degree) * TC.psum_f_max_bytes,
+                                        (tp_j_in_group % per_batch_interleave_degree) * TC.psum_f_max_bytes,
                                     ),
                                 )
                                 nisa.nc_transpose(
@@ -2510,8 +3190,8 @@ def _compute_qk_matmul(
                 # PE transpose path: load [p_max, d_head] tiles and transpose via PSUM.
                 # Required for FP8 (DMA transpose doesn't support FP8).
                 sbm.open_scope(interleave_degree=TC.psum_b_max)
-                for tp_grp_i in range(fa_tile_n_sprior):
-                    tile_start = tp_grp_i * TC.p_max
+                for tp_group_i in range(fa_tile_n_sprior):
+                    tile_start = tp_group_i * TC.p_max
                     tile_size = min(TC.p_max, fa_tile_s_prior - tile_start)
                     k_loaded = sbm.alloc_stack((TC.p_max, cfg.d_head), dtype=atp.k_prior_load_type, buffer=nl.sbuf)
                     s_prior_pos = fa_tile_offset + tile_start
@@ -2533,7 +3213,7 @@ def _compute_qk_matmul(
                             buffer=nl.psum,
                             address=None
                             if sbm.is_auto_alloc()
-                            else (0, (tp_grp_i % TC.psum_b_max) * TC.psum_f_max_bytes),
+                            else (0, (tp_group_i % TC.psum_b_max) * TC.psum_f_max_bytes),
                         )
                         nisa.nc_transpose(
                             tp_psum[:, :tile_size],
@@ -2585,31 +3265,32 @@ def _compute_qk_matmul(
                 )
                 nisa.dma_transpose(k_sb_view, k_prior_view)
 
-        # If on final NC and last FA tile, add K_active to the end of k_sb
-        if atp.sprior_prg_id == atp.sprior_n_prgs - 1 and is_last_fa_tile:
+        # If on final NC and last FA tile, add K_active to the end of k_sb.
+        # Skipped when appending: the active K keeps its own tile and never displaces a prior slot.
+        if atp.sprior_prg_id == atp.sprior_n_prgs - 1 and is_last_fa_tile and not atp.append_active_kv:
             _stitch_k_active(
-                k_sb,
-                bufs,
-                atp,
-                cfg,
-                TC,
-                btc,
-                i_b,
-                num_folds_this_tile,
-                k_block_len_row_tiled,
-                k_dma_batch_n_folds,
-                k_dma_batch_n_batches,
-                _k_sb_dtype,
+                k_sb=k_sb,
+                bufs=bufs,
+                atp=atp,
+                cfg=cfg,
+                TC=TC,
+                btc=btc,
+                i_b=i_b,
+                num_folds_this_tile=num_folds_this_tile,
+                k_block_len_row_tiled=k_block_len_row_tiled,
+                k_dma_batch_n_folds=k_dma_batch_n_folds,
+                k_dma_batch_n_batches=k_dma_batch_n_batches,
+                _k_sb_dtype=_k_sb_dtype,
             )
 
-        # Do MM1 in grps (default 4k grp size), make sure appropriate group size is selected s.t. psum free < hw limit
-        mm1_grp_sz = 4 * 1024
-        if (mm1_grp_sz // TC.p_max) * atp.s_active_qh > TC.psum_f_max:
-            mm1_grp_sz = (TC.psum_f_max // atp.s_active_qh) * TC.p_max
-        n_mm1_per_grp = mm1_grp_sz // TC.p_max
+        # Do MM1 in groups (default 4k group size), make sure appropriate group size is selected s.t. psum free < hw limit
+        mm1_group_size = 4 * 1024
+        if (mm1_group_size // TC.p_max) * atp.s_active_qh > TC.psum_f_max:
+            mm1_group_size = (TC.psum_f_max // atp.s_active_qh) * TC.p_max
+        n_mm1_per_group = mm1_group_size // TC.p_max
 
-        # For fp8_packed, create the fp8 reinterpreted view once outside the matmul loop
-        k_sb_fp8 = (k_sb).view(_k_sb_dtype) if cfg.fp8_packed else None
+        # For fp8_packed and fp8_dpair, create the fp8 reinterpreted view once outside the matmul loop
+        k_sb_fp8 = (k_sb).view(_k_sb_dtype) if (cfg.fp8_packed or atp.fp8_dpair) else None
 
         # d_head=64: replicate Q to 128 partitions for row-tiled MM1
         # Use cross_partition_copy (nc_stream_shuffle) for cross-partition data movement
@@ -2619,31 +3300,31 @@ def _compute_qk_matmul(
         - K stationary: [d_tile_size, n_d_tiles * s_prior] loaded per batch into k_sb
         - Q moving: [d_tile_size, n_d_tiles * s_active_qh] per batch from q_sb
         - For d_head > 128: accumulate across n_d_tiles via repeated nc_matmul calls
-        - Tile size: mm1_grp_sz (default 4096 = 4k) to balance PSUM usage
-        - PSUM allocation: [P_MAX, n_mm1_per_grp * s_active_qh]
-          where n_mm1_per_grp = mm1_grp_sz / P_MAX
-        - PSUM constraint: (mm1_grp_sz / P_MAX) * s_active_qh < psum_f_max
+        - Tile size: mm1_group_size (default 4096 = 4k) to balance PSUM usage
+        - PSUM allocation: [P_MAX, n_mm1_per_group * s_active_qh]
+          where n_mm1_per_group = mm1_group_size / P_MAX
+        - PSUM constraint: (mm1_group_size / P_MAX) * s_active_qh < psum_f_max
         - Output: qk [P_MAX, n_sprior_tile * s_active_bqh] with batch interleaving
         - Memory: Each tile processes P_MAX rows of K against full Q per batch
         """
 
-        for i_mm1_grp in range(div_ceil(fa_tile_s_prior, mm1_grp_sz)):
+        for i_mm1_group in range(div_ceil(fa_tile_s_prior, mm1_group_size)):
             # PSUM allocation
             qk_psum = nl.ndarray(
-                (TC.p_max, n_mm1_per_grp * atp.s_active_qh),
+                (TC.p_max, n_mm1_per_group * atp.s_active_qh),
                 dtype=nl.float32,
                 buffer=nl.psum,
                 address=None
                 if sbm.is_auto_alloc()
                 else (
                     0,
-                    (i_mm1_grp % per_batch_interleave_degree) * TC.psum_f_max_bytes,
+                    (i_mm1_group % per_batch_interleave_degree) * TC.psum_f_max_bytes,
                 ),
             )
             if atp.qk_row_tile_factor > 1:
                 qk_psum_even = qk_psum
                 qk_psum_odd = nl.ndarray(
-                    (TC.p_max, n_mm1_per_grp * atp.s_active_qh),
+                    (TC.p_max, n_mm1_per_group * atp.s_active_qh),
                     dtype=nl.float32,
                     buffer=nl.psum,
                     # Manual allocation + row tiling is unsupported.
@@ -2651,12 +3332,12 @@ def _compute_qk_matmul(
                 )
 
             # Inner matmul loop
-            for i_mm1 in range(n_mm1_per_grp):
+            for i_mm1 in range(n_mm1_per_group):
                 # K tile loading (shared)
                 if (
                     cfg.strided_mm1
                 ):  # optionally use strided read to K s.t. MM2 can also be strided with sequential read to V
-                    k_tile_offset = i_mm1_grp * n_mm1_per_grp + i_mm1
+                    k_tile_offset = i_mm1_group * n_mm1_per_group + i_mm1
                     num_acc = min(
                         TC.p_max,
                         (fa_tile_s_prior - 1 - k_tile_offset) // fa_tile_n_sprior + 1,
@@ -2670,7 +3351,7 @@ def _compute_qk_matmul(
                         step=fa_tile_n_sprior,
                     )
                 else:
-                    k_tile_offset = i_mm1_grp * mm1_grp_sz + i_mm1 * TC.p_max
+                    k_tile_offset = i_mm1_group * mm1_group_size + i_mm1 * TC.p_max
                     num_acc = min(TC.p_max, fa_tile_s_prior // atp.qk_row_tile_factor - k_tile_offset)
                     if num_acc <= 0:
                         break  # k_tile_offset is strictly increasing
@@ -2678,18 +3359,19 @@ def _compute_qk_matmul(
                     if cfg.fp8_packed:
                         # fp8_packed: k_sb_fp8 has interleaved even/odd layout.
                         # Map logical fp8 tile → bf16 chunk (strips parity), then remap for kbld-outer.
-                        parity = logical_tile_idx % 2
+                        bf16_chunk_idx, parity = divmod(logical_tile_idx, 2)
                         phys_tile = _k_tile_physical_index(
-                            logical_tile_idx // 2,
-                            k_block_len_row_tiled,
-                            k_dma_batch_n_folds,
-                            k_dma_batch_n_batches,
-                            i_b,
+                            logical_tile_idx=bf16_chunk_idx,
+                            k_block_len_row_tiled=k_block_len_row_tiled,
+                            k_dma_batch_n_folds=k_dma_batch_n_folds,
+                            k_dma_batch_n_batches=k_dma_batch_n_batches,
+                            i_b=i_b,
                         )
                         phys_start = phys_tile * 2 * TC.p_max + parity
                         k_tile = k_sb_fp8.slice(1, start=phys_start, end=phys_start + (num_acc - 1) * 2 + 1, step=2)
-                    elif atp.use_dma_transpose:
-                        # DMA transpose path: k_sb has shape [d_head * qk_row_tile_factor, s_prior]
+                    elif atp.fp8_dpair:
+                        # k_sb_fp8 is [2 * (d_head // 2), s_prior], the position parity as the partition half. Tile
+                        # column t is at fp8 columns 2t (even d_head) and 2t + 1 (odd), both read by MM1 below.
                         phys_tile = _k_tile_physical_index(
                             logical_tile_idx,
                             k_block_len_row_tiled,
@@ -2697,13 +3379,50 @@ def _compute_qk_matmul(
                             k_dma_batch_n_batches,
                             i_b,
                         )
+                        phys_start = phys_tile * 2 * TC.p_max
+                        k_tile = None
+                    elif atp.use_dma_transpose:
+                        # DMA transpose path: k_sb has shape [d_head * qk_row_tile_factor, s_prior]
+                        phys_tile = _k_tile_physical_index(
+                            logical_tile_idx=logical_tile_idx,
+                            k_block_len_row_tiled=k_block_len_row_tiled,
+                            k_dma_batch_n_folds=k_dma_batch_n_folds,
+                            k_dma_batch_n_batches=k_dma_batch_n_batches,
+                            i_b=i_b,
+                        )
                         k_tile = k_sb[0 : cfg.d_head * atp.qk_row_tile_factor, nl.ds(phys_tile * TC.p_max, num_acc)]
                     else:
                         # Non-DMA-transpose path (d_head tiled): k_sb has shape [d_tile_size, n_d_tiles * s_prior]
                         k_tile = k_sb[0 : atp.d_tile_size, nl.ds(k_tile_offset, num_acc)]
 
                 # Matmul (diverges based on atp.qk_row_tile_factor)
-                if atp.qk_row_tile_factor > 1:
+                if atp.fp8_dpair:
+                    """Each position-parity half contracts its d_head // 2 partitions twice (even, then odd
+                    d_head) into its own PSUM tile; the halves run side by side as row tiles.
+                    accumulate stays compiler-inferred: explicit flags let the scheduler interleave the
+                    open accumulations of neighbouring columns, which gave wrong scores on trn2.
+                    """
+                    d_half = cfg.d_head // 2
+                    n_q_cols = atp.bs_full * atp.s_active_qh
+                    q_batch_offset = (btc.global_batch_offset + i_b) * atp.s_active_qh
+                    for d_parity in range(2):
+                        for pos_parity in range(atp.qk_row_tile_factor):
+                            qk_psum_half = qk_psum_even if pos_parity == 0 else qk_psum_odd
+                            p_lo = pos_parity * d_half
+                            q_col = d_parity * n_q_cols + q_batch_offset
+                            nisa.nc_matmul(
+                                qk_psum_half[0:num_acc, i_mm1 * atp.s_active_qh : (i_mm1 + 1) * atp.s_active_qh],
+                                stationary=k_sb_fp8[p_lo : p_lo + d_half, :].slice(
+                                    1,
+                                    start=phys_start + d_parity,
+                                    end=phys_start + d_parity + (num_acc - 1) * 2 + 1,
+                                    step=2,
+                                ),
+                                moving=bufs.q_dpair_sb[p_lo : p_lo + d_half, q_col : q_col + atp.s_active_qh],
+                                tile_size=(d_half, TC.p_max),
+                                tile_position=(p_lo, 0),
+                            )
+                elif atp.qk_row_tile_factor > 1:
                     q_batch_offset = (btc.global_batch_offset + i_b) * atp.s_active_qh
                     nisa.nc_matmul(
                         qk_psum_even[0:num_acc, i_mm1 * atp.s_active_qh : (i_mm1 + 1) * atp.s_active_qh],
@@ -2722,7 +3441,7 @@ def _compute_qk_matmul(
                 else:
                     qk_psum_view = (
                         (qk_psum)
-                        .reshape_dim(1, [n_mm1_per_grp, atp.s_active_qh])
+                        .reshape_dim(1, [n_mm1_per_group, atp.s_active_qh])
                         .select(1, i_mm1)
                         .slice(0, start=0, end=num_acc)
                     )
@@ -2747,84 +3466,82 @@ def _compute_qk_matmul(
 
             # Flush psum -> sb
             if atp.qk_row_tile_factor > 1:
-                num_acc_cpy = min(
-                    n_mm1_per_grp, fa_tile_s_prior // atp.qk_row_tile_factor // TC.p_max - i_mm1_grp * n_mm1_per_grp
+                num_acc_copy = min(
+                    n_mm1_per_group,
+                    fa_tile_s_prior // atp.qk_row_tile_factor // TC.p_max - i_mm1_group * n_mm1_per_group,
                 )
-                if num_acc_cpy <= 0:
-                    break  # i_mm1_grp * n_mm1_per_grp is strictly increasing
+                if num_acc_copy <= 0:
+                    break  # i_mm1_group * n_mm1_per_group is strictly increasing
 
-                sprior_tile_pos = i_mm1_grp * n_mm1_per_grp
+                sprior_tile_pos = i_mm1_group * n_mm1_per_group
 
                 if cfg.fp8_packed:
                     # fp8: double interleave → group-of-4 pattern via [n_sprior//2, 2] reshape + stride-2
-                    qk_sb_4d = bufs.qk.reshape_dim(1, [fa_tile_n_sprior // 2, 2, atp.bs, atp.s_active_qh]).select(
+                    qk_sb_4d = qk_prior.reshape_dim(1, [fa_tile_n_sprior // 2, 2, atp.bs, atp.s_active_qh]).select(
                         3, i_b
                     )
-                    mask_sb_4d = bufs.mask_sb.reshape_dim(
-                        1, [fa_tile_n_sprior // 2, 2, atp.bs, atp.s_active_qh]
-                    ).select(3, i_b)
-                    grp_start = sprior_tile_pos
-                    grp_end = grp_start + num_acc_cpy
-                    even_dst = qk_sb_4d[:, grp_start:grp_end:2]
-                    even_mask = mask_sb_4d[:, grp_start:grp_end:2]
+                    mask_sb_4d = mask_prior.reshape_dim(1, [fa_tile_n_sprior // 2, 2, atp.bs, atp.s_active_qh]).select(
+                        3, i_b
+                    )
+                    group_start = sprior_tile_pos
+                    group_end = group_start + num_acc_copy
+                    even_dst = qk_sb_4d[:, group_start:group_end:2]
+                    even_mask = mask_sb_4d[:, group_start:group_end:2]
                     nisa.tensor_copy_predicated(
-                        src=qk_psum_even[0:128, 0 : num_acc_cpy * atp.s_active_qh],
+                        src=qk_psum_even[0:128, 0 : num_acc_copy * atp.s_active_qh],
                         dst=even_dst,
                         predicate=even_mask,
                     )
-                    odd_dst = qk_sb_4d[:, grp_start + 1 : grp_end : 2]
-                    odd_mask = mask_sb_4d[:, grp_start + 1 : grp_end : 2]
+                    odd_dst = qk_sb_4d[:, group_start + 1 : group_end : 2]
+                    odd_mask = mask_sb_4d[:, group_start + 1 : group_end : 2]
                     nisa.tensor_copy_predicated(
-                        src=qk_psum_odd[0:128, 0 : num_acc_cpy * atp.s_active_qh],
+                        src=qk_psum_odd[0:128, 0 : num_acc_copy * atp.s_active_qh],
                         dst=odd_dst,
                         predicate=odd_mask,
                     )
                 else:
-                    # bf16: simple even/odd alternation → stride-2 on flat sprior axis
-                    qk_sb_view = bufs.qk.reshape_dim(1, [fa_tile_n_sprior, atp.bs, atp.s_active_qh]).select(2, i_b)
-                    mask_sb_view = bufs.mask_sb.reshape_dim(1, [fa_tile_n_sprior, atp.bs, atp.s_active_qh]).select(
-                        2, i_b
-                    )
+                    # bf16 and fp8_dpair: simple even/odd alternation → stride-2 on flat sprior axis
+                    qk_sb_view = qk_prior.reshape_dim(1, [fa_tile_n_sprior, atp.bs, atp.s_active_qh]).select(2, i_b)
+                    mask_sb_view = mask_prior.reshape_dim(1, [fa_tile_n_sprior, atp.bs, atp.s_active_qh]).select(2, i_b)
                     even_start = sprior_tile_pos * 2
-                    even_end = even_start + num_acc_cpy * 2
+                    even_end = even_start + num_acc_copy * 2
                     nisa.tensor_copy_predicated(
-                        src=qk_psum_even[0:128, 0 : num_acc_cpy * atp.s_active_qh],
+                        src=qk_psum_even[0:128, 0 : num_acc_copy * atp.s_active_qh],
                         dst=qk_sb_view[:, even_start:even_end:2],
                         predicate=mask_sb_view[:, even_start:even_end:2],
                     )
                     nisa.tensor_copy_predicated(
-                        src=qk_psum_odd[0:128, 0 : num_acc_cpy * atp.s_active_qh],
+                        src=qk_psum_odd[0:128, 0 : num_acc_copy * atp.s_active_qh],
                         dst=qk_sb_view[:, even_start + 1 : even_end : 2],
                         predicate=mask_sb_view[:, even_start + 1 : even_end : 2],
                     )
             else:
                 # Flush psum -> sb, the write to sb needs to be strided for batch interleaving
-                num_acc_cpy = min(n_mm1_per_grp, fa_tile_s_prior // TC.p_max - i_mm1_grp * n_mm1_per_grp)
+                num_acc_copy = min(n_mm1_per_group, fa_tile_s_prior // TC.p_max - i_mm1_group * n_mm1_per_group)
 
-                if num_acc_cpy <= 0:  # pragma: no branch - loop bound keeps num_acc_cpy>0
-                    break  # i_mm1_grp * n_mm1_per_grp is strictly increasing
+                if num_acc_copy <= 0:  # pragma: no branch - loop bound keeps num_acc_copy>0
+                    break  # i_mm1_group * n_mm1_per_group is strictly increasing
 
                 qk_psum_view = (
-                    (qk_psum).reshape_dim(1, [n_mm1_per_grp, atp.s_active_qh]).slice(1, start=0, end=num_acc_cpy)
+                    (qk_psum).reshape_dim(1, [n_mm1_per_group, atp.s_active_qh]).slice(1, start=0, end=num_acc_copy)
                 )
 
-                sprior_tile_pos = i_mm1_grp * n_mm1_per_grp
+                sprior_tile_pos = i_mm1_group * n_mm1_per_group
                 qk_sb_view = (
-                    (bufs.qk)
+                    (qk_prior)
                     .reshape_dim(1, [fa_tile_n_sprior, atp.bs, atp.s_active_qh])
-                    .slice(1, start=sprior_tile_pos, end=sprior_tile_pos + num_acc_cpy)
+                    .slice(1, start=sprior_tile_pos, end=sprior_tile_pos + num_acc_copy)
                     .select(2, i_b)
                 )
 
                 mask_sb_view = (
-                    (bufs.mask_sb)
+                    (mask_prior)
                     .reshape_dim(1, [fa_tile_n_sprior, atp.bs, atp.s_active_qh])
-                    .slice(1, start=sprior_tile_pos, end=sprior_tile_pos + num_acc_cpy)
+                    .slice(1, start=sprior_tile_pos, end=sprior_tile_pos + num_acc_copy)
                     .select(2, i_b)
                 )
-                if num_acc_cpy * atp.s_active_qh == 1:
+                if num_acc_copy * atp.s_active_qh == 1:
                     # Use tensor_copy_predicated due to select_reduce bug with free dim 1
-                    # Tracked in NKI-2209
 
                     # Memset QK to -inf
                     # This is necessary because tensor_copy_predicated only copies positions where mask=1,
@@ -2842,16 +3559,29 @@ def _compute_qk_matmul(
                         on_true=qk_psum_view,
                         on_false=-np.inf,
                     )
+
+        if fa_ctx.n_sprior_append > 0:
+            _append_active_qk_matmul(
+                atp=atp,
+                cfg=cfg,
+                TC=TC,
+                sbm=sbm,
+                bufs=bufs,
+                fa_ctx=fa_ctx,
+                btc=btc,
+                i_b=i_b,
+                per_batch_interleave_degree=per_batch_interleave_degree,
+            )
         sbm.increment_section()
     sbm.close_scope()
 
-    _store_dbg_qk(DBG_TENSORS, atp, cfg, TC, sbm, bufs, fa_ctx, btc)
+    _store_dbg_qk(DBG_TENSORS=DBG_TENSORS, atp=atp, cfg=cfg, TC=TC, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx, btc=btc)
 
 
 def _compute_kq_matmul_and_max_swapped(
-    k_prior,
-    sink,
-    DBG_TENSORS,
+    k_prior: nl.NkiTensor,
+    sink: nl.NkiTensor | None,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
@@ -2869,9 +3599,9 @@ def _compute_kq_matmul_and_max_swapped(
     fold_end = div_ceil(fa_ctx.tile_offset + fa_ctx.tile_s_prior, fold_s_prior)
     num_folds_this_tile = fold_end - fold_start
     batch_interleave_degree_safe = _get_safe_batch_interleave_degree(
-        sbuf_usage_per_batch,
-        atp.batch_interleave_degree,
-        sbm,
+        space_needed_per_batch=sbuf_usage_per_batch,
+        max_batch_interleave_degree=atp.batch_interleave_degree,
+        sbm=sbm,
     )
 
     _k_sb_dtype = atp.kv_e4m3_tile_dtype if atp.is_fp8_kv else k_prior.dtype
@@ -2910,9 +3640,9 @@ def _compute_kq_matmul_and_max_swapped(
     # When a batch is narrower than a 32-wide column tile (s_active_qh < 32), multiple batches share a column.
     # Each batch's Q occupies a disjoint sub-band of a zero-padded tile, and the batches' results accumulate
     # into staggered column outputs over several matmul steps.
-    is_packed_col = atp.s_active_qh < 32
-    col_tile_width = 32 if is_packed_col else atp.s_active_qh
-    batches_per_col_tile = 32 // atp.s_active_qh if is_packed_col else 1
+    is_packed_col = atp.s_active_qh < TC.sbuf_quadrant_size
+    col_tile_width = TC.sbuf_quadrant_size if is_packed_col else atp.s_active_qh
+    batches_per_col_tile = TC.sbuf_quadrant_size // atp.s_active_qh if is_packed_col else 1
 
     # Construct padded staggered Q. Each batch b's real Q occupies staggerd locations with zeros elsewhere.
     # When a batch fills a column tile on its own, no padding is needed so q_sb is used directly.
@@ -2932,23 +3662,29 @@ def _compute_kq_matmul_and_max_swapped(
                 src=q_sb_batched[:, i_sub::batches_per_col_tile, :],
             )
 
-    # Free size per bsq tile: each bsq tile spans the full FA s_prior.
-    bsq_tile_sz = fa_ctx.tile_n_sprior * TC.p_max
+    # Free size per bsq tile: the full FA s_prior, plus the appended active-KV tile when there is one.
+    _, n_sprior_total = _tile_totals(fa_ctx, TC)
+    bsq_tile_size = n_sprior_total * TC.p_max
     # How many element pack into K dtype: fp8_packed is 2 fp8 per bf16, bf16 is 1
     k_dtype_pack_factor = 2 if cfg.fp8_packed else 1
     # Row-tiling: route each K tile's matmul(s) to a separate PSUM bank by its row-tile position.
-    mm1_grp_sz = TC.psum_f_max * atp.qk_row_tile_factor  # s_prior positions per mm1 group (across all banks)
-    n_mm1_per_grp = mm1_grp_sz // TC.p_max  # nc_matmuls per mm1 group (across all banks)
-    n_mm1_per_bank = n_mm1_per_grp // atp.qk_row_tile_factor  # nc_matmuls per PSUM bank
+    mm1_group_size = TC.psum_f_max * atp.qk_row_tile_factor  # s_prior positions per mm1 group (across all banks)
+    n_mm1_per_group = mm1_group_size // TC.p_max  # nc_matmuls per mm1 group (across all banks)
+    n_mm1_per_bank = n_mm1_per_group // atp.qk_row_tile_factor  # nc_matmuls per PSUM bank
     # Positions refer to p_max wide gather transpose tiles
     n_pos_total = num_folds_this_tile * k_block_len_row_tile
-    n_pos_per_mm1_grp = n_mm1_per_bank // k_dtype_pack_factor
+    n_pos_per_mm1_group = n_mm1_per_bank // k_dtype_pack_factor
 
-    all_groups_full = fa_ctx.tile_s_prior % mm1_grp_sz == 0
-    n_mm1_grps_total = div_ceil(fa_ctx.tile_s_prior, mm1_grp_sz)
+    all_groups_full = fa_ctx.tile_s_prior % mm1_group_size == 0
+    n_mm1_groups_total = div_ceil(fa_ctx.tile_s_prior, mm1_group_size)
     # cap: tunable value for the maximum number of positions per indirect dma_transpose
-    mm1_grps_per_k_tile, n_k_tiles = _compute_k_tile_gather(
-        n_mm1_grps_total, k_block_len_row_tile, n_pos_per_mm1_grp, batches_per_psum, all_groups_full, cap=64
+    mm1_groups_per_k_tile, n_k_tiles = _compute_k_tile_gather(
+        n_mm1_groups_total=n_mm1_groups_total,
+        pos_per_fold=k_block_len_row_tile,
+        n_pos_per_mm1_group=n_pos_per_mm1_group,
+        batches_per_psum=batches_per_psum,
+        all_groups_full=all_groups_full,
+        cap=64,
     )
 
     sbm.open_scope(interleave_degree=batch_interleave_degree_safe, name="qk_matmul")
@@ -2960,10 +3696,10 @@ def _compute_kq_matmul_and_max_swapped(
         atp.max_negated = False
         for i_k_tile in range(n_k_tiles):
             sbm.open_scope()
-            k_tile_mm1_grp_start = i_k_tile * mm1_grps_per_k_tile
-            k_tile_mm1_grps = min(mm1_grps_per_k_tile, n_mm1_grps_total - k_tile_mm1_grp_start)
-            pos_start = k_tile_mm1_grp_start * n_pos_per_mm1_grp
-            k_tile_n_pos = min(k_tile_mm1_grps * n_pos_per_mm1_grp, n_pos_total - pos_start)
+            k_tile_mm1_group_start = i_k_tile * mm1_groups_per_k_tile
+            k_tile_mm1_groups = min(mm1_groups_per_k_tile, n_mm1_groups_total - k_tile_mm1_group_start)
+            pos_start = k_tile_mm1_group_start * n_pos_per_mm1_group
+            k_tile_n_pos = min(k_tile_mm1_groups * n_pos_per_mm1_group, n_pos_total - pos_start)
             k_sb = sbm.alloc_stack(
                 (k_d_head_row_tile, k_tile_n_pos * batches_per_psum * TC.p_max),
                 dtype=nl.bfloat16 if cfg.fp8_packed else _k_sb_dtype,
@@ -3012,7 +3748,12 @@ def _compute_kq_matmul_and_max_swapped(
             overlaps_last_fold = (
                 pos_start < last_fold_pos_start + k_block_len_row_tile and last_fold_pos_start < pos_end
             )
-            if atp.sprior_prg_id == atp.sprior_n_prgs - 1 and fa_ctx.is_last_fa_tile and overlaps_last_fold:
+            if (
+                atp.sprior_prg_id == atp.sprior_n_prgs - 1
+                and fa_ctx.is_last_fa_tile
+                and overlaps_last_fold
+                and not atp.append_active_kv
+            ):
                 k_tile_pos_in_last_fold = max(0, pos_start - last_fold_pos_start)
                 n_pos_in_last_fold = min(pos_end, last_fold_pos_start + k_block_len_row_tile) - max(
                     pos_start, last_fold_pos_start
@@ -3021,41 +3762,41 @@ def _compute_kq_matmul_and_max_swapped(
                 # NOTE: loading happens at a k_tile granularity that can be smaller than a fold, so the last
                 # fold may span multiple k_tiles; the stitch runs once per k_tile overlapping it.
                 _stitch_k_active_swap(
-                    k_sb,
-                    bufs,
-                    atp,
-                    cfg,
-                    TC,
-                    btc,
-                    i_bsq_tile * batches_per_psum,
-                    batches_per_psum,
-                    k_tile_pos_in_last_fold,
-                    n_pos_in_last_fold,
-                    last_fold_base_in_k_tile,
-                    _k_sb_dtype,
+                    k_sb=k_sb,
+                    bufs=bufs,
+                    atp=atp,
+                    cfg=cfg,
+                    TC=TC,
+                    btc=btc,
+                    batch_base=i_bsq_tile * batches_per_psum,
+                    batches_per_psum=batches_per_psum,
+                    k_tile_pos_in_last_fold=k_tile_pos_in_last_fold,
+                    n_pos_in_last_fold=n_pos_in_last_fold,
+                    last_fold_base_in_k_tile=last_fold_base_in_k_tile,
+                    _k_sb_dtype=_k_sb_dtype,
                 )
 
             # For each mm1 group in the k_tile: KQ^T into PSUM, then mask + max-reduce evict to bufs.qk.
-            for i_mm1_grp_in_k_tile in range(k_tile_mm1_grps):
-                i_mm1_grp = k_tile_mm1_grp_start + i_mm1_grp_in_k_tile
-                # This mm1 group's s_prior span (< mm1_grp_sz for a partial last group) and the derived
-                # matmul-tile / per-bank counts. Full groups keep the original n_mm1_per_grp / n_mm1_per_bank.
-                mm1_grp_s_prior = min(mm1_grp_sz, fa_ctx.tile_s_prior - i_mm1_grp * mm1_grp_sz)
-                mm1_grp_n_mm1_per_bank = mm1_grp_s_prior * n_mm1_per_bank // mm1_grp_sz
+            for i_mm1_group_in_k_tile in range(k_tile_mm1_groups):
+                i_mm1_group = k_tile_mm1_group_start + i_mm1_group_in_k_tile
+                # This mm1 group's s_prior span (< mm1_group_size for a partial last group) and the derived
+                # matmul-tile / per-bank counts. Full groups keep the original n_mm1_per_group / n_mm1_per_bank.
+                mm1_group_s_prior = min(mm1_group_size, fa_ctx.tile_s_prior - i_mm1_group * mm1_group_size)
+                mm1_group_n_mm1_per_bank = mm1_group_s_prior * n_mm1_per_bank // mm1_group_size
                 # This mm1 group's position offset within the k_tile.
-                mm1_grp_pos_in_k_tile = i_mm1_grp_in_k_tile * n_pos_per_mm1_grp
+                mm1_group_pos_in_k_tile = i_mm1_group_in_k_tile * n_pos_per_mm1_group
 
                 # This mm1 group spans qk_row_tile_factor PSUM banks, one per row-tile half.
                 qk_psum_banks = []
                 for i_row_tile in range(atp.qk_row_tile_factor):
                     psum_addr = (
                         0,
-                        ((i_mm1_grp * atp.qk_row_tile_factor + i_row_tile) % per_batch_interleave_degree)
+                        ((i_mm1_group * atp.qk_row_tile_factor + i_row_tile) % per_batch_interleave_degree)
                         * TC.psum_f_max_bytes,
                     )
                     qk_psum_banks.append(
                         nl.ndarray(
-                            (TC.p_max, mm1_grp_n_mm1_per_bank * TC.p_max),
+                            (TC.p_max, mm1_group_n_mm1_per_bank * TC.p_max),
                             dtype=nl.float32,
                             buffer=nl.psum,
                             # Manual allocation + row tiling is unsupported.
@@ -3085,8 +3826,8 @@ def _compute_kq_matmul_and_max_swapped(
                         row_slice = nl.ds(row_idx * cfg.d_head, cfg.d_head)
                         # Coalesce tiles of 128 into a wider moving to saturate PE. k_sb holds the whole
                         if cfg.fp8_packed:
-                            fp8_n_mm1_per_bank = mm1_grp_n_mm1_per_bank // 2
-                            fp8_pos_in_k_tile = mm1_grp_pos_in_k_tile  # already in bf16-slot (fp8-pair) units
+                            fp8_n_mm1_per_bank = mm1_group_n_mm1_per_bank // 2
+                            fp8_pos_in_k_tile = mm1_group_pos_in_k_tile  # already in bf16-slot (fp8-pair) units
                             # Un-permute the parity interleave of packed FP8 format
                             moving = (
                                 k_sb.view(_k_sb_dtype)
@@ -3102,7 +3843,7 @@ def _compute_kq_matmul_and_max_swapped(
                         else:
                             moving = k_sb.reshape((k_d_head_row_tile, k_tile_n_pos, batches_per_psum, TC.p_max))[
                                 row_slice,
-                                mm1_grp_pos_in_k_tile : mm1_grp_pos_in_k_tile + mm1_grp_n_mm1_per_bank,
+                                mm1_group_pos_in_k_tile : mm1_group_pos_in_k_tile + mm1_group_n_mm1_per_bank,
                                 i_b_local,
                                 :,
                             ]
@@ -3111,7 +3852,7 @@ def _compute_kq_matmul_and_max_swapped(
                         bsq_row_offset = bsq_tile_idx * col_tile_width
                         nisa.nc_matmul(
                             dst=qk_psum_banks[row_idx][
-                                nl.ds(bsq_row_offset, col_tile_width), : mm1_grp_n_mm1_per_bank * TC.p_max
+                                nl.ds(bsq_row_offset, col_tile_width), : mm1_group_n_mm1_per_bank * TC.p_max
                             ],
                             stationary=q_stationary[row_slice, :],
                             moving=moving,
@@ -3120,31 +3861,30 @@ def _compute_kq_matmul_and_max_swapped(
                         )
 
                 # De-interleaved evict, one per row-tile bank. dst_base advances by the full group stride
-                # (mm1_grp_sz) but a partial last group only writes mm1_grp_s_prior columns per bank.
-                dst_base = i_bsq_tile * bsq_tile_sz + i_mm1_grp * mm1_grp_sz
-                dst_mm1_grp = bufs.qk[:, dst_base : dst_base + mm1_grp_s_prior].reshape_dim(
+                # (mm1_group_size) but a partial last group only writes mm1_group_s_prior columns per bank.
+                dst_base = i_bsq_tile * bsq_tile_size + i_mm1_group * mm1_group_size
+                dst_mm1_group = bufs.qk[:, dst_base : dst_base + mm1_group_s_prior].reshape_dim(
                     1,
                     [
-                        mm1_grp_n_mm1_per_bank // k_dtype_pack_factor,
+                        mm1_group_n_mm1_per_bank // k_dtype_pack_factor,
                         atp.qk_row_tile_factor,
                         k_dtype_pack_factor * TC.p_max,
                     ],
                 )
-                mask_mm1_grp = bufs.mask_sb[:, dst_base : dst_base + mm1_grp_s_prior].reshape_dim(
+                mask_mm1_group = bufs.mask_sb[:, dst_base : dst_base + mm1_group_s_prior].reshape_dim(
                     1,
                     [
-                        mm1_grp_n_mm1_per_bank // k_dtype_pack_factor,
+                        mm1_group_n_mm1_per_bank // k_dtype_pack_factor,
                         atp.qk_row_tile_factor,
                         k_dtype_pack_factor * TC.p_max,
                     ],
                 )
-                # De-interleaved evict, one select_reduce per row-tile bank.
                 for i_row_tile in range(atp.qk_row_tile_factor):
-                    is_first_reduce = i_mm1_grp == 0 and i_row_tile == 0
+                    is_first_reduce = i_mm1_group == 0 and i_row_tile == 0
                     nisa.select_reduce(
-                        dst=dst_mm1_grp[:, :, i_row_tile],
-                        predicate=mask_mm1_grp[:, :, i_row_tile],
-                        on_true=qk_psum_banks[i_row_tile][:, : mm1_grp_n_mm1_per_bank * TC.p_max],
+                        dst=dst_mm1_group[:, :, i_row_tile],
+                        predicate=mask_mm1_group[:, :, i_row_tile],
+                        on_true=qk_psum_banks[i_row_tile][:, : mm1_group_n_mm1_per_bank * TC.p_max],
                         on_false=-np.inf,
                         reduce_res=bufs.qk_max_buf[:, i_bsq_tile : i_bsq_tile + 1],
                         reduce_cmd=nisa.reduce_cmd.reset_reduce if is_first_reduce else nisa.reduce_cmd.reduce,
@@ -3152,14 +3892,101 @@ def _compute_kq_matmul_and_max_swapped(
                     )
 
             sbm.close_scope()  # i_k_tile
+
+        if fa_ctx.n_sprior_append > 0:
+            _append_active_kq_matmul_swapped(
+                atp=atp,
+                cfg=cfg,
+                TC=TC,
+                sbm=sbm,
+                bufs=bufs,
+                btc=btc,
+                i_bsq_tile=i_bsq_tile,
+                q_tiles=q_pad_sb if is_packed_col else bufs.q_sb,
+                col_tile_width=col_tile_width,
+                batches_per_col_tile=batches_per_col_tile,
+                bsq_tile_size=bsq_tile_size,
+                append_bank=(n_mm1_groups_total * atp.qk_row_tile_factor) % per_batch_interleave_degree,
+            )
         sbm.close_scope()  # i_bsq_tile
         sbm.increment_section()
     sbm.close_scope()  # qk_matmul
 
-    _store_dbg_qk(DBG_TENSORS, atp, cfg, TC, sbm, bufs, fa_ctx, btc)
+    _store_dbg_qk(DBG_TENSORS=DBG_TENSORS, atp=atp, cfg=cfg, TC=TC, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx, btc=btc)
 
 
-def _fold_sink_and_update_max_swapped(sink, atp, cfg, TC, sbm, bufs, fa_ctx, btc):
+def _append_active_kq_matmul_swapped(
+    atp: AttnTileParams,
+    cfg: AttnTKGConfig,
+    TC: TileConstants,
+    sbm: SbufManager,
+    bufs: AttnInternalBuffers,
+    btc: BatchTileContext,
+    i_bsq_tile: int,
+    q_tiles: nl.NkiTensor,
+    col_tile_width: int,
+    batches_per_col_tile: int,
+    bsq_tile_size: int,
+    append_bank: int,
+):
+    """QK-swap MM1 for the appended active-KV tile: each batch's Q stationary against its own K_active.
+
+    Column tiling matches the prior MM1, so each batch's scores land in its own partition band, and the
+    moving operand is K_active's s_active columns as stored. Its max is folded into the per-position max.
+    """
+    batches_per_psum = TC.p_max // atp.s_active_qh
+    qk_psum = nl.ndarray(
+        (TC.p_max, cfg.s_active),
+        dtype=nl.float32,
+        buffer=nl.psum,
+        address=None if sbm.is_auto_alloc() else (0, append_bank * TC.psum_f_max_bytes),
+    )
+    k_active_by_batch = (bufs.k_active_sb).reshape_dim(1, [atp.bs_full, cfg.s_active])
+    for i_b_local in range(batches_per_psum):
+        global_b = btc.global_batch_offset + i_bsq_tile * batches_per_psum + i_b_local
+        bsq_row_offset = (i_b_local // batches_per_col_tile) * col_tile_width
+        # Row tiling replicates Q into the upper partition half; the first d_head rows contract here.
+        nisa.nc_matmul(
+            dst=qk_psum[nl.ds(bsq_row_offset, col_tile_width), :],
+            stationary=q_tiles.reshape((q_tiles.shape[0], atp.bs_full, col_tile_width))[nl.ds(0, cfg.d_head), global_b],
+            moving=k_active_by_batch.select(1, global_b).slice(0, start=0, end=cfg.d_head),
+            tile_position=(0, bsq_row_offset),
+            tile_size=(cfg.d_head, col_tile_width),
+        )
+
+    append_offset = (i_bsq_tile + 1) * bsq_tile_size - TC.p_max
+    # Columns past s_active hold no token: -inf, so the exp gives them no weight.
+    nisa.memset(bufs.qk[:, append_offset + cfg.s_active : append_offset + TC.p_max], value=-np.inf)
+    # A single active token is evicted first and selected in place with the next column (-inf, mask 0).
+    select_width = max(cfg.s_active, _SELECT_REDUCE_MIN_FREE)
+    on_true = qk_psum
+    if cfg.s_active == 1:
+        nisa.tensor_copy(dst=bufs.qk[:, append_offset : append_offset + 1], src=qk_psum)
+        on_true = bufs.qk[:, append_offset : append_offset + select_width]
+    append_max = nl.ndarray((TC.p_max, 1), dtype=bufs.qk_max_buf.dtype, buffer=nl.sbuf)
+    nisa.select_reduce(
+        dst=bufs.qk[:, append_offset : append_offset + select_width],
+        predicate=bufs.mask_sb[:, append_offset : append_offset + select_width],
+        on_true=on_true,
+        on_false=-np.inf,
+        reduce_res=append_max,
+        reduce_cmd=nisa.reduce_cmd.reset_reduce,
+        reduce_op=nl.max,
+    )
+    max_col = bufs.qk_max_buf[:, i_bsq_tile : i_bsq_tile + 1]
+    nisa.tensor_tensor(max_col, max_col, append_max, op=nl.maximum)
+
+
+def _fold_sink_and_update_max_swapped(
+    sink: nl.NkiTensor | None,
+    atp: AttnTileParams,
+    cfg: AttnTKGConfig,
+    TC: TileConstants,
+    sbm: SbufManager,
+    bufs: AttnInternalBuffers,
+    fa_ctx: FATileContext,
+    btc: BatchTileContext,
+):
     """
     QK_SWAP: the per-position max along s_prior is computed in _compute_kq_matmul_and_max_swapped (fused
     into the select_reduce evict, in bufs.qk_max_buf). Here we fold the sink into that max and
@@ -3172,7 +3999,13 @@ def _fold_sink_and_update_max_swapped(sink, atp, cfg, TC, sbm, bufs, fa_ctx, btc
         # it into the per-position max (slot 0) so exp(sink - max) stays bounded (e.g. fully-masked tiles).
         sink_offset = atp.n_bsq_tiles * atp.softmax_final_reduction_sink_idx
         _prep_sink(
-            sink, bufs.qk_max_buf[: atp.s_active_bqh_tile, nl.ds(sink_offset, atp.n_bsq_tiles)], atp, cfg, TC, sbm, btc
+            sink_hbm=sink,
+            result=bufs.qk_max_buf[: atp.s_active_bqh_tile, nl.ds(sink_offset, atp.n_bsq_tiles)],
+            atp=atp,
+            cfg=cfg,
+            TC=TC,
+            sbm=sbm,
+            btc=btc,
         )
         for i_bsq in range(atp.n_bsq_tiles):
             bsq_size = min(TC.p_max, atp.s_active_bqh - i_bsq * TC.p_max)
@@ -3193,12 +4026,12 @@ def _fold_sink_and_update_max_swapped(sink, atp, cfg, TC, sbm, bufs, fa_ctx, btc
     )
 
     if atp.use_online_softmax:
-        _update_running_max(atp, sbm, bufs, fa_ctx)
+        _update_running_max(atp=atp, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx)
 
 
 def _compute_exp_sum_and_transpose_swapped(
-    sink,
-    DBG_TENSORS,
+    sink: nl.NkiTensor | None,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
@@ -3222,8 +4055,10 @@ def _compute_exp_sum_and_transpose_swapped(
     In practice, we haven't observed issues with e2e benchmarks like gsm-8k.
     """
 
+    # Totals: the appended active-KV tile needs exp() and the transpose too.
+    _, n_sprior_total = _tile_totals(fa_ctx, TC)
     qk_io_transposed = sbm.alloc_stack(
-        (atp.s_active_bqh_tile, fa_ctx.tile_n_sprior * TC.p_max), dtype=atp.io_type, buffer=nl.sbuf
+        (atp.s_active_bqh_tile, n_sprior_total * TC.p_max), dtype=atp.io_type, buffer=nl.sbuf
     )
 
     # Allocate outputs that downstream expects
@@ -3239,13 +4074,13 @@ def _compute_exp_sum_and_transpose_swapped(
     if not atp.use_online_softmax:
         bufs.exp_sum_recip = sbm.alloc_stack((TC.p_max, atp.s_active_bqh), dtype=atp.inter_type, buffer=nl.sbuf)
 
-    # exp_grp_size: free-dim 128-tiles per exp instruction. Empirically ~1K free (8 x 128) balances:
+    # exp_group_size: free-dim 128-tiles per exp instruction. Empirically ~1K free (8 x 128) balances:
     #  - exp's per-instruction overhead
     #  - interaction with PV transpose, whose free is capped at 128
     #  Finer exp chunks lets transposes start sooner while balancing pipelining time to be equal.
-    exp_grp_size = 8
-    n_exp_grps = div_ceil(fa_ctx.tile_n_sprior, exp_grp_size)
-    tile_free = fa_ctx.tile_n_sprior * TC.p_max
+    exp_group_size = 8
+    n_exp_groups = div_ceil(n_sprior_total, exp_group_size)
+    tile_free = n_sprior_total * TC.p_max
 
     for i_bsq in range(atp.n_bsq_tiles):
         bsq_start = i_bsq * atp.s_active_bqh_tile
@@ -3261,7 +4096,7 @@ def _compute_exp_sum_and_transpose_swapped(
             if atp.use_online_softmax
             else bufs.qk_max_buf[:bsq_size, i_bsq : i_bsq + 1]
         )
-        if atp.max_negated:
+        if atp.max_negated:  # pragma: no branch - the qk_swap path never negates the max
             qk_max_tile = nl.ndarray((bsq_size, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_scalar(qk_max_tile, max_src, op0=nl.multiply, operand0=-1.0)
         else:
@@ -3276,26 +4111,26 @@ def _compute_exp_sum_and_transpose_swapped(
         if not is_trn3_b1():
             neg_qk_max_tile = nl.ndarray((bsq_size, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_scalar(neg_qk_max_tile, qk_max_tile, op0=nl.multiply, operand0=-1.0)
-        for i_grp in range(n_exp_grps):
-            grp_start = i_grp * exp_grp_size * TC.p_max
-            grp_free = min(exp_grp_size, fa_ctx.tile_n_sprior - i_grp * exp_grp_size) * TC.p_max
+        for i_group in range(n_exp_groups):
+            group_start = i_group * exp_group_size * TC.p_max
+            group_free = min(exp_group_size, n_sprior_total - i_group * exp_group_size) * TC.p_max
             if is_trn3_b1():
                 nisa.exponential(
-                    dst=qk_io_transposed[:bsq_size, grp_start : grp_start + grp_free],
-                    src=qk_transposed[:bsq_size, grp_start : grp_start + grp_free],
+                    dst=qk_io_transposed[:bsq_size, group_start : group_start + group_free],
+                    src=qk_transposed[:bsq_size, group_start : group_start + group_free],
                     max_value=qk_max_tile,
                     reduce_res=bufs.exp_sum[:bsq_size, i_bsq : i_bsq + 1],
-                    reduce_cmd=nisa.reduce_cmd.reset_reduce if i_grp == 0 else nisa.reduce_cmd.reduce,
+                    reduce_cmd=nisa.reduce_cmd.reset_reduce if i_group == 0 else nisa.reduce_cmd.reduce,
                 )
             else:
                 nisa.activation(
-                    dst=qk_io_transposed[:bsq_size, grp_start : grp_start + grp_free],
+                    dst=qk_io_transposed[:bsq_size, group_start : group_start + group_free],
                     op=nl.exp,
-                    data=qk_transposed[:bsq_size, grp_start : grp_start + grp_free],
+                    data=qk_transposed[:bsq_size, group_start : group_start + group_free],
                     bias=neg_qk_max_tile,
                     reduce_op=nl.add,
                     reduce_res=bufs.exp_sum[:bsq_size, i_bsq : i_bsq + 1],
-                    reduce_cmd=nisa.reduce_cmd.reset_reduce if i_grp == 0 else nisa.reduce_cmd.reduce,
+                    reduce_cmd=nisa.reduce_cmd.reset_reduce if i_group == 0 else nisa.reduce_cmd.reduce,
                 )
 
         # Step 2.5: fold the sink token into the denominator once (FA tile 0), on the unsharded
@@ -3319,48 +4154,48 @@ def _compute_exp_sum_and_transpose_swapped(
             )
 
         # Step 3: Transpose exp back [bsq_size, 128] → [128, bsq_size] into qk_io_type for PV.
-        # Group tp_grp_sz transposes into one wide PSUM bank (up to psum_f_max free) and evict the whole
+        # Group tp_group_size transposes into one wide PSUM bank (up to psum_f_max free) and evict the whole
         # bank with a single strided copy, instead of one small copy per s_prior chunk. Fewer, larger
         # copies cut per-instruction overhead on the eviction engine.
-        tp_grp_sz = max(1, TC.psum_f_max // bsq_size)
+        tp_group_size = max(1, TC.psum_f_max // bsq_size)
         sqh = atp.s_active_qh
-        # Ordinary PV consumes qk_io_type in s_prior-major [tile_n_sprior, s_active_bqh] order. The
-        # swapped column-tiled PV path instead needs batch-major [bs, tile_n_sprior, q_width] so that
+        # Ordinary PV consumes qk_io_type in s_prior-major [n_sprior_total, s_active_bqh] order. The
+        # swapped column-tiled PV path instead needs batch-major [bs, n_sprior_total, q_width] so that
         # a batch's consecutive s_prior tiles are contiguous for its fold-packed stationary operand.
-        pv_swapped_layout = _use_pv_swapped_layout(atp, cfg, sbm, fa_ctx, TC)
+        pv_swapped_layout = _use_pv_swapped_layout(atp=atp, cfg=cfg, sbm=sbm, fa_ctx=fa_ctx, TC=TC)
         # This bsq tile packs q_n = bsq_size // q_width consecutive batches starting at q_start.
         q_start = bsq_start // sqh
         q_n = bsq_size // sqh
         if pv_swapped_layout:
-            qk_io_dst = bufs.qk_io_type.reshape_dim(1, [atp.bs, fa_ctx.tile_n_sprior, sqh])
+            qk_io_dst = bufs.qk_io_type.reshape_dim(1, [atp.bs, n_sprior_total, sqh])
         else:
-            qk_io_dst = bufs.qk_io_type.reshape_dim(1, [fa_ctx.tile_n_sprior, atp.s_active_bqh])
-        for i_grp in range(div_ceil(fa_ctx.tile_n_sprior, tp_grp_sz)):
-            sp_start = i_grp * tp_grp_sz
-            grp_n = min(tp_grp_sz, fa_ctx.tile_n_sprior - sp_start)
-            tp_psum = nl.ndarray((TC.p_max, grp_n * bsq_size), dtype=atp.io_type, buffer=nl.psum)
-            tp_psum_3d = tp_psum.reshape((TC.p_max, grp_n, bsq_size))
-            for j in range(grp_n):
-                i_sp = sp_start + j
+            qk_io_dst = bufs.qk_io_type.reshape_dim(1, [n_sprior_total, atp.s_active_bqh])
+        for i_group in range(div_ceil(n_sprior_total, tp_group_size)):
+            sp_start = i_group * tp_group_size
+            group_n = min(tp_group_size, n_sprior_total - sp_start)
+            tp_psum = nl.ndarray((TC.p_max, group_n * bsq_size), dtype=atp.io_type, buffer=nl.psum)
+            tp_psum_3d = tp_psum.reshape((TC.p_max, group_n, bsq_size))
+            for i_sp_in_group in range(group_n):
+                i_sp = sp_start + i_sp_in_group
                 src_slice = qk_io_transposed[:bsq_size, i_sp * TC.p_max : (i_sp + 1) * TC.p_max]
-                nisa.nc_transpose(tp_psum_3d[:, j, :], src_slice)
+                nisa.nc_transpose(tp_psum_3d[:, i_sp_in_group, :], src_slice)
             # trn3 nisa.exponential runs on the Vector Engine so evict on the Scalar Engine;
             # other nc versions run nisa.activation on the Scalar Engine so evict on the Vector Engine.
             evict_engine = nisa.scalar_engine if is_trn3_b1() else nisa.vector_engine
             if pv_swapped_layout:
-                # tp_psum free order is (s_prior grp, batch, q); restore batch-major (batch, s_prior grp, q).
+                # tp_psum free order is (s_prior group, batch, q); restore batch-major (batch, s_prior group, q).
                 nisa.tensor_copy(
-                    qk_io_dst[:, q_start : q_start + q_n, sp_start : sp_start + grp_n, :],
-                    tp_psum.reshape((TC.p_max, grp_n, q_n, sqh)).permute([0, 2, 1, 3]),
+                    qk_io_dst[:, q_start : q_start + q_n, sp_start : sp_start + group_n, :],
+                    tp_psum.reshape((TC.p_max, group_n, q_n, sqh)).permute([0, 2, 1, 3]),
                     engine=evict_engine,
                 )
             else:
-                # Single strided evict of the whole filled bank: dst columns for the grp_n s_prior chunks
-                # are strided by s_active_bqh, matching tp_psum_3d's [p_max, grp_n, bsq_size] layout.
-                dst_view = qk_io_dst[:, sp_start : sp_start + grp_n, bsq_start : bsq_start + bsq_size]
+                # Single strided evict of the whole filled bank: dst columns for the group_n s_prior chunks
+                # are strided by s_active_bqh, matching tp_psum_3d's [p_max, group_n, bsq_size] layout.
+                dst_view = qk_io_dst[:, sp_start : sp_start + group_n, bsq_start : bsq_start + bsq_size]
                 nisa.tensor_copy(dst_view, tp_psum_3d, engine=evict_engine)
 
-    _store_dbg_qk_exp(DBG_TENSORS, atp, cfg, TC, sbm, bufs, fa_ctx, btc)
+    _store_dbg_qk_exp(DBG_TENSORS=DBG_TENSORS, atp=atp, cfg=cfg, TC=TC, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx, btc=btc)
 
     # Compute reciprocal for output normalization (skip under online softmax — applied in finalize).
     if not atp.use_online_softmax:
@@ -3368,15 +4203,15 @@ def _compute_exp_sum_and_transpose_swapped(
             bufs.exp_sum[: atp.s_active_bqh_tile, : atp.n_bsq_tiles],
             bufs.exp_sum[: atp.s_active_bqh_tile, : atp.n_bsq_tiles],
         )
-        _s_active_bqh_tile_transpose_broadcast(bufs.exp_sum, bufs.exp_sum_recip, atp, TC)
+        _s_active_bqh_tile_transpose_broadcast(src=bufs.exp_sum, dst=bufs.exp_sum_recip, atp=atp, TC=TC)
 
     if atp.use_online_softmax:
-        _update_running_sum(atp, sbm, bufs, fa_ctx)
+        _update_running_sum(atp=atp, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx)
 
 
 def _cascaded_max_reduce(
-    sink,
-    DBG_TENSORS,
+    sink: nl.NkiTensor | None,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
@@ -3386,7 +4221,8 @@ def _cascaded_max_reduce(
     btc: BatchTileContext,
 ):
     """Step 2. Cascaded max reduce of KQ^T"""
-    fa_tile_n_sprior = fa_ctx.tile_n_sprior
+    # Totals: the max must also see the appended active-KV tile.
+    _, fa_tile_n_sprior = _tile_totals(fa_ctx, TC)
 
     bufs.qk_max = sbm.alloc_stack((TC.p_max, atp.s_active_bqh), dtype=atp.inter_type, buffer=nl.sbuf, align=4)
 
@@ -3467,10 +4303,12 @@ def _cascaded_max_reduce(
     # Step 2.2 Transpose to psum -> [bs * s_active_qh, p_max]
     sbm.open_scope()
     for i_bsq_tile in range(atp.n_bsq_full_tiles):
-        _transpose_max_psum(i_bsq_tile, atp.s_active_bqh_tile, atp, TC, bufs, sbm)
+        _transpose_max_psum(index=i_bsq_tile, tile_size=atp.s_active_bqh_tile, atp=atp, TC=TC, bufs=bufs, sbm=sbm)
 
     if atp.s_active_bqh_remainder > 0:
-        _transpose_max_psum(atp.n_bsq_full_tiles, atp.s_active_bqh_remainder, atp, TC, bufs, sbm)
+        _transpose_max_psum(
+            index=atp.n_bsq_full_tiles, tile_size=atp.s_active_bqh_remainder, atp=atp, TC=TC, bufs=bufs, sbm=sbm
+        )
     sbm.close_scope()
 
     # Step 2.3.1  If there is sink, load with the right layout.
@@ -3478,13 +4316,13 @@ def _cascaded_max_reduce(
         # Stage sink into qk_max_buf for the per-tile final reduction below (single-NC path).
         sink_offset = atp.n_bsq_tiles * atp.softmax_final_reduction_sink_idx
         _prep_sink(
-            sink,
-            bufs.qk_max_buf[: atp.s_active_bqh_tile, nl.ds(sink_offset, atp.n_bsq_tiles)],
-            atp,
-            cfg,
-            TC,
-            sbm,
-            btc,
+            sink_hbm=sink,
+            result=bufs.qk_max_buf[: atp.s_active_bqh_tile, nl.ds(sink_offset, atp.n_bsq_tiles)],
+            atp=atp,
+            cfg=cfg,
+            TC=TC,
+            sbm=sbm,
+            btc=btc,
         )
     # Step 2.3.3  Do the final reduction (2 or 3 reduce to 1) -> [bs * s_active_qh, 1]
     #             Negate if we are doing the reduction to save one op for sink exponential.
@@ -3516,15 +4354,17 @@ def _cascaded_max_reduce(
 
     # Step 2.3.4 Update running max (if online softmax is used — FA or sharded)
     if atp.use_online_softmax:
-        _update_running_max(atp, sbm, bufs, fa_ctx)
+        _update_running_max(atp=atp, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx)
 
     # Step 2.4. Tranpose and broadcast along pdim -> [128, bs * s_active_qh]
     # (Either running_max or qk_max_buf depending on whether online softmax is used)
     for i_bsq_tile in range(atp.n_bsq_full_tiles):
-        _transpose_broadcast_max(i_bsq_tile, atp.s_active_bqh_tile, atp, TC, sbm, bufs)
+        _transpose_broadcast_max(index=i_bsq_tile, tile_size=atp.s_active_bqh_tile, atp=atp, TC=TC, sbm=sbm, bufs=bufs)
 
     if atp.s_active_bqh_remainder > 0:
-        _transpose_broadcast_max(atp.n_bsq_full_tiles, atp.s_active_bqh_remainder, atp, TC, sbm, bufs)
+        _transpose_broadcast_max(
+            index=atp.n_bsq_full_tiles, tile_size=atp.s_active_bqh_remainder, atp=atp, TC=TC, sbm=sbm, bufs=bufs
+        )
 
     if DBG_TENSORS and not atp.use_online_softmax and atp.bs == atp.bs_per_nc:
         # Non-online-softmax path (single-NC non-FA). qk_max_buf holds the final max; dump it
@@ -3533,12 +4373,14 @@ def _cascaded_max_reduce(
             : atp.s_active_bqh_tile,
             nl.ds(atp.softmax_final_reduction_local_idx * atp.n_bsq_tiles, atp.n_bsq_tiles),
         ]
-        _store_dbg_qk_max(local_slice, atp.max_negated, "cascaded", atp, TC, sbm, bufs)
+        _store_dbg_qk_max(
+            src=local_slice, max_is_negated=atp.max_negated, name_suffix="cascaded", atp=atp, TC=TC, sbm=sbm, bufs=bufs
+        )
     elif DBG_TENSORS and fa_ctx.is_last_fa_tile and btc.batch_tile_idx == 0 and atp.bs != atp.bs_per_nc:
         # Batch tiling active (offset-based writes into the debug tensor unreliable): write zeros
         # once on the first batch tile using the debug tensor's full-batch shape. The
         # online-softmax + full-batch case is handled by _finalize_and_store.
-        _store_dbg_qk_max_zeros_full_batch(atp, sbm, bufs)
+        _store_dbg_qk_max_zeros_full_batch(atp=atp, sbm=sbm, bufs=bufs)
 
 
 def _transpose_max_psum(
@@ -3579,8 +4421,8 @@ def _transpose_max_psum(
 
 
 def _transpose_broadcast_max(
-    index,
-    tile_size,
+    index: int,
+    tile_size: int,
     atp: AttnTileParams,
     TC: TileConstants,
     sbm: SbufManager,
@@ -3606,7 +4448,7 @@ def _transpose_broadcast_max(
 
 
 def _compute_exp_qk(
-    DBG_TENSORS,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
@@ -3622,7 +4464,8 @@ def _compute_exp_qk(
     the note on the fused reduction in _compute_exp_sum_and_transpose_swapped before treating a
     swapped-vs-unswapped metric delta as a defect.
     """
-    fa_tile_n_sprior = fa_ctx.tile_n_sprior
+    # Totals: the appended active-KV tile needs exp() too.
+    _, fa_tile_n_sprior = _tile_totals(fa_ctx, TC)
 
     # Instruction startup time on TRN2 does not outweigh pipelining advantages
     if nisa.get_nc_version() >= nisa.nc_version.gen4:
@@ -3652,12 +4495,12 @@ def _compute_exp_qk(
         )
         nisa.activation(bufs.qk_io_type, op=nl.exp, data=bufs.qk)
 
-    _store_dbg_qk_exp(DBG_TENSORS, atp, cfg, TC, sbm, bufs, fa_ctx, btc)
+    _store_dbg_qk_exp(DBG_TENSORS=DBG_TENSORS, atp=atp, cfg=cfg, TC=TC, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx, btc=btc)
 
 
 def _cascaded_sum_reduction(
-    sink,
-    DBG_TENSORS,
+    sink: nl.NkiTensor | None,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
@@ -3667,7 +4510,8 @@ def _cascaded_sum_reduction(
     btc: BatchTileContext,
 ):
     """Step 4. Cascaded sum reduction of exp"""
-    fa_tile_n_sprior = fa_ctx.tile_n_sprior
+    # Totals: the softmax denominator must include the appended active-KV tile.
+    _, fa_tile_n_sprior = _tile_totals(fa_ctx, TC)
 
     if cfg.use_gpsimd_sb2sb and atp.sprior_n_prgs > 1:
         # Extended instructions require input/output tensors have multiple of 16 partitions
@@ -3685,12 +4529,28 @@ def _cascaded_sum_reduction(
 
     sbm.open_scope()
     for i_bsq_tile in range(atp.n_bsq_full_tiles):
-        _tile_sum_reduction(i_bsq_tile, atp.s_active_bqh_tile, fa_tile_n_sprior, atp, TC, bufs, sbm)
+        _tile_sum_reduction(
+            index=i_bsq_tile,
+            tile_size=atp.s_active_bqh_tile,
+            tile_n_sprior=fa_tile_n_sprior,
+            atp=atp,
+            TC=TC,
+            bufs=bufs,
+            sbm=sbm,
+        )
     sbm.close_scope()
 
     if atp.s_active_bqh_remainder > 0:
         sbm.open_scope()
-        _tile_sum_reduction(atp.n_bsq_full_tiles, atp.s_active_bqh_remainder, fa_tile_n_sprior, atp, TC, bufs, sbm)
+        _tile_sum_reduction(
+            index=atp.n_bsq_full_tiles,
+            tile_size=atp.s_active_bqh_remainder,
+            tile_n_sprior=fa_tile_n_sprior,
+            atp=atp,
+            TC=TC,
+            bufs=bufs,
+            sbm=sbm,
+        )
         sbm.close_scope()
 
     if sink is not None and atp.sync_softmax_per_fa_tile and fa_ctx.fa_tile_idx == 0:
@@ -3734,7 +4594,7 @@ def _cascaded_sum_reduction(
             )
 
     if atp.use_online_softmax:
-        _update_running_sum(atp, sbm, bufs, fa_ctx)
+        _update_running_sum(atp=atp, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx)
 
     if DBG_TENSORS and fa_ctx.is_last_fa_tile and atp.bs == atp.bs_per_nc and not atp.use_online_softmax:
         # Non-online-softmax path (single-NC non-FA). exp_sum holds the final sum; dump it directly.
@@ -3744,10 +4604,10 @@ def _cascaded_sum_reduction(
             : atp.s_active_bqh_tile,
             nl.ds(atp.softmax_final_reduction_local_idx * atp.n_bsq_tiles, atp.n_bsq_tiles),
         ]
-        _store_dbg_exp_sum(local_slice, "cascaded", atp, TC, sbm, bufs)
+        _store_dbg_exp_sum(src=local_slice, name_suffix="cascaded", atp=atp, TC=TC, sbm=sbm, bufs=bufs)
     elif DBG_TENSORS and fa_ctx.is_last_fa_tile and btc.batch_tile_idx == 0 and atp.bs != atp.bs_per_nc:
         # Batch tiling active: write zeros with full-batch shape so the tensor is defined.
-        _store_dbg_exp_sum_zeros_full_batch(atp, sbm, bufs)
+        _store_dbg_exp_sum_zeros_full_batch(atp=atp, sbm=sbm, bufs=bufs)
 
     # Skip reciprocal when online softmax is active — reciprocal is applied in _finalize_and_store.
     if atp.use_online_softmax:
@@ -3759,11 +4619,17 @@ def _cascaded_sum_reduction(
         bufs.exp_sum[: atp.s_active_bqh_tile, : atp.n_bsq_tiles],
     )
 
-    _s_active_bqh_tile_transpose_broadcast(bufs.exp_sum, bufs.exp_sum_recip, atp, TC)
+    _s_active_bqh_tile_transpose_broadcast(src=bufs.exp_sum, dst=bufs.exp_sum_recip, atp=atp, TC=TC)
 
 
 def _tile_sum_reduction(
-    index, tile_size, tile_n_sprior, atp: AttnTileParams, TC: TileConstants, bufs: AttnInternalBuffers, sbm: SbufManager
+    index: int,
+    tile_size: int,
+    tile_n_sprior: int,
+    atp: AttnTileParams,
+    TC: TileConstants,
+    bufs: AttnInternalBuffers,
+    sbm: SbufManager,
 ):
     """
     Step 4.1. Each of the tile_n_sprior matmult reduces one tile of qk[128(P), 1, s] -> [s, 1]
@@ -3806,7 +4672,9 @@ def _tile_sum_reduction(
     )
 
 
-def _column_tile_transpose(src, dst, index, tile_size, tile_stride, TC: TileConstants):
+def _column_tile_transpose(
+    src: nl.NkiTensor, dst: nl.NkiTensor, index: int, tile_size: int, tile_stride: int, TC: TileConstants
+):
     """Transpose a column tile to a row and place it at the correct offset in dst.
 
     Transposes src[0:tile_size, index:index+1] to dst[0:1, base_offset:base_offset+tile_size]
@@ -3832,7 +4700,9 @@ def _column_tile_transpose(src, dst, index, tile_size, tile_stride, TC: TileCons
         )
 
 
-def _s_active_bqh_tile_transpose_broadcast(src, dst, atp: AttnTileParams, TC: TileConstants):
+def _s_active_bqh_tile_transpose_broadcast(
+    src: nl.NkiTensor, dst: nl.NkiTensor, atp: AttnTileParams, TC: TileConstants
+):
     """Transpose all tiles from src and broadcast to dst.
 
     Transposes src with shape [s_active_bqh_tile, n_bsq_tiles] to [1,s_active_bqh]
@@ -3843,13 +4713,29 @@ def _s_active_bqh_tile_transpose_broadcast(src, dst, atp: AttnTileParams, TC: Ti
         dst: Destination tensor with shape [d_head, s_active_bqh]
     """
     for i_bsq_tile in range(atp.n_bsq_full_tiles):
-        _column_tile_transpose(src, dst, i_bsq_tile, atp.s_active_bqh_tile, atp.s_active_bqh_tile, TC)
+        _column_tile_transpose(
+            src=src,
+            dst=dst,
+            index=i_bsq_tile,
+            tile_size=atp.s_active_bqh_tile,
+            tile_stride=atp.s_active_bqh_tile,
+            TC=TC,
+        )
     if atp.s_active_bqh_remainder > 0:
-        _column_tile_transpose(src, dst, atp.n_bsq_full_tiles, atp.s_active_bqh_remainder, atp.s_active_bqh_tile, TC)
+        _column_tile_transpose(
+            src=src,
+            dst=dst,
+            index=atp.n_bsq_full_tiles,
+            tile_size=atp.s_active_bqh_remainder,
+            tile_stride=atp.s_active_bqh_tile,
+            TC=TC,
+        )
     stream_shuffle_broadcast(src=dst[:1, : atp.s_active_bqh], dst=dst)
 
 
-def _s_active_bqh_tile_transpose_broadcast_d_tiled(src, dst, atp: AttnTileParams, TC: TileConstants):
+def _s_active_bqh_tile_transpose_broadcast_d_tiled(
+    src: nl.NkiTensor, dst: nl.NkiTensor, atp: AttnTileParams, TC: TileConstants
+):
     """Transpose and broadcast for d_head-tiled layout.
 
     Same as _s_active_bqh_tile_transpose_broadcast but for dst with shape
@@ -3862,9 +4748,23 @@ def _s_active_bqh_tile_transpose_broadcast_d_tiled(src, dst, atp: AttnTileParams
     """
     # Transpose into the first d_tile chunk [0:1, 0:s_active_bqh]
     for i_bsq_tile in range(atp.n_bsq_full_tiles):
-        _column_tile_transpose(src, dst, i_bsq_tile, atp.s_active_bqh_tile, atp.s_active_bqh_tile, TC)
+        _column_tile_transpose(
+            src=src,
+            dst=dst,
+            index=i_bsq_tile,
+            tile_size=atp.s_active_bqh_tile,
+            tile_stride=atp.s_active_bqh_tile,
+            TC=TC,
+        )
     if atp.s_active_bqh_remainder > 0:
-        _column_tile_transpose(src, dst, atp.n_bsq_full_tiles, atp.s_active_bqh_remainder, atp.s_active_bqh_tile, TC)
+        _column_tile_transpose(
+            src=src,
+            dst=dst,
+            index=atp.n_bsq_full_tiles,
+            tile_size=atp.s_active_bqh_remainder,
+            tile_stride=atp.s_active_bqh_tile,
+            TC=TC,
+        )
     # Broadcast partition 0 to all d_tile_size partitions within first chunk
     stream_shuffle_broadcast(src=dst[:1, : atp.s_active_bqh], dst=dst[: atp.d_tile_size, : atp.s_active_bqh])
     # Replicate first d_tile chunk to all remaining d_tile chunks
@@ -3876,7 +4776,9 @@ def _s_active_bqh_tile_transpose_broadcast_d_tiled(src, dst, atp: AttnTileParams
         )
 
 
-def _use_pv_swapped_layout(atp, cfg, sbm, fa_ctx, TC):
+def _use_pv_swapped_layout(
+    atp: AttnTileParams, cfg: AttnTKGConfig, sbm: SbufManager, fa_ctx: FATileContext, TC: TileConstants
+):
     """Select the swapped column-tiled P@V path.
 
     Decide when to use swapped PV matmult layout, e.g. with P on statinary and V on moving.
@@ -3892,7 +4794,8 @@ def _use_pv_swapped_layout(atp, cfg, sbm, fa_ctx, TC):
     batch_tile = TC.p_max // col_tile_width
     if fold_pack * cfg.d_head > TC.psum_f_max:
         return False  # packed moving free (fold_pack * d) must fit one PSUM bank
-    if atp.qk_swapped and atp.s_active_bqh_remainder != 0:
+    # qk_swap rounds batch tiles to whole multiples of p_max, so the remainder is always 0.
+    if atp.qk_swapped and atp.s_active_bqh_remainder != 0:  # pragma: no branch
         return False
 
     # PV swapped layout should work on broader set of configs, but these are performance tested.
@@ -3912,16 +4815,16 @@ def _use_pv_swapped_layout(atp, cfg, sbm, fa_ctx, TC):
 
 
 def _compute_swapped_pv_matmul_and_store(
-    out,
-    atp,
-    cfg,
-    TC,
-    sbm,
-    bufs,
-    fa_ctx,
-    btc,
-    v_idx_src,
-    v_sb_dtype,
+    out: nl.NkiTensor,
+    atp: AttnTileParams,
+    cfg: AttnTKGConfig,
+    TC: TileConstants,
+    sbm: SbufManager,
+    bufs: AttnInternalBuffers,
+    fa_ctx: FATileContext,
+    btc: BatchTileContext,
+    v_idx_src: nl.NkiTensor,
+    v_sb_dtype: nl.DType,
 ):
     """Swapped column-tiled P@V (self-contained): V-load, matmul, extraction, accumulate/normalize, and store.
 
@@ -3968,7 +4871,7 @@ def _compute_swapped_pv_matmul_and_store(
 
     kernel_assert(
         col_tile_width % q_width == 0 and atp.bs % batch_tile == 0 and fa_tile_n_sprior % fold_pack == 0,
-        "swapped column PV layout invariants violated",
+        f"swapped column PV layout invariants violated ({col_tile_width=}, {q_width=}, {atp.bs=}, {batch_tile=})",
     )
 
     # Allocate output buffer
@@ -3981,9 +4884,9 @@ def _compute_swapped_pv_matmul_and_store(
     # V DMA batching setup (scoped to batch_tile group size)
     V_CAP = 160
     v_dma_batch_n_folds, v_dma_batch_n_batches = _compute_dma_batch_params(
-        atp.num_folds_per_batch,
-        batch_tile,
-        atp.block_len,
+        num_folds=atp.num_folds_per_batch,
+        bs=batch_tile,
+        granularity=atp.block_len,
         cap=V_CAP,
         sbm=sbm,
     )
@@ -3991,11 +4894,11 @@ def _compute_swapped_pv_matmul_and_store(
     v_idx_table = None
     if v_dma_batch_size > 1:
         v_idx_table = _rearrange_indices_for_batched_dma(
-            v_idx_src,
-            atp.bs * atp.num_folds_per_batch,
-            v_dma_batch_size,
-            TC,
-            sbm,
+            active_blocks_sb_u32=v_idx_src,
+            total_columns=atp.bs * atp.num_folds_per_batch,
+            group_size=v_dma_batch_size,
+            TC=TC,
+            sbm=sbm,
         )
 
     # Prepare batch-major P view
@@ -4037,7 +4940,7 @@ def _compute_swapped_pv_matmul_and_store(
             num_folds_this_tile = fold_end - fold_start
 
             # Zero-fill for OOB-skip safety
-            if atp.use_v_dma_skipping:
+            if atp.use_v_dma_skipping:  # pragma: no cover - use_v_dma_skipping is never set True
                 if v_dma_batch_n_batches > 1:
                     if v_batched_load_dst is not None:
                         nisa.memset(v_batched_load_dst, value=0)
@@ -4089,7 +4992,7 @@ def _compute_swapped_pv_matmul_and_store(
                 v_active_batch_pos = btc.global_batch_offset + i_b
 
                 if extra_covered > 0:
-                    if atp.block_len > extra_covered:
+                    if atp.block_len > extra_covered:  # pragma: no branch - extra_covered always < block_len
                         dst_view = (
                             v_sb[v_sb_partition_base : v_sb_partition_base + 1]
                             .reshape_dim(1, [fa_tile_n_sprior, cfg.d_head])
@@ -4105,7 +5008,9 @@ def _compute_swapped_pv_matmul_and_store(
                             src=src_view,
                             name=f"v_pv_swapped_active_partial_b{i_b}_fa{fa_ctx.fa_tile_idx}_bt{btc.batch_tile_idx}",
                         )
-                    if num_blks_covering_s_active > 1:
+                    # Swapped PV needs block_len=16 and s_active_qh dividing 32, so s_active > block_len
+                    # implies s_active=32 and extra_covered=0.
+                    if num_blks_covering_s_active > 1:  # pragma: no branch
                         dst_view = (
                             v_sb[v_sb_partition_base + 1 : v_sb_partition_base + num_blks_covering_s_active]
                             .reshape_dim(1, [fa_tile_n_sprior, cfg.d_head])
@@ -4215,7 +5120,7 @@ def _compute_swapped_pv_matmul_and_store(
 
     # Accumulate / normalize / store
     if atp.use_online_softmax:
-        _accumulate_output(atp, cfg, TC, sbm, bufs, fa_ctx)
+        _accumulate_output(atp=atp, cfg=cfg, TC=TC, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx)
     else:
         for i_b in range(atp.bs):
             exp_v_view = bufs.exp_v[: atp.d_tile_size, i_b * q_width : (i_b + 1) * q_width]
@@ -4226,13 +5131,54 @@ def _compute_swapped_pv_matmul_and_store(
                 .slice(0, start=0, end=atp.d_tile_size)
             )
             nisa.tensor_tensor(exp_v_view, exp_v_view, exp_sum_recip_view, op=nl.multiply)
-        _gather_and_store_output(out, bufs.exp_v, atp, cfg, sbm, btc)
+        _gather_and_store_output(out=out, res=bufs.exp_v, atp=atp, cfg=cfg, sbm=sbm, btc=btc)
+
+
+def _pv_array_tiling_factors(
+    atp: AttnTileParams, cfg: AttnTKGConfig, TC: TileConstants, fa_tile_s_prior: int
+) -> tuple[int, int]:
+    """Return (pv_dense_factor, pv_col_tile_factor) for the PV s_prior array-tiling schemes.
+
+    Array tiling on sprior packs (p_max // d_head) tiles into the PE array per outer iteration, either
+    as HW column tiling or as dense (manual) tiling. Only enabled for longer fa_tile_sprior, to amortize
+    the sprior tiling cost without regression. Block KV only: both schemes assume the block-KV V-load
+    layout in v_sb, and the flat-KV (strided_mm1) load produces a different one that the tile packing
+    has not been validated against. The two schemes are mutually exclusive, so at most one factor is > 1.
+
+    fa_tile_s_prior is a parameter because the two callers must pass different values. Codegen passes
+    the current tile's fa_ctx.tile_s_prior, which is shorter than the configured tile on a last tile
+    that does not divide evenly, and the threshold is a perf gate keyed on that actual length. The
+    kernel entry point has no fa_ctx and passes atp.fa_tile_s_prior, an upper bound over the tiles,
+    which can only make the factors larger and so can only make its refusal fire more often.
+    """
+    _PV_ARRAY_TILING_THRESHOLD = 8192
+    # Packed tiles sit at PE partition offsets of i_col * d_head here, so d_head must be a multiple of
+    # the SBUF quadrant to stay aligned. Its own constant so it is not read as a d_head bound.
+    _PV_ARRAY_TILING_D_HEAD_QUADRANT = 32
+    pv_array_tiling_factor = TC.p_max // cfg.d_head
+    pv_array_tiling_ok = (
+        atp.is_block_kv
+        and cfg.d_head < TC.p_max
+        and cfg.d_head % _PV_ARRAY_TILING_D_HEAD_QUADRANT == 0
+        and fa_tile_s_prior >= _PV_ARRAY_TILING_THRESHOLD
+    )
+    # Dense tiling is preferred where usable (fewer instructions, never slower than col in testing).
+    # Its grid PSUM is [g*d_head, g*s_active_qh], so the free dim must also fit psum_f_max. When above
+    # that (s_active_qh > psum_f_max / factor) fall back to HW col tiling, whose free dim is s_active_qh.
+    pv_dense_factor = (
+        pv_array_tiling_factor
+        if (pv_array_tiling_ok and pv_array_tiling_factor * atp.s_active_qh <= TC.psum_f_max)
+        else 1
+    )
+    # HW col tiling. Mutually exclusive with dense tiling.
+    pv_col_tile_factor = pv_array_tiling_factor if (pv_dense_factor == 1 and pv_array_tiling_ok) else 1
+    return pv_dense_factor, pv_col_tile_factor
 
 
 def _compute_pv_matmul_and_store(
-    v_prior,
-    v_active,
-    out,
+    v_prior: nl.NkiTensor,
+    v_active: nl.NkiTensor,
+    out: nl.NkiTensor,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
@@ -4242,17 +5188,30 @@ def _compute_pv_matmul_and_store(
     btc: BatchTileContext,
 ):
     """Step 5. Matmult 2 of (exp @ V)^T and store output"""
-    pv_swapped = _use_pv_swapped_layout(atp, cfg, sbm, fa_ctx, TC)
+    pv_swapped = _use_pv_swapped_layout(atp=atp, cfg=cfg, sbm=sbm, fa_ctx=fa_ctx, TC=TC)
     if pv_swapped:
         v_idx_src = bufs.active_blocks_sb if atp.use_v_dma_skipping else bufs.active_blocks_sb_u32
         _v_sb_dtype = atp.kv_e4m3_tile_dtype if atp.is_fp8_kv else v_prior.dtype
-        _compute_swapped_pv_matmul_and_store(out, atp, cfg, TC, sbm, bufs, fa_ctx, btc, v_idx_src, _v_sb_dtype)
+        _compute_swapped_pv_matmul_and_store(
+            out=out,
+            atp=atp,
+            cfg=cfg,
+            TC=TC,
+            sbm=sbm,
+            bufs=bufs,
+            fa_ctx=fa_ctx,
+            btc=btc,
+            v_idx_src=v_idx_src,
+            v_sb_dtype=_v_sb_dtype,
+        )
         return
 
     fa_tile_s_prior = fa_ctx.tile_s_prior
     fa_tile_n_sprior = fa_ctx.tile_n_sprior
     fa_tile_offset = fa_ctx.tile_offset
     is_last_fa_tile = fa_ctx.is_last_fa_tile
+    # qk_io_type spans the appended active-KV tile as well; V loads stay on the prior extents.
+    _, n_sprior_total = _tile_totals(fa_ctx, TC)
 
     if atp.exp_v_sendrecv_gpsimd:
         # Extended instructions require input/output tensors have multiple of 16 partitions
@@ -4266,8 +5225,11 @@ def _compute_pv_matmul_and_store(
         buffer=nl.sbuf,
     )
 
+    # Each interleaved batch section also holds v_active_sb when the active-KV tile is appended.
     batch_interleave_degree_safe = _get_safe_batch_interleave_degree(
-        cfg.d_head * fa_tile_n_sprior * sizeinbytes(v_prior.dtype), atp.batch_interleave_degree, sbm
+        space_needed_per_batch=cfg.d_head * (fa_tile_n_sprior + fa_ctx.n_sprior_append) * sizeinbytes(v_prior.dtype),
+        max_batch_interleave_degree=atp.batch_interleave_degree,
+        sbm=sbm,
     )
 
     """
@@ -4289,7 +5251,7 @@ def _compute_pv_matmul_and_store(
     v_idx_table = None
     if atp.is_block_kv and v_block_len > 0:
         v_dma_batch_n_folds, v_dma_batch_n_batches = _compute_dma_batch_params(
-            atp.num_folds_per_batch, atp.bs, v_block_len, cap=V_CAP, sbm=sbm
+            num_folds=atp.num_folds_per_batch, bs=atp.bs, granularity=v_block_len, cap=V_CAP, sbm=sbm
         )
     v_dma_batch_size = v_dma_batch_n_folds * v_dma_batch_n_batches
     # Array tiling on sprior: pack (p_max // d_head) tiles into the PE array per outer iteration.
@@ -4298,31 +5260,20 @@ def _compute_pv_matmul_and_store(
     # Block KV only: both schemes assume the block-KV V-load layout in v_sb. The flat-KV
     # (strided_mm1) load produces a different v_sb layout that the tile packing has not been
     # validated against, so array tiling is disabled there.
-    _PV_ARRAY_TILING_THRESHOLD = 8192
-    pv_array_tiling_factor = TC.p_max // cfg.d_head
-    pv_array_tiling_ok = (
-        atp.is_block_kv
-        and cfg.d_head < TC.p_max
-        and cfg.d_head % 32 == 0
-        and fa_tile_s_prior >= _PV_ARRAY_TILING_THRESHOLD
+    pv_dense_factor, pv_col_tile_factor = _pv_array_tiling_factors(
+        atp=atp, cfg=cfg, TC=TC, fa_tile_s_prior=fa_tile_s_prior
     )
-    # Dense tiling is preferred where usable (fewer instructions, never slower than col in testing).
-    # Its grid PSUM is [g*d_head, g*s_active_qh], so the free dim must also fit psum_f_max. When above
-    # that (s_active_qh > psum_f_max / factor) fall back to HW col tiling, whose free dim is s_active_qh.
-    pv_dense_factor = (
-        pv_array_tiling_factor
-        if (pv_array_tiling_ok and pv_array_tiling_factor * atp.s_active_qh <= TC.psum_f_max)
-        else 1
-    )
-    # HW col tiling. Mutually exclusive with dense tiling.
-    pv_col_tile_factor = pv_array_tiling_factor if (pv_dense_factor == 1 and pv_array_tiling_ok) else 1
     v_idx_src = bufs.active_blocks_sb if atp.use_v_dma_skipping else bufs.active_blocks_sb_u32
     if v_dma_batch_size > 1:
         # V's batched dma_copy reads a [128, N] vector_offset in column-major ("snake") order, so the
         # index table must be pre-rearranged into that layout. The K path uses dma_transpose instead,
         # which consumes a contiguous slice of active_blocks_sb_u32 directly and needs no rearrange.
         v_idx_table = _rearrange_indices_for_batched_dma(
-            v_idx_src, atp.bs * atp.num_folds_per_batch, v_dma_batch_size, TC, sbm
+            active_blocks_sb_u32=v_idx_src,
+            total_columns=atp.bs * atp.num_folds_per_batch,
+            group_size=v_dma_batch_size,
+            TC=TC,
+            sbm=sbm,
         )
 
     # FP8 KV: use the resolved FP8 dtype (caller's concrete dtype, or
@@ -4353,7 +5304,7 @@ def _compute_pv_matmul_and_store(
             fold_end = div_ceil(fa_tile_offset + fa_tile_s_prior, fold_s_prior)
             num_folds_this_tile = fold_end - fold_start
 
-            if atp.use_v_dma_skipping:  # pragma: no branch - use_v_dma_skipping never set True
+            if atp.use_v_dma_skipping:  # pragma: no cover - use_v_dma_skipping is never set True
                 # This memset is required for oob skip to prevent uninitialized NaNs from corrupting results.
                 # With batch-batching the load targets the whole v_sb_shared on the leading batch, so memset
                 # the full shared buffer once (on b_in_group == 0) and skip non-leading batches to avoid
@@ -4433,8 +5384,9 @@ def _compute_pv_matmul_and_store(
                 name=f"{sbm.get_name_prefix()}v_prior_load_sequential_fa{fa_ctx.fa_tile_idx}_b{i_b}_bt{btc.batch_tile_idx}",
             )
 
-        # Load V_active to the last portion if needed (only on last FA tile)
-        if atp.sprior_prg_id == atp.sprior_n_prgs - 1 and is_last_fa_tile:
+        # Load V_active to the last portion if needed (only on last FA tile).
+        # Skipped when appending: the active V goes into v_active_sb below, not over a prior slot.
+        if atp.sprior_prg_id == atp.sprior_n_prgs - 1 and is_last_fa_tile and not atp.append_active_kv:
             if atp.is_block_kv:
                 num_blks_covering_s_active = div_ceil(cfg.s_active, atp.block_len)
                 extra_covered = num_blks_covering_s_active * atp.block_len - cfg.s_active
@@ -4526,22 +5478,22 @@ def _compute_pv_matmul_and_store(
             elif cfg.strided_mm1:
                 # Need to load V_active in a strided manner across the entire free dim, this requires two loads because we need
                 # to load s_active rows of d_head into v_sb, which has free dim of (tile_n_sprior * d_head).
-                load1_nrows = cfg.s_active % fa_tile_n_sprior
-                load2_nrows = cfg.s_active - load1_nrows
+                first_load_nrows = cfg.s_active % fa_tile_n_sprior
+                remaining_load_nrows = cfg.s_active - first_load_nrows
 
                 # Load 1. Load the first (s_active % tile_n_sprior) rows of V_active (less than one row in v_sb)
-                if load1_nrows > 0:
-                    load1_pidx = TC.p_max - (load2_nrows // fa_tile_n_sprior) - 1
+                if first_load_nrows > 0:
+                    first_load_pidx = TC.p_max - (remaining_load_nrows // fa_tile_n_sprior) - 1
 
                     v_sb_view = (
                         (v_sb)
-                        .slice(0, start=load1_pidx, end=load1_pidx + 1)
+                        .slice(0, start=first_load_pidx, end=first_load_pidx + 1)
                         .reshape_dim(1, [fa_tile_n_sprior, cfg.d_head])
-                        .slice(1, start=fa_tile_n_sprior - load1_nrows, end=fa_tile_n_sprior)
+                        .slice(1, start=fa_tile_n_sprior - first_load_nrows, end=fa_tile_n_sprior)
                     )
 
                     v_active_view = (
-                        (v_active).select(0, btc.global_batch_offset + i_b).slice(1, start=0, end=load1_nrows)
+                        (v_active).select(0, btc.global_batch_offset + i_b).slice(1, start=0, end=first_load_nrows)
                     )
 
                     nisa.dma_copy(
@@ -4551,12 +5503,16 @@ def _compute_pv_matmul_and_store(
                     )
 
                 # Load 2. Load the remaining rows
-                if load2_nrows > 0:
-                    load2_pidx = TC.p_max - (load2_nrows // fa_tile_n_sprior)
+                if remaining_load_nrows > 0:
+                    remaining_load_pidx = TC.p_max - (remaining_load_nrows // fa_tile_n_sprior)
 
                     v_sb_view = (
                         (v_sb)
-                        .slice(0, start=load2_pidx, end=load2_pidx + load2_nrows // fa_tile_n_sprior)
+                        .slice(
+                            0,
+                            start=remaining_load_pidx,
+                            end=remaining_load_pidx + remaining_load_nrows // fa_tile_n_sprior,
+                        )
                         .reshape_dim(1, [fa_tile_n_sprior, cfg.d_head])
                     )
 
@@ -4564,8 +5520,8 @@ def _compute_pv_matmul_and_store(
                         (v_active)
                         .select(0, btc.global_batch_offset + i_b)
                         .squeeze_dim(0)
-                        .slice(0, start=load1_nrows, end=load1_nrows + load2_nrows)
-                        .reshape_dim(0, [load2_nrows // fa_tile_n_sprior, fa_tile_n_sprior])
+                        .slice(0, start=first_load_nrows, end=first_load_nrows + remaining_load_nrows)
+                        .reshape_dim(0, [remaining_load_nrows // fa_tile_n_sprior, fa_tile_n_sprior])
                     )
 
                     nisa.dma_copy(
@@ -4581,6 +5537,17 @@ def _compute_pv_matmul_and_store(
                     v_active_view,
                     name=f"v_active_load_sequential_b{i_b}_bt{btc.batch_tile_idx}",
                 )
+
+        # Partition j is active token j, matching the mask and the MM1 tile. Only s_active partitions:
+        # the appended MM2 contracts over exactly those, so no padding rows need zeroing.
+        v_active_sb = None
+        if fa_ctx.n_sprior_append > 0:
+            v_active_sb = sbm.alloc_stack((cfg.s_active, cfg.d_head), dtype=_v_sb_dtype, buffer=nl.sbuf)
+            nisa.dma_copy(
+                v_active_sb,
+                (v_active).select(0, btc.global_batch_offset + i_b).squeeze_dim(0),
+                name=f"v_active_append_tile_b{i_b}_bt{btc.batch_tile_idx}",
+            )
 
         # Perform V^T @ exp^T, which equals to (exp @ V)^T. Recall mm1 output is transposed - KQ^T
         # For d_head tiling: compute one d_tile at a time, accumulating across sprior tiles per d_tile.
@@ -4611,7 +5578,7 @@ def _compute_pv_matmul_and_store(
                     v_sb_d_view = v_sb[:, i_t * cfg.d_head : (i_t + n_col_tiles) * cfg.d_head]
                     qk_io_type_view = (
                         (bufs.qk_io_type)
-                        .reshape_dim(1, [fa_tile_n_sprior, atp.s_active_bqh])
+                        .reshape_dim(1, [n_sprior_total, atp.s_active_bqh])
                         .slice(1, start=i_t, end=i_t + n_col_tiles)
                         .slice(2, start=batch_s_active_qh_pos, end=batch_s_active_qh_pos + atp.s_active_qh)
                     )
@@ -4626,7 +5593,7 @@ def _compute_pv_matmul_and_store(
                         v_sb_d_view = v_sb[:, v_tile_offset : v_tile_offset + atp.d_tile_size]
                         qk_io_type_view = (
                             (bufs.qk_io_type)
-                            .reshape_dim(1, [fa_tile_n_sprior, atp.s_active_bqh])
+                            .reshape_dim(1, [n_sprior_total, atp.s_active_bqh])
                             .select(1, i_t + i_col)
                             .slice(1, start=batch_s_active_qh_pos, end=batch_s_active_qh_pos + atp.s_active_qh)
                         )
@@ -4637,6 +5604,21 @@ def _compute_pv_matmul_and_store(
                             tile_size=(TC.p_max, atp.d_tile_size),
                             tile_position=(0, i_col * atp.d_tile_size),
                         )
+
+            if v_active_sb != None:
+                # PSUM accumulates across matmuls, so this adds the active tokens' contribution. It contracts
+                # over the tile's first s_active partitions only; the rest hold no token.
+                nisa.nc_matmul(
+                    exp_v_psum[0 : atp.d_tile_size, :],
+                    stationary=(v_active_sb).slice(1, start=i_d * atp.d_tile_size, end=(i_d + 1) * atp.d_tile_size),
+                    moving=(bufs.qk_io_type)
+                    .reshape_dim(1, [n_sprior_total, atp.s_active_bqh])
+                    .select(1, n_sprior_total - 1)
+                    .slice(0, start=0, end=cfg.s_active)
+                    .slice(1, start=i_b * atp.s_active_qh, end=(i_b + 1) * atp.s_active_qh),
+                    tile_size=(TC.p_max, atp.d_tile_size),
+                    tile_position=(0, 0),
+                )
 
             # Fold partition slices: sum all column tiles' results together.
             # Only fold slices that were actually written (handles fa_tile_n_sprior < pv_tile_factor).
@@ -4692,9 +5674,9 @@ def _compute_pv_matmul_and_store(
     # cross-NC gather+store to _finalize_and_store. Otherwise, the per-tile reciprocal above has
     # already normalized exp_v — gather-and-store it directly.
     if atp.use_online_softmax:
-        _accumulate_output(atp, cfg, TC, sbm, bufs, fa_ctx)
+        _accumulate_output(atp=atp, cfg=cfg, TC=TC, sbm=sbm, bufs=bufs, fa_ctx=fa_ctx)
     else:
-        _gather_and_store_output(out, bufs.exp_v, atp, cfg, sbm, btc)
+        _gather_and_store_output(out=out, res=bufs.exp_v, atp=atp, cfg=cfg, sbm=sbm, btc=btc)
 
 
 def _gather_and_store_output(
@@ -4755,7 +5737,8 @@ def _gather_and_store_output(
             # Skip sendrecv for CP: each NC keeps only its local batch portion in SBUF.
             # CP output collectives operate on each NC's local data independently.
             dst_bs_offset = ((1 - atp.bs_prg_id) * atp.bs_per_nc + btc.tile_batch_offset) * atp.s_active_qh
-            if total_bqh == atp.s_active_bqh:
+            # Batch sharding gives each NC bs_full / bs_n_prgs batches, so total_bqh > s_active_bqh.
+            if total_bqh == atp.s_active_bqh:  # pragma: no branch
                 # No batch tiling: d-tile sections are contiguous, single sendrecv suffices
                 total_size = atp.n_d_tiles * atp.s_active_bqh
                 nisa.sendrecv(
@@ -4853,7 +5836,7 @@ Sharding Logic
 """
 
 
-def _get_lnc_sharding(cfg: AttnTKGConfig) -> Tuple[int, int, int, int]:
+def _get_lnc_sharding(cfg: AttnTKGConfig) -> tuple[int, int, int, int]:
     """
     Returns sharding parameters for context length (s_prior) and batch (bs) based on configuration.
     """
@@ -4865,11 +5848,23 @@ def _get_lnc_sharding(cfg: AttnTKGConfig) -> Tuple[int, int, int, int]:
 
     sprior_n_prgs, sprior_prg_id, bs_n_prgs, bs_prg_id = (1, 0, 1, 0)
     if n_prgs > 1:
-        TILE_CONSTANTS = TileConstants.get_tile_constants()
-        if is_batch_sharded(cfg.bs, cfg.q_head, cfg.s_active, cfg.curr_sprior, TILE_CONSTANTS.p_max, cfg.fuse_rope):
+        tile_constants = TileConstants.get_tile_constants()
+        if is_batch_sharded(
+            bs=cfg.bs,
+            q_head=cfg.q_head,
+            s_active=cfg.s_active,
+            curr_sprior=cfg.curr_sprior,
+            p_max=tile_constants.p_max,
+            fuse_rope=cfg.fuse_rope,
+        ):
             bs_n_prgs, bs_prg_id = (n_prgs, prg_id)
         elif is_s_prior_sharded(
-            cfg.bs, cfg.q_head, cfg.s_active, cfg.curr_sprior, TILE_CONSTANTS.p_max, cfg.fuse_rope
+            bs=cfg.bs,
+            q_head=cfg.q_head,
+            s_active=cfg.s_active,
+            curr_sprior=cfg.curr_sprior,
+            p_max=tile_constants.p_max,
+            fuse_rope=cfg.fuse_rope,
         ):  # If s_prior is small, and batch is not divisible by lnc
             sprior_n_prgs, sprior_prg_id = (n_prgs, prg_id)
 
@@ -4903,10 +5898,10 @@ RoPE
 
 
 def _apply_rope(
-    x_inp,
-    cos,
-    sin,
-    x_embed,
+    x_inp: nl.NkiTensor,
+    cos: nl.NkiTensor,
+    sin: nl.NkiTensor,
+    x_embed: nl.NkiTensor,
     cfg: AttnTKGConfig,
     ignore_heads: bool = False,
     sbm: SbufManager = None,
@@ -4988,7 +5983,7 @@ def _apply_rope(
     nisa.tensor_tensor(x_embed, x_cos, rotated_x, op=nl.add)
 
 
-def _rope(inv_freqs, pos_ids, bs: int, s_a: int, d_head: int, sbm: SbufManager):
+def _rope(inv_freqs: nl.NkiTensor, pos_ids: nl.NkiTensor, bs: int, s_a: int, d_head: int, sbm: SbufManager):
     """Computes rotary embedding for current pos_ids following this algorithm:
       freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)
       emb = torch.cat((freqs, freqs), dim=-1)
@@ -5023,35 +6018,35 @@ def _rope(inv_freqs, pos_ids, bs: int, s_a: int, d_head: int, sbm: SbufManager):
 
     # Compute ((emb + π) % 2π) - π, note that sin(θ) = sin((θ + π) % 2π - π)
     # This is to reduce emb to [-π, π] which is the restriction for Sine on ACT engine
-    emb4sin = sbm.alloc_stack((d_head, bs * s_a), dtype=nl.float32, buffer=nl.sbuf, name="eb4sin_rope")
-    nisa.tensor_scalar(emb4sin[0:d_head_half, :], emb, op0=nl.add, operand0=math.pi)
-    _modulo(x=emb4sin, y=2.0 * math.pi, out=emb4sin, sbm=sbm)
+    emb_for_sin = sbm.alloc_stack((d_head, bs * s_a), dtype=nl.float32, buffer=nl.sbuf, name="eb4sin_rope")
+    nisa.tensor_scalar(emb_for_sin[0:d_head_half, :], emb, op0=nl.add, operand0=math.pi)
+    _modulo(x=emb_for_sin, y=2.0 * math.pi, out=emb_for_sin, sbm=sbm)
     nisa.tensor_scalar(
-        emb4sin[0:d_head_half, :],
-        emb4sin[0:d_head_half, :],
+        emb_for_sin[0:d_head_half, :],
+        emb_for_sin[0:d_head_half, :],
         op0=nl.add,
         operand0=-math.pi,
     )
 
     # Compute sin = sin(torch.cat((freqs, freqs), dim=-1))
-    nisa.tensor_copy(emb4sin[d_head_half : d_head_half + d_head_half, :], emb4sin[0:d_head_half, :])
-    nisa.activation(sin, op=nl.sin, data=emb4sin)
+    nisa.tensor_copy(emb_for_sin[d_head_half : d_head_half + d_head_half, :], emb_for_sin[0:d_head_half, :])
+    nisa.activation(sin, op=nl.sin, data=emb_for_sin)
 
     # Compute ((emb + π/2 + π) % 2π) - π, note that cos(θ) = sin((θ + π/2 + π) % 2π) - π).
     # This is to reduce emb to [-π, π] which is the legal restriction for Act Sine (and we dont have Act Cosine).
-    emb4cos = sbm.alloc_stack((d_head, bs * s_a), dtype=nl.float32, buffer=nl.sbuf, name="emb4cos_rope")
-    nisa.tensor_scalar(emb4cos[0:d_head_half, :], emb, op0=nl.add, operand0=1.5 * math.pi)
-    _modulo(x=emb4cos, y=2.0 * math.pi, out=emb4cos, sbm=sbm)
+    emb_for_cos = sbm.alloc_stack((d_head, bs * s_a), dtype=nl.float32, buffer=nl.sbuf, name="emb4cos_rope")
+    nisa.tensor_scalar(emb_for_cos[0:d_head_half, :], emb, op0=nl.add, operand0=1.5 * math.pi)
+    _modulo(x=emb_for_cos, y=2.0 * math.pi, out=emb_for_cos, sbm=sbm)
     nisa.tensor_scalar(
-        emb4cos[0:d_head_half, :],
-        emb4cos[0:d_head_half, :],
+        emb_for_cos[0:d_head_half, :],
+        emb_for_cos[0:d_head_half, :],
         op0=nl.add,
         operand0=-math.pi,
     )
 
     # Compute cos = cos(torch.cat((freqs, freqs), dim=-1))
-    nisa.tensor_copy(emb4cos[d_head_half : d_head_half + d_head_half, :], emb4cos[0:d_head_half, :])
-    nisa.activation(cos, op=nl.sin, data=emb4cos)
+    nisa.tensor_copy(emb_for_cos[d_head_half : d_head_half + d_head_half, :], emb_for_cos[0:d_head_half, :])
+    nisa.activation(cos, op=nl.sin, data=emb_for_cos)
 
     return cos, sin
 
@@ -5061,7 +6056,7 @@ Other utilities
 """
 
 
-def _modulo(x, y: float, out, sbm=None):
+def _modulo(x: nl.NkiTensor, y: float, out: nl.NkiTensor, sbm: SbufManager | None = None):
     """Computes modulo with the following algorithm:
       q = round(x/y - 0.5)
       res = x - q * y
@@ -5076,7 +6071,7 @@ def _modulo(x, y: float, out, sbm=None):
     Returns:
       out: output sbuf tensor of the same shape as x
     """
-    kernel_assert(len(x.shape) == 2, "Expect 2D input x for modulo kernel.")
+    kernel_assert(len(x.shape) == 2, f"Expect 2D input x for modulo kernel ({len(x.shape)=}).")
     p, f = x.shape
 
     # Compute q = round(x/y - 0.5)
@@ -5143,30 +6138,37 @@ def _prep_sink(
 
     for i_bsq_tile in range(atp.n_bsq_full_tiles):
         _tile_sink_transpose(
-            i_bsq_tile,
-            atp.s_active_bqh_tile,
-            sink_hbm,
-            sink_repeated_view,
-            result,
-            atp,
-            TC,
-            sbm,
+            index=i_bsq_tile,
+            tile_size=atp.s_active_bqh_tile,
+            sink_hbm=sink_hbm,
+            sink_repeated=sink_repeated_view,
+            sink_tp_repeated=result,
+            atp=atp,
+            TC=TC,
+            sbm=sbm,
         )
 
     if atp.s_active_bqh_remainder > 0:
         _tile_sink_transpose(
-            atp.n_bsq_full_tiles, atp.s_active_bqh_remainder, sink_hbm, sink_repeated_view, result, atp, TC, sbm
+            index=atp.n_bsq_full_tiles,
+            tile_size=atp.s_active_bqh_remainder,
+            sink_hbm=sink_hbm,
+            sink_repeated=sink_repeated_view,
+            sink_tp_repeated=result,
+            atp=atp,
+            TC=TC,
+            sbm=sbm,
         )
 
     sbm.close_scope()
 
 
 def _tile_sink_transpose(
-    index,
-    tile_size,
-    sink_hbm,
-    sink_repeated,
-    sink_tp_repeated,
+    index: int,
+    tile_size: int,
+    sink_hbm: nl.NkiTensor,
+    sink_repeated: nl.NkiTensor,
+    sink_tp_repeated: nl.NkiTensor,
     atp: AttnTileParams,
     TC: TileConstants,
     sbm: SbufManager,
@@ -5189,7 +6191,14 @@ def _tile_sink_transpose(
     nisa.tensor_copy(sink_tp_repeated[:tile_size, index], sink_tp_psum)
 
 
-def _fill_inactive_block_slots_with_spread(dst_u32, signed_table, num_columns, num_resized_physical_blocks, TC, sbm):
+def _fill_inactive_block_slots_with_spread(
+    dst_u32: nl.NkiTensor,
+    signed_table: nl.NkiTensor,
+    num_columns: int,
+    num_resized_physical_blocks: int,
+    TC: TileConstants,
+    sbm: SbufManager,
+):
     """Replace inactive-block padding in a u32 index table with a cross-column-spread block id.
 
     dst_u32 is a [p_max, num_columns] uint32 gather-index table produced by a plain tensor_copy from
@@ -5246,7 +6255,7 @@ def _fill_inactive_block_slots_with_spread(dst_u32, signed_table, num_columns, n
 
 
 def _load_and_reshape_active_blk_table(
-    active_blk_table,
+    active_blk_table: nl.NkiTensor,
     atp: AttnTileParams,
     sbm: SbufManager,
     bufs: AttnInternalBuffers,
@@ -5394,11 +6403,22 @@ def _load_and_reshape_active_blk_table(
         # We need to "resize" the cache blocks.
         # Only load the original blocks needed for this FA tile's folds.
         # Each expanded fold covers P_MAX sub-blocks = P_MAX/resize_factor original blocks.
-        orig_blk_start = fold_start * TC.p_max // resize_factor
-        orig_blk_end = (fold_start + num_folds_this_tile) * TC.p_max // resize_factor
+        orig_blks_per_fold = TC.p_max // resize_factor
+        orig_blk_start = fold_start * orig_blks_per_fold
+        orig_blk_end = (fold_start + num_folds_this_tile) * orig_blks_per_fold
         orig_blks_this_tile = orig_blk_end - orig_blk_start
 
         # tile_offset is always global for block KV, so orig_blk indices are global.
+        # Dynamic path: fold_start is 0 here; the runtime start block is added via scalar_offset.
+        dynamic_orig_blk_start = None
+        if is_dynamic:
+            dynamic_orig_blk_start = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+            nisa.tensor_scalar(
+                dst=dynamic_orig_blk_start,
+                data=dynamic_fold_start_sbuf,
+                op0=nl.multiply,
+                operand0=orig_blks_per_fold,
+            )
 
         active_blk_table_sb = sbm.alloc_stack(
             (TC.p_max, batch_size * num_folds_this_tile),
@@ -5411,16 +6431,22 @@ def _load_and_reshape_active_blk_table(
         # Process in batch chunks of p_max to keep partition dim <= p_max
         batch_chunk = min(batch_size, TC.p_max)
         for batch_offset in range(0, batch_size, batch_chunk):
-            cur_batch_chunk_sz = min(batch_chunk, batch_size - batch_offset)
+            cur_batch_chunk_size = min(batch_chunk, batch_size - batch_offset)
 
             active_blk_pre_reshape = sbm.alloc_stack(
-                (cur_batch_chunk_sz, orig_blks_this_tile), dtype=active_blk_table.dtype, buffer=nl.sbuf
+                (cur_batch_chunk_size, orig_blks_this_tile), dtype=active_blk_table.dtype, buffer=nl.sbuf
             )
             active_blk_table_slice = (
                 (active_blk_table)
-                .slice(0, start=batch_start + batch_offset, end=batch_start + batch_offset + cur_batch_chunk_sz)
+                .slice(0, start=batch_start + batch_offset, end=batch_start + batch_offset + cur_batch_chunk_size)
                 .slice(1, start=orig_blk_start, end=orig_blk_end)
             )
+            if is_dynamic:
+                active_blk_table_slice = active_blk_table_slice.ap(
+                    pattern=active_blk_table_slice.get_pattern(),
+                    scalar_offset=dynamic_orig_blk_start,
+                    indirect_dim=1,
+                )
             nisa.dma_copy(
                 dst=active_blk_pre_reshape,
                 src=active_blk_table_slice,
@@ -5430,12 +6456,12 @@ def _load_and_reshape_active_blk_table(
             # Now update the active blocks table with.  New active blocks table will be:
             #   old_blk_idx * resize_factor + arange(resize_factor)
             reshape_arange = sbm.alloc_stack(
-                (cur_batch_chunk_sz, resize_factor), dtype=active_blk_table.dtype, buffer=nl.sbuf
+                (cur_batch_chunk_size, resize_factor), dtype=active_blk_table.dtype, buffer=nl.sbuf
             )
             nisa.iota(dst=reshape_arange, pattern=[[1, resize_factor]], offset=0)
 
             active_blk_reshaped = sbm.alloc_stack(
-                (cur_batch_chunk_sz, orig_blks_this_tile, resize_factor), dtype=nl.float32, buffer=nl.sbuf
+                (cur_batch_chunk_size, orig_blks_this_tile, resize_factor), dtype=nl.float32, buffer=nl.sbuf
             )
             active_blk_pre_reshape_view = (active_blk_pre_reshape).expand_dim(2).broadcast(2, size=resize_factor)
             reshape_arange_view = (reshape_arange).expand_dim(1).broadcast(1, size=orig_blks_this_tile)
@@ -5449,13 +6475,13 @@ def _load_and_reshape_active_blk_table(
             )
 
             # Reshaped to flat sub-blocks: num_folds_this_tile * P_MAX sub-blocks
-            active_blk_reshaped = active_blk_reshaped.reshape((cur_batch_chunk_sz, num_folds_this_tile * TC.p_max))
+            active_blk_reshaped = active_blk_reshaped.reshape((cur_batch_chunk_size, num_folds_this_tile * TC.p_max))
 
             # Transpose each fold into the output
             sbm.open_scope()
             for fold_rel_idx in range(num_folds_this_tile):
                 active_blk_transposed = nl.ndarray(
-                    (TC.p_max, cur_batch_chunk_sz),
+                    (TC.p_max, cur_batch_chunk_size),
                     dtype=active_blk_reshaped.dtype,
                     buffer=nl.psum,
                     address=None if sbm.is_auto_alloc() else (0, (fold_rel_idx % TC.psum_b_max) * TC.psum_f_max_bytes),
@@ -5465,7 +6491,7 @@ def _load_and_reshape_active_blk_table(
                     active_blk_reshaped[:, nl.ds(fold_rel_idx * TC.p_max, TC.p_max)],
                 )
                 nisa.tensor_copy(
-                    active_blk_table_sb[:, nl.ds(fold_rel_idx * batch_size + batch_offset, cur_batch_chunk_sz)],
+                    active_blk_table_sb[:, nl.ds(fold_rel_idx * batch_size + batch_offset, cur_batch_chunk_size)],
                     src=active_blk_transposed,
                     engine=nisa.vector_engine,
                 )
@@ -5484,12 +6510,12 @@ def _load_and_reshape_active_blk_table(
         )
         nisa.tensor_copy(bufs.active_blocks_sb_u32_fold_major, active_blk_table_sb, engine=nisa.vector_engine)
         _fill_inactive_block_slots_with_spread(
-            bufs.active_blocks_sb_u32_fold_major,
-            active_blk_table_sb,
-            fold_major_num_folds,
-            bufs.k_prior_reshaped.shape[0],
-            TC,
-            sbm,
+            dst_u32=bufs.active_blocks_sb_u32_fold_major,
+            signed_table=active_blk_table_sb,
+            num_columns=fold_major_num_folds,
+            num_resized_physical_blocks=bufs.k_prior_reshaped.shape[0],
+            TC=TC,
+            sbm=sbm,
         )
 
     # Reorder from fold-major [p_max, num_folds * bs] to batch-major [p_max, bs * num_folds]
@@ -5517,12 +6543,12 @@ def _load_and_reshape_active_blk_table(
         )
         nisa.tensor_copy(bufs.active_blocks_sb_u32, bufs.active_blocks_sb, engine=nisa.vector_engine)
         _fill_inactive_block_slots_with_spread(
-            bufs.active_blocks_sb_u32,
-            bufs.active_blocks_sb,
-            total_num_folds,
-            bufs.k_prior_reshaped.shape[0],
-            TC,
-            sbm,
+            dst_u32=bufs.active_blocks_sb_u32,
+            signed_table=bufs.active_blocks_sb,
+            num_columns=total_num_folds,
+            num_resized_physical_blocks=bufs.k_prior_reshaped.shape[0],
+            TC=TC,
+            sbm=sbm,
         )
 
     # Store to debug tensor if available (incrementally per FA tile and batch tile)
@@ -5545,29 +6571,33 @@ def _load_and_reshape_active_blk_table(
 
 
 def _stitch_k_active(
-    k_sb,
-    bufs,
-    atp,
-    cfg,
-    TC,
-    btc,
-    i_b,
-    num_folds_this_tile,
-    k_block_len_row_tiled,
-    k_dma_batch_n_folds,
-    k_dma_batch_n_batches,
-    _k_sb_dtype,
+    k_sb: nl.NkiTensor,
+    bufs: AttnInternalBuffers,
+    atp: AttnTileParams,
+    cfg: AttnTKGConfig,
+    TC: TileConstants,
+    btc: BatchTileContext,
+    i_b: int,
+    num_folds_this_tile: int,
+    k_block_len_row_tiled: int,
+    k_dma_batch_n_folds: int,
+    k_dma_batch_n_batches: int,
+    _k_sb_dtype: nl.DType,
 ):
     """Stitch k_active tokens into k_sb on the last FA tile.
 
-    On the last FA tile, the s_active most-recent tokens (being generated) must be written into
-    k_sb at the tail of the last fold. The source is bufs.k_active_sb [d_head, bs_full * s_active].
+    Not called under AttnTileParams.append_active_kv, where the active K keeps its own s_prior tile and
+    displaces no prior slot; see _append_active_qk_matmul.
+
+    On the last FA tile, the s_active most-recent tokens (being generated) are written into
+    k_sb at the tail of the last fold. The source is bufs.k_active_sb [d_head, bs_full * s_active], or under
+    AttnTileParams.fp8_dpair its d_head-parity split bufs.k_active_dpair_sb [d_head // 2, 2 * bs_full * s_active].
 
     Structure:
       - Flat KV: simple tail copy into k_sb.
-      - Block KV: active tokens span num_blks_covering_s_active blocks at the end of the last fold.
+      - Block KV: active tokens span num_blocks_covering_s_active blocks at the end of the last fold.
         extra_covered = how many positions in the first covered block are prior cache (not active).
-        Three sub-paths based on dtype and qk_row_tile_factor:
+        Four sub-paths based on dtype and qk_row_tile_factor:
 
         1. fp8_packed (any qk_row_tile_factor): per-token copy into a 4D permuted fp8 view of k_sb.
            Uses _k_tile_physical_index for bh_idx to handle kbld-outer interleaving.
@@ -5579,20 +6609,52 @@ def _stitch_k_active(
         3. Non-fp8, qk_row_tile_factor=2: per-token copy with even/odd partition-half selection.
            Even seq positions → partitions 0:d_head, odd → d_head:128.
 
+        4. fp8_dpair (row-tiled): per-token copy of bufs.k_active_dpair_sb into the position-parity
+           partition half, both d_head parities at once.
+
     All block-KV paths account for DMA batching layout (kbld-outer interleaving) when computing
     physical offsets into k_sb.
     """
     if atp.is_block_kv:
-        num_blks_covering_s_active = div_ceil(cfg.s_active, atp.block_len)
-        extra_covered = num_blks_covering_s_active * atp.block_len - cfg.s_active
+        num_blocks_covering_s_active = div_ceil(cfg.s_active, atp.block_len)
+        extra_covered = num_blocks_covering_s_active * atp.block_len - cfg.s_active
         # Per-token stitching paths (fp8_packed and qk_row_tile_factor>1) address blocks by partition index
         # within a single fold. Bulk copy (qk_row_tile_factor==1, non-fp8) would also fail with negative
         # partition indices. In practice always true since s_active << p_max * block_len.
         kernel_assert(
-            num_blks_covering_s_active <= TC.p_max,
+            num_blocks_covering_s_active <= TC.p_max,
             f"k_active stitching requires all active blocks fit in one fold (p_max={TC.p_max}), "
-            f"got num_blks_covering_s_active={num_blks_covering_s_active}.",
+            f"got num_blocks_covering_s_active={num_blocks_covering_s_active}.",
         )
+
+        if atp.fp8_dpair:
+            # k_sb as fp8 is [2 * (d_head // 2), n_tiles, p_max, 2]: position parity as the partition half, d_head
+            # parity last. bufs.k_active_dpair_sb holds k_active split the same way on d_head // 2 partitions.
+            d_half = cfg.d_head // 2
+            n_tiles = k_sb.shape[1] // TC.p_max
+            k_sb_dpair = k_sb.view(_k_sb_dtype).reshape_dim(1, [n_tiles, TC.p_max, 2])
+            n_active_cols = atp.bs_full * cfg.s_active
+            k_active_dpair = (bufs.k_active_dpair_sb).reshape_dim(1, [2, n_active_cols])
+            last_fold_idx = num_folds_this_tile - 1
+            first_block_partition = TC.p_max - num_blocks_covering_s_active
+            for i_active in range(cfg.s_active):
+                blk_idx, seq_in_blk = divmod(extra_covered + i_active, atp.block_len)
+                pos_pair, pos_parity = divmod(seq_in_blk, atp.qk_row_tile_factor)
+                col_idx = _k_tile_physical_index(
+                    last_fold_idx * k_block_len_row_tiled + pos_pair,
+                    k_block_len_row_tiled,
+                    k_dma_batch_n_folds,
+                    k_dma_batch_n_batches,
+                    i_b,
+                )
+                active_col = (btc.global_batch_offset + i_b) * cfg.s_active + i_active
+                nisa.tensor_copy(
+                    dst=k_sb_dpair.slice(0, start=pos_parity * d_half, end=(pos_parity + 1) * d_half)
+                    .select(1, col_idx)
+                    .select(1, first_block_partition + blk_idx),
+                    src=k_active_dpair.select(2, active_col),
+                )
+            return
 
         if cfg.fp8_packed:
             # fp8_packed k_active stitching:
@@ -5610,24 +6672,22 @@ def _stitch_k_active(
             )
 
             last_fold_idx = num_folds_this_tile - 1
-            first_block_partition = TC.p_max - num_blks_covering_s_active
+            first_block_partition = TC.p_max - num_blocks_covering_s_active
 
             for i_active in range(cfg.s_active):
                 pos_in_blocks = extra_covered + i_active
-                blk_idx = pos_in_blocks // atp.block_len
-                seq_in_blk = pos_in_blocks % atp.block_len
+                blk_idx, seq_in_blk = divmod(pos_in_blocks, atp.block_len)
                 partition_idx = first_block_partition + blk_idx
 
                 if atp.qk_row_tile_factor == 1:
-                    pos_in_fold = seq_in_blk // 2
-                    parity = seq_in_blk % 2
+                    pos_in_fold, parity = divmod(seq_in_blk, 2)
                     logical_col = last_fold_idx * k_block_len_row_tiled + pos_in_fold
                     bh_idx = _k_tile_physical_index(
-                        logical_col,
-                        k_block_len_row_tiled,
-                        k_dma_batch_n_folds,
-                        k_dma_batch_n_batches,
-                        i_b,
+                        logical_tile_idx=logical_col,
+                        k_block_len_row_tiled=k_block_len_row_tiled,
+                        k_dma_batch_n_folds=k_dma_batch_n_folds,
+                        k_dma_batch_n_batches=k_dma_batch_n_batches,
+                        i_b=i_b,
                     )
                     dst_view = (
                         k_sb_fp8_perm.slice(1, start=partition_idx, end=partition_idx + 1)
@@ -5635,17 +6695,15 @@ def _stitch_k_active(
                         .slice(3, start=parity, end=parity + 1)
                     )
                 else:
-                    pos_in_fold = seq_in_blk // 4
-                    pos_in_quarter = seq_in_blk % 4
-                    partition_half = pos_in_quarter // 2
-                    parity = pos_in_quarter % 2
+                    pos_in_fold, pos_in_quarter = divmod(seq_in_blk, 4)
+                    partition_half, parity = divmod(pos_in_quarter, 2)
                     logical_col = last_fold_idx * k_block_len_row_tiled + pos_in_fold
                     bh_idx = _k_tile_physical_index(
-                        logical_col,
-                        k_block_len_row_tiled,
-                        k_dma_batch_n_folds,
-                        k_dma_batch_n_batches,
-                        i_b,
+                        logical_tile_idx=logical_col,
+                        k_block_len_row_tiled=k_block_len_row_tiled,
+                        k_dma_batch_n_folds=k_dma_batch_n_folds,
+                        k_dma_batch_n_batches=k_dma_batch_n_batches,
+                        i_b=i_b,
                     )
                     dst_view = (
                         k_sb_fp8_perm.slice(0, start=partition_half * cfg.d_head, end=(partition_half + 1) * cfg.d_head)
@@ -5677,23 +6735,22 @@ def _stitch_k_active(
                     if k_dma_batch_n_folds > 1 or k_dma_batch_n_batches > 1:
                         # With batching active, last fold's data is non-contiguous (kbld-outer interleaved).
                         # Use per-token addressing via _k_tile_physical_index.
-                        n_tiles = fa_tile_s_prior // TC.p_max
-                        k_sb_3d = k_sb_d_tile.reshape_dim(1, [n_tiles, TC.p_max]).permute([0, 2, 1])
-                        first_block_partition = TC.p_max - num_blks_covering_s_active
+                        n_sprior_tiles = fa_tile_s_prior // TC.p_max
+                        k_sb_3d = k_sb_d_tile.reshape_dim(1, [n_sprior_tiles, TC.p_max]).permute([0, 2, 1])
+                        first_block_partition = TC.p_max - num_blocks_covering_s_active
 
                         for i_active in range(cfg.s_active):
                             pos_in_blocks = extra_covered + i_active
-                            blk_idx = pos_in_blocks // atp.block_len
-                            seq_in_blk = pos_in_blocks % atp.block_len
+                            blk_idx, seq_in_blk = divmod(pos_in_blocks, atp.block_len)
                             partition_idx = first_block_partition + blk_idx
 
                             logical_col = last_fold_idx * k_block_len_row_tiled + seq_in_blk
                             col_idx = _k_tile_physical_index(
-                                logical_col,
-                                k_block_len_row_tiled,
-                                k_dma_batch_n_folds,
-                                k_dma_batch_n_batches,
-                                i_b,
+                                logical_tile_idx=logical_col,
+                                k_block_len_row_tiled=k_block_len_row_tiled,
+                                k_dma_batch_n_folds=k_dma_batch_n_folds,
+                                k_dma_batch_n_batches=k_dma_batch_n_batches,
+                                i_b=i_b,
                             )
 
                             dst_view = k_sb_3d.slice(1, start=partition_idx, end=partition_idx + 1).slice(
@@ -5705,8 +6762,8 @@ def _stitch_k_active(
                         # No batching: last fold's data is contiguous in k_sb. Use bulk copy.
                         # No partition splitting needed (full d_head per partition).
                         # Need to mask as dim_0 * blk_len + dim_1 >= extra_covered
-                        # Solving the above inequality with 0 <= dim_0 < num_blks_covering_s_active and 0 <= dim_1 < blk_len
-                        # we get (dim_0, dim_1) in {(0,[extra_covered, blk_len)) and ([1, num_blks_covering_s_active), [0, blk_len))}
+                        # Solving the above inequality with 0 <= dim_0 < num_blocks_covering_s_active and 0 <= dim_1 < blk_len
+                        # we get (dim_0, dim_1) in {(0,[extra_covered, blk_len)) and ([1, num_blocks_covering_s_active), [0, blk_len))}
                         # Thus, if extra_covered != 0, we do an access pattern for dim_0 == 0 and dim_1 in [extra_covered, blk_len)
                         # and for main copy we don't need any restrictions.
                         last_fold_start = last_fold_idx * atp.block_len * TC.p_max
@@ -5719,31 +6776,31 @@ def _stitch_k_active(
 
                         if extra_covered > 0:
                             if atp.block_len > extra_covered:  # pragma: no branch - extra_covered always < block_len
-                                first_block_partition = TC.p_max - num_blks_covering_s_active
+                                first_block_partition = TC.p_max - num_blocks_covering_s_active
                                 k_sb_view = k_sb_last_fold.slice(
                                     1, start=first_block_partition, end=first_block_partition + 1
                                 ).slice(2, start=extra_covered, end=atp.block_len)
                                 k_active_view = k_active_batch.slice(1, start=0, end=atp.block_len - extra_covered)
                                 nisa.tensor_copy(dst=k_sb_view, src=k_active_view)
 
-                            if num_blks_covering_s_active > 1:
+                            if num_blocks_covering_s_active > 1:
                                 k_sb_view = k_sb_last_fold.slice(
-                                    1, start=TC.p_max - num_blks_covering_s_active + 1, end=TC.p_max
+                                    1, start=TC.p_max - num_blocks_covering_s_active + 1, end=TC.p_max
                                 ).slice(2, start=0, end=atp.block_len)
-                                k_active_start_1 = atp.block_len - extra_covered
+                                k_active_tail_start = atp.block_len - extra_covered
                                 k_active_view = k_active_batch.slice(
                                     1,
-                                    start=k_active_start_1,
-                                    end=k_active_start_1 + (num_blks_covering_s_active - 1) * atp.block_len,
-                                ).reshape_dim(1, [num_blks_covering_s_active - 1, atp.block_len])
+                                    start=k_active_tail_start,
+                                    end=k_active_tail_start + (num_blocks_covering_s_active - 1) * atp.block_len,
+                                ).reshape_dim(1, [num_blocks_covering_s_active - 1, atp.block_len])
                                 nisa.tensor_copy(dst=k_sb_view, src=k_active_view)
                         else:
                             k_sb_view = k_sb_last_fold.slice(
-                                1, start=TC.p_max - num_blks_covering_s_active, end=TC.p_max
+                                1, start=TC.p_max - num_blocks_covering_s_active, end=TC.p_max
                             ).slice(2, start=0, end=atp.block_len)
                             k_active_view = k_active_batch.slice(
-                                1, start=0, end=num_blks_covering_s_active * atp.block_len
-                            ).reshape_dim(1, [num_blks_covering_s_active, atp.block_len])
+                                1, start=0, end=num_blocks_covering_s_active * atp.block_len
+                            ).reshape_dim(1, [num_blocks_covering_s_active, atp.block_len])
                             nisa.tensor_copy(dst=k_sb_view, src=k_active_view)
             else:
                 # qk_row_tile_factor > 1: per-token copy with partition half selection
@@ -5754,27 +6811,25 @@ def _stitch_k_active(
                     .select(1, btc.global_batch_offset + i_b)
                 )
                 last_fold_idx = num_folds_this_tile - 1
-                first_block_partition = TC.p_max - num_blks_covering_s_active
+                first_block_partition = TC.p_max - num_blocks_covering_s_active
 
-                # Reshape full k_sb for per-token addressing: [d_head*krtf, n_tiles, p_max].
+                # Reshape full k_sb for per-token addressing: [d_head*krtf, n_sprior_tiles, p_max].
                 # Use _k_tile_physical_index for col_idx to handle kbld-outer interleaving.
-                n_tiles = k_sb.shape[1] // TC.p_max
-                k_sb_3d = (k_sb).reshape_dim(1, [n_tiles, TC.p_max]).permute([0, 2, 1])
+                n_sprior_tiles = k_sb.shape[1] // TC.p_max
+                k_sb_3d = (k_sb).reshape_dim(1, [n_sprior_tiles, TC.p_max]).permute([0, 2, 1])
 
                 for i_active in range(cfg.s_active):
                     pos_in_blocks = extra_covered + i_active
-                    blk_idx = pos_in_blocks // atp.block_len
-                    seq_in_blk = pos_in_blocks % atp.block_len
-                    partition_half = seq_in_blk % 2
-                    pos_in_packed = seq_in_blk // 2
+                    blk_idx, seq_in_blk = divmod(pos_in_blocks, atp.block_len)
+                    pos_in_packed, partition_half = divmod(seq_in_blk, 2)
 
                     logical_col = last_fold_idx * k_block_len_row_tiled + pos_in_packed
                     col_idx = _k_tile_physical_index(
-                        logical_col,
-                        k_block_len_row_tiled,
-                        k_dma_batch_n_folds,
-                        k_dma_batch_n_batches,
-                        i_b,
+                        logical_tile_idx=logical_col,
+                        k_block_len_row_tiled=k_block_len_row_tiled,
+                        k_dma_batch_n_folds=k_dma_batch_n_folds,
+                        k_dma_batch_n_batches=k_dma_batch_n_batches,
+                        i_b=i_b,
                     )
                     partition_idx = first_block_partition + blk_idx
 
@@ -5801,18 +6856,18 @@ def _stitch_k_active(
 
 
 def _stitch_k_active_swap(
-    k_sb,
-    bufs,
-    atp,
-    cfg,
-    TC,
-    btc,
-    batch_base,
-    batches_per_psum,
-    k_tile_pos_in_last_fold,
-    n_pos_in_last_fold,
-    last_fold_base_in_k_tile,
-    _k_sb_dtype,
+    k_sb: nl.NkiTensor,
+    bufs: AttnInternalBuffers,
+    atp: AttnTileParams,
+    cfg: AttnTKGConfig,
+    TC: TileConstants,
+    btc: BatchTileContext,
+    batch_base: int,
+    batches_per_psum: int,
+    k_tile_pos_in_last_fold: int,
+    n_pos_in_last_fold: int,
+    last_fold_base_in_k_tile: int,
+    _k_sb_dtype: nl.DType,
 ):
     """Stitch k_active tokens into k_sb on the last FA tile (QK-swap path) for swapped layout.
 
@@ -5828,7 +6883,7 @@ def _stitch_k_active_swap(
     kernel_assert(
         num_blks_covering_s_active <= TC.p_max,
         f"k_active stitching requires all active blocks fit in one fold (p_max={TC.p_max}), "
-        f"got num_blks_covering_s_active={num_blks_covering_s_active}.",
+        f"got num_blocks_covering_s_active={num_blks_covering_s_active}.",
     )
     first_block_partition = TC.p_max - num_blks_covering_s_active
 
@@ -5839,12 +6894,14 @@ def _stitch_k_active_swap(
     # (last_fold_base_in_k_tile + pos_in_fold - k_tile_pos_in_last_fold) * batches_per_psum + i_b_local.
     k_d_head_row_tile = cfg.d_head * atp.qk_row_tile_factor
     # k_sb (bf16 for both dtypes) free dim = (k_tile positions * batches_per_psum) * p_max.
-    n_tiles = k_sb.shape[1] // TC.p_max
+    n_sprior_tiles = k_sb.shape[1] // TC.p_max
     if cfg.fp8_packed:
         # k_sb is bf16; reinterpret as fp8 [.., 2] to expose the packed parity pair.
-        k_sb_perm = k_sb.view(_k_sb_dtype).reshape((k_d_head_row_tile, n_tiles, TC.p_max, 2)).permute([0, 2, 1, 3])
+        k_sb_perm = (
+            k_sb.view(_k_sb_dtype).reshape((k_d_head_row_tile, n_sprior_tiles, TC.p_max, 2)).permute([0, 2, 1, 3])
+        )
     else:
-        k_sb_perm = k_sb.reshape((k_d_head_row_tile, n_tiles, TC.p_max)).permute([0, 2, 1])
+        k_sb_perm = k_sb.reshape((k_d_head_row_tile, n_sprior_tiles, TC.p_max)).permute([0, 2, 1])
 
     for i_b_local in range(batches_per_psum):
         i_b = batch_base + i_b_local
@@ -5853,21 +6910,17 @@ def _stitch_k_active_swap(
         )
         for i_active in range(cfg.s_active):
             pos_in_blocks = extra_covered + i_active
-            blk_idx = pos_in_blocks // atp.block_len
-            seq_in_blk = pos_in_blocks % atp.block_len
+            blk_idx, seq_in_blk = divmod(pos_in_blocks, atp.block_len)
             partition_idx = first_block_partition + blk_idx
             if cfg.fp8_packed:
                 # fp8 packs 2 seq positions per k_block_len_dma row -> (row, parity); row-tiling then
                 # splits the row into (pos_in_fold, partition_half). partition_half picks the d_head slab.
-                k_block_len_dma_row = seq_in_blk // 2
-                parity = seq_in_blk % 2
-                pos_in_fold = k_block_len_dma_row // atp.qk_row_tile_factor
-                partition_half = k_block_len_dma_row % atp.qk_row_tile_factor
+                k_block_len_dma_row, parity = divmod(seq_in_blk, 2)
+                pos_in_fold, partition_half = divmod(k_block_len_dma_row, atp.qk_row_tile_factor)
             else:
                 # bf16: seq_in_blk is the k_block_len_dma row; row-tiling splits it into
                 # (pos_in_fold, partition_half).
-                pos_in_fold = seq_in_blk // atp.qk_row_tile_factor
-                partition_half = seq_in_blk % atp.qk_row_tile_factor
+                pos_in_fold, partition_half = divmod(seq_in_blk, atp.qk_row_tile_factor)
             # Skip active tokens outside this k_tile's slice of the last fold (compile-time static).
             if not (k_tile_pos_in_last_fold <= pos_in_fold < k_tile_pos_in_last_fold + n_pos_in_last_fold):
                 continue
@@ -5930,9 +6983,9 @@ def _compute_dma_batch_params(
 
 
 def _compute_k_tile_gather(
-    n_mm1_grps_total: int,
+    n_mm1_groups_total: int,
     pos_per_fold: int,
-    n_pos_per_mm1_grp: int,
+    n_pos_per_mm1_group: int,
     batches_per_psum: int,
     all_groups_full: bool,
     cap: int,
@@ -5942,31 +6995,33 @@ def _compute_k_tile_gather(
     A k_tile is a contiguous run of mm1 groups whose K is staged together, gathered for all
     batches_per_psum batches. The gather issues one dma_transpose per fold the k_tile spans (a fold holds
     pos_per_fold buffer positions and has its own block indices). Sizing balances two failure modes: the
-    whole FA tile OOMs SBUF, while a single mm1 group throttles the DMA when n_pos_per_mm1_grp is tiny.
+    whole FA tile OOMs SBUF, while a single mm1 group throttles the DMA when n_pos_per_mm1_group is tiny.
 
     Two regimes:
-      - fold >= one group (pos_per_fold >= n_pos_per_mm1_grp): pick the largest count of groups that both
+      - fold >= one group (pos_per_fold >= n_pos_per_mm1_group): pick the largest count of groups that both
         fits the DGE cap and stays within one fold (divides groups-per-fold), so each k_tile is one gather.
-      - fold < one group (pos_per_fold < n_pos_per_mm1_grp): one group per k_tile; its gather spans
-        ceil(n_pos_per_mm1_grp / pos_per_fold) folds, each a separate dma_transpose.
+      - fold < one group (pos_per_fold < n_pos_per_mm1_group): one group per k_tile; its gather spans
+        ceil(n_pos_per_mm1_group / pos_per_fold) folds, each a separate dma_transpose.
 
     A partial last mm1 group (SWA) makes groups within a k_tile unequal, so fall back to one group per
     k_tile. is_qk_swapped gates out small s_active_qh (<= 4), so one group always fits the cap and the
     size is always >= 1.
 
-    Returns (mm1_grps_per_k_tile, n_k_tiles).
+    Returns (mm1_groups_per_k_tile, n_k_tiles).
     """
-    mm1_grps_per_k_tile = 1
-    if all_groups_full and pos_per_fold >= n_pos_per_mm1_grp:
-        mm1_grps_per_fold = pos_per_fold // n_pos_per_mm1_grp
-        for c in range(mm1_grps_per_fold, 0, -1):
-            if mm1_grps_per_fold % c == 0 and c * n_pos_per_mm1_grp * batches_per_psum <= cap:
-                mm1_grps_per_k_tile = c
+    mm1_groups_per_k_tile = 1
+    if all_groups_full and pos_per_fold >= n_pos_per_mm1_group:
+        mm1_groups_per_fold = pos_per_fold // n_pos_per_mm1_group
+        for c in range(mm1_groups_per_fold, 0, -1):  # pragma: no branch - c=1 always fits the cap
+            if mm1_groups_per_fold % c == 0 and c * n_pos_per_mm1_group * batches_per_psum <= cap:
+                mm1_groups_per_k_tile = c
                 break
-    return mm1_grps_per_k_tile, div_ceil(n_mm1_grps_total, mm1_grps_per_k_tile)
+    return mm1_groups_per_k_tile, div_ceil(n_mm1_groups_total, mm1_groups_per_k_tile)
 
 
-def _rearrange_indices_for_batched_dma(active_blocks_sb_u32, total_columns, group_size, TC, sbm):
+def _rearrange_indices_for_batched_dma(
+    active_blocks_sb_u32: nl.NkiTensor, total_columns: int, group_size: int, TC: TileConstants, sbm: SbufManager
+):
     """Rearrange block index table for batched dma_copy 2D vector_offset column-major semantics.
 
     dma_copy with a [128, N] vector_offset reads indices in a "snake" pattern (column-major):
@@ -6019,14 +7074,7 @@ def _rearrange_indices_for_batched_dma(active_blocks_sb_u32, total_columns, grou
     # AP strides: partition stride=N, group stride=P*N, fold stride=1.
     v_idx_hbm = nl.ndarray((num_groups * TC.p_max * N,), dtype=nl.uint32, buffer=nl.private_hbm)
     nisa.dma_copy(
-        dst=v_idx_hbm.ap(
-            [
-                [N, TC.p_max],  # partition p: stride N, count P
-                [TC.p_max * N, num_groups],  # group g: stride P*N, count num_groups
-                [1, N],  # fold n: stride 1, count N
-            ],
-            offset=0,
-        ),
+        dst=v_idx_hbm.reshape((num_groups, TC.p_max, N)).permute((1, 0, 2)),
         src=(active_blocks_sb_u32).reshape_dim(1, [num_groups, N]),
     )
     # Step 2: reshape HBM as [num_groups*N, 128] and dma_transpose (1,0) → SBUF [128, num_groups*N].
@@ -6043,7 +7091,9 @@ def _rearrange_indices_for_batched_dma(active_blocks_sb_u32, total_columns, grou
     return idx_table
 
 
-def _k_tile_physical_index(logical_tile_idx, k_block_len_row_tiled, k_dma_batch_n_folds, k_dma_batch_n_batches, i_b):
+def _k_tile_physical_index(
+    logical_tile_idx: int, k_block_len_row_tiled: int, k_dma_batch_n_folds: int, k_dma_batch_n_batches: int, i_b: int
+):
     """Map logical tile index to physical tile position in k_sb, accounting for kbld-outer layout.
 
     When DMA batching is active, the block table is batch-major so index columns in k_sb are ordered
@@ -6052,10 +7102,8 @@ def _k_tile_physical_index(logical_tile_idx, k_block_len_row_tiled, k_dma_batch_
     """
     k_dma_batch_size = k_dma_batch_n_folds * k_dma_batch_n_batches
     if k_dma_batch_size > 1:
-        fold = logical_tile_idx // k_block_len_row_tiled
-        pos_in_fold = logical_tile_idx % k_block_len_row_tiled
-        group = fold // k_dma_batch_n_folds
-        fold_in_group = fold % k_dma_batch_n_folds
+        fold, pos_in_fold = divmod(logical_tile_idx, k_block_len_row_tiled)
+        group, fold_in_group = divmod(fold, k_dma_batch_n_folds)
         batch_in_group = i_b % k_dma_batch_n_batches
         # Block table is batch-major: ic = batch_in_group * n_folds + fold_in_group
         # group offset accounts for multiple fold-groups within a single k_sb
@@ -6077,7 +7125,10 @@ def _get_safe_batch_interleave_degree(space_needed_per_batch: int, max_batch_int
         return 1
     # use 1 if auto alloc since otherwise it can fail despite enough space available
     space_available = sbm.get_free_space()
-    kernel_assert(max_batch_interleave_degree > 0, "batch_interleave_degree must be greater than 0")
+    kernel_assert(
+        max_batch_interleave_degree > 0,
+        f"batch_interleave_degree must be greater than 0 ({max_batch_interleave_degree=})",
+    )
 
     result = min(max_batch_interleave_degree, space_available // space_needed_per_batch)
 
@@ -6094,9 +7145,9 @@ def _get_safe_batch_interleave_degree(space_needed_per_batch: int, max_batch_int
 
 # Extended instructions require input/output tensors have multiple of 16 partitions
 # This is temporary, will go away once gpsimd sb2sb moves from extended isa to its final isa
-def pad_partitions_for_ext_inst(partitions):
+def pad_partitions_for_ext_inst(partitions: int):
     PARTITIONS_PER_GPSIMD_CORE = 16
-    return (partitions + PARTITIONS_PER_GPSIMD_CORE - 1) // PARTITIONS_PER_GPSIMD_CORE * PARTITIONS_PER_GPSIMD_CORE
+    return div_ceil(partitions, PARTITIONS_PER_GPSIMD_CORE) * PARTITIONS_PER_GPSIMD_CORE
 
 
 def _clamp_max_to_finite(dst: nl.NkiTensor, src: nl.NkiTensor, max_negated: bool = False):
@@ -6113,7 +7164,9 @@ def _clamp_max_to_finite(dst: nl.NkiTensor, src: nl.NkiTensor, max_negated: bool
     nisa.tensor_scalar(dst, src, op0=op, operand0=bound)
 
 
-def _setup_debug_tensors(DBG_TENSORS, atp: AttnTileParams, TC: TileConstants, bufs: AttnInternalBuffers):
+def _setup_debug_tensors(
+    DBG_TENSORS: tuple[nl.NkiTensor, ...], atp: AttnTileParams, TC: TileConstants, bufs: AttnInternalBuffers
+):
     """Setup debug tensor references."""
     kernel_assert(
         len(DBG_TENSORS) == 4 + (1 if atp.is_block_kv else 0),
@@ -6158,14 +7211,14 @@ def _setup_debug_tensors(DBG_TENSORS, atp: AttnTileParams, TC: TileConstants, bu
 
 
 def _store_dbg_qk(
-    DBG_TENSORS,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
     sbm: SbufManager,
     bufs: AttnInternalBuffers,
-    fa_ctx,
-    btc,
+    fa_ctx: FATileContext,
+    btc: BatchTileContext,
 ):
     """Store the raw QK scores (bufs.qk) into the current FA-tile slice of DBG_QK.
 
@@ -6241,14 +7294,14 @@ def _store_dbg_qk(
 
 
 def _store_dbg_qk_exp(
-    DBG_TENSORS,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
     sbm: SbufManager,
     bufs: AttnInternalBuffers,
-    fa_ctx,
-    btc,
+    fa_ctx: FATileContext,
+    btc: BatchTileContext,
 ):
     """Store the post-exp scores (bufs.qk_io_type) into DBG_QK_EXP. Shared by the swap and unswapped
     paths — both hold exp in [s_prior, s_active_bqh] layout at this point.
@@ -6260,7 +7313,7 @@ def _store_dbg_qk_exp(
     """
     if DBG_TENSORS and not atp.use_online_softmax and not (cfg.strided_mm1 and atp.bs != atp.bs_per_nc):
         bqh_offset = btc.tile_batch_offset * atp.s_active_qh
-        if _use_pv_swapped_layout(atp, cfg, sbm, fa_ctx, TC) and atp.qk_swapped:
+        if _use_pv_swapped_layout(atp=atp, cfg=cfg, sbm=sbm, fa_ctx=fa_ctx, TC=TC) and atp.qk_swapped:
             # Swapped-PV keeps qk_io_type batch-major [bs, tile_n_sprior, q_width]; reorder to the
             # s_prior-major [p_max, tile_n_sprior, s_active_bqh] the debug tensor expects.
             qk_exp_src = (

@@ -23,8 +23,7 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 from nki.language import NKIObject
-
-from nkilib_src.nkilib.experimental import neurotile as nt
+from nkilib.experimental import neurotile as nt
 
 
 @dataclass(frozen=True)
@@ -50,6 +49,8 @@ class MLPConfig(NKIObject):
         Frozen=True is required for JAX tracing compatibility (kernel args
         must be hashable and immutable). Block-size fields (``K_BLK``,
         ``I_BLK``, ``H_BLK``, ``I_down_blk``) are derived in ``__post_init__``.
+        Construction accepts any positive ``K``, ``I`` and ``H``;
+        :func:`mlp_cte` checks the sizes it supports.
     """
 
     K: int
@@ -71,20 +72,19 @@ class MLPConfig(NKIObject):
     I_down_blk: int = field(init=False)
 
     def __post_init__(self):
-        assert self.I % self.tile_down_i == 0, (
-            f"I={self.I} must be divisible by tile_down_i={self.tile_down_i}. "
-            "Non-square transpose remainder not yet supported."
-        )
         # Derived block sizes for nt.blocks() construction. Use object.__setattr__ since
         # frozen=True blocks ordinary attribute assignment in __post_init__.
-        object.__setattr__(self, "K_BLK", nt.largest_divisor(self.K // self.tile_k, max_val=8))
+        # The sizes are checked by mlp_cte, not here: NeuronCompiler builds this config
+        # from sample sizes (3) to test kernel dispatch, so a size smaller than its tile
+        # gets a block size of 1.
+        object.__setattr__(self, "K_BLK", nt.largest_divisor(max(1, self.K // self.tile_k), max_val=8))
         object.__setattr__(self, "I_BLK", nt.largest_divisor(nt.ceiling_div(self.I, self.tile_i), max_val=4))
         object.__setattr__(
             self,
             "H_BLK",
-            nt.largest_divisor(self.H // self.tile_h, max_val=min(4, 8 // self.bxs_subtile_count)),
+            nt.largest_divisor(max(1, self.H // self.tile_h), max_val=min(4, 8 // self.bxs_subtile_count)),
         )
-        object.__setattr__(self, "I_down_blk", nt.largest_divisor(self.I // self.tile_down_i, max_val=4))
+        object.__setattr__(self, "I_down_blk", nt.largest_divisor(max(1, self.I // self.tile_down_i), max_val=4))
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +434,13 @@ def mlp_cte(
             output_blocks[m_batch] = out
         return output.reshape((B, S, H))
     """
+    # MLPConfig accepts any positive sizes; these are the ones this kernel supports.
+    assert config.K >= config.tile_k, f"K={config.K} must be at least tile_k={config.tile_k}."
+    assert config.H >= config.tile_h, f"H={config.H} must be at least tile_h={config.tile_h}."
+    assert config.I % config.tile_down_i == 0, (
+        f"I={config.I} must be divisible by tile_down_i={config.tile_down_i}. "
+        "Non-square transpose remainder not yet supported."
+    )
     assert len(x.shape) == 3, "x must be [B, S, H]"
     B, S, H = x.shape
     M = B * S

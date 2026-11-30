@@ -19,8 +19,8 @@ import json
 
 import nki.language as nl
 import numpy as np
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._quantize_mxfp8_utils import QUANT_SCHEME_WRAPX
-from nkilib_src.nkilib.experimental.quantize_mxfp8.quantize_mxfp8_torch import interleave_tensor
+from nkilib.experimental.mxfp_utils.mxfp8_utils._quantize_mxfp8_utils import QUANT_SCHEME_WRAPX
+from nkilib.experimental.quantize_mxfp8.quantize_mxfp8_torch import interleave_tensor
 
 from test.integration.nkilib.experimental.matmul_mxfp8.constants import (
     BYTES_PER_DTYPE,

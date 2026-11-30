@@ -40,19 +40,19 @@ from typing import final
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.kimi_k3.kda.kda_decode_batch_nki import kda_decode_batch
-from nkilib_src.nkilib.experimental.kimi_k3.kda.kda_decode_batch_nki_torch import (
+from nkilib.experimental.kimi_k3.kda.kda_decode_batch_nki import kda_decode_batch
+from nkilib.experimental.kimi_k3.kda.kda_decode_batch_nki_torch import (
     kda_decode_batch_torch_ref,
 )
-from nkilib_src.nkilib.experimental.kimi_k3.kda.kda_decode_nki import kda_decode_step
-from nkilib_src.nkilib.experimental.kimi_k3.kda.kda_decode_nki_torch import (
+from nkilib.experimental.kimi_k3.kda.kda_decode_nki import kda_decode_step
+from nkilib.experimental.kimi_k3.kda.kda_decode_nki_torch import (
     kda_decode_step_torch_ref,
 )
-from nkilib_src.nkilib.experimental.kimi_k3.kda.kda_prefill_nki import (
+from nkilib.experimental.kimi_k3.kda.kda_prefill_nki import (
     build_constant_masks,
     kda_prefill,
 )
-from nkilib_src.nkilib.experimental.kimi_k3.kda.kda_prefill_nki_torch import (
+from nkilib.experimental.kimi_k3.kda.kda_prefill_nki_torch import (
     kda_prefill_torch_ref,
 )
 

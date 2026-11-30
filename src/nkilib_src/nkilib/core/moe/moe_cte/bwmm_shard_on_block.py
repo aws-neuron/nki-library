@@ -15,7 +15,7 @@
 """This file implements blockwise matrix multiplication for MoE layers with block-level sharding strategies. The kernel processes tokens through expert-specific projections using static and dynamic loop structures for optimal performance."""
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 import nki
 import nki.isa as nisa
@@ -23,7 +23,8 @@ import nki.language as nl
 
 from ...utils import common_types
 from ...utils.kernel_assert import kernel_assert
-from ...utils.kernel_helpers import get_program_sharding_info
+from ...utils.kernel_helpers import div_ceil, get_program_sharding_info
+from ...utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 from .moe_cte_utils import (
     DVE_CHANNELS_PER_BANK,
     N_PSUM_BANKS,
@@ -36,9 +37,7 @@ from .moe_cte_utils import (
     SkipMode,
     calculate_expert_affinities,
     compute_intermediate_states,
-    div_ceil,
     load_block_expert,
-    stream_shuffle_broadcast,
 )
 
 BLOCK_PARALLEL_FACTOR = 3
@@ -46,23 +45,6 @@ GUP_LOAD_COALESCE_FACTOR = 2
 GUP_PROJ_DIM = 2
 _CHUNKED_I_TP_THRESHOLD = 1024  # I_TP sizes above this use chunked tiling to reduce SBUF pressure
 _I_TP_CHUNK_SIZE = 512  # Maximum chunk size for I_TP tiling in the chunked path
-
-
-@dataclass
-class DimensionSizes(nl.NKIObject):
-    B: int  # Block size (tokens per block)
-    H: int  # Hidden dimension size
-    T: int  # Total number of input tokens
-    E: int  # Number of experts
-    N: int  # Total number of blocks
-    I_TP: int  # Intermediate size divided by tensor parallelism degree
-
-    def __post_init__(self):
-        self.h_tile_count = div_ceil(self.H, PSUM_SIZE)
-        self.h_subtile_count = PSUM_SIZE // TILE_SIZE
-        self.h_subtile_count_gup = PSUM_SIZE // TILE_SIZE // GUP_LOAD_COALESCE_FACTOR
-        self.gup_tile_count = div_ceil(self.I_TP, TILE_SIZE)
-        self.n_psum_tile_count = div_ceil(self.B, PSUM_SIZE)
 
 
 @nki.jit
@@ -74,21 +56,21 @@ def bwmm_shard_on_block(
     block_size: int,
     token_position_to_id: nl.NkiTensor,
     block_to_expert: nl.NkiTensor,
-    gate_and_up_proj_bias: Optional[nl.NkiTensor] = None,
-    down_proj_bias: Optional[nl.NkiTensor] = None,
-    gate_up_proj_scale: Optional[nl.NkiTensor] = None,
-    down_proj_scale: Optional[nl.NkiTensor] = None,
-    down_activations: Optional[nl.NkiTensor] = None,
+    gate_and_up_proj_bias: nl.NkiTensor | None = None,
+    down_proj_bias: nl.NkiTensor | None = None,
+    gate_up_proj_scale: nl.NkiTensor | None = None,
+    down_proj_scale: nl.NkiTensor | None = None,
+    down_activations: nl.NkiTensor | None = None,
     activation_function: common_types.ActFnType = common_types.ActFnType.SiLU,
     skip_dma: SkipMode = SkipMode(False, False),
     compute_dtype: Any = nl.bfloat16,
     is_tensor_update_accumulating: bool = True,
     expert_affinities_scaling_mode: common_types.ExpertAffinityScaleMode = common_types.ExpertAffinityScaleMode.POST_SCALE,
     n_block_per_iter: int = 1,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
     block_sharding_strategy: BlockShardStrategy = BlockShardStrategy.PING_PONG,
 ):
     """
@@ -119,8 +101,10 @@ def bwmm_shard_on_block(
         block_to_expert (nl.NkiTensor): [N, 1], Expert assignment for each block in HBM
         gate_and_up_proj_bias (nl.NkiTensor, optional): [E, 2, I_TP], Bias terms for gate/up projections in HBM
         down_proj_bias (nl.NkiTensor, optional): [E, 1, H], Bias terms for down projection in HBM
-        gate_up_proj_scale (nl.NkiTensor, optional): [E, 1, 2*I_TP], Dequantization scales for gate/up weights in HBM
-        down_proj_scale (nl.NkiTensor, optional): [E, 1, H], Dequantization scales for down weights in HBM
+        gate_up_proj_scale (nl.NkiTensor, optional): [E, 1, 2*I_TP], Per-channel FP8 dequantization scales for the
+            gate (first I_TP) and up (last I_TP) weights in HBM. Give it together with down_proj_scale.
+        down_proj_scale (nl.NkiTensor, optional): [E, 1, H], Per-channel FP8 dequantization scales for the down
+            weights in HBM. Give it together with gate_up_proj_scale.
         down_activations (nl.NkiTensor, optional): [N, B, H], Storage for intermediate activations in HBM
         activation_function (ActFnType): Activation function type (SiLU, GELU, etc.)
         skip_dma (SkipMode): DMA skip configuration for memory optimization
@@ -143,7 +127,9 @@ def bwmm_shard_on_block(
         - Currently only supports PING_PONG block sharding strategy
         - Static loop processes N-E blocks with compile-time optimizations
         - Dynamic loop handles remaining blocks with early-exit capability
-        - Supports FP8 quantization with dequantization scales
+        - FP8 weights take per-channel scales. The gate/up scale multiplies each projection as it leaves PSUM,
+          before the bias and clamps; the down scale multiplies the down projection, before the bias and the
+          expert affinity. Per-tensor and block scales are not supported.
         - Expert affinity scaling modes: PRE_SCALE, POST_SCALE, PRE_SCALE_DELAYED
         - Multi-shard execution requires num_shards == 2 for accumulation
 
@@ -162,15 +148,15 @@ def bwmm_shard_on_block(
             token_ids = token_position_to_id[block_idx * B : (block_idx + 1) * B]
             hidden = hidden_states[token_ids]  # [B, H]
 
-            # Gate and Up projections
-            gate_proj = hidden @ gup_weights[:, 0, :]  # [B, I_TP]
-            up_proj = hidden @ gup_weights[:, 1, :]    # [B, I_TP]
+            # Gate and Up projections (gate_up_scale = 1 without FP8 scales)
+            gate_proj = (hidden @ gup_weights[:, 0, :]) * gate_up_scale[expert_id, 0, :I_TP]  # [B, I_TP]
+            up_proj = (hidden @ gup_weights[:, 1, :]) * gate_up_scale[expert_id, 0, I_TP:]    # [B, I_TP]
 
             # Apply activation and element-wise multiply
             intermediate = activation_fn(gate_proj) * up_proj  # [B, I_TP]
 
-            # Down projection
-            block_output = intermediate @ down_weights  # [B, H]
+            # Down projection (down_scale = 1 without FP8 scales)
+            block_output = (intermediate @ down_weights) * down_scale[expert_id, 0, :]  # [B, H]
 
             # Scale by expert affinity and accumulate
             affinities = expert_affinities_masked[token_ids, expert_id]
@@ -179,14 +165,16 @@ def bwmm_shard_on_block(
         return output
     """
     kernel_assert(
-        block_sharding_strategy == BlockShardStrategy.PING_PONG, "Currently only support PING-PONG sharding strategy"
+        block_sharding_strategy == BlockShardStrategy.PING_PONG,
+        f"Currently only support PING-PONG sharding strategy ({block_sharding_strategy=})",
     )
     kernel_assert(
-        block_sharding_strategy == BlockShardStrategy.PING_PONG, "Currently only support PING-PONG sharding strategy"
+        block_sharding_strategy == BlockShardStrategy.PING_PONG,
+        f"Currently only support PING-PONG sharding strategy ({block_sharding_strategy=})",
     )
     kernel_assert(
         expert_affinities_scaling_mode != common_types.ExpertAffinityScaleMode.PRE_SCALE_DELAYED,
-        "Currently ExpertAffinityScaleMode PRE_SCALE_DELAYED is not support ",
+        f"Currently ExpertAffinityScaleMode PRE_SCALE_DELAYED is not support ({expert_affinities_scaling_mode=})",
     )
     # Infer configurations from the input shapes
     T, H = hidden_states.shape
@@ -195,6 +183,19 @@ def bwmm_shard_on_block(
     N = token_position_to_id.shape[0] // B
     NUM_TILES = B // TILE_SIZE
     shard_strat = block_sharding_strategy
+
+    gate_up_scale_shape = None if gate_up_proj_scale is None else gate_up_proj_scale.shape
+    down_scale_shape = None if down_proj_scale is None else down_proj_scale.shape
+    kernel_assert(
+        (gate_up_scale_shape is None) == (down_scale_shape is None),
+        f"FP8 weights need both gate_up_proj_scale and down_proj_scale ({gate_up_scale_shape=}, {down_scale_shape=})",
+    )
+    if gate_up_scale_shape is not None:
+        kernel_assert(
+            tuple(gate_up_scale_shape) == (E, 1, 2 * I_TP) and tuple(down_scale_shape) == (E, 1, H),
+            f"Only per-channel FP8 scales are supported: gate_up_proj_scale {(E, 1, 2 * I_TP)} and down_proj_scale "
+            f"{(E, 1, H)} for E={E}, I_TP={I_TP}, H={H} ({gate_up_scale_shape=}, {down_scale_shape=})",
+        )
 
     weights_dtype = compute_dtype
     _, num_shards, shard_id = get_program_sharding_info()
@@ -235,12 +236,12 @@ def bwmm_shard_on_block(
     if is_tensor_update_accumulating:
         output = nl.ndarray((dims.T, 2, dims.H), dtype=hidden_states.dtype, buffer=nl.shared_hbm)
         bwmm_output_initialization(output, shard_id=shard_id)
+        # Let the zeroing land before any block reads its tokens' running sums back
+        if num_shards == 2:
+            nisa.core_barrier(output, (0, 1))
     else:
         output = nl.ndarray((dims.T, dims.H), dtype=hidden_states.dtype, buffer=nl.shared_hbm)
 
-    # Placeholder for FP8
-    gup_scale = None
-    down_scale = None
     n_blocks_per_shard = div_ceil(NUM_STATIC_BLOCKS, num_shards)
     # Actual number of valid blocks for this shard under interleaved distribution
     n_blocks_this_shard = div_ceil(max(NUM_STATIC_BLOCKS - shard_id, 0), num_shards)
@@ -274,7 +275,7 @@ def bwmm_shard_on_block(
             down_weights_load_dst_lst.append(nl.ndarray((TILE_SIZE, H), dtype=weights_dtype, buffer=nl.sbuf))
 
         is_weight_same_as_prev_hbm = compute_same_weights_block_parallel_hbm(
-            N, block_to_expert=block_to_expert, num_shards=num_shards, shard_id=shard_id, shard_strat=shard_strat
+            N=N, block_to_expert=block_to_expert, num_shards=num_shards, shard_id=shard_id, shard_strat=shard_strat
         )
 
         on_false = nl.ndarray((1, n_blocks_per_shard), dtype=nl.int32, buffer=nl.sbuf)
@@ -313,7 +314,7 @@ def bwmm_shard_on_block(
         block_psum_tiles = div_ceil(B, PSUM_SIZE)
         free_size = min(PSUM_SIZE, B)
         block_hidden_states_T_lst = []
-        for k_ in range(BLOCK_PARALLEL_FACTOR):
+        for block_parallel_idx in range(BLOCK_PARALLEL_FACTOR):
             outer_lst = []
             for h_tile_idx in range(dims.h_tile_count):
                 inner_lst = []
@@ -330,9 +331,11 @@ def bwmm_shard_on_block(
             block_idx = 2 * linear_idx + shard_id
 
             if block_idx < N:
-                shared_block_idx = shard_strat2blk_idx(shard_strat, outer_block_iter, inner_block_iter)
+                shared_block_idx = shard_strat2blk_idx(
+                    shard_strat=shard_strat, outer_block_iter=outer_block_iter, inner_block_iter=inner_block_iter
+                )
                 local_block_idx = shared_block_idx + shard_strat2new_blk_idx_offset(
-                    shard_id, shard_strat, n_blocks_per_shard
+                    shard_id=shard_id, shard_strat=shard_strat, n_blocks_per_shard=n_blocks_per_shard
                 )
 
                 offset = local_block_idx * B
@@ -347,7 +350,7 @@ def bwmm_shard_on_block(
                     v_expert = nl.ndarray((TILE_SIZE, 1), dtype=nl.int32, buffer=nl.sbuf)
                     block_expert = load_block_expert(block_to_expert, local_block_idx)
                     shuffle_mask = [0] * DVE_CHANNELS_PER_BANK
-                    for channel_idx in range(4):
+                    for channel_idx in range(TILE_SIZE // DVE_CHANNELS_PER_BANK):
                         nisa.nc_stream_shuffle(
                             dst=v_expert[
                                 DVE_CHANNELS_PER_BANK * channel_idx : DVE_CHANNELS_PER_BANK * (channel_idx + 1), 0:1
@@ -394,7 +397,6 @@ def bwmm_shard_on_block(
                             oob_mode=nisa.oob_mode.skip if skip_dma.skip_token else nisa.oob_mode.error,
                         )
 
-                        # Cast to float32
                         nisa.tensor_copy(
                             dst=expert_affinity_f32_lst[token_tile_idx][0:TILE_SIZE, 0:1],
                             src=expert_affinity_dtype[0:TILE_SIZE, 0:1],
@@ -441,7 +443,7 @@ def bwmm_shard_on_block(
                     # ═══════════════════════════════════════════════════════════════════════
                     # PROCESS H_TILES IN PAIRS (fill 8 banks, then copy 8 banks)
                     # ═══════════════════════════════════════════════════════════════════════
-                    num_pairs = (dims.h_tile_count + 1) // 2
+                    num_pairs = div_ceil(dims.h_tile_count, 2)
 
                     for h_tile_pair in range(num_pairs):
                         h_tile_0 = h_tile_pair * 2  # Even h_tile → Set 0
@@ -512,9 +514,11 @@ def bwmm_shard_on_block(
             linear_idx = outer_block_iter * BLOCK_PARALLEL_FACTOR + inner_block_iter
             block_idx = 2 * linear_idx + shard_id
             if block_idx < N:
-                shared_block_idx = shard_strat2blk_idx(shard_strat, outer_block_iter, inner_block_iter)
+                shared_block_idx = shard_strat2blk_idx(
+                    shard_strat=shard_strat, outer_block_iter=outer_block_iter, inner_block_iter=inner_block_iter
+                )
                 local_block_idx = shared_block_idx + shard_strat2new_blk_idx_offset(
-                    shard_id, shard_strat, n_blocks_per_shard
+                    shard_id=shard_id, shard_strat=shard_strat, n_blocks_per_shard=n_blocks_per_shard
                 )
                 block_expert = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
                 nisa.tensor_copy(
@@ -525,16 +529,27 @@ def bwmm_shard_on_block(
 
                 # load bias
                 if cfg.linear_bias:
-                    gate_up_bias_T = load_and_transpose_gup_bias(inps, dims, cfg, real_expert, skip_dma)
+                    gate_up_bias_T = load_and_transpose_gup_bias(
+                        inps=inps, dims=dims, cfg=cfg, block_expert=real_expert, skip_dma=skip_dma
+                    )
+
+                # Index the scales by real_expert, not block_expert: under skip_weight a block that reuses the
+                # previous block's weights has block_expert set to E, but still needs its own expert's scales.
+                if cfg.is_quant:
+                    gup_scale = _load_gate_up_scale(gate_up_proj_scale, dims, real_expert, skip_dma)
+                    down_scale = _load_down_scale(down_proj_scale, dims, real_expert, skip_dma)
+                else:
+                    gup_scale = None
+                    down_scale = None
 
                 if block_idx != shard_id:
                     block_old = (
                         bwmm_load_old_block(
-                            output,
-                            token_indices_lst[inner_block_iter],
-                            NUM_TILES,
-                            compute_dtype,
-                            skip_dma,
+                            output=output,
+                            token_indices=token_indices_lst[inner_block_iter],
+                            NUM_TILES=NUM_TILES,
+                            dtype=compute_dtype,
+                            skip_dma=skip_dma,
                             shard_id=shard_id,
                         )
                         if is_tensor_update_accumulating
@@ -554,11 +569,19 @@ def bwmm_shard_on_block(
 
                 if not USE_CHUNKED_I_TP:
                     gup_weights = load_gate_up_proj_weights(
-                        gate_up_proj_weight, block_expert, weights_dtype, skip_dma, load_dst=gup_weights_load_dst_lst
+                        gate_up_proj_weight=gate_up_proj_weight,
+                        block_expert=block_expert,
+                        compute_dtype=weights_dtype,
+                        skip_dma=skip_dma,
+                        load_dst=gup_weights_load_dst_lst,
                     )
 
                     dp_weights = load_down_proj_weight(
-                        down_proj_weight, block_expert, weights_dtype, skip_dma, load_dst=down_weights_load_dst_lst
+                        down_proj_weight=down_proj_weight,
+                        block_expert=block_expert,
+                        compute_dtype=weights_dtype,
+                        skip_dma=skip_dma,
+                        load_dst=down_weights_load_dst_lst,
                     )
 
                     gate_and_up_proj_states_lst_psum = []
@@ -616,15 +639,31 @@ def bwmm_shard_on_block(
                                             num_valid_k = min(TILE_SIZE, I_TP - TILE_SIZE * prev_tile)
                                             for projection_idx in range(GUP_PROJ_DIM):
                                                 for batch_tile_idx in range(dims.n_psum_tile_count):
-                                                    nisa.tensor_copy(
-                                                        dst=gate_and_up_proj_states_lst_sbuf[projection_idx][
-                                                            batch_tile_idx
-                                                        ][prev_tile][0:num_valid_k, nl.ds(0, free_size)],
-                                                        src=gate_and_up_proj_states_lst_psum[projection_idx][
-                                                            batch_tile_idx
-                                                        ][prev_tile][0:num_valid_k, nl.ds(0, free_size)],
-                                                        engine=nisa.scalar_engine,
-                                                    )
+                                                    if gup_scale is not None:
+                                                        # Dequantize on the way out of PSUM, before the bias and clamps
+                                                        nisa.tensor_scalar(
+                                                            dst=gate_and_up_proj_states_lst_sbuf[projection_idx][
+                                                                batch_tile_idx
+                                                            ][prev_tile][0:num_valid_k, nl.ds(0, free_size)],
+                                                            data=gate_and_up_proj_states_lst_psum[projection_idx][
+                                                                batch_tile_idx
+                                                            ][prev_tile][0:num_valid_k, nl.ds(0, free_size)],
+                                                            op0=nl.multiply,
+                                                            operand0=gup_scale[projection_idx][
+                                                                0:num_valid_k, prev_tile : prev_tile + 1
+                                                            ],
+                                                            engine=nisa.scalar_engine,
+                                                        )
+                                                    else:
+                                                        nisa.tensor_copy(
+                                                            dst=gate_and_up_proj_states_lst_sbuf[projection_idx][
+                                                                batch_tile_idx
+                                                            ][prev_tile][0:num_valid_k, nl.ds(0, free_size)],
+                                                            src=gate_and_up_proj_states_lst_psum[projection_idx][
+                                                                batch_tile_idx
+                                                            ][prev_tile][0:num_valid_k, nl.ds(0, free_size)],
+                                                            engine=nisa.scalar_engine,
+                                                        )
                                                     if cfg.linear_bias:
                                                         nisa.tensor_tensor(
                                                             dst=gate_and_up_proj_states_lst_sbuf[projection_idx][
@@ -633,13 +672,13 @@ def bwmm_shard_on_block(
                                                             data1=gate_and_up_proj_states_lst_sbuf[projection_idx][
                                                                 batch_tile_idx
                                                             ][prev_tile][0:TILE_SIZE, nl.ds(0, free_size)],
-                                                            data2=gate_up_bias_T.ap(
-                                                                pattern=[
-                                                                    [2 * dims.gup_tile_count, TILE_SIZE],
-                                                                    [0, free_size],
-                                                                ],
-                                                                offset=prev_tile * 2 + projection_idx,
-                                                            ),
+                                                            data2=gate_up_bias_T[
+                                                                0:TILE_SIZE,
+                                                                prev_tile * GUP_PROJ_DIM + projection_idx : prev_tile
+                                                                * GUP_PROJ_DIM
+                                                                + projection_idx
+                                                                + 1,
+                                                            ].broadcast(1, free_size),
                                                             op=nl.add,
                                                         )
 
@@ -658,34 +697,38 @@ def bwmm_shard_on_block(
                                                             nl.ds(TILE_SIZE * i_tile_idx, num_valid_k),
                                                         ],
                                                         moving=block_hidden_states_T_lst[inner_block_iter][h_tile_idx][
-                                                            h_subtile_idx * 2 + op_idx
+                                                            h_subtile_idx * GUP_LOAD_COALESCE_FACTOR + op_idx
                                                         ][0:TILE_SIZE, batch_tile_idx, nl.ds(0, free_size)],
                                                     )
 
-                    _clip_gate_up_projections(gate_and_up_proj_states_lst_sbuf, dims, cfg, free_size)
+                    _clip_gate_up_projections(
+                        gate_and_up_proj_states_lst_sbuf=gate_and_up_proj_states_lst_sbuf,
+                        dims=dims,
+                        cfg=cfg,
+                        free_size=free_size,
+                    )
 
                     # TODO: PRE_SCALE_DELAYED support is still under development
                     expert_affinity_T_broadcasted = None
 
                     intermediate_states = compute_intermediate_states(
-                        gate_and_up_proj_states_lst_sbuf,
-                        B,
-                        I_TP,
-                        compute_dtype,
+                        gate_and_up_proj_states=gate_and_up_proj_states_lst_sbuf,
+                        B=B,
+                        I_TP=I_TP,
+                        dtype=compute_dtype,
                         activation_function=activation_function,
                         expert_affinity_T_broadcasted=expert_affinity_T_broadcasted,
-                        gup_scale=gup_scale,
                     )
 
                     expert_affinity_f32 = (
                         calculate_expert_affinities(
-                            expert_affinities_masked,
-                            token_indices_lst[inner_block_iter],
-                            real_expert,
-                            E,
-                            NUM_TILES,
-                            compute_dtype,
-                            skip_dma,
+                            expert_affinities_masked=expert_affinities_masked,
+                            token_indices=token_indices_lst[inner_block_iter],
+                            block_expert=real_expert,
+                            E=E,
+                            NUM_TILES=NUM_TILES,
+                            dtype=compute_dtype,
+                            skip_dma=skip_dma,
                         )
                         if expert_affinities_scaling_mode == common_types.ExpertAffinityScaleMode.POST_SCALE
                         else None
@@ -693,20 +736,22 @@ def bwmm_shard_on_block(
                     down_activations = None
 
                     if cfg.linear_bias:
-                        down_bias_broadcasted = load_and_broadcast_down_bias(inps, dims, cfg, real_expert, skip_dma)
+                        down_bias_broadcasted = load_and_broadcast_down_bias(
+                            inps=inps, dims=dims, cfg=cfg, block_expert=real_expert, skip_dma=skip_dma
+                        )
                     else:
                         down_bias_broadcasted = None
 
                     block_new_lst = compute_block_output(
-                        intermediate_states,
-                        dp_weights,
-                        expert_affinity_f32,
-                        block_old,
-                        down_activations,
-                        local_block_idx,
-                        H,
-                        I_TP,
-                        NUM_TILES,
+                        intermediate_states=intermediate_states,
+                        dp_weights=dp_weights,
+                        expert_affinity=expert_affinity_f32,
+                        block_old=block_old,
+                        down_activations=down_activations,
+                        block_idx=local_block_idx,
+                        H=H,
+                        I_TP=I_TP,
+                        NUM_TILES=NUM_TILES,
                         output_dtype=output.dtype,
                         down_bias_broadcasted=down_bias_broadcasted,
                         is_tensor_update_accumulating=is_tensor_update_accumulating,
@@ -772,13 +817,15 @@ def bwmm_shard_on_block(
 
                                         # gate_up_proj_weight: [E, H, 2, I_TP]
                                         # Access: [expert, h_offset:h_offset+num_h, projection_idx, i_chunk_start:i_chunk_end]
-                                        offset = h_offset * (2 * I_TP_w) + projection_idx * I_TP_w + i_chunk_start
+                                        offset = (
+                                            h_offset * (GUP_PROJ_DIM * I_TP_w) + projection_idx * I_TP_w + i_chunk_start
+                                        )
 
                                         nisa.dma_copy(
                                             dst=chunk_weights[h_tile_idx][w_idx][0:num_h, 0:chunk_i_tp],
                                             src=gate_up_proj_weight.ap(
                                                 pattern=[
-                                                    [2 * I_TP_w, num_h],
+                                                    [GUP_PROJ_DIM * I_TP_w, num_h],
                                                     [1, chunk_i_tp],
                                                 ],
                                                 offset=offset,
@@ -822,25 +869,54 @@ def bwmm_shard_on_block(
                                                     ][0:TILE_SIZE, batch_tile_idx, nl.ds(0, free_size)],
                                                 )
 
-                            # Copy psum → sbuf (+ optional bias)
+                            # Copy psum → sbuf (FP8: dequantize first, then the optional bias)
                             for local_i_idx in range(chunk_n_tiles):
                                 global_i_idx = i_chunk_idx * I_TP_CHUNK_TILES + local_i_idx
                                 num_i = min(TILE_SIZE, chunk_i_tp - TILE_SIZE * local_i_idx)
                                 for batch_tile_idx in range(dims.n_psum_tile_count):
-                                    if cfg.linear_bias:
+                                    if cfg.linear_bias and gup_scale is not None:
+                                        nisa.scalar_tensor_tensor(
+                                            dst=gate_and_up_proj_states_lst_sbuf[projection_idx][batch_tile_idx][
+                                                global_i_idx
+                                            ][0:num_i, nl.ds(0, free_size)],
+                                            data=chunk_psum[batch_tile_idx][local_i_idx][0:num_i, nl.ds(0, free_size)],
+                                            op0=nl.multiply,
+                                            operand0=gup_scale[projection_idx][
+                                                0:num_i, global_i_idx : global_i_idx + 1
+                                            ],
+                                            op1=nl.add,
+                                            operand1=gate_up_bias_T[
+                                                0:num_i,
+                                                global_i_idx * 2 + projection_idx : global_i_idx * 2
+                                                + projection_idx
+                                                + 1,
+                                            ].broadcast(1, free_size),
+                                        )
+                                    elif cfg.linear_bias:
                                         nisa.tensor_tensor(
                                             dst=gate_and_up_proj_states_lst_sbuf[projection_idx][batch_tile_idx][
                                                 global_i_idx
                                             ][0:num_i, nl.ds(0, free_size)],
                                             data1=chunk_psum[batch_tile_idx][local_i_idx][0:num_i, nl.ds(0, free_size)],
-                                            data2=gate_up_bias_T.ap(
-                                                pattern=[
-                                                    [2 * dims.gup_tile_count, num_i],
-                                                    [0, free_size],
-                                                ],
-                                                offset=global_i_idx * 2 + projection_idx,
-                                            ),
+                                            data2=gate_up_bias_T[
+                                                0:num_i,
+                                                global_i_idx * GUP_PROJ_DIM + projection_idx : global_i_idx
+                                                * GUP_PROJ_DIM
+                                                + projection_idx
+                                                + 1,
+                                            ].broadcast(1, free_size),
                                             op=nl.add,
+                                        )
+                                    elif gup_scale is not None:
+                                        nisa.tensor_scalar(
+                                            dst=gate_and_up_proj_states_lst_sbuf[projection_idx][batch_tile_idx][
+                                                global_i_idx
+                                            ][0:num_i, nl.ds(0, free_size)],
+                                            data=chunk_psum[batch_tile_idx][local_i_idx][0:num_i, nl.ds(0, free_size)],
+                                            op0=nl.multiply,
+                                            operand0=gup_scale[projection_idx][
+                                                0:num_i, global_i_idx : global_i_idx + 1
+                                            ],
                                         )
                                     else:
                                         nisa.tensor_copy(
@@ -850,7 +926,12 @@ def bwmm_shard_on_block(
                                             src=chunk_psum[batch_tile_idx][local_i_idx][0:num_i, nl.ds(0, free_size)],
                                         )
 
-                    _clip_gate_up_projections(gate_and_up_proj_states_lst_sbuf, dims, cfg, free_size)
+                    _clip_gate_up_projections(
+                        gate_and_up_proj_states_lst_sbuf=gate_and_up_proj_states_lst_sbuf,
+                        dims=dims,
+                        cfg=cfg,
+                        free_size=free_size,
+                    )
 
                     # TODO: PRE_SCALE_DELAYED support is still under development
                     expert_affinity_T_broadcasted = None
@@ -860,13 +941,13 @@ def bwmm_shard_on_block(
                     # ───────────────────────────────────────────────────────────────
                     expert_affinity_f32 = (
                         calculate_expert_affinities(
-                            expert_affinities_masked,
-                            token_indices_lst[inner_block_iter],
-                            real_expert,
-                            E,
-                            NUM_TILES,
-                            compute_dtype,
-                            skip_dma,
+                            expert_affinities_masked=expert_affinities_masked,
+                            token_indices=token_indices_lst[inner_block_iter],
+                            block_expert=real_expert,
+                            E=E,
+                            NUM_TILES=NUM_TILES,
+                            dtype=compute_dtype,
+                            skip_dma=skip_dma,
                         )
                         if expert_affinities_scaling_mode == common_types.ExpertAffinityScaleMode.POST_SCALE
                         else None
@@ -874,7 +955,9 @@ def bwmm_shard_on_block(
                     down_activations = None
 
                     if cfg.linear_bias:
-                        down_bias_broadcasted = load_and_broadcast_down_bias(inps, dims, cfg, real_expert, skip_dma)
+                        down_bias_broadcasted = load_and_broadcast_down_bias(
+                            inps=inps, dims=dims, cfg=cfg, block_expert=real_expert, skip_dma=skip_dma
+                        )
                     else:
                         down_bias_broadcasted = None
 
@@ -908,13 +991,12 @@ def bwmm_shard_on_block(
                             chunk_gup_sbuf.append(n_lst)
 
                         chunk_intermediate = compute_intermediate_states(
-                            chunk_gup_sbuf,
-                            B,
-                            chunk_i_tp,
-                            compute_dtype,
+                            gate_and_up_proj_states=chunk_gup_sbuf,
+                            B=B,
+                            I_TP=chunk_i_tp,
+                            dtype=compute_dtype,
                             activation_function=activation_function,
                             expert_affinity_T_broadcasted=expert_affinity_T_broadcasted,
-                            gup_scale=gup_scale,
                         )
 
                         # Load down_proj weights for this chunk
@@ -941,15 +1023,15 @@ def bwmm_shard_on_block(
 
                         # Down projection for this chunk — plain accumulation (no affinity/bias yet)
                         block_new_lst = compute_block_output(
-                            chunk_intermediate,
-                            chunk_dp_weights,
-                            None,
-                            block_old,
-                            down_activations,
-                            local_block_idx,
-                            H,
-                            chunk_i_tp,
-                            NUM_TILES,
+                            intermediate_states=chunk_intermediate,
+                            dp_weights=chunk_dp_weights,
+                            expert_affinity=None,
+                            block_old=block_old,
+                            down_activations=down_activations,
+                            block_idx=local_block_idx,
+                            H=H,
+                            I_TP=chunk_i_tp,
+                            NUM_TILES=NUM_TILES,
                             output_dtype=output.dtype,
                             down_bias_broadcasted=None,
                             is_tensor_update_accumulating=True,
@@ -1039,7 +1121,7 @@ def bwmm_shard_on_block(
 
     # final accumulation
     if is_tensor_update_accumulating and num_shards > 1:
-        kernel_assert(num_shards == 2, "only support reducing data from 2 shards")
+        kernel_assert(num_shards == 2, f"only support reducing data from 2 shards ({num_shards=})")
         reduce_tile_size = 128
         if skip_dma.skip_token:
             reduce_tiles = div_ceil(T, 128)
@@ -1056,12 +1138,43 @@ def bwmm_shard_on_block(
             nisa.core_barrier(output, (0, 1))
 
         if shard_id == 0:
-            reduce_outputs(output, zeros_dummy, nc0_tiles, reduce_tile_size, 0, H)
+            reduce_outputs(
+                output=output,
+                zeros=zeros_dummy,
+                num_tiles=nc0_tiles,
+                reduce_tile_size=reduce_tile_size,
+                offset=0,
+                dim_hidden=H,
+            )
 
         if shard_id == 1:
-            reduce_outputs(output, zeros_dummy, nc1_tiles, reduce_tile_size, nc0_tiles, H)
+            reduce_outputs(
+                output=output,
+                zeros=zeros_dummy,
+                num_tiles=nc1_tiles,
+                reduce_tile_size=reduce_tile_size,
+                offset=nc0_tiles,
+                dim_hidden=H,
+            )
 
     return output
+
+
+@dataclass
+class DimensionSizes(nl.NKIObject):
+    B: int  # Block size (tokens per block)
+    H: int  # Hidden dimension size
+    T: int  # Total number of input tokens
+    E: int  # Number of experts
+    N: int  # Total number of blocks
+    I_TP: int  # Intermediate size divided by tensor parallelism degree
+
+    def __post_init__(self):
+        self.h_tile_count = div_ceil(self.H, PSUM_SIZE)
+        self.h_subtile_count = PSUM_SIZE // TILE_SIZE
+        self.h_subtile_count_gup = PSUM_SIZE // TILE_SIZE // GUP_LOAD_COALESCE_FACTOR
+        self.gup_tile_count = div_ceil(self.I_TP, TILE_SIZE)
+        self.n_psum_tile_count = div_ceil(self.B, PSUM_SIZE)
 
 
 def compute_same_weights_block_parallel_hbm(
@@ -1087,9 +1200,9 @@ def compute_same_weights_block_parallel_hbm(
     Returns:
         nl.NkiTensor: Boolean mask indicating weight reuse opportunities
     """
-    kernel_assert(shard_strat == BlockShardStrategy.PING_PONG, "only support PING_PONG for right now")
+    kernel_assert(shard_strat == BlockShardStrategy.PING_PONG, f"only support PING_PONG for right now ({shard_strat=})")
     n_blocks_per_shard = div_ceil(N, num_shards)
-    n_tile_minus_1 = div_ceil(n_blocks_per_shard - 1, TILE_SIZE)
+    n_tile_excluding_last = div_ceil(n_blocks_per_shard - 1, TILE_SIZE)
     tile_size = min(TILE_SIZE, n_blocks_per_shard - 1)
 
     off_one_offset = 2
@@ -1101,17 +1214,17 @@ def compute_same_weights_block_parallel_hbm(
     max_linear_index = (N - shard_id - off_one_offset) // 2
     # Cap to ensure HBM store index j+1 stays within [0, n_blocks_per_shard)
     max_linear_index = min(max_linear_index, n_blocks_per_shard - 1)
-    num_full_rows = min(tile_size, max(0, max_linear_index // n_tile_minus_1))
-    num_acc_p_1 = num_full_rows
-    num_acc_f_1 = n_tile_minus_1 if num_full_rows > 0 else 0
+    num_full_rows = min(tile_size, max(0, max_linear_index // n_tile_excluding_last))
+    num_acc_p_full = num_full_rows
+    num_acc_f_full = n_tile_excluding_last if num_full_rows > 0 else 0
 
     if num_full_rows < tile_size and max_linear_index > 0:
-        num_partial_f = max_linear_index % n_tile_minus_1
-        num_acc_p_2 = 1 if num_partial_f > 0 else 0
-        num_acc_f_2 = num_partial_f
+        num_partial_f = max_linear_index % n_tile_excluding_last
+        num_acc_p_partial = 1 if num_partial_f > 0 else 0
+        num_acc_f_partial = num_partial_f
     else:
-        num_acc_p_2 = 0
-        num_acc_f_2 = 0
+        num_acc_p_partial = 0
+        num_acc_f_partial = 0
 
     # ----------------------------------------------------------------
     # Allocate SBUF tensors
@@ -1119,49 +1232,49 @@ def compute_same_weights_block_parallel_hbm(
     # Full-row tensors (partition dim always starts at 0)
     all_expert_indices = nl.ndarray(
         block_to_expert.ap(
-            pattern=[[2 * n_tile_minus_1, tile_size], [2, n_tile_minus_1]],
+            pattern=[[2 * n_tile_excluding_last, tile_size], [2, n_tile_excluding_last]],
             offset=shard_id,
         ).shape,
         dtype=nl.int32,
         buffer=nl.sbuf,
     )
-    all_expert_indices_off_one = nl.ndarray((tile_size, n_tile_minus_1), dtype=nl.int32, buffer=nl.sbuf)
-    is_weight_same_as_prev = nl.ndarray((tile_size, n_tile_minus_1), dtype=nl.uint8, buffer=nl.sbuf)
+    all_expert_indices_off_one = nl.ndarray((tile_size, n_tile_excluding_last), dtype=nl.int32, buffer=nl.sbuf)
+    is_weight_same_as_prev = nl.ndarray((tile_size, n_tile_excluding_last), dtype=nl.uint8, buffer=nl.sbuf)
 
     # Separate 1-row tensors for partial rows so partition dim always starts at 0
-    partial_expert_indices = nl.ndarray((1, n_tile_minus_1), dtype=nl.int32, buffer=nl.sbuf)
-    partial_expert_indices_off_one = nl.ndarray((1, n_tile_minus_1), dtype=nl.int32, buffer=nl.sbuf)
-    partial_is_weight_same = nl.ndarray((1, n_tile_minus_1), dtype=nl.uint8, buffer=nl.sbuf)
+    partial_expert_indices = nl.ndarray((1, n_tile_excluding_last), dtype=nl.int32, buffer=nl.sbuf)
+    partial_expert_indices_off_one = nl.ndarray((1, n_tile_excluding_last), dtype=nl.int32, buffer=nl.sbuf)
+    partial_is_weight_same = nl.ndarray((1, n_tile_excluding_last), dtype=nl.uint8, buffer=nl.sbuf)
 
     # ----------------------------------------------------------------
     # Load expert indices for current blocks
     # ----------------------------------------------------------------
     # Pattern 1 - Full rows:
-    #   Loads block_to_expert[shard_id + 2*n_tile_minus_1*p + 2*f]
-    #   for p in [0, num_acc_p_1), f in [0, num_acc_f_1)
-    if num_acc_p_1 > 0:
+    #   Loads block_to_expert[shard_id + 2*n_tile_excluding_last*p + 2*f]
+    #   for p in [0, num_acc_p_full), f in [0, num_acc_f_full)
+    if num_acc_p_full > 0:
         nisa.dma_copy(
-            dst=all_expert_indices[0:num_acc_p_1, 0:num_acc_f_1],
+            dst=all_expert_indices[0:num_acc_p_full, 0:num_acc_f_full],
             src=block_to_expert.ap(
                 pattern=[
-                    [2 * n_tile_minus_1, num_acc_p_1],
-                    [2, num_acc_f_1],
+                    [2 * n_tile_excluding_last, num_acc_p_full],
+                    [2, num_acc_f_full],
                 ],
                 offset=shard_id,
             ),
         )
 
     # Pattern 2 - Partial row into separate 1-row tensor:
-    #   Loads block_to_expert[shard_id + 2*n_tile_minus_1*num_full_rows + 2*f]
-    #   for f in [0, num_acc_f_2)
-    if num_acc_p_2 > 0:
-        partial_row_offset = shard_id + 2 * n_tile_minus_1 * num_full_rows
+    #   Loads block_to_expert[shard_id + 2*n_tile_excluding_last*num_full_rows + 2*f]
+    #   for f in [0, num_acc_f_partial)
+    if num_acc_p_partial > 0:
+        partial_row_offset = shard_id + 2 * n_tile_excluding_last * num_full_rows
         nisa.dma_copy(
-            dst=partial_expert_indices[0:1, 0:num_acc_f_2],
+            dst=partial_expert_indices[0:1, 0:num_acc_f_partial],
             src=block_to_expert.ap(
                 pattern=[
-                    [2 * n_tile_minus_1, 1],
-                    [2, num_acc_f_2],
+                    [2 * n_tile_excluding_last, 1],
+                    [2, num_acc_f_partial],
                 ],
                 offset=partial_row_offset,
             ),
@@ -1171,31 +1284,31 @@ def compute_same_weights_block_parallel_hbm(
     # Load expert indices for next blocks (offset by off_one_offset=2)
     # ----------------------------------------------------------------
     # Pattern 1 - Full rows:
-    #   Loads block_to_expert[shard_id + 2 + 2*n_tile_minus_1*p + 2*f]
-    #   for p in [0, num_acc_p_1), f in [0, num_acc_f_1)
-    if num_acc_p_1 > 0:
+    #   Loads block_to_expert[shard_id + 2 + 2*n_tile_excluding_last*p + 2*f]
+    #   for p in [0, num_acc_p_full), f in [0, num_acc_f_full)
+    if num_acc_p_full > 0:
         nisa.dma_copy(
-            dst=all_expert_indices_off_one[0:num_acc_p_1, 0:num_acc_f_1],
+            dst=all_expert_indices_off_one[0:num_acc_p_full, 0:num_acc_f_full],
             src=block_to_expert.ap(
                 pattern=[
-                    [2 * n_tile_minus_1, num_acc_p_1],
-                    [2, num_acc_f_1],
+                    [2 * n_tile_excluding_last, num_acc_p_full],
+                    [2, num_acc_f_full],
                 ],
                 offset=shard_id + off_one_offset,
             ),
         )
 
     # Pattern 2 - Partial row into separate 1-row tensor:
-    #   Loads block_to_expert[shard_id + 2 + 2*n_tile_minus_1*num_full_rows + 2*f]
-    #   for f in [0, num_acc_f_2)
-    if num_acc_p_2 > 0:
-        partial_row_offset_off_one = shard_id + off_one_offset + 2 * n_tile_minus_1 * num_full_rows
+    #   Loads block_to_expert[shard_id + 2 + 2*n_tile_excluding_last*num_full_rows + 2*f]
+    #   for f in [0, num_acc_f_partial)
+    if num_acc_p_partial > 0:
+        partial_row_offset_off_one = shard_id + off_one_offset + 2 * n_tile_excluding_last * num_full_rows
         nisa.dma_copy(
-            dst=partial_expert_indices_off_one[0:1, 0:num_acc_f_2],
+            dst=partial_expert_indices_off_one[0:1, 0:num_acc_f_partial],
             src=block_to_expert.ap(
                 pattern=[
-                    [2 * n_tile_minus_1, 1],
-                    [2, num_acc_f_2],
+                    [2 * n_tile_excluding_last, 1],
+                    [2, num_acc_f_partial],
                 ],
                 offset=partial_row_offset_off_one,
             ),
@@ -1205,25 +1318,25 @@ def compute_same_weights_block_parallel_hbm(
     # Compare: is expert[block j] == expert[block j+1]?
     # ----------------------------------------------------------------
     # Full rows
-    if num_acc_p_1 > 0:
+    if num_acc_p_full > 0:
         nisa.tensor_tensor(
-            data1=all_expert_indices[0:num_acc_p_1, 0:num_acc_f_1],
-            data2=all_expert_indices_off_one[0:num_acc_p_1, 0:num_acc_f_1],
+            data1=all_expert_indices[0:num_acc_p_full, 0:num_acc_f_full],
+            data2=all_expert_indices_off_one[0:num_acc_p_full, 0:num_acc_f_full],
             op=nl.equal,
-            dst=is_weight_same_as_prev[0:num_acc_p_1, 0:num_acc_f_1],
+            dst=is_weight_same_as_prev[0:num_acc_p_full, 0:num_acc_f_full],
         )
 
     # Partial row — operates on separate 1-row tensors (partition dim = 0)
-    if num_acc_p_2 > 0:
+    if num_acc_p_partial > 0:
         nisa.tensor_tensor(
-            data1=partial_expert_indices[0:1, 0:num_acc_f_2],
-            data2=partial_expert_indices_off_one[0:1, 0:num_acc_f_2],
+            data1=partial_expert_indices[0:1, 0:num_acc_f_partial],
+            data2=partial_expert_indices_off_one[0:1, 0:num_acc_f_partial],
             op=nl.equal,
-            dst=partial_is_weight_same[0:1, 0:num_acc_f_2],
+            dst=partial_is_weight_same[0:1, 0:num_acc_f_partial],
         )
 
     # Workaround alignment issue for the equal op
-    free_size = 4 - n_tile_minus_1 % 4
+    free_size = 4 - n_tile_excluding_last % 4
     zero_index = nl.ndarray((1, free_size), dtype=nl.uint8, buffer=nl.sbuf)
     nisa.memset(dst=zero_index, value=0)
 
@@ -1234,8 +1347,8 @@ def compute_same_weights_block_parallel_hbm(
     #   b=0: always 0 (first block cannot reuse)
     #   b=j+1: result of comparing block j with block j+1
     #
-    # SBUF 2D layout: linear index j = n_tile_minus_1 * p + f
-    #   => HBM index = j + 1 = n_tile_minus_1 * p + f + 1
+    # SBUF 2D layout: linear index j = n_tile_excluding_last * p + f
+    #   => HBM index = j + 1 = n_tile_excluding_last * p + f + 1
     #
     # We reuse the SAME counts from the compute phase so we only
     # store exactly what was computed — no separate HBM row counting.
@@ -1246,34 +1359,34 @@ def compute_same_weights_block_parallel_hbm(
     nisa.dma_copy(dst=is_weight_same_as_prev_hbm[0:1], src=zero_index[0:1, 0:1])
 
     # Store full rows:
-    #   HBM[n_tile_minus_1 * p + f + 1] = is_weight_same_as_prev[p, f]
-    #   for p in [0, num_acc_p_1), f in [0, num_acc_f_1)
-    if num_acc_p_1 > 0:
+    #   HBM[n_tile_excluding_last * p + f + 1] = is_weight_same_as_prev[p, f]
+    #   for p in [0, num_acc_p_full), f in [0, num_acc_f_full)
+    if num_acc_p_full > 0:
         nisa.dma_copy(
             dst=is_weight_same_as_prev_hbm.ap(
                 pattern=[
-                    [n_tile_minus_1, num_acc_p_1],
-                    [1, num_acc_f_1],
+                    [n_tile_excluding_last, num_acc_p_full],
+                    [1, num_acc_f_full],
                 ],
                 offset=1,
             ),
-            src=is_weight_same_as_prev[0:num_acc_p_1, 0:num_acc_f_1],
+            src=is_weight_same_as_prev[0:num_acc_p_full, 0:num_acc_f_full],
         )
 
     # Store partial row:
-    #   HBM[n_tile_minus_1 * num_full_rows + f + 1] = partial_is_weight_same[0, f]
-    #   for f in [0, num_acc_f_2)
-    if num_acc_p_2 > 0:
-        partial_row_offset_hbm = 1 + n_tile_minus_1 * num_full_rows
+    #   HBM[n_tile_excluding_last * num_full_rows + f + 1] = partial_is_weight_same[0, f]
+    #   for f in [0, num_acc_f_partial)
+    if num_acc_p_partial > 0:
+        partial_row_offset_hbm = 1 + n_tile_excluding_last * num_full_rows
         nisa.dma_copy(
             dst=is_weight_same_as_prev_hbm.ap(
                 pattern=[
-                    [n_tile_minus_1, 1],
-                    [1, num_acc_f_2],
+                    [n_tile_excluding_last, 1],
+                    [1, num_acc_f_partial],
                 ],
                 offset=partial_row_offset_hbm,
             ),
-            src=partial_is_weight_same[0:1, 0:num_acc_f_2],
+            src=partial_is_weight_same[0:1, 0:num_acc_f_partial],
         )
 
     return is_weight_same_as_prev_hbm
@@ -1282,9 +1395,9 @@ def compute_same_weights_block_parallel_hbm(
 def load_down_proj_weight(
     down_proj_weight: nl.NkiTensor,
     block_expert: nl.NkiTensor,
-    compute_dtype,
+    compute_dtype: nl.DType,
     skip_dma: SkipMode = SkipMode(),
-    load_dst: Optional[list] = None,
+    load_dst: list | None = None,
 ) -> list:
     """
     Load down projection weights.
@@ -1304,10 +1417,14 @@ def load_down_proj_weight(
         - Partial tiles are zero-padded
         - Uses scalar_offset for dynamic expert indexing
     """
-    kernel_assert(len(down_proj_weight.shape) == 3, "Unsupported down_proj_weight layout, should be [E, I_TP, H]")
+    kernel_assert(
+        len(down_proj_weight.shape) == 3,
+        f"Unsupported down_proj_weight layout, should be [E, I_TP, H] ({len(down_proj_weight.shape)=})",
+    )
     _, I_TP, H = down_proj_weight.shape
     kernel_assert(
-        I_TP % 16 == 0, "Vector DGE expects the partition dimension to be either 1 or a multiple of 16. Please pad it."
+        I_TP % 16 == 0,
+        f"Vector DGE expects the partition dimension to be either 1 or a multiple of 16. Please pad it ({I_TP=}).",
     )
 
     gup_n_tile = div_ceil(I_TP, TILE_SIZE)
@@ -1361,9 +1478,9 @@ def load_down_proj_weight(
 def load_gate_up_proj_weights(
     gate_up_proj_weight: nl.NkiTensor,
     block_expert: nl.NkiTensor,
-    compute_dtype,
+    compute_dtype: nl.DType,
     skip_dma: SkipMode = SkipMode(),
-    load_dst: Optional[list] = None,
+    load_dst: list | None = None,
 ) -> list:
     """
     Load gate and up projection weights.
@@ -1384,7 +1501,8 @@ def load_gate_up_proj_weights(
         - Uses scalar_offset for dynamic expert indexing
     """
     kernel_assert(
-        len(gate_up_proj_weight.shape) == 4, "Unsupported gate_up_proj_weight layout, should be [E, H, 2, I_TP]"
+        len(gate_up_proj_weight.shape) == 4,
+        f"Unsupported gate_up_proj_weight layout, should be [E, H, 2, I_TP] ({len(gate_up_proj_weight.shape)=})",
     )
 
     _, H, _, I_TP = gate_up_proj_weight.shape
@@ -1473,19 +1591,19 @@ def load_gate_up_proj_weights(
 
 
 def compute_block_output(
-    intermediate_states,
-    dp_weights,
-    expert_affinity,
-    block_old,
-    down_activations,
-    block_idx,
-    H,
-    I_TP,
-    NUM_TILES,
-    output_dtype,
-    is_tensor_update_accumulating,
-    down_bias_broadcasted=None,
-    down_scale=None,
+    intermediate_states: list[nl.NkiTensor],
+    dp_weights: list[nl.NkiTensor],
+    expert_affinity: list[nl.NkiTensor] | None,
+    block_old: list[nl.NkiTensor],
+    down_activations: nl.NkiTensor | None,
+    block_idx: int,
+    H: int,
+    I_TP: int,
+    NUM_TILES: int,
+    output_dtype: nl.DType,
+    is_tensor_update_accumulating: bool,
+    down_bias_broadcasted: nl.NkiTensor | None = None,
+    down_scale: nl.NkiTensor | None = None,
 ):
     """
     Compute block output with down projection and expert affinity scaling.
@@ -1523,9 +1641,9 @@ def compute_block_output(
         tmp = nl.ndarray((TILE_SIZE, H), dtype=output_dtype, buffer=nl.sbuf)
         nisa.memset(tmp, value=0.0)
         block_new_lst.append(tmp)
-    gup_n_tile = div_ceil(I_TP, TILE_SIZE)
+    gate_up_n_tile = div_ceil(I_TP, TILE_SIZE)
     h_i_upper = div_ceil(H, TOTAL_PSUM_SIZE)
-    H_NUM_PSUM_TILES = div_ceil(H, PSUM_SIZE)
+    h_num_psum_tiles = div_ceil(H, PSUM_SIZE)
     if down_bias_broadcasted is not None:
         kernel_assert(
             len(down_bias_broadcasted.shape) == 2,
@@ -1547,7 +1665,7 @@ def compute_block_output(
                 tmp = nl.ndarray((TILE_SIZE, PSUM_SIZE), dtype=nl.float32, buffer=buffer_type)
                 down_proj_psum_lst.append(tmp)
             for h_subtile_idx in range(N_PSUM_BANKS):
-                for i_tile_idx in range(gup_n_tile):
+                for i_tile_idx in range(gate_up_n_tile):
                     # Mask 1: H dimension - compute actual psum size
                     psum_start = TOTAL_PSUM_SIZE * h_tile_idx + PSUM_SIZE * h_subtile_idx
                     actual_psum_size = min(PSUM_SIZE, H - psum_start)
@@ -1568,7 +1686,7 @@ def compute_block_output(
                     if is_tensor_update_accumulating:
                         if down_scale is not None:
                             idx = (N_PSUM_BANKS * h_tile_idx) + h_subtile_idx
-                            if idx < H_NUM_PSUM_TILES:
+                            if idx < h_num_psum_tiles:
                                 nisa.tensor_tensor(
                                     dst=down_proj_psum_lst[h_subtile_idx][0:TILE_SIZE, 0:PSUM_SIZE],
                                     data1=down_proj_psum_lst[h_subtile_idx][0:TILE_SIZE, 0:PSUM_SIZE],
@@ -1599,7 +1717,7 @@ def compute_block_output(
                     else:
                         if down_scale is not None:
                             idx = (N_PSUM_BANKS * h_tile_idx) + h_subtile_idx
-                            if idx < H_NUM_PSUM_TILES:
+                            if idx < h_num_psum_tiles:
                                 nisa.tensor_tensor(
                                     dst=down_proj_psum_lst[h_subtile_idx][0:TILE_SIZE, 0:PSUM_SIZE],
                                     data1=down_proj_psum_lst[h_subtile_idx][0:TILE_SIZE, 0:PSUM_SIZE],
@@ -1628,7 +1746,7 @@ def compute_block_output(
                     if is_tensor_update_accumulating:
                         if down_scale is not None:
                             idx = (N_PSUM_BANKS * h_tile_idx) + h_subtile_idx
-                            if idx < H_NUM_PSUM_TILES:
+                            if idx < h_num_psum_tiles:
                                 nisa.tensor_tensor(
                                     dst=down_proj_psum_lst[h_subtile_idx][0:TILE_SIZE, 0:PSUM_SIZE],
                                     data1=down_proj_psum_lst[h_subtile_idx][0:TILE_SIZE, 0:PSUM_SIZE],
@@ -1645,7 +1763,7 @@ def compute_block_output(
                     else:
                         if down_scale is not None:
                             idx = (N_PSUM_BANKS * h_tile_idx) + h_subtile_idx
-                            if idx < H_NUM_PSUM_TILES:
+                            if idx < h_num_psum_tiles:
                                 nisa.tensor_tensor(
                                     dst=block_new_lst[token_tile_idx][
                                         0:TILE_SIZE,
@@ -1716,7 +1834,9 @@ def reduce_outputs(
         )
 
 
-def load_and_transpose_gup_bias(inps: InputTensors, dims: DimensionSizes, cfg: Configs, block_expert, skip_dma):
+def load_and_transpose_gup_bias(
+    inps: InputTensors, dims: DimensionSizes, cfg: Configs, block_expert: nl.NkiTensor, skip_dma: SkipMode
+):
     """
     Load and transpose gate/up projection bias for current expert.
 
@@ -1732,30 +1852,30 @@ def load_and_transpose_gup_bias(inps: InputTensors, dims: DimensionSizes, cfg: C
     Returns:
         nl.NkiTensor: Transposed bias tensor [TILE_SIZE, 2*gup_tile_count] in SBUF
     """
-    gate_up_bias = nl.ndarray((2, dims.I_TP), dtype=cfg.compute_dtype)
-    gate_up_bias_T = nl.ndarray((TILE_SIZE, 2 * dims.gup_tile_count), dtype=cfg.compute_dtype)
+    gate_up_bias = nl.ndarray((GUP_PROJ_DIM, dims.I_TP), dtype=cfg.compute_dtype)
+    gate_up_bias_T = nl.ndarray((TILE_SIZE, GUP_PROJ_DIM * dims.gup_tile_count), dtype=cfg.compute_dtype)
 
     nisa.dma_copy(
-        dst=gate_up_bias[nl.ds(0, 2), nl.ds(0, dims.I_TP)],
+        dst=gate_up_bias[nl.ds(0, GUP_PROJ_DIM), nl.ds(0, dims.I_TP)],
         src=inps.gate_and_up_proj_bias.ap(
-            pattern=[[dims.I_TP, 2], [1, dims.I_TP]], offset=0, scalar_offset=block_expert, indirect_dim=0
+            pattern=[[dims.I_TP, GUP_PROJ_DIM], [1, dims.I_TP]], offset=0, scalar_offset=block_expert, indirect_dim=0
         ),
         oob_mode=nisa.oob_mode.skip if skip_dma.skip_weight else nisa.oob_mode.error,
     )
 
     # transpose
-    tmp_psum = nl.ndarray((TILE_SIZE, 2 * dims.gup_tile_count), dtype=gate_up_bias.dtype, buffer=nl.psum)
+    tmp_psum = nl.ndarray((TILE_SIZE, GUP_PROJ_DIM * dims.gup_tile_count), dtype=gate_up_bias.dtype, buffer=nl.psum)
 
     for i_tile_idx in range(dims.gup_tile_count):
         actual_f_size = min(TILE_SIZE, dims.I_TP - i_tile_idx * TILE_SIZE)
         nisa.nc_transpose(
-            dst=tmp_psum[nl.ds(0, actual_f_size), nl.ds(i_tile_idx * 2, 2)],
-            data=gate_up_bias[0:2, nl.ds(i_tile_idx * TILE_SIZE, actual_f_size)],
+            dst=tmp_psum[nl.ds(0, actual_f_size), nl.ds(i_tile_idx * GUP_PROJ_DIM, GUP_PROJ_DIM)],
+            data=gate_up_bias[0:GUP_PROJ_DIM, nl.ds(i_tile_idx * TILE_SIZE, actual_f_size)],
         )
 
     nisa.tensor_copy(
-        dst=gate_up_bias_T[0:TILE_SIZE, nl.ds(0, 2 * dims.gup_tile_count)],
-        src=tmp_psum[0:TILE_SIZE, nl.ds(0, 2 * dims.gup_tile_count)],
+        dst=gate_up_bias_T[0:TILE_SIZE, nl.ds(0, GUP_PROJ_DIM * dims.gup_tile_count)],
+        src=tmp_psum[0:TILE_SIZE, nl.ds(0, GUP_PROJ_DIM * dims.gup_tile_count)],
     )
 
     return gate_up_bias_T
@@ -1805,7 +1925,9 @@ def shard_strat2new_blk_idx_offset(
         return shard_id
 
 
-def load_and_broadcast_down_bias(inps: InputTensors, dims: DimensionSizes, cfg: Configs, block_expert, skip_dma):
+def load_and_broadcast_down_bias(
+    inps: InputTensors, dims: DimensionSizes, cfg: Configs, block_expert: nl.NkiTensor, skip_dma: SkipMode
+):
     """
     Load and broadcast down projection bias for the current block.
 
@@ -1836,7 +1958,94 @@ def load_and_broadcast_down_bias(inps: InputTensors, dims: DimensionSizes, cfg: 
     return down_bias_broadcasted
 
 
-def bwmm_output_initialization(output, shard_id=None):
+def _load_gate_up_scale(
+    gate_up_proj_scale: nl.NkiTensor, dims: DimensionSizes, expert: nl.NkiTensor, skip_dma: SkipMode
+) -> list[nl.NkiTensor]:
+    """Load the per-channel gate and up scales of one expert, one fp32 tile per projection.
+
+    Tile [projection][p, i_tile_idx] holds the scale of intermediate channel TILE_SIZE * i_tile_idx + p, the
+    partition layout of the gate/up projections in PSUM.
+    """
+    full_i_tiles, i_tail = divmod(dims.I_TP, TILE_SIZE)
+    oob_mode = nisa.oob_mode.skip if skip_dma.skip_weight else nisa.oob_mode.error
+    gup_scale = []
+    for projection_idx in range(GUP_PROJ_DIM):
+        scale_tile = nl.ndarray((TILE_SIZE, dims.gup_tile_count), dtype=nl.float32, buffer=nl.sbuf)
+        if skip_dma.skip_weight:
+            nisa.memset(dst=scale_tile, value=0.0)
+        # gate_up_proj_scale [E, 1, 2*I_TP]: gate channels first, then up
+        if full_i_tiles > 0:
+            nisa.dma_copy(
+                dst=scale_tile[0:TILE_SIZE, 0:full_i_tiles],
+                src=gate_up_proj_scale.ap(
+                    pattern=[[1, TILE_SIZE], [TILE_SIZE, full_i_tiles]],
+                    offset=projection_idx * dims.I_TP,
+                    scalar_offset=expert,
+                    indirect_dim=0,
+                ),
+                oob_mode=oob_mode,
+            )
+        if i_tail > 0:
+            nisa.dma_copy(
+                dst=scale_tile[0:i_tail, full_i_tiles : full_i_tiles + 1],
+                src=gate_up_proj_scale.ap(
+                    pattern=[[1, i_tail], [1, 1]],
+                    offset=projection_idx * dims.I_TP + full_i_tiles * TILE_SIZE,
+                    scalar_offset=expert,
+                    indirect_dim=0,
+                ),
+                oob_mode=oob_mode,
+            )
+        gup_scale.append(scale_tile)
+    return gup_scale
+
+
+def _load_down_scale(
+    down_proj_scale: nl.NkiTensor, dims: DimensionSizes, expert: nl.NkiTensor, skip_dma: SkipMode
+) -> nl.NkiTensor:
+    """Load the per-channel down scale [1, H] of one expert and broadcast it to all partitions.
+
+    The row is loaded into the first partition of each 32-partition quadrant, so a single stream shuffle fills
+    every quadrant. Returns a (TILE_SIZE, h_tile_count, PSUM_SIZE) fp32 tile, the layout compute_block_output reads.
+    """
+    full_h_tiles, h_tail = divmod(dims.H, PSUM_SIZE)
+    oob_mode = nisa.oob_mode.skip if skip_dma.skip_weight else nisa.oob_mode.error
+    down_scale = nl.ndarray((TILE_SIZE, dims.h_tile_count, PSUM_SIZE), dtype=nl.float32, buffer=nl.sbuf)
+    if skip_dma.skip_weight or h_tail > 0:
+        nisa.memset(dst=down_scale, value=0.0)
+    for quadrant_idx in range(TILE_SIZE // DVE_CHANNELS_PER_BANK):
+        quadrant_start = DVE_CHANNELS_PER_BANK * quadrant_idx
+        if full_h_tiles > 0:
+            nisa.dma_copy(
+                dst=down_scale[nl.ds(quadrant_start, 1), 0:full_h_tiles, 0:PSUM_SIZE],
+                src=down_proj_scale.ap(
+                    pattern=[[dims.H, 1], [PSUM_SIZE, full_h_tiles], [1, PSUM_SIZE]],
+                    offset=0,
+                    scalar_offset=expert,
+                    indirect_dim=0,
+                ),
+                oob_mode=oob_mode,
+            )
+        if h_tail > 0:
+            nisa.dma_copy(
+                dst=down_scale[nl.ds(quadrant_start, 1), full_h_tiles, 0:h_tail],
+                src=down_proj_scale.ap(
+                    pattern=[[dims.H, 1], [1, h_tail]],
+                    offset=full_h_tiles * PSUM_SIZE,
+                    scalar_offset=expert,
+                    indirect_dim=0,
+                ),
+                oob_mode=oob_mode,
+            )
+    nisa.nc_stream_shuffle(
+        src=down_scale[0:TILE_SIZE, 0 : dims.h_tile_count, 0:PSUM_SIZE],
+        dst=down_scale[0:TILE_SIZE, 0 : dims.h_tile_count, 0:PSUM_SIZE],
+        shuffle_mask=[0] * DVE_CHANNELS_PER_BANK,
+    )
+    return down_scale
+
+
+def bwmm_output_initialization(output: nl.NkiTensor, shard_id: int | None = None):
     """Zero initialize buffer at `output`. Required for accumulation (top K > 1)
 
     Args:
@@ -1863,9 +2072,28 @@ def bwmm_output_initialization(output, shard_id=None):
 
 
 def bwmm_load_old_block(
-    output, token_indices, NUM_TILES, dtype, skip_dma: SkipMode = SkipMode(), shard_id=None, token_indices_offset=0
+    output: nl.NkiTensor,
+    token_indices: nl.NkiTensor,
+    NUM_TILES: int,
+    dtype: nl.DType,
+    skip_dma: SkipMode = SkipMode(),
+    shard_id: int | None = None,
+    token_indices_offset: int = 0,
 ):
-    """Loads the partially computed output hidden states for the current block's token indices."""
+    """Loads the partially computed output hidden states for the current block's token indices.
+
+    Args:
+        output (nl.NkiTensor): Output tensor in HBM. Shape is (num_tokens, H) when shard_id is None, otherwise (num_tokens, num_shards, H).
+        token_indices (nl.NkiTensor): Token indices in SBUF. Column token_indices_offset + i holds the TILE_SIZE token indices for tile i.
+        NUM_TILES (int): Number of token tiles to load.
+        dtype (nl.DType): Data type of the loaded SBUF tiles.
+        skip_dma (SkipMode): DMA skip mode. If skip_dma.skip_token is set, tiles are zero filled first and out of bounds token indices are skipped.
+        shard_id (int | None): If not None, rows are read from the slice of output for this shard.
+        token_indices_offset (int): Column offset into token_indices for the first tile.
+
+    Returns:
+        list[nl.NkiTensor]: NUM_TILES SBUF tensors, each of shape (TILE_SIZE, H) with dtype dtype.
+    """
     H = output.shape[-1]
 
     block_old_lst = []
@@ -1907,11 +2135,6 @@ def bwmm_load_old_block(
             )
         else:
             # output shape: (num_tokens, H)
-            # Pattern: [[H, TILE_SIZE], [1, H]]
-            # Offset: 0
-            # vector_offset: block_token_mapping
-            # indirect_dim: 0
-
             nisa.dma_copy(
                 dst=block_old_lst[token_tile_idx][0:TILE_SIZE, 0:H],
                 src=output.ap(
@@ -1923,7 +2146,9 @@ def bwmm_load_old_block(
     return block_old_lst
 
 
-def _clip_gate_up_projections(gate_and_up_proj_states_lst_sbuf, dims, cfg, free_size):
+def _clip_gate_up_projections(
+    gate_and_up_proj_states_lst_sbuf: list[list[list[nl.NkiTensor]]], dims: DimensionSizes, cfg: Configs, free_size: int
+):
     """Apply optional clamping to gate and up projection states in-place.
 
     Args:

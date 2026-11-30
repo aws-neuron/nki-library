@@ -1,4 +1,4 @@
-.PHONY: all test lint lint-fix format clean install install_neuron wheel unit_test ty compile_test build venv install_wheelhouse
+.PHONY: all test lint lint-fix format clean install install_neuron wheel unit_test ty compile_test check venv install_wheelhouse
 
 # Worker count for the compile-only gate; override in CI to match the host.
 MAXPROCS ?= $(shell nproc)
@@ -10,16 +10,18 @@ CHECK_ENV = test -x "$(UV_ENVIRONMENT)/bin/python" || { echo 'Environment missin
 # Pin the prepared interpreter so uv cannot select/download a different Python.
 UV_RUN = $(CHECK_ENV) $(UV_NATIVE_ENV) "$(UV)" run --no-sync --python "$(UV_ENVIRONMENT)/bin/python"
 TY_PYTHON ?= $(UV_ENVIRONMENT)/bin/python
+# Paths ty checks; TY_ARGS passes extra options (e.g. --output-format json).
+TY_PATHS ?= src/nkilib_src test
 
 # Default target
 all: lint unit_test
 
 # The full gate: type check, unit tests, then the compile-only set. Runs the same
 # way locally, in CI, and in a container.
-build: ty unit_test compile_test
+check: ty unit_test compile_test
 
 ty:
-	$(UV_RUN) python -m ty check --python "$(TY_PYTHON)" src/nkilib_src test
+	$(UV_RUN) python -m ty check --python "$(TY_PYTHON)" $(TY_ARGS) $(TY_PATHS)
 
 wheel:
 	$(CHECK_ENV)
@@ -31,7 +33,7 @@ test:
 	$(UV_RUN) python -m pytest -c test/pytest.ini $(ARGS)
 
 unit_test:
-	$(UV_RUN) python -m pytest -c test/pytest.ini $(ARGS) test/unit
+	$(UV_RUN) python -m pytest -c test/pytest.ini --maxprocesses $(MAXPROCS) -n auto --dist worksteal $(ARGS) test/unit
 
 compile_test:
 	$(UV_RUN) python -m pytest -c test/pytest.ini test/integration/nkilib \

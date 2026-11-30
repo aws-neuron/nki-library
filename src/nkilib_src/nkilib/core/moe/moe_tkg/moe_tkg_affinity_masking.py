@@ -33,7 +33,7 @@ def mask_expert_affinities(
     E_L: int,
     T: int,
     K: int,
-    io_dtype,
+    io_dtype: nl.DType,
     mask_unselected_experts: bool,
     output_in_sbuf: bool,
 ) -> nl.NkiTensor:
@@ -72,7 +72,6 @@ def mask_expert_affinities(
     rank_id_sbuf = nl.ndarray((1, 1), dtype=nl.uint32, buffer=nl.sbuf)
     nisa.dma_copy(src=rank_id[0:1, 0:1], dst=rank_id_sbuf[0:1, 0:1])
 
-    # Calculate expert offset: expert_offset = rank_id * E_L
     expert_offset_sbuf = nl.ndarray((1, 1), dtype=nl.uint32, buffer=nl.sbuf)
     nisa.tensor_scalar(
         dst=expert_offset_sbuf[0:1, 0:1],
@@ -100,7 +99,6 @@ def mask_expert_affinities(
             io_dtype=io_dtype,
         )
 
-    # Apply masking based on expert_index when mask_unselected_experts=True
     if mask_unselected_experts:
         _apply_expert_index_mask(
             expert_affinities_masked=expert_affinities_masked,
@@ -115,7 +113,9 @@ def mask_expert_affinities(
     return expert_affinities_masked
 
 
-def _load_slice_affinities_sbuf(expert_affinities, expert_offset_sbuf, E_L, T, io_dtype):
+def _load_slice_affinities_sbuf(
+    expert_affinities: nl.NkiTensor, expert_offset_sbuf: nl.NkiTensor, E_L: int, T: int, io_dtype: nl.DType
+):
     """Load and slice expert affinities from HBM to SBUF based on rank offset."""
     E = expert_affinities.shape[1]
 
@@ -133,14 +133,14 @@ def _load_slice_affinities_sbuf(expert_affinities, expert_offset_sbuf, E_L, T, i
             dge_mode=nisa.dge_mode.unknown if T % _DGE_ALIGNMENT == 0 else nisa.dge_mode.swdge,
         )
     else:
-        # 3D tiled output [T_par, n_T128_tiles, E_L] for T > 128
+        # 3D tiled output [T_par, num_T_tiles, E_L] for T > 128
         T_par = nl.tile_size.pmax
-        n_T128_tiles = div_ceil(T, T_par)
+        num_T_tiles = div_ceil(T, T_par)
         last_tile_T = T % T_par
         has_partial_tile = last_tile_T != 0
-        n_full_tiles = n_T128_tiles - 1 if has_partial_tile else n_T128_tiles
+        n_full_tiles = num_T_tiles - 1 if has_partial_tile else num_T_tiles
 
-        expert_affinities_masked = nl.ndarray((T_par, n_T128_tiles, E_L), dtype=io_dtype, buffer=nl.sbuf)
+        expert_affinities_masked = nl.ndarray((T_par, num_T_tiles, E_L), dtype=io_dtype, buffer=nl.sbuf)
 
         if n_full_tiles > 0:
             nisa.dma_copy(
@@ -170,7 +170,9 @@ def _load_slice_affinities_sbuf(expert_affinities, expert_offset_sbuf, E_L, T, i
     return expert_affinities_masked
 
 
-def _slice_affinities_hbm(expert_affinities, expert_offset_sbuf, E_L, T, io_dtype):
+def _slice_affinities_hbm(
+    expert_affinities: nl.NkiTensor, expert_offset_sbuf: nl.NkiTensor, E_L: int, T: int, io_dtype: nl.DType
+):
     """Load and slice expert affinities to shared HBM with LNC sharding."""
     E = expert_affinities.shape[1]
     _, n_prgs, prg_id = get_verified_program_sharding_info()
@@ -201,7 +203,7 @@ def _apply_expert_index_mask(
     E_L: int,
     T: int,
     K: int,
-    io_dtype,
+    io_dtype: nl.DType,
 ):
     """
     Apply masking to expert affinities based on expert_index.
@@ -222,7 +224,7 @@ def _apply_expert_index_mask(
         - Modifies expert_affinities_masked in-place
         - Iterates through each local expert and applies element-wise masking
     """
-    T_32s = _PARTITION_ALIGNMENT * div_ceil(T, _PARTITION_ALIGNMENT)
+    T_aligned = _PARTITION_ALIGNMENT * div_ceil(T, _PARTITION_ALIGNMENT)
 
     # Load expert_index to SBUF if it's in HBM
     if expert_index.buffer == nl.shared_hbm:
@@ -231,22 +233,22 @@ def _apply_expert_index_mask(
     else:
         expert_index_sbuf = expert_index
 
-    # Broadcast expert_offset to [T_32s, K] for comparison
-    expert_offset_broadcast = nl.ndarray((T_32s, 1), dtype=nl.uint32, buffer=nl.sbuf)
-    stream_shuffle_broadcast(src=expert_offset_sbuf[0:1, 0:1], dst=expert_offset_broadcast[0:T_32s, 0:1])
+    # Broadcast expert_offset to [T_aligned, K] for comparison
+    expert_offset_broadcast = nl.ndarray((T_aligned, 1), dtype=nl.uint32, buffer=nl.sbuf)
+    stream_shuffle_broadcast(src=expert_offset_sbuf[0:1, 0:1], dst=expert_offset_broadcast[0:T_aligned, 0:1])
 
-    expert_offset_f = nl.ndarray((T_32s, K), dtype=nl.float32, buffer=nl.sbuf)
+    expert_offset_f = nl.ndarray((T_aligned, K), dtype=nl.float32, buffer=nl.sbuf)
     for k_idx in nl.affine_range(K):
         if k_idx % 2 == 0:
             nisa.tensor_copy(
-                src=expert_offset_broadcast[0:T_32s, 0:1],
-                dst=expert_offset_f[0:T_32s, k_idx : k_idx + 1],
+                src=expert_offset_broadcast[0:T_aligned, 0:1],
+                dst=expert_offset_f[0:T_aligned, k_idx : k_idx + 1],
                 engine=nisa.engine.vector,
             )
         else:
             nisa.tensor_copy(
-                src=expert_offset_broadcast[0:T_32s, 0:1],
-                dst=expert_offset_f[0:T_32s, k_idx : k_idx + 1],
+                src=expert_offset_broadcast[0:T_aligned, 0:1],
+                dst=expert_offset_f[0:T_aligned, k_idx : k_idx + 1],
                 engine=nisa.engine.scalar,
             )
 
@@ -270,7 +272,6 @@ def _apply_expert_index_mask(
             axis=1,
         )
 
-        # Multiply affinities by match indicator
         nisa.tensor_tensor(
             dst=expert_affinities_masked[0:T, expert_idx : expert_idx + 1],
             data1=expert_affinities_masked[0:T, expert_idx : expert_idx + 1],
@@ -278,7 +279,6 @@ def _apply_expert_index_mask(
             op=nl.multiply,
         )
 
-        # Increment expert_offset_f by 1 for next iteration
         nisa.tensor_scalar(
             dst=expert_offset_f[0:T, 0:K],
             data=expert_offset_f[0:T, 0:K],

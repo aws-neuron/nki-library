@@ -159,7 +159,14 @@ def load_broadcast_down_weight_scale_bias(
             else nl.ndarray(weight_sb_shape, dtype=base_weight.dtype, buffer=nl.sbuf)
         )
     scale_dtype = nl.uint8 if skip_scale_load else scale.dtype
-    scale_sb = nl.ndarray(weight_sb_shape, dtype=scale_dtype, buffer=nl.sbuf)
+    # Down-scale H-fold (from the c512 kernel), LNC=1 with H = 2 or 3 TILE_H: H-tile h of the MX down scale sits at
+    # in-quadrant partition offset 4 * (h + 1), so six DMA engines serve the scale loads instead of two. The folded
+    # buffer holds one TILE_H slice per partition group; _down_scale_p_base detects it by width.
+    _hfold_tile_h = min(H, nl.tile_size.psum_fmax * 2)  # == down_projection_mx TILE_H
+    _hfold = not skip_scale_load and n_prgs == 1 and H in (2 * _hfold_tile_h, 3 * _hfold_tile_h)
+    scale_sb = nl.ndarray(
+        (tile_I, n_I512_tiles, _hfold_tile_h) if _hfold else weight_sb_shape, dtype=scale_dtype, buffer=nl.sbuf
+    )
     bias_sb: Optional[nl.NkiTensor] = None
 
     actual_prg_offset = tile_offset
@@ -201,7 +208,54 @@ def load_broadcast_down_weight_scale_bias(
     Scale layout: 16 partitions map to partitions [0-3, 32-35, 64-67, 96-99] in 128-partition buffer.
     Skipped when skip_scale_load=True (SW quant): caller passes a shared 2D [128, H] dummy tile directly.
     """
-    if not skip_scale_load:
+    if _hfold:
+        # H-tile h of quadrant q -> partitions 32q + 4(h+1) .. +3; the HBM layout is unchanged.
+        I_p_scale_in_hbm = scale.shape[1]
+        n_quadrants_needed = div_ceil(I_p_scale_in_hbm, SCALE_P_ELEM_PER_QUADRANT)
+        n_fold = H // _hfold_tile_h
+        if I_p_scale_in_hbm < tile_I // 8:
+            for quadrant_idx in nl.affine_range(NUM_QUADRANTS_IN_SBUF):
+                for h_fold in range(n_fold):
+                    nisa.memset(
+                        dst=scale_sb[
+                            nl.ds(
+                                SBUF_QUADRANT_SIZE * quadrant_idx + SCALE_P_ELEM_PER_QUADRANT * (h_fold + 1),
+                                SCALE_P_ELEM_PER_QUADRANT,
+                            ),
+                            :,
+                            :,
+                        ],
+                        value=0.0,
+                        name=inst_name(f"down_scale_pad_memset_e{expert_idx}_q{quadrant_idx}_h{h_fold}"),
+                    )
+        for quadrant_idx in nl.affine_range(n_quadrants_needed):
+            actual_scale_p = min(SCALE_P_ELEM_PER_QUADRANT, I_p_scale_in_hbm - SCALE_P_ELEM_PER_QUADRANT * quadrant_idx)
+            kernel_assert(actual_scale_p > 1, "down-scale H-fold: single-row scale quadrant not supported")
+            for h_fold in range(n_fold):
+                scale_view = (
+                    scale.select(dim=0, index=expert_idx)
+                    .slice(
+                        dim=0,
+                        start=SCALE_P_ELEM_PER_QUADRANT * quadrant_idx,
+                        end=SCALE_P_ELEM_PER_QUADRANT * quadrant_idx + actual_scale_p,
+                    )
+                    .slice(dim=1, start=actual_prg_offset, end=actual_prg_offset + n_I512_tiles)
+                    .slice(dim=2, start=_hfold_tile_h * h_fold, end=_hfold_tile_h * (h_fold + 1))
+                )
+                nisa.dma_copy(
+                    src=scale_view,
+                    dst=scale_sb[
+                        nl.ds(
+                            SBUF_QUADRANT_SIZE * quadrant_idx + SCALE_P_ELEM_PER_QUADRANT * (h_fold + 1),
+                            actual_scale_p,
+                        ),
+                        :,
+                        :,
+                    ],
+                    dge_mode=nisa.dge_mode.none,
+                    name=dma_name(f"down_scale_e{expert_idx}_q{quadrant_idx}_h{h_fold}"),
+                )
+    elif not skip_scale_load:
         I_p_scale_in_hbm = scale.shape[1]
         n_quadrants_needed = div_ceil(I_p_scale_in_hbm, SCALE_P_ELEM_PER_QUADRANT)
 
@@ -325,6 +379,17 @@ def load_broadcast_down_weight_scale_bias(
     return weight_sb, scale_sb, bias_sb
 
 
+def _down_scale_p_base(weight_sb, weight_scale_sb, TILE_H, tile_h, is_software_quant):
+    """In-quadrant partition base of H-tile ``tile_h``'s MX scale (0 = the unfolded layout)."""
+    if is_software_quant or weight_scale_sb.shape[-1] == weight_sb.shape[-1]:
+        return 0
+    kernel_assert(
+        weight_scale_sb.shape[-1] == TILE_H and weight_sb.shape[-1] <= 3 * TILE_H,
+        f"folded down scale must hold one TILE_H slice, got {tuple(weight_scale_sb.shape)}",
+    )
+    return SCALE_P_ELEM_PER_QUADRANT * (tile_h + 1)
+
+
 def down_projection_mx(
     act_sb: nl.NkiTensor,
     act_scale_sb: nl.NkiTensor,
@@ -348,6 +413,7 @@ def down_projection_mx(
     is_software_quant: bool = False,
     T_physical: int = None,
     name_base: str | None = None,
+    defer_blockwise_store: bool = False,
 ) -> nl.NkiTensor:
     """
     Computes down projection, expert affinity scaling, expert add, LNC reduction, and SB->HBM spill.
@@ -385,6 +451,9 @@ def down_projection_mx(
         is_software_quant (bool): When True, weight_scale_sb is a 2D [128, H] dummy tile indexed
             as [:, :TILE_H] instead of the normal 3D [:, tile_i, H_slice]; and act_scale_sb is a 2D [128, T] dummy tile indexed
             as [:, :T] instead of the normal 3D [:, tile_i, T_slice].
+        defer_blockwise_store (bool): Blockwise, single-core, first-expert store only: skip the HBM store and
+            the fused fp8 epilogue, leaving the bf16 result in out_sb for the caller to store later with
+            store_blockwise_output_tile (the DLoC loop stores block k while block k + 1 computes).
 
     Returns:
         out_sb (nl.NkiTensor): [min(T, 128), ⌈T/128⌉, H], Output tensor in SBUF with accumulated results.
@@ -445,6 +514,11 @@ def down_projection_mx(
     n_H1024_tiles = H // TILE_H
     need_down_dequant = down_dequant_scale != None
     is_blockwise = token_position_to_id_T != None
+    # defer_blockwise_store: the caller writes this block's bf16 out_sb to HBM itself, later (DLoC loop).
+    kernel_assert(
+        not defer_blockwise_store or (is_blockwise and n_prgs == 1 and is_first_expert),
+        "defer_blockwise_store needs the blockwise single-core first-expert store",
+    )
 
     # Cast expert affinities to fp32 for tensor_scalar on scalar engine
     # FIXME[perf]: skip TensorCopy and use strided AP in below TensorScalar when affinities are already fp32
@@ -479,6 +553,24 @@ def down_projection_mx(
     _HBM_ACCUM_THRESHOLD_BYTES = 64 * 1024
     out_sb_per_partition_bytes = n_T128_tiles * H * 2  # bf16 = 2 bytes
     use_hbm_accumulation = (out_sb_per_partition_bytes > _HBM_ACCUM_THRESHOLD_BYTES) and not is_blockwise
+    # Fused epilogue on the blockwise fp8 output path: the affinity multiply runs on the Vector engine in place and one
+    # bf16 -> fp8 copy writes the block's fp8 slab, in place of the Scalar multiply, the accumulate copy and the
+    # whole-block cast (bitwise identical). A deferred store needs the bf16 result, so it skips the fusion.
+    _epi_fuse = (
+        is_blockwise
+        and not use_hbm_accumulation
+        and n_prgs == 1
+        and is_first_expert
+        and _dtype_size(out_hbm.dtype) == 1
+        and not need_down_dequant
+        and not defer_blockwise_store
+    )
+    # One fp8 [T, H] tile per T tile; each (H tile, T tile) epilogue writes its slab, the spill scatters it as is.
+    out_fp8_blk = (
+        [nl.ndarray((TILE_T, H), dtype=out_hbm.dtype, buffer=nl.sbuf) for _ in range(n_T128_tiles)]
+        if _epi_fuse
+        else None
+    )
     # Unified loop: always for_h{for_t}. Accumulation strategy selected by heuristic above.
     for tile_h in nl.sequential_range(n_H1024_tiles):
         tile_H_offset = TILE_H * tile_h
@@ -512,6 +604,10 @@ def down_projection_mx(
                 activation_compute_dtype=activation_compute_dtype,
                 is_software_quant=is_software_quant,
                 name_base=f"down_tile_{_op_ns}_h{tile_h}_t{tile_t}",
+                scale_p_base=_down_scale_p_base(weight_sb, weight_scale_sb, TILE_H, tile_h, is_software_quant),
+                fused_fp8_out=(
+                    out_fp8_blk[tile_t][:tile_T_actual, tile_H_offset : tile_H_offset + TILE_H] if _epi_fuse else None
+                ),
             )
 
             tile_T_out_actual = min(tile_T_actual, T_out - tile_T_offset)
@@ -551,6 +647,8 @@ def down_projection_mx(
                             reduce_op=nl.add,
                             name=inst_name(f"down_out_hbmacc_accum_{_op_ns}_h{tile_h}_t{tile_t}"),
                         )
+            elif _epi_fuse:
+                pass  # the epilogue wrote this slab into out_fp8_blk
             else:
                 # SBUF accumulation: accumulate across experts, spill later
                 if is_first_expert or is_blockwise:
@@ -601,31 +699,20 @@ def down_projection_mx(
 
                 if n_prgs == 1:
                     # Single core: write directly without cross-NC synchronization.
+                    if defer_blockwise_store:
+                        continue
                     if is_first_expert:
-                        if _dtype_size(out_hbm.dtype) == 1:
-                            # fp8 (1-byte) output: a DMA cannot narrow bf16->fp8, so cast
-                            # out_src into an fp8 SBUF tile and scatter that tile instead.
-                            out_src_fp8 = nl.ndarray((tile_T_actual, 1, H), dtype=out_hbm.dtype, buffer=nl.sbuf)
-                            nisa.tensor_copy(
-                                dst=out_src_fp8,
-                                src=out_src,
-                                name=inst_name(f"down_bw_1core_fp8_copy_{_op_ns}_t{tile_t}"),
-                            )
-                            nisa.dma_copy(
-                                src=out_src_fp8,
-                                dst=dst_ap,
-                                oob_mode=oob_mode.skip,
-                                dge_mode=nisa.dge_mode.swdge,
-                                name=dma_name(f"down_out_blockwise_1core_fp8_{_op_ns}_t{tile_t}"),
-                            )
-                        else:
-                            nisa.dma_copy(
-                                src=out_src,
-                                dst=dst_ap,
-                                oob_mode=oob_mode.skip,
-                                dge_mode=nisa.dge_mode.swdge,
-                                name=dma_name(f"down_out_blockwise_1core_{_op_ns}_t{tile_t}"),
-                            )
+                        store_blockwise_output_tile(
+                            out_sb=out_sb,
+                            out_hbm=out_hbm,
+                            token_position_to_id_T=token_position_to_id_T,
+                            H=H,
+                            n_T_tiles=n_T128_tiles,
+                            tile_t=tile_t,
+                            tile_T_actual=tile_T_actual,
+                            name_base=f"{_op_ns}_t{tile_t}",
+                            out_fp8_sb=out_fp8_blk[tile_t][:tile_T_actual, :H] if _epi_fuse else None,
+                        )
                     else:
                         # HBM accumulation across experts (E_L>1). fp8 accumulation is
                         # unsupported/lossy, so fp8 output must always take the WRITE path.
@@ -822,6 +909,51 @@ def down_projection_mx(
     return out_sb
 
 
+def store_blockwise_output_tile(
+    out_sb: nl.NkiTensor,
+    out_hbm: nl.NkiTensor,
+    token_position_to_id_T: nl.NkiTensor,
+    H: int,
+    n_T_tiles: int,
+    tile_t: int,
+    tile_T_actual: int,
+    name_base: str,
+    out_fp8_sb: Optional[nl.NkiTensor] = None,
+) -> None:
+    """Single-core, first-expert store of T tile ``tile_t`` of a blockwise output.
+
+    Scatters rows [:tile_T_actual] of out_sb[:, tile_t] to the out_hbm rows that token_position_to_id_T
+    ([tile_T, n_T_tiles]) names; rows with index -1 are skipped. A DMA cannot narrow bf16 to fp8, so an fp8 output is
+    cast into an fp8 SBUF tile first, unless out_fp8_sb (the fused epilogue's fp8 tile) already holds it.
+    """
+    out_src = out_sb[:tile_T_actual, tile_t : tile_t + 1, :H]
+    dst_ap = out_hbm.ap(
+        pattern=[[H, tile_T_actual], [1, H]],
+        offset=0,
+        vector_offset=token_position_to_id_T.ap(pattern=[[n_T_tiles, tile_T_actual], [1, 1]], offset=tile_t),
+        indirect_dim=0,
+    )
+    if _dtype_size(out_hbm.dtype) != 1:
+        nisa.dma_copy(
+            src=out_src,
+            dst=dst_ap,
+            oob_mode=oob_mode.skip,
+            dge_mode=nisa.dge_mode.swdge,
+            name=dma_name(f"down_out_blockwise_1core_{name_base}"),
+        )
+        return
+    if out_fp8_sb is None:
+        out_fp8_sb = nl.ndarray((tile_T_actual, 1, H), dtype=out_hbm.dtype, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=out_fp8_sb, src=out_src, name=inst_name(f"down_bw_1core_fp8_copy_{name_base}"))
+    nisa.dma_copy(
+        src=out_fp8_sb,
+        dst=dst_ap,
+        oob_mode=oob_mode.skip,
+        dge_mode=nisa.dge_mode.swdge,
+        name=dma_name(f"down_out_blockwise_1core_fp8_{name_base}"),
+    )
+
+
 def _lnc_reduce_and_write(
     src_send: nl.NkiTensor,
     src_local: nl.NkiTensor,
@@ -986,6 +1118,8 @@ def _down_proj_tile_compute(
     activation_compute_dtype: nki.dtype,
     is_software_quant: bool = False,
     name_base: str = None,
+    scale_p_base: int = 0,
+    fused_fp8_out: Optional[nl.NkiTensor] = None,
 ) -> nl.NkiTensor:
     """Compute one (T-tile, H-tile) of the down projection for a single expert.
 
@@ -1040,7 +1174,12 @@ def _down_proj_tile_compute(
             else act_scale_sb[:, tile_i, tile_T_slice],
             moving_scale=weight_scale_sb[:, :TILE_H]
             if is_software_quant
-            else weight_scale_sb[:, tile_i, weight_H_slice],
+            # Folded scale; the partition EXTENT (pmax - base, PACK64's "rest") is load-bearing.
+            else (
+                weight_scale_sb[nl.ds(scale_p_base, pmax - scale_p_base), tile_i, nl.ds(0, TILE_H)]
+                if scale_p_base
+                else weight_scale_sb[:, tile_i, weight_H_slice]
+            ),
             name=inst_name(f"{name_base}_matmul_i{tile_i}") if name_base is not None else None,
         )
 
@@ -1074,6 +1213,24 @@ def _down_proj_tile_compute(
             name_base=name_base,
         )
 
+    if fused_fp8_out is not None:
+        # Fused epilogue: the affinity multiply in place on Vector (same bf16 rounding as the Scalar form), then one
+        # bf16 -> fp8 copy writes the slab in place of the accumulate copy and the whole-block cast.
+        nisa.tensor_scalar(
+            dst=expert_out_tile_sb[:tile_T_actual, :],
+            data=expert_out_tile_sb.ap([[TILE_H, tile_T_actual], [1, TILE_H]]),
+            op0=nl.multiply,
+            operand0=expert_affinities_masked_fp32_sb[:tile_T_actual, t_tile_idx : t_tile_idx + 1],
+            engine=nisa.vector_engine,
+            name=inst_name(f"{name_base}_affinity_mul") if name_base is not None else None,
+        )
+        nisa.tensor_copy(
+            dst=fused_fp8_out,
+            src=expert_out_tile_sb[:tile_T_actual, :],
+            engine=nisa.vector_engine,
+            name=inst_name(f"{name_base}_fp8_slab_copy") if name_base is not None else None,
+        )
+        return None
     # Expert affinity scaling
     nisa.tensor_scalar(
         dst=expert_out_tile_sb[:tile_T_actual, :],

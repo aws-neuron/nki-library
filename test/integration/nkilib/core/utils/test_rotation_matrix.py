@@ -27,7 +27,7 @@ import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.core.utils.rotation_matrix import build_rotation_matrix
+from nkilib.core.utils.rotation_matrix import build_rotation_matrix
 
 from test.utils.common_dataclasses import CompilerArgs
 from test.utils.pytest_parametrize import pytest_parametrize
@@ -130,15 +130,15 @@ class TestRotationMatrix:
             (128, 1, 32, False, False),
             (128, 1, 64, False, False),
             (128, 1, 96, False, False),
-            pytest.param(128, 1, 127, False, False, marks=pytest.mark.fast),
+            (128, 1, 127, False, False),
             # --- Primes crossing quadrant boundaries ---
             (128, 1, 31, False, False),
             (128, 1, 33, False, False),
             (128, 1, 97, False, False),
             # --- RoPE: Llama (d_head=128, shift=64) ---
-            pytest.param(128, 1, 64, True, False, marks=pytest.mark.fast),
+            (128, 1, 64, True, False),
             # --- RoPE: GPT-NeoX/GPT-J (d_head=64, 2 packed heads) ---
-            pytest.param(64, 2, 32, True, False, marks=pytest.mark.fast),
+            (64, 2, 32, True, False),
             # --- Negate crossing quadrant boundaries ---
             (128, 1, 33, True, False),
             (128, 1, 97, True, False),
@@ -147,13 +147,36 @@ class TestRotationMatrix:
             (16, 8, 9, False, False),
             # --- Multi-block: prime block sizes and counts ---
             (5, 3, 2, False, False),
-            pytest.param(7, 15, 13, True, False, marks=pytest.mark.fast),
+            pytest.param(
+                7,
+                15,
+                13,
+                True,
+                False,
+                marks=[
+                    pytest.mark.fast,
+                    pytest.mark.keep_fast(
+                        reason="only fast row with N < 128 (sliced identity), multiple blocks, "
+                        "and negation on the vector engine"
+                    ),
+                ],
+            ),
             (7, 5, 3, False, False),
             (7, 5, 3, True, False),
             # --- Scalar engine: unsigned permutation ---
-            pytest.param(128, 1, 64, False, True, marks=pytest.mark.fast),
+            (128, 1, 64, False, True),
             # --- Scalar engine: RoPE with negation ---
-            pytest.param(128, 1, 64, True, True, marks=pytest.mark.fast),
+            pytest.param(
+                128,
+                1,
+                64,
+                True,
+                True,
+                marks=[
+                    pytest.mark.fast,
+                    pytest.mark.keep_fast(reason="only fast row that builds the rotation matrix on the scalar engine"),
+                ],
+            ),
         ],
         abbrevs=_ABBREVS,
     )

@@ -28,21 +28,21 @@ import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.moe.bwd.moe_bwd_parameters import SkipMode
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._common_utils import (
+from nkilib.experimental.moe.bwd.moe_bwd_parameters import SkipMode
+from nkilib.experimental.mxfp_utils.mxfp8_utils._common_utils import (
     create_and_set_active_sbm,
     get_active_sbm,
     with_active_sbm,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._load_apis import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils._load_apis import (
     P_MAX,
     load_tile_PE_Swizzle_1x32,
     load_tile_PE_swizzle_wrapX,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._quantize_mxfp8_utils import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils._quantize_mxfp8_utils import (
     INTERLEAVE_FACTOR,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
     QuantScheme,
     SwizzleMode,
     TensorDescriptor,

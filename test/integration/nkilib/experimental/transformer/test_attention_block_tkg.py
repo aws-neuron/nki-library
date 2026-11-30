@@ -25,21 +25,21 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 from nki.collectives import ReplicaGroup
-from nkilib_src.nkilib.core.attention.attention_tkg import INACTIVE_BLOCK_IDX
-from nkilib_src.nkilib.core.attention.attention_tkg_utils import is_qk_swapped
-from nkilib_src.nkilib.core.attention.gen_mask_tkg_torch import gen_mask_tkg_hbm_torch_ref
-from nkilib_src.nkilib.core.utils.allocator import SbufManager, sizeinbytes
-from nkilib_src.nkilib.core.utils.common_types import DtypeMode, QuantizationType
-from nkilib_src.nkilib.core.utils.kernel_helpers import (
+from nkilib.core.attention.attention_tkg import INACTIVE_BLOCK_IDX
+from nkilib.core.attention.attention_tkg_utils import is_qk_swapped
+from nkilib.core.attention.gen_mask_tkg_torch import gen_mask_tkg_hbm_torch_ref
+from nkilib.core.utils.allocator import SbufManager, sizeinbytes
+from nkilib.core.utils.common_types import DtypeMode, QuantizationType
+from nkilib.core.utils.kernel_helpers import (
     get_max_positive_value_for_dtype,
     get_program_sharding_info,
     is_hbm_buffer,
 )
-from nkilib_src.nkilib.experimental.transformer.attention_block_tkg import (
+from nkilib.experimental.transformer.attention_block_tkg import (
     attention_block_tkg,
 )
-from nkilib_src.nkilib.experimental.transformer.attention_block_tkg_sharding import CPCollectiveMode, KVDPCollectiveMode
-from nkilib_src.nkilib.experimental.transformer.attention_block_tkg_torch import (
+from nkilib.experimental.transformer.attention_block_tkg_sharding import CPCollectiveMode, KVDPCollectiveMode
+from nkilib.experimental.transformer.attention_block_tkg_torch import (
     AttentionBlockTkgTorchRef,
 )
 from typing_extensions import override
@@ -199,8 +199,8 @@ def _flatten_block_kv_mask(full_mask, block_len, lnc):
     Returns:
         Flat mask ``[B, H, S_tkg, S_ctx]``.
     """
-    from nkilib_src.nkilib.core.attention.attention_tkg_utils import is_s_prior_sharded as _is_sps
-    from nkilib_src.nkilib.core.attention.attention_tkg_utils import (
+    from nkilib.core.attention.attention_tkg_utils import is_s_prior_sharded as _is_sps
+    from nkilib.core.attention.attention_tkg_utils import (
         resize_cache_block_len_for_attention_tkg_kernel,
     )
 
@@ -224,8 +224,8 @@ def _reblock_cp_mask(rank_mask_flat, block_len, lnc):
     the mask's within-block ordering matches the rank's local KV cache. Inverse of
     :func:`_flatten_block_kv_mask`; shared by the whole-block and sub-block CP paths.
     """
-    from nkilib_src.nkilib.core.attention.attention_tkg_utils import is_s_prior_sharded as _is_sps
-    from nkilib_src.nkilib.core.attention.attention_tkg_utils import (
+    from nkilib.core.attention.attention_tkg_utils import is_s_prior_sharded as _is_sps
+    from nkilib.core.attention.attention_tkg_utils import (
         resize_cache_block_len_for_attention_tkg_kernel,
     )
 
@@ -1199,6 +1199,11 @@ def generate_kernel_inputs(cfg: AttnBlkTestConfig, seed: int = 0):
 
 # wrapper to test SBUF IO
 def attention_block_tkg_kernel_test_wrapper(
+    # NOTE: changing this signature breaks every hand-written mirror of it, because UnitTestFramework
+    # requires an exact key-set match between kernel_entry and torch_ref. The mirrors are
+    # AttentionBlockTkgTorchRef.forward and _golden_attention_ref in
+    # test/integration/nkilib/experimental/gpt_oss/test_attention_golden_direct_gptoss.py, which imports
+    # this wrapper across a directory boundary. Only test/integration sees it; test/unit cannot.
     # -- input
     X: nl.NkiTensor,
     X_in_sb: bool,
@@ -1271,6 +1276,17 @@ def attention_block_tkg_kernel_test_wrapper(
     CP: int = 1,
     CP_replica_group=None,
     CP_collective_mode=None,
+    # -- active-KV append
+    active_attention_mask: Optional[nl.NkiTensor] = None,
+    # -- LoRA (decode): default-off, forwarded to attention_block_tkg. The qkv params are
+    # accepted for signature parity with the torch ref (this test exercises the o-proj delta).
+    lora_qkv_A: Optional[nl.NkiTensor] = None,
+    lora_k_A: Optional[nl.NkiTensor] = None,
+    lora_v_A: Optional[nl.NkiTensor] = None,
+    lora_qkv_B: Optional[nl.NkiTensor] = None,
+    lora_o_A: Optional[nl.NkiTensor] = None,
+    lora_o_B: Optional[nl.NkiTensor] = None,
+    adapter_ids: Optional[nl.NkiTensor] = None,
 ):
     if transposed_in:
         # X is already in transposed layout [H0, n_prgs, H1_shard, BxS] from generate_kernel_inputs
@@ -1365,6 +1381,14 @@ def attention_block_tkg_kernel_test_wrapper(
         CP=CP,
         CP_replica_group=CP_replica_group,
         CP_collective_mode=CP_collective_mode,
+        active_attention_mask=active_attention_mask,
+        lora_qkv_A=lora_qkv_A,
+        lora_k_A=lora_k_A,
+        lora_v_A=lora_v_A,
+        lora_qkv_B=lora_qkv_B,
+        lora_o_A=lora_o_A,
+        lora_o_B=lora_o_B,
+        adapter_ids=adapter_ids,
     )
 
     assert is_hbm_buffer(K_hbm_out)
@@ -1664,6 +1688,176 @@ def _run_single_rank_test(
         ),
         custom_validation_args=custom_validation,
     )
+
+
+# Std of the LoRA A/B entries per projection: makes each delta a sizeable part of its output.
+_ATTN_BLK_LORA_QKV_SCALE = 0.05
+_ATTN_BLK_LORA_O_SCALE = 0.15
+# Minimum relative size of the LoRA contribution in the golden X_out.
+_ATTN_BLK_LORA_MIN_DELTA_FRACTION = 0.1
+
+
+def _run_attn_blk_lora_test(
+    test_manager: Orchestrator,
+    platform_target: Platforms,
+    cfg: AttnBlkTestConfig,
+    with_qkv_lora: bool,
+    with_o_lora: bool,
+    num_slots: int = 4,
+    rank: int = 16,
+):
+    """Decode LoRA through attention_block_tkg against the LoRA-aware torch ref.
+
+    num_slots - 1 distinct real adapters round-robined with the zero-base slot 0 over the decode
+    tokens. The LoRA weights are scaled so the adapter contribution is a sizeable part of X_out,
+    and the test asserts that, so a wrong or dropped delta fails the comparison.
+    """
+    np.random.seed(42)
+    NS, RANK = num_slots, rank
+    kernel_input = generate_kernel_inputs(cfg, seed=42)
+
+    BxS = cfg.batch * cfg.S_tkg
+    DN = cfg.d_head * cfg.q_heads
+    I = cfg.d_head * (cfg.q_heads + 2 * cfg.kv_heads)
+    H = cfg.H
+    rng = np.random.default_rng(0)
+
+    def _lora(shp, scale):
+        t = rng.standard_normal(shp).astype(np.float32) * scale
+        t[0] = 0.0  # slot 0 = reserved zero-base placeholder
+        return t
+
+    b16 = lambda a: dt.static_cast(a.astype(np.float32), nl.bfloat16)  # noqa: E731
+    lora_input = {"adapter_ids": np.array([[t % NS] for t in range(BxS)], dtype=np.int32)}
+    if with_qkv_lora:
+        lora_input["lora_qkv_A"] = b16(_lora((NS, H, RANK), _ATTN_BLK_LORA_QKV_SCALE))
+        lora_input["lora_k_A"] = b16(_lora((NS, H, RANK), _ATTN_BLK_LORA_QKV_SCALE))
+        lora_input["lora_v_A"] = b16(_lora((NS, H, RANK), _ATTN_BLK_LORA_QKV_SCALE))
+        lora_input["lora_qkv_B"] = b16(_lora((NS, RANK, I), _ATTN_BLK_LORA_QKV_SCALE))
+    if with_o_lora:
+        lora_input["lora_o_A"] = b16(_lora((NS, DN, RANK), _ATTN_BLK_LORA_O_SCALE))
+        lora_input["lora_o_B"] = b16(_lora((NS, RANK, H), _ATTN_BLK_LORA_O_SCALE))
+
+    base_X_out = _golden_ref_via_torch(kernel_input, cfg.lnc)["X_out"].astype(np.float32)
+    kernel_input.update(lora_input)
+    golden_outputs = _golden_ref_via_torch(kernel_input, cfg.lnc)
+    lora_X_out = golden_outputs["X_out"].astype(np.float32)
+    fraction = np.linalg.norm(lora_X_out - base_X_out) / np.linalg.norm(lora_X_out)
+    assert fraction > _ATTN_BLK_LORA_MIN_DELTA_FRACTION, f"LoRA is only {fraction:.3f} of X_out"  # noqa: S101
+
+    if cfg.update_cache:
+        kernel_input["K_cache.must_alias_input"] = kernel_input.pop("K_cache")
+        kernel_input["V_cache.must_alias_input"] = kernel_input.pop("V_cache")
+        golden_outputs["K_cache"] = golden_outputs.pop("K_cache_updated")
+        golden_outputs["V_cache"] = golden_outputs.pop("V_cache_updated")
+
+    tolerances = _get_tolerances(cfg.kv_quant, cfg.quantization_type)
+
+    def input_generator(test_config):
+        return kernel_input
+
+    custom_validation = ValidationArgs(
+        golden_output=_make_cosine_validation(golden_outputs, tolerances, cfg.kv_quant, cfg.quantization_type)
+    )
+    framework = UnitTestFramework(
+        test_manager=test_manager,
+        kernel_entry=nki.jit(attention_block_tkg_kernel_test_wrapper),
+        torch_ref=torch_ref_wrapper(AttentionBlockTkgTorchRef(cfg.lnc, kv_quant_dtype=cfg.kv_quant_dtype)),
+        kernel_input_generator=input_generator,
+        output_tensor_descriptor=lambda ki: _infer_output_shapes_and_dtypes(
+            {k.removesuffix(".must_alias_input"): v for k, v in kernel_input.items()}, cfg.lnc
+        ),
+    )
+    framework.run_test(
+        test_config=None,
+        compiler_args=CompilerArgs(logical_nc_config=cfg.lnc, enable_birsim=False, platform_target=platform_target),
+        inference_args=replace(TKG_INFERENCE_ARGS, collective_ranks=1, enable_determinism_check=False),
+        custom_validation_args=custom_validation,
+    )
+
+
+def _attn_blk_lora_cfg(q_heads: int, rmsnorm_X: bool, batch: int = 8, lnc: int = 2) -> AttnBlkTestConfig:
+    """batch decode tokens (S_tkg=1), flat KV (block_len=0, the HW-schedulable config)."""
+    return AttnBlkTestConfig(
+        batch=batch,
+        q_heads=q_heads,
+        d_head=64,
+        H=3072,
+        H_actual=None,
+        S_ctx=1024,
+        S_max_ctx=1024,
+        S_tkg=1,
+        kv_heads=1,
+        block_len=0,
+        rmsnorm_X=rmsnorm_X,
+        lnc=lnc,
+    )
+
+
+@pytest.mark.platforms(exclude=[Platforms.TRN1])
+def test_attn_blk_oproj_lora_decode(test_manager: Orchestrator, platform_target: Platforms):
+    """o-proj decode LoRA (per-token routing), with attention in SBUF as the o-proj input."""
+    _run_attn_blk_lora_test(test_manager, platform_target, _attn_blk_lora_cfg(q_heads=1, rmsnorm_X=False), False, True)
+
+
+@pytest.mark.platforms(exclude=[Platforms.TRN1])
+@pytest.mark.parametrize("n_q_heads", [1, 4])
+@pytest.mark.parametrize("rmsnorm_X", [True, False])
+def test_attn_blk_qkv_oproj_lora_decode(
+    test_manager: Orchestrator, platform_target: Platforms, n_q_heads: int, rmsnorm_X: bool
+):
+    """QKV and o-proj decode LoRA: the QKV delta uses the RMS-normalized input, and with several
+    q heads the o-proj input row is in n * d_head + d order."""
+    _run_attn_blk_lora_test(
+        test_manager, platform_target, _attn_blk_lora_cfg(q_heads=n_q_heads, rmsnorm_X=rmsnorm_X), True, True
+    )
+
+
+@pytest.mark.platforms(exclude=[Platforms.TRN1])
+@pytest.mark.parametrize(
+    "batch, lnc, n_q_heads, rank",
+    [(192, 2, 1, 16), (300, 2, 1, 16), (512, 2, 1, 16), (192, 1, 1, 16), (300, 2, 4, 64), (512, 2, 1, 64)],
+)
+def test_attn_blk_qkv_oproj_lora_decode_over_128_tokens(
+    test_manager: Orchestrator, platform_target: Platforms, batch: int, lnc: int, n_q_heads: int, rank: int
+):
+    """QKV and o-proj decode LoRA above 128 tokens: the deltas of all 128-token blocks share each slot's
+    A/B loads, and the QKV delta is added to the base QKV output. 5 slots so that consecutive blocks
+    differ in ids; rank 64 packs two slots per matmul, and 4 q heads build the o-proj input in HBM."""
+    _run_attn_blk_lora_test(
+        test_manager,
+        platform_target,
+        _attn_blk_lora_cfg(q_heads=n_q_heads, rmsnorm_X=False, batch=batch, lnc=lnc),
+        True,
+        True,
+        5,
+        rank,
+    )
+
+
+@pytest.mark.platforms(exclude=[Platforms.TRN1])
+@pytest.mark.parametrize("num_slots, rank", [(33, 64), (33, 256)])
+def test_attn_blk_qkv_oproj_lora_decode_llama8b_tp32(
+    test_manager: Orchestrator, platform_target: Platforms, num_slots: int, rank: int
+):
+    """QKV and o-proj decode LoRA at the per-rank shape of Llama-3.1-8B at TP=32 (H=4096, one q and one kv
+    head of 128) with 128 decode tokens and 32 adapters: rank 64 (slot packs) and rank 256. The profile
+    target for the per-token LoRA path."""
+    cfg = AttnBlkTestConfig(
+        batch=128,
+        q_heads=1,
+        d_head=128,
+        H=4096,
+        H_actual=None,
+        S_ctx=512,
+        S_max_ctx=512,
+        S_tkg=1,
+        kv_heads=1,
+        block_len=0,
+        rmsnorm_X=False,
+        lnc=2,
+    )
+    _run_attn_blk_lora_test(test_manager, platform_target, cfg, True, True, num_slots, rank)
 
 
 def _run_multi_rank_test(
@@ -3143,6 +3337,7 @@ def _low_rank_cfgs(cfgs: list[AttnBlkTestConfig]) -> list[AttnBlkTestConfig]:
 _FAST_REDUNDANT_IDS = frozenset(
     {
         "batch-1-q_heads-1-d_head-256-H-2048-H_actual-None-S_ctx-512-S_max_ctx-512-S_tkg-1-block_len-32-update_cache-False-rotary_dim-64-skip_output_projection-True",
+        "batch-1-q_heads-1-d_head-256-H-2048-H_actual-None-S_ctx-512-S_max_ctx-512-S_tkg-1-block_len-32-update_cache-False-skip_output_projection-True",
         "batch-1-q_heads-2-d_head-256-H-2048-H_actual-None-S_ctx-512-S_max_ctx-512-S_tkg-1-block_len-32-update_cache-False-qk_norm_pre_rope-True-qk_norm_pre_rope_gamma-True-skip_output_projection-True",
         "batch-1-q_heads-2-d_head-256-H-2048-H_actual-None-S_ctx-512-S_max_ctx-512-S_tkg-1-block_len-32-update_cache-False-rotary_dim-64-qk_norm_pre_rope-True-qk_norm_pre_rope_gamma-True-skip_output_projection-True",
         "batch-1-q_heads-2-d_head-256-H-2048-H_actual-None-S_ctx-512-S_max_ctx-512-S_tkg-1-block_len-32-update_cache-False-skip_output_projection-True",
@@ -3163,6 +3358,13 @@ _FAST_REDUNDANT_IDS = frozenset(
 )
 
 
+def _collective_sim_marks(cfg: AttnBlkTestConfig) -> list:
+    """Collective (KVDP>1 / CP>1) configs use multi-rank inputs / collective ops the
+    simulator backend does not support, so they skip the simulation lane. Run there, they
+    fail, and the 1M-context ones run for hours without finishing."""
+    return [pytest.mark.skip_simulation] if cfg.KVDP > 1 or cfg.CP > 1 else []
+
+
 def _attn_blk_fast_marks(cfg: AttnBlkTestConfig) -> list:
     """Per-config marks for the fast attn-block parametrization.
 
@@ -3175,9 +3377,7 @@ def _attn_blk_fast_marks(cfg: AttnBlkTestConfig) -> list:
       `fast`) so they are excluded from the -m fast lane but still run in the full
       suite.
     """
-    marks = []
-    if cfg.KVDP > 1 or cfg.CP > 1:
-        marks.append(pytest.mark.skip_simulation)
+    marks = _collective_sim_marks(cfg)
     if cfg.q_heads == 8 and cfg.S_ctx == 1024 and cfg.block_len > 0:
         marks.append(pytest.mark.slow)
     elif cfg.test_id() not in _FAST_REDUNDANT_IDS:
@@ -3273,6 +3473,14 @@ class TestRangeAttnBlk:
                             block_len=32, use_pos_id=True, max_context_len=65536),
         AttnBlkTestConfig(batch=1, q_heads=8, d_head=128, H=5376, H_actual=None, S_ctx=131072, S_max_ctx=131072, S_tkg=1,
                             block_len=32, use_pos_id=True, max_context_len=131072),
+        # Dynamic FA early exit under SBUF pressure (k_loaded must be spillable in the dynamic loop). B8, d_head 256,
+        # bf16 paged KV with a [8, 1024] block table; S_ctx=32768 is the smallest context that still needs the spill
+        # (16384 does not), which keeps the torch golden within the CI memory limit.
+        AttnBlkTestConfig(batch=8, q_heads=1, d_head=256, H=5120, H_actual=None, S_ctx=32768, S_max_ctx=32768,
+                            S_tkg=1, block_len=32, update_cache=False, rmsnorm_X=False, rotary_dim=64,
+                            qk_norm_pre_rope=True, qk_norm_pre_rope_gamma=True, skip_output_projection=True,
+                            softmax_scale=1.0 / 16, physical_cache_blocks_per_head=1024, use_pos_id=True,
+                            max_context_len=2048),
         # FP8 packed KV cache
         AttnBlkTestConfig(batch=4, q_heads=4, d_head=64, H=8192, H_actual=None, S_ctx=1024, S_max_ctx=1024, S_tkg=3,
                             block_len=32, kv_quant=True, fp8_packed=True),
@@ -3369,7 +3577,7 @@ class TestRangeAttnBlk:
 
     # fmt: off
     @pytest.mark.parametrize("attn_blk_cfg",
-        _low_rank_cfgs(RANGE_ATTN_BLK_CFGS),
+        [pytest.param(cfg, marks=_collective_sim_marks(cfg)) for cfg in _low_rank_cfgs(RANGE_ATTN_BLK_CFGS)],
         ids=lambda p: p.test_id(),
     # fmt: on
     )

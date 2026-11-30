@@ -38,8 +38,8 @@ oracle on real hardware rather than a brittle one:
 import ml_dtypes
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.cumsum import cumsum
-from nkilib_src.nkilib.core.cumsum.cumsum_torch import cumsum_torch_ref
+from nkilib.core.cumsum import cumsum
+from nkilib.core.cumsum.cumsum_torch import cumsum_torch_ref
 
 from test.utils.common_dataclasses import CompilerArgs, Platforms
 from test.utils.coverage_parametrized_tests import FilterResult
@@ -56,6 +56,17 @@ from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
 # which fall back to tensor_tensor_scan (tensor_scalar_cumulative rejects them at
 # compile time).
 _FP8_DTYPES = (ml_dtypes.float8_e4m3fn, ml_dtypes.float8_e5m2)
+
+# float8_e4m3fn is the OCP E4M3 encoding, which only Trn3 and later support: the compiler rejects it on
+# Trn1 and Trn2 (NCC_EOCP002), whose one E4M3 encoding is the legacy format.
+_PRE_TRN3_PLATFORMS = (Platforms.TRN1, Platforms.TRN2)
+
+
+def _skip_unsupported_dtype(dtype, platform_target):
+    """Skip a dtype the target platform doesn't support."""
+    if dtype == ml_dtypes.float8_e4m3fn and platform_target in _PRE_TRN3_PLATFORMS:
+        pytest.skip("float8_e4m3fn requires Trn3 or later (NCC_EOCP002 on Trn1 and Trn2)")
+
 
 _ALL_DTYPES = [
     np.float32,
@@ -176,7 +187,7 @@ def _output_tensors(kernel_input):
 FAST_PARAM_NAMES = \
     "batch, hidden, ndim, seq_len, dtype"
 FAST_TEST_PARAMS = [
-    pytest.param(1,   256,  2, 1, np.float32,         id="1_256_2_1_float32",         marks=pytest.mark.fast),
+    pytest.param(1,   256,  2, 1, np.float32,         id="1_256_2_1_float32"),
     pytest.param(64,  1024, 3, 4, ml_dtypes.bfloat16, id="64_1024_3_4_bfloat16"),
     pytest.param(128, 2048, 2, 1, np.float32,         id="128_2048_2_1_float32"),
     # int32 and uint32 both take the tensor_tensor_scan fallback (TSCR rejects
@@ -204,6 +215,7 @@ class TestCumsumKernel:
         self, test_manager: Orchestrator, platform_target: Platforms, batch, hidden, ndim, seq_len, dtype
     ):
         """Fast compile-only tests with minimal coverage."""
+        _skip_unsupported_dtype(dtype, platform_target)
         rtol, atol = _tolerances(dtype, hidden)
 
         def input_generator(test_config):
@@ -322,6 +334,7 @@ class TestCumsumKernel:
         oracle for ints and fp8 and a tolerance oracle for the wider floats; see
         `_generate_inputs_any_dtype` and `_tolerances`.
         """
+        _skip_unsupported_dtype(dtype, platform_target)
         rtol, atol = _tolerances(dtype, hidden)
 
         def input_generator(test_config):

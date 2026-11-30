@@ -17,7 +17,7 @@ PyTorch reference for MLP kernel.
 """
 
 import math
-from typing import Optional, Protocol
+from typing import Protocol
 
 import neuron_dtypes as dt
 
@@ -55,7 +55,8 @@ from .mlp_tkg.mlp_proj_mx_torch import (
     down_proj_mx_torch_ref,
     gate_up_proj_mx_torch_ref,
 )
-from .mlp_tkg.projection_mx_constants import _pmax, _psum_fmax, _q_height, _q_width
+from .mlp_tkg.projection_mx_constants import _Q_HEIGHT, _pmax, _psum_fmax
+from .mlp_tkg.projection_mx_constants import _Q_WIDTH as _q_width
 
 # FP8 E4M3 max. Tests pick via ``dtype_mode`` so goldens clip to the
 # same range as the kernel.
@@ -108,7 +109,8 @@ Args:
     up_proj_bias_tensor (torch.Tensor, optional): Bias for up projection. Shape: [1, I].
     down_proj_bias_tensor (torch.Tensor, optional): Bias for down projection. Shape: [1, H].
     normalization_bias_tensor (torch.Tensor, optional): Bias for normalization. Shape: [1, H].
-        Used when normalization_type is LAYER_NORM. If None, no bias is applied.
+        Applied as norm(hidden) * gamma + beta for LAYER_NORM, and for RMS_NORM on the CTE
+        path. If None, no bias is applied.
     fused_add_tensor (torch.Tensor, optional): Residual tensor for fused addition. Shape: [B, S, H].
     store_fused_add_result (bool): If True, returns the fused add result alongside the
         MLP output. Default: False.
@@ -155,6 +157,19 @@ Args:
         Hardware-only parameter, ignored in torch ref.
     sbm: Buffer manager. Default: None.
         Hardware-only parameter, ignored in torch ref.
+    lora_gate_A (torch.Tensor, optional): LoRA A for the gate projection. Shape: [num_slots, H, rank].
+    lora_gate_B (torch.Tensor, optional): LoRA B for the gate projection. Shape: [num_slots, rank, I].
+    lora_up_A (torch.Tensor, optional): LoRA A for the up projection. Shape: [num_slots, H, rank].
+    lora_up_B (torch.Tensor, optional): LoRA B for the up projection. Shape: [num_slots, rank, I].
+    lora_down_A (torch.Tensor, optional): LoRA A for the down projection. Shape: [num_slots, I, rank].
+    lora_down_B (torch.Tensor, optional): LoRA B for the down projection. Shape: [num_slots, rank, H].
+        Each provided projection adds the per-token delta (x @ A[a]) @ B[a] in float32, where x is
+        the normalized hidden (gate/up, before the activation) or the intermediate (down).
+        Non-quantized modes only.
+    adapter_ids (torch.Tensor, optional): Adapter slot id ``a`` per token. Shape: [B*S, 1].
+        Required when any lora_* tensor is given; slot 0 is the all-zero (base-only) adapter.
+    lora_shared_adapter (bool): Ignored; the reference always applies each token's own adapter,
+        which equals the kernel's shared-adapter result when every id is adapter_ids[0].
 
 Returns:
     Dict[str, torch.Tensor]: Dictionary with the following keys:
@@ -186,8 +201,8 @@ def _apply_activation(x: torch.Tensor, act_fn: ActFnType) -> torch.Tensor:
 
 def _apply_clamp(
     x: torch.Tensor,
-    upper: Optional[float] = None,
-    lower: Optional[float] = None,
+    upper: float | None = None,
+    lower: float | None = None,
 ) -> torch.Tensor:
     """Clamp tensor to optional upper/lower bounds."""
     if upper is not None:
@@ -195,6 +210,27 @@ def _apply_clamp(
     if lower is not None:
         x = torch.clamp(x, min=lower)
     return x
+
+
+def _lora_delta(
+    x: torch.Tensor,
+    lora_A: torch.Tensor,
+    lora_B: torch.Tensor,
+    adapter_flat: torch.Tensor,
+) -> torch.Tensor:
+    """Per-row LoRA delta: (x @ A[a]) @ B[a] with a = adapter_flat[row].
+
+    x: [BxS, in]; lora_A: [num_slots, in, rank]; lora_B: [num_slots, rank, out].
+    Computed as two separate low-rank matmuls in float32 (never the merged A@B),
+    matching the kernel. Slot 0 is the reserved zero-base placeholder (its A/B are
+    zero by contract → zero delta → base output), so no explicit id==0 branch is
+    needed; this mirrors the hand-written integration-test reference.
+    """
+    a_sel = lora_A[adapter_flat].to(torch.float32)  # [BxS, in, rank]
+    b_sel = lora_B[adapter_flat].to(torch.float32)  # [BxS, rank, out]
+    x32 = x.to(torch.float32).unsqueeze(1)  # [BxS, 1, in]
+    mid = torch.bmm(x32, a_sel)  # [BxS, 1, rank]
+    return torch.bmm(mid, b_sel).squeeze(1)  # [BxS, out]
 
 
 def _fp8_round_trip(tensor: torch.Tensor, quant_dtype=nl.float8_e4m3) -> torch.Tensor:
@@ -264,7 +300,7 @@ def _mx_quantize(x: torch.Tensor) -> tuple:
     """MX FP8 quantization following the trn3 microscaling speculation.
     The MX quantization block is a 32-element subsection of the final dim of x.
     """
-    Q_AREA = _q_height * _q_width
+    Q_AREA = _Q_HEIGHT * _q_width
     FP32_EXP_BIAS = 127
     fp8_max = get_mx_fp_max(nl.float8_e4m3fn_x4)
 
@@ -358,7 +394,7 @@ def _undo_mx_gate_up_sc_reshape(scale: torch.Tensor, layout: MLPGateUpWeightLayo
     # Gate/up scale shape: [16, H/512, I/512, 4, 128] (physical I order)
     # Undo the transpose to recover logical I order: (4, 128) -> (128, 4) -> flatten to 512 per tile
     FP32_EXP_BIAS = 127.0
-    Q_AREA = _q_height * _q_width
+    Q_AREA = _Q_HEIGHT * _q_width
     n_H_scales = scale.shape[0]  # 16
     n_H512 = scale.shape[1]  # H/512
     if layout == MLPGateUpWeightLayout.H_X4_INNERMOST:
@@ -373,7 +409,7 @@ def _undo_mx_gate_up_sc_reshape(scale: torch.Tensor, layout: MLPGateUpWeightLayo
         scale_unswizzled = (
             scale.permute(1, 0, 2, 4, 3)
             .reshape(n_H512, 1, n_H_scales, 1, -1)
-            .broadcast_to((n_H512, _q_width, n_H_scales, _q_height, I))
+            .broadcast_to((n_H512, _q_width, n_H_scales, _Q_HEIGHT, I))
             .reshape(H, I)
             .float()
         )
@@ -384,7 +420,7 @@ def _undo_mx_down_sc_reshape(scale: torch.Tensor, H: int, I: int) -> torch.Tenso
     """Broadcase MX down scale to full [I, H]."""
     FP32_EXP_BIAS = 127.0
     n_I_scales, n_I512_down, _ = scale.shape  # [16, I/512, H]
-    Q_AREA = _q_height * _q_width
+    Q_AREA = _Q_HEIGHT * _q_width
     scale_broadcasted = (
         scale.permute((1, 0, 2)).unsqueeze(2).broadcast_to((n_I512_down, n_I_scales, Q_AREA, H)).reshape(I, H).float()
     )
@@ -404,26 +440,33 @@ def _mlp_ref_standard(
     up_w: torch.Tensor,
     down_w: torch.Tensor,
     quantization_type: QuantizationType,
-    gate_w_scale: Optional[torch.Tensor],
-    up_w_scale: Optional[torch.Tensor],
-    down_w_scale: Optional[torch.Tensor],
-    gate_up_in_scale: Optional[torch.Tensor],
-    down_in_scale: Optional[torch.Tensor],
-    quant_clipping_bound: Optional[float],
-    gate_proj_bias_tensor: Optional[torch.Tensor],
-    up_proj_bias_tensor: Optional[torch.Tensor],
-    down_proj_bias_tensor: Optional[torch.Tensor],
+    gate_w_scale: torch.Tensor | None,
+    up_w_scale: torch.Tensor | None,
+    down_w_scale: torch.Tensor | None,
+    gate_up_in_scale: torch.Tensor | None,
+    down_in_scale: torch.Tensor | None,
+    quant_clipping_bound: float | None,
+    gate_proj_bias_tensor: torch.Tensor | None,
+    up_proj_bias_tensor: torch.Tensor | None,
+    down_proj_bias_tensor: torch.Tensor | None,
     skip_gate_proj: bool,
     activation_fn: ActFnType,
-    gate_clamp_upper_limit: Optional[float],
-    gate_clamp_lower_limit: Optional[float],
-    up_clamp_upper_limit: Optional[float],
-    up_clamp_lower_limit: Optional[float],
+    gate_clamp_upper_limit: float | None,
+    gate_clamp_lower_limit: float | None,
+    up_clamp_upper_limit: float | None,
+    up_clamp_lower_limit: float | None,
     gate_up_w_layout: MLPGateUpWeightLayout,
     mode: ComputationMode = ComputationMode.AUTO,
     fp8_max: float = _FP8_E4M3_MAX,
     fp8_round_trip_dtype=nl.float8_e4m3,
     use_folded_mx_scales: bool = False,
+    lora_gate_A: torch.Tensor | None = None,
+    lora_gate_B: torch.Tensor | None = None,
+    lora_up_A: torch.Tensor | None = None,
+    lora_up_B: torch.Tensor | None = None,
+    lora_down_A: torch.Tensor | None = None,
+    lora_down_B: torch.Tensor | None = None,
+    adapter_ids: torch.Tensor | None = None,
 ):
     """Standard MLP projection path for NONE / ROW / STATIC / STATIC_MX quantization.
 
@@ -563,17 +606,29 @@ def _mlp_ref_standard(
         else torch.zeros(BxS, H)
     )
 
+    # Per-row LoRA deltas (non-quantized only): gate/up from the normalized hidden before the
+    # activation, down from the intermediate. Each projection's delta follows its own tensors.
+    has_gate_lora, has_up_lora, has_down_lora = (A is not None for A in (lora_gate_A, lora_up_A, lora_down_A))
+    if has_gate_lora or has_up_lora or has_down_lora:
+        adapter_flat = adapter_ids.reshape(-1).long()
+
     # --- Gate/Up projections ---
     if not skip_gate_proj:
         gate_out = (hidden * gate_up_in_scale) @ (gate_w * gate_w_scale) + gate_b
+        if has_gate_lora:
+            gate_out = gate_out + _lora_delta(hidden, lora_gate_A, lora_gate_B, adapter_flat)
         gate_out = _apply_clamp(gate_out, gate_clamp_upper_limit, gate_clamp_lower_limit)
 
         up_out = (hidden * gate_up_in_scale) @ (up_w * up_w_scale) + up_b
+        if has_up_lora:
+            up_out = up_out + _lora_delta(hidden, lora_up_A, lora_up_B, adapter_flat)
         up_out = _apply_clamp(up_out, up_clamp_upper_limit, up_clamp_lower_limit)
 
         intermediate = _apply_activation(gate_out, activation_fn) * up_out
     else:
         up_out = (hidden * gate_up_in_scale) @ (up_w * up_w_scale) + up_b
+        if has_up_lora:
+            up_out = up_out + _lora_delta(hidden, lora_up_A, lora_up_B, adapter_flat)
         up_out = _apply_clamp(up_out, up_clamp_upper_limit, up_clamp_lower_limit)
         intermediate = _apply_activation(up_out, activation_fn)
 
@@ -590,6 +645,8 @@ def _mlp_ref_standard(
 
     # --- Down projection ---
     output = (intermediate * down_in_scale) @ (down_w * down_w_scale) + down_b
+    if has_down_lora:
+        output = output + _lora_delta(intermediate, lora_down_A, lora_down_B, adapter_flat)
 
     return output
 
@@ -739,12 +796,12 @@ def _mx_gate_up_matmul_and_shuffle(hidden_x4, hidden_dummy_scale, weight_x4, H, 
 
     n_H512 = H // (_pmax * _q_width)
     w = weight_x4.transpose(1, 0, 2).reshape((H // _q_width, I))
-    w_dummy = np.full((H // _q_width // _q_height, I), 127, dtype=np.uint8)
+    w_dummy = np.full((H // _q_width // _Q_HEIGHT, I), 127, dtype=np.uint8)
     h_x4 = hidden_x4.reshape(_pmax, n_H512, T_padded).transpose(1, 0, 2).reshape(H // _q_width, T_padded)
     h_sc = (
-        hidden_dummy_scale.reshape(_pmax // _q_height, n_H512, T_padded)
+        hidden_dummy_scale.reshape(_pmax // _Q_HEIGHT, n_H512, T_padded)
         .transpose(1, 0, 2)
-        .reshape(H // _q_width // _q_height, T_padded)
+        .reshape(H // _q_width // _Q_HEIGHT, T_padded)
     )
 
     result = nc_matmul_mx_golden(stationary_x4=w, moving_x4=h_x4, stationary_scale=w_dummy, moving_scale=h_sc)
@@ -779,11 +836,11 @@ def _mx_down_proj_matmul(inter_x4, down_proj_weights_tensor, H, I, T_padded):
     n_I512 = math.ceil(I / _psum_fmax)
     H1 = H // _pmax
     inter_x4_3d = inter_x4.reshape(_pmax, n_I512, T_padded)
-    inter_dummy = np.full((_pmax // _q_height, n_I512, T_padded), 127, dtype=np.uint8)
+    inter_dummy = np.full((_pmax // _Q_HEIGHT, n_I512, T_padded), 127, dtype=np.uint8)
     p_I = down_proj_weights_tensor.shape[0]
     w_sb = np.zeros((_pmax, n_I512, H), dtype=down_proj_weights_tensor.dtype)
     w_sb[:p_I, :, :] = down_proj_weights_tensor
-    w_dummy = np.full((_pmax // _q_height, n_I512, H), 127, dtype=np.uint8)
+    w_dummy = np.full((_pmax // _Q_HEIGHT, n_I512, H), 127, dtype=np.uint8)
 
     out = np.zeros((_pmax, H1, T_padded), dtype=np.float32)
     for i_H1 in range(H1):
@@ -880,7 +937,7 @@ def _mlp_ref_row_mx(
         return dt.static_cast(scaled_4d.reshape(P, -1).astype(np.float32), nl.float8_e4m3fn_x4), dequant_scale
 
     hidden_x4, input_dequant_scale = row_quant_to_x4(hidden_4d)
-    hidden_dummy_scale = np.full((_pmax // _q_height, hidden_x4.shape[1]), 127, dtype=np.uint8)
+    hidden_dummy_scale = np.full((_pmax // _Q_HEIGHT, hidden_x4.shape[1]), 127, dtype=np.uint8)
 
     # Convert 6D scalar fp8 weights to 3D x4 if needed (slice to real I after padding)
     if hasattr(gate_proj_weights_tensor, 'ndim') and gate_proj_weights_tensor.ndim == 6:
@@ -1016,7 +1073,7 @@ def _mlp_ref_static_mx(
     scaled = np.clip(scaled, bf16(-fp8_max), bf16(fp8_max))
 
     hidden_x4 = dt.static_cast(scaled.astype(np.float32), nl.float8_e4m3fn_x4)
-    hidden_dummy_scale = np.full((_pmax // _q_height, hidden_x4.shape[1]), 127, dtype=np.uint8)
+    hidden_dummy_scale = np.full((_pmax // _Q_HEIGHT, hidden_x4.shape[1]), 127, dtype=np.uint8)
 
     # Convert 6D scalar fp8 weights to 3D x4 if needed (slice to real I after padding)
     if hasattr(gate_proj_weights_tensor, 'ndim') and gate_proj_weights_tensor.ndim == 6:
@@ -1295,6 +1352,14 @@ def _mlp_torch_ref_impl(
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
     gate_up_w_layout=MLPGateUpWeightLayout.CONTIGUOUS,
     use_folded_mx_scales=False,
+    lora_gate_A: torch.Tensor | None = None,
+    lora_gate_B: torch.Tensor | None = None,
+    lora_up_A: torch.Tensor | None = None,
+    lora_up_B: torch.Tensor | None = None,
+    lora_down_A: torch.Tensor | None = None,
+    lora_down_B: torch.Tensor | None = None,
+    adapter_ids: torch.Tensor | None = None,
+    lora_shared_adapter: bool = False,
 ) -> dict:
     # --- Input validation ---
     is_tkg = _is_tkg(hidden_tensor.shape[0] * hidden_tensor.shape[1], mode)
@@ -1459,6 +1524,13 @@ def _mlp_torch_ref_impl(
             fp8_max=_fp8_max,
             fp8_round_trip_dtype=_fp8_round_trip_dtype,
             use_folded_mx_scales=use_folded_mx_scales,
+            lora_gate_A=lora_gate_A,
+            lora_gate_B=lora_gate_B,
+            lora_up_A=lora_up_A,
+            lora_up_B=lora_up_B,
+            lora_down_A=lora_down_A,
+            lora_down_B=lora_down_B,
+            adapter_ids=adapter_ids,
         )
     else:
         output = _mlp_ref_mx(
@@ -1544,6 +1616,14 @@ class _MlpTorchRefFn(Protocol):
         dtype_mode: DtypeMode = DtypeMode.NON_OCP,
         gate_up_w_layout=MLPGateUpWeightLayout.CONTIGUOUS,
         use_folded_mx_scales=False,
+        lora_gate_A: torch.Tensor | None = None,
+        lora_gate_B: torch.Tensor | None = None,
+        lora_up_A: torch.Tensor | None = None,
+        lora_up_B: torch.Tensor | None = None,
+        lora_down_A: torch.Tensor | None = None,
+        lora_down_B: torch.Tensor | None = None,
+        adapter_ids: torch.Tensor | None = None,
+        lora_shared_adapter: bool = False,
     ) -> dict:
         """
         PyTorch reference implementation for the MLP kernel (mlp.mlp.mlp).
@@ -1588,7 +1668,8 @@ class _MlpTorchRefFn(Protocol):
             up_proj_bias_tensor (torch.Tensor, optional): Bias for up projection. Shape: [1, I].
             down_proj_bias_tensor (torch.Tensor, optional): Bias for down projection. Shape: [1, H].
             normalization_bias_tensor (torch.Tensor, optional): Bias for normalization. Shape: [1, H].
-                Used when normalization_type is LAYER_NORM. If None, no bias is applied.
+                Applied as norm(hidden) * gamma + beta for LAYER_NORM, and for RMS_NORM on the CTE
+                path. If None, no bias is applied.
             fused_add_tensor (torch.Tensor, optional): Residual tensor for fused addition. Shape: [B, S, H].
             store_fused_add_result (bool): If True, returns the fused add result alongside the
                 MLP output. Default: False.
@@ -1635,6 +1716,19 @@ class _MlpTorchRefFn(Protocol):
                 Hardware-only parameter, ignored in torch ref.
             sbm: Buffer manager. Default: None.
                 Hardware-only parameter, ignored in torch ref.
+            lora_gate_A (torch.Tensor, optional): LoRA A for the gate projection. Shape: [num_slots, H, rank].
+            lora_gate_B (torch.Tensor, optional): LoRA B for the gate projection. Shape: [num_slots, rank, I].
+            lora_up_A (torch.Tensor, optional): LoRA A for the up projection. Shape: [num_slots, H, rank].
+            lora_up_B (torch.Tensor, optional): LoRA B for the up projection. Shape: [num_slots, rank, I].
+            lora_down_A (torch.Tensor, optional): LoRA A for the down projection. Shape: [num_slots, I, rank].
+            lora_down_B (torch.Tensor, optional): LoRA B for the down projection. Shape: [num_slots, rank, H].
+                Each provided projection adds the per-token delta (x @ A[a]) @ B[a] in float32, where x is
+                the normalized hidden (gate/up, before the activation) or the intermediate (down).
+                Non-quantized modes only.
+            adapter_ids (torch.Tensor, optional): Adapter slot id ``a`` per token. Shape: [B*S, 1].
+                Required when any lora_* tensor is given; slot 0 is the all-zero (base-only) adapter.
+            lora_shared_adapter (bool): Ignored; the reference always applies each token's own adapter,
+                which equals the kernel's shared-adapter result when every id is adapter_ids[0].
 
         Returns:
             Dict[str, torch.Tensor]: Dictionary with the following keys:

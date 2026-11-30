@@ -18,6 +18,7 @@ import nki.isa as nisa
 import nki.language as nl
 
 from ...utils.allocator import SbufManager
+from ...utils.dma_names import dma_name, inst_name
 from ...utils.interleave_copy import interleave_copy
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import div_ceil, resolve_fp8_e4m3_dtype
@@ -134,6 +135,7 @@ def gate_up_projection_lhs_rhs_swap(
             dst=weight_sb_tile_slice,
             src=weight_view,
             dge_mode=nisa.dge_mode.hwdge,
+            name=dma_name(f"gu_swap_{op_name}_{sbm.get_name_prefix()}_w_h{hidden_tiles.index}"),
         )
 
         # Matmult
@@ -145,6 +147,10 @@ def gate_up_projection_lhs_rhs_swap(
                         dim=1, start=i_tile.start_offset, end=i_tile.end_offset
                     ),
                     hidden.select(dim=hidden_h1_dim, index=h_start_offset + h1_tile.index),
+                    name=inst_name(
+                        f"gu_swap_{op_name}_{sbm.get_name_prefix()}_mm_h{hidden_tiles.index}"
+                        f"_h1{h1_tile.index}_i{i_tile.index}"
+                    ),
                 )
 
     # ---------- Accumulate partial PSUMs to output ----------
@@ -179,6 +185,7 @@ def gate_up_projection_lhs_rhs_swap(
             data1=output_tile,
             data2=bias_tile_view,
             op=nl.add,
+            name=inst_name(f"gu_swap_{op_name}_{sbm.get_name_prefix()}_bias_add"),
         )
 
 
@@ -224,8 +231,8 @@ def run_gate_up_projection_lhs_rhs_swap(
     if not params.skip_gate_proj:
         if prealloc_gate_up_buffers is not None:
             gate_sb_fp32, up_sb_fp32 = prealloc_gate_up_buffers
-            nisa.memset(gate_sb_fp32, 0)
-            nisa.memset(up_sb_fp32, 0)
+            nisa.memset(gate_sb_fp32, 0, name=inst_name(f"gu_swap_{sbm.get_name_prefix()}_memset_gate"))
+            nisa.memset(up_sb_fp32, 0, name=inst_name(f"gu_swap_{sbm.get_name_prefix()}_memset_up"))
         else:
             gate_sb_fp32 = sbm.alloc_stack(
                 tile_shape,
@@ -277,11 +284,13 @@ def run_gate_up_projection_lhs_rhs_swap(
             dst=gate_dequant_tile,
             src=gate_w_scale_view,
             dge_mode=nisa.dge_mode.hwdge if use_dge else adaptive_dge_mode(gate_w_scale_view),
+            name=dma_name(f"gu_swap_{sbm.get_name_prefix()}_gate_scale_static"),
         )
         nisa.dma_copy(
             dst=up_dequant_tile,
             src=up_w_scale_view,
             dge_mode=nisa.dge_mode.hwdge if use_dge else adaptive_dge_mode(up_w_scale_view),
+            name=dma_name(f"gu_swap_{sbm.get_name_prefix()}_up_scale_static"),
         )
 
     elif params.quant_params.is_quant_row():

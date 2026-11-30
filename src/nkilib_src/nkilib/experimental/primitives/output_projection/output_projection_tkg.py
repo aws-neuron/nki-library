@@ -191,7 +191,7 @@ def output_projection_tkg(
     if quantization_type == QuantizationType.MX:
         return _output_projection_tkg_mx(
             attention=attention,
-            weights_qtz=weight,
+            weights_quantized=weight,
             weight_scales_hbm=weight_scale,
             bias=bias,
             TRANSPOSE_OUT=TRANSPOSE_OUT,

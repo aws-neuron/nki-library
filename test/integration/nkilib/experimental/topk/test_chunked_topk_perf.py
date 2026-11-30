@@ -53,18 +53,18 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.experimental.topk.chunked_topk import (
+from nkilib.experimental.topk.chunked_topk import (
     _HW_SORT_AVAILABLE,
     chunked_topk,
     create_chunked_topk_config,
     pick_chunks,
 )
-from nkilib_src.nkilib.experimental.topk.chunked_topk_torch import chunked_topk_torch_ref
-from nkilib_src.nkilib.experimental.topk.gpsimd_topk import (
+from nkilib.experimental.topk.chunked_topk_torch import chunked_topk_torch_ref
+from nkilib.experimental.topk.gpsimd_topk import (
     create_gpsimd_topk_config,
     gpsimd_topk,
 )
-from nkilib_src.nkilib.experimental.topk.gpsimd_topk_torch import gpsimd_topk_torch_ref
+from nkilib.experimental.topk.gpsimd_topk_torch import gpsimd_topk_torch_ref
 from typing_extensions import override
 
 from test.utils.common_dataclasses import (

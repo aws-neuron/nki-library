@@ -17,12 +17,12 @@ import enum
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.output_projection.output_projection_tkg_torch import (
+from nkilib.core.output_projection.output_projection_tkg_torch import (
     output_projection_tkg_torch_ref,
 )
-from nkilib_src.nkilib.core.utils.common_types import QuantizationType
-from nkilib_src.nkilib.core.utils.kernel_assert import kernel_assert
-from nkilib_src.nkilib.experimental.output_projection.output_projection_tkg_primitives import (
+from nkilib.core.utils.common_types import QuantizationType
+from nkilib.core.utils.kernel_assert import kernel_assert
+from nkilib.experimental.output_projection.output_projection_tkg_primitives import (
     output_projection_primitives,
 )
 

@@ -20,8 +20,7 @@ before .load() to narrow what's loaded) and post-load extraction
 import nki
 import nki.language as nl
 import torch
-
-from nkilib_src.nkilib.experimental import neurotile as nt
+from nkilib.experimental import neurotile as nt
 
 # ============================================================================
 # Kernels -- pre-load view composition

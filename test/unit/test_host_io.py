@@ -24,27 +24,48 @@ second host fails to open them.
 These tests exercise the mechanism deterministically (no hardware, no fleet
 contention) by uploading the same directory twice with cleanup enabled and
 asserting the inputs are still present in what gets shipped on the retry.
+
+Selective uploads are covered too: an upload given an ``UploadSelection`` ships
+exactly the selected files, each to its destination in the remote directory, on
+every transfer backend. Those tests run the real backends against a host whose
+shell is a local shell, so the remote directory is a local one that the
+backend's own extraction command fills.
 """
 
+import contextlib
 import hashlib
 import io
 import os
+import re
+import shlex
+import shutil
+import subprocess
 import tarfile
 import tempfile
 import threading
 from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
+import fabric2
 import pytest
 
+from test.unit.test_host_communication import _LocalShellConnection
 from test.utils.exceptions import RemoteFileTransferException, ValidationException
+from test.utils.host_communication import ParamikoCommunication, SshChannel
 from test.utils.host_io import (
+    HostDirectory,
     RemoteParamikoIO,
     RemoteS3IO,
     ScpIO,
+    UploadEntry,
+    UploadSelection,
     _parse_sha256sum_output,
     _sha256_of_file,
 )
+from test.utils.metrics_collector import IMetricsCollector, MetricName, NoopMetricsCollector
 
 
 class RecordingTarPipeIO(RemoteParamikoIO):
@@ -328,3 +349,340 @@ class TestRemoteS3IOConcurrentUpload:
         expected = {"inp-q-000.bin", "inp-k_cache-000.bin", "inp-scale-000", "file.neff"}
         assert all(expected <= names for _, names in uploaded)
         assert not any(os.path.exists(path) for path, _ in uploaded)
+
+
+# =============================================================================
+# Selective upload
+# =============================================================================
+
+# Captured before any test patches subprocess.Popen, so stand-ins for the remote shell can still start one.
+_REAL_POPEN = subprocess.Popen
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    """Every file under ``root``, by its path relative to ``root``, with its content."""
+    return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+class _LocalShellChannel(SshChannel):
+    """An exec channel whose remote command runs in a local shell, so it acts on local files.
+
+    What is sent is the command's input, ending the write side ends that input, and the exit status is the command's.
+    It carries uploads: the command's output is not read back.
+    """
+
+    def __init__(self, command: str) -> None:
+        self._process = _REAL_POPEN(["bash", "-c", command], stdin=subprocess.PIPE)
+        stdin = self._process.stdin
+        assert stdin is not None, "stdin=PIPE was requested"
+        self._stdin = stdin
+
+    def recv(self, n: int) -> bytes:
+        return b""
+
+    def settimeout(self, seconds: float | None) -> None:
+        pass
+
+    def send(self, data: bytes | memoryview) -> int:
+        return self._stdin.write(data)
+
+    def sendall(self, data: bytes) -> None:
+        self._stdin.write(data)
+
+    def shutdown_write(self) -> None:
+        self._stdin.close()
+
+    def recv_exit_status(self) -> int:
+        return self._process.wait()
+
+    def close(self) -> None:
+        with contextlib.suppress(BrokenPipeError):
+            self._stdin.close()
+        self._process.wait()
+
+
+class _LocalShellTransport(ParamikoCommunication):
+    """The paramiko transport to a host whose shell is a local shell, so its remote directories are local ones.
+
+    Commands run over ``connection``; every exec channel runs its command in a local shell as well.
+    """
+
+    def __init__(self, connection: _LocalShellConnection | None = None, alias: str = "fake-host") -> None:
+        super().__init__("/tmp/fake_ssh_config", alias)
+        self._connection = cast(fabric2.Connection, connection if connection is not None else _LocalShellConnection())
+
+    def open_channel(self, command: str, *, timeout: float | None = None) -> SshChannel:  # noqa: ARG002
+        return _LocalShellChannel(command)
+
+
+def _ssh_in_local_shell(argv: list[str], **kwargs: Any) -> subprocess.Popen:
+    """Start what the local ``ssh`` client would run on the host, its last argument, in a local shell instead."""
+    assert argv[0] == "ssh", f"a selective native-ssh upload starts only the ssh client, not {argv}"
+    return _REAL_POPEN(["bash", "-c", argv[-1]], **kwargs)
+
+
+class _FakeS3:
+    """S3 as a transfer reaches it: an uploaded object is kept as a local file under ``root``, and the host's copy command
+    for an object copies that file. The local file each upload was read from is recorded."""
+
+    KEY = "uploads/out-test_member.tar"
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        root.mkdir()
+        self.uploaded_from: list[str] = []
+        self.client = MagicMock()
+        self.client.upload_file.side_effect = self._upload_file
+
+    def _upload_file(self, local_path: str, bucket: str, key: str) -> None:
+        self.uploaded_from.append(local_path)
+        shutil.copyfile(local_path, self._root / os.path.basename(key))
+
+    def _host_copy_command(self, bucket, key, remote_path, creds, direction, region) -> str:  # noqa: ARG002
+        return f"cp {shlex.quote(str(self._root / os.path.basename(key)))} {shlex.quote(remote_path)}"
+
+    @contextlib.contextmanager
+    def patched(self) -> Iterator[None]:
+        with (
+            patch("test.utils.host_io.get_s3_client_and_session", return_value=(self.client, MagicMock())),
+            patch("test.utils.host_io.generate_s3_key", return_value=self.KEY),
+            patch("test.utils.host_io.build_remote_s3_cli_command", side_effect=self._host_copy_command),
+        ):
+            yield
+
+
+_BACKENDS = ["paramiko", "native_ssh", "s3"]
+
+
+@contextlib.contextmanager
+def _upload_backend(
+    backend: str, remote_dir: Path, collector: IMetricsCollector, s3: _FakeS3
+) -> Iterator[HostDirectory]:
+    """The named transfer backend's ``HostDirectory`` for ``remote_dir`` on a host whose shell is a local shell, with
+    ``s3`` standing in for S3."""
+    if backend == "paramiko":
+        yield RemoteParamikoIO(_LocalShellTransport(), str(remote_dir), collector)
+    elif backend == "native_ssh":
+        with patch("test.utils.host_io.subprocess.Popen", side_effect=_ssh_in_local_shell):
+            yield ScpIO("/tmp/fake_ssh_config", "fake-host", str(remote_dir), collector)
+    else:
+        s3_config = MagicMock(bucket="bucket", profile=None, region="us-east-1")
+        with s3.patched():
+            yield RemoteS3IO(_LocalShellTransport(), str(remote_dir), s3_config, collector)
+
+
+@dataclass(frozen=True)
+class _MemberPayload:
+    """One member's upload, under ``local``: files of its artifact directory, one renamed into a subdirectory, and an
+    input replayed from an earlier artifact directory outside it, each selected to its destination. The artifact
+    directory also holds another member's input, which is not selected."""
+
+    artifact_dir: Path
+    selection: UploadSelection
+    # Each destination with the content that must arrive there.
+    expected: dict[str, bytes]
+
+    @classmethod
+    def under(cls, local: Path) -> "_MemberPayload":
+        artifact_dir = local / "out-test_member"
+        earlier_run = local / "out-test_earlier"
+        sources = {
+            "file.neff": (artifact_dir / "file.neff", b"neff" * 300),
+            # Spans several reads and does not fill its last tar block.
+            "inputs/inp-q-rank1.bin": (artifact_dir / "inp-q-001.bin", bytes(range(256)) * 800 + b"tail"),
+            "member1_inputs.txt": (artifact_dir / "member1_inputs.txt", b"q inputs/inp-q-rank1.bin\n"),
+            "empty.bin": (artifact_dir / "empty.bin", b""),
+            # A destination too long for a plain tar header.
+            "inputs/" + "w" * 120 + ".bin": (earlier_run / "inp-w-000.bin", b"replayed weights"),
+        }
+        for source, content in sources.values():
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes(content)
+        (artifact_dir / "inp-q-000.bin").write_bytes(b"another member's input")
+        selection = UploadSelection(
+            tuple(UploadEntry(str(source), destination) for destination, (source, _) in sources.items())
+        )
+        return cls(artifact_dir, selection, {destination: content for destination, (_, content) in sources.items()})
+
+    @property
+    def selected_bytes(self) -> int:
+        return sum(len(content) for content in self.expected.values())
+
+
+class _RecordingCollector(NoopMetricsCollector):
+    """Keeps every recorded metric value, in order, by metric name."""
+
+    def __init__(self) -> None:
+        self.metrics: dict[str, list[float]] = {}
+
+    def record_metric(self, name: str, value: float, unit: str = "None") -> None:
+        self.metrics.setdefault(name, []).append(value)
+
+
+class TestUploadSelection:
+    """A selection only names files that land inside the remote directory, each at its own destination."""
+
+    @pytest.mark.parametrize("destination", ["/tmp/inp-x.bin", "../inp-x.bin", "inputs/../../inp-x.bin", "a/../b"])
+    def test_rejects_a_destination_that_is_absolute_or_climbs_with_dot_dot(self, destination) -> None:
+        with pytest.raises(ValueError, match=re.escape(repr(destination))):
+            UploadEntry("/local/inp-x.bin", destination)
+
+    @pytest.mark.parametrize("destination", ["", ".", "./"])
+    def test_rejects_a_destination_that_names_the_remote_directory_itself(self, destination) -> None:
+        with pytest.raises(ValueError, match="remote directory itself"):
+            UploadEntry("/local/inp-x.bin", destination)
+
+    def test_stores_the_destination_normalized(self) -> None:
+        assert UploadEntry("/local/x.bin", "inputs/./x.bin").remote_relative_path == "inputs/x.bin"
+        assert UploadEntry("/local/x.bin", "./inputs//x.bin").remote_relative_path == "inputs/x.bin"
+
+    def test_rejects_an_empty_source(self) -> None:
+        with pytest.raises(ValueError, match="source"):
+            UploadEntry("", "x.bin")
+
+    @pytest.mark.parametrize(
+        "second", [("/a/inp-x.bin", "inp-x.bin"), ("/b/inp-x.bin", "inp-x.bin"), ("/b/inp-x.bin", "./inp-x.bin")]
+    )
+    def test_rejects_two_entries_with_one_destination(self, second) -> None:
+        with pytest.raises(ValueError, match="'inp-x.bin'"):
+            UploadSelection((UploadEntry("/a/inp-x.bin", "inp-x.bin"), UploadEntry(*second)))
+
+    def test_rejects_a_destination_that_is_also_the_directory_of_another(self) -> None:
+        with pytest.raises(ValueError, match="'inputs'"):
+            UploadSelection((UploadEntry("/a/x.bin", "inputs/x.bin"), UploadEntry("/a/inputs", "inputs")))
+
+    def test_rejects_an_empty_selection(self) -> None:
+        with pytest.raises(ValueError, match="at least one"):
+            UploadSelection(())
+
+
+class TestSelectiveUpload:
+    """An upload given a selection ships exactly the selected files, each to its destination, on every backend."""
+
+    @pytest.mark.parametrize("backend", _BACKENDS)
+    def test_ships_exactly_the_selected_files_to_their_destinations(self, tmp_path, backend) -> None:
+        payload = _MemberPayload.under(tmp_path / "local")
+        local_before = _tree(tmp_path / "local")
+        remote = tmp_path / "remote" / "out-test_member_0123456789abcdef"
+
+        with _upload_backend(backend, remote, NoopMetricsCollector(), _FakeS3(tmp_path / "s3")) as directory:
+            directory.upload(str(payload.artifact_dir), selection=payload.selection)
+
+        assert _tree(remote) == payload.expected
+        # No copy, link or archive of the selected files is left inside or next to the artifact directory.
+        assert _tree(tmp_path / "local") == local_before
+
+    @pytest.mark.parametrize("backend", ["paramiko", "native_ssh"])
+    def test_records_the_bytes_of_the_selected_files(self, tmp_path, backend) -> None:
+        payload = _MemberPayload.under(tmp_path / "local")
+        collector = _RecordingCollector()
+
+        with _upload_backend(backend, tmp_path / "remote" / "out", collector, _FakeS3(tmp_path / "s3")) as directory:
+            directory.upload(str(payload.artifact_dir), selection=payload.selection)
+
+        assert collector.metrics[MetricName.FILE_TRANSFER_BYTES_UNCOMPRESSED] == [payload.selected_bytes]
+
+    def test_s3_stages_the_archive_next_to_the_artifact_directory_and_removes_it(self, tmp_path) -> None:
+        payload = _MemberPayload.under(tmp_path / "local")
+        s3 = _FakeS3(tmp_path / "s3")
+
+        with _upload_backend("s3", tmp_path / "remote" / "out", NoopMetricsCollector(), s3) as directory:
+            directory.upload(str(payload.artifact_dir), selection=payload.selection)
+
+        [archive] = s3.uploaded_from
+        assert Path(archive).parent == payload.artifact_dir.parent
+        assert not Path(archive).exists()
+
+    @pytest.mark.parametrize("backend", _BACKENDS)
+    def test_a_selected_file_that_does_not_exist_fails_before_anything_is_sent(self, tmp_path, backend) -> None:
+        payload = _MemberPayload.under(tmp_path / "local")
+        missing = str(tmp_path / "local" / "out-test_earlier" / "inp-v-000.bin")
+        selection = UploadSelection((*payload.selection.entries, UploadEntry(missing, "inp-v-000.bin")))
+        remote = tmp_path / "remote" / "out"
+        s3 = _FakeS3(tmp_path / "s3")
+
+        with _upload_backend(backend, remote, NoopMetricsCollector(), s3) as directory:
+            with pytest.raises(ValueError, match=re.escape(missing)):
+                directory.upload(str(payload.artifact_dir), selection=selection)
+
+        assert not remote.exists()
+        assert s3.uploaded_from == []
+
+    @pytest.mark.parametrize("backend", _BACKENDS)
+    def test_excluded_paths_cannot_filter_a_selection(self, tmp_path, backend) -> None:
+        payload = _MemberPayload.under(tmp_path / "local")
+        remote = tmp_path / "remote" / "out"
+
+        with _upload_backend(backend, remote, NoopMetricsCollector(), _FakeS3(tmp_path / "s3")) as directory:
+            with pytest.raises(ValueError, match="excluded_paths"):
+                directory.upload(str(payload.artifact_dir), excluded_paths=["artifacts"], selection=payload.selection)
+
+        assert not remote.exists()
+
+    def test_native_ssh_failure_raises_remote_file_transfer_exception(self, tmp_path) -> None:
+        payload = _MemberPayload.under(tmp_path / "local")
+        scp = ScpIO("/tmp/fake_ssh_config", "fake-host", str(tmp_path / "remote" / "out"), NoopMetricsCollector())
+
+        def unreachable(argv: list[str], **kwargs: Any) -> subprocess.Popen:  # noqa: ARG001
+            # ssh cannot reach the host: it exits 255 without reading the archive.
+            return _REAL_POPEN(["bash", "-c", "exit 255"], **kwargs)
+
+        with patch("test.utils.host_io.subprocess.Popen", side_effect=unreachable):
+            with pytest.raises(RemoteFileTransferException, match="ssh exit 255"):
+                scp.upload(str(payload.artifact_dir), selection=payload.selection)
+
+
+class _RemoteExtraction(SshChannel):
+    """An upload channel as the remote extraction sees it: the extraction reports its exit status only once its input
+    has ended, by the write side shutting down or the channel closing."""
+
+    def __init__(self) -> None:
+        self.received = b""
+        self.input_ended = False
+        self.closed = False
+
+    def recv(self, n: int) -> bytes:
+        return b""
+
+    def settimeout(self, seconds: float | None) -> None:
+        pass
+
+    def send(self, data: bytes | memoryview) -> int:
+        self.received += data
+        return len(data)
+
+    def sendall(self, data: bytes) -> None:
+        self.received += data
+
+    def shutdown_write(self) -> None:
+        self.input_ended = True
+
+    def recv_exit_status(self) -> int:
+        if not (self.input_ended or self.closed):
+            raise AssertionError("the remote extraction is still reading its input, so its exit status never arrives")
+        return 0 if self.input_ended else -1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TestRemoteParamikoIOWrite:
+    """Streaming an archive into a paramiko channel."""
+
+    def test_an_archive_that_fails_midway_ends_the_remote_extraction_and_raises_its_error(self) -> None:
+        channel = _RemoteExtraction()
+        client = MagicMock()
+        client.open_channel.return_value = channel
+        remote = RemoteParamikoIO(client, "/tmp/neuronx-cc/tests/out-x", NoopMetricsCollector())
+        error = OSError("inp-q-001.bin could not be read")
+
+        def archive() -> Iterator[bytes]:
+            yield b"first chunk"
+            raise error
+
+        with pytest.raises(OSError) as excinfo:
+            remote.write(archive(), remote.target_path)
+
+        assert excinfo.value is error
+        assert channel.received == b"first chunk"
+        assert channel.closed

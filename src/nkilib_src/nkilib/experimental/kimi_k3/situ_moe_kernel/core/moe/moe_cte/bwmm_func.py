@@ -73,8 +73,6 @@ class BWMMFunc(Enum):
         elif self == BWMMFunc.SHARD_ON_INTERMEDIATE_DROPPING:
             return blockwise_mm_shard_intermediate_dropping, True, False
         else:
-            # NKI's parser does not support `raise`; use `assert` for fatal
-            # errors per the compiler's own guidance.
             assert False, f"invalid BWMM kernel name: {self}"  # noqa: S101
 
 

@@ -17,8 +17,8 @@ from typing import final
 import ml_dtypes
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.attention.kda_block_tkg import kda_block_tkg
-from nkilib_src.nkilib.experimental.attention.kda_block_tkg_torch import kda_block_tkg_torch_ref
+from nkilib.experimental.attention.kda_block_tkg import kda_block_tkg
+from nkilib.experimental.attention.kda_block_tkg_torch import kda_block_tkg_torch_ref
 
 from test.utils.common_dataclasses import CompilerArgs, Platforms
 from test.utils.metrics_collector import IMetricsCollector

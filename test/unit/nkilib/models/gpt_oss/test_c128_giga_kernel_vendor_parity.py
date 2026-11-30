@@ -89,8 +89,8 @@ _STRUCTURAL_SUBSTITUTIONS = (
         "    fa_ctx: FATileContext,\n):",
     ),
     (
-        "    _load_mask(mask, TC, bufs, fa_ctx, sbm)\n",
-        "    _load_mask(mask, TC, bufs, fa_ctx)\n",
+        "    _load_mask(mask=mask, TC=TC, bufs=bufs, fa_ctx=fa_ctx, sbm=sbm)\n",
+        "    _load_mask(mask=mask, TC=TC, bufs=bufs, fa_ctx=fa_ctx)\n",
     ),
 )
 

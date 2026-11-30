@@ -27,9 +27,9 @@ import neuron_dtypes as dt
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.gdn.gdn_cte_bwd import gdn_cte_bwd
-from nkilib_src.nkilib.experimental.gdn.gdn_cte_bwd_torch import gdn_cte_bwd_torch_ref
-from nkilib_src.nkilib.experimental.gdn.gdn_cte_utils import CHUNK, build_mask_pack
+from nkilib.experimental.gdn.gdn_cte_bwd import gdn_cte_bwd
+from nkilib.experimental.gdn.gdn_cte_bwd_torch import gdn_cte_bwd_torch_ref
+from nkilib.experimental.gdn.gdn_cte_utils import CHUNK, build_mask_pack
 
 from test.utils.common_dataclasses import CompilerArgs, Platforms
 from test.utils.pytest_parametrize import pytest_parametrize
@@ -45,6 +45,9 @@ DEFAULT_GROUP_SIZE = 8
 
 # The forward's tolerance (2e-2) is the bf16 floor and holds for every gradient; fp32 is tighter.
 _DTYPE_TOL = {nl.bfloat16: 2e-2, nl.float32: 1e-3}
+
+# `test_gdn_cte_bwd_stable_under_large_decay` rows that stay in the fast set.
+_LARGE_DECAY_FAST_KEYS = frozenset({(1, 2, 4, 256, 16, 16, nl.float32, 12.0)})
 
 
 def _generate_inputs(
@@ -200,7 +203,7 @@ class TestGdnCteBwd:
     # collapses to no grouping at all.
     test_cases_grouping = [
         (1152, 8),  # 9 chunks at the default: 1 full group of 8 + residual 1
-        (768, 4),  # 6 chunks: 1 full group of 4 + residual 2
+        pytest.param(768, 4, marks=pytest.mark.fast),  # 6 chunks: 1 full group of 4 + residual 2
         (2176, 16),  # 17 chunks (prime) at MAX_GROUP_SIZE: 1 full group of 16 + residual 1
         (768, 1),  # group_size=1: no grouping at all, the reference emission order
     ]
@@ -224,7 +227,7 @@ class TestGdnCteBwd:
     # launch is a 2-program grid by DEFAULT, so without it the single-program path is covered
     # nowhere in this file.
     test_cases_sharding = [
-        (1, 1, 1, 1),  # one core: the unsharded baseline
+        pytest.param(1, 1, 1, 1, marks=pytest.mark.fast),  # one core: the unsharded baseline
         (2, 1, 1, 2),  # 2 lanes on 2 cores: even split
         (3, 1, 1, 2),  # 3 lanes on 2 cores: core 0 takes 2, core 1 takes 1 (the extra_lanes path)
         (1, 1, 1, 2),  # ONE lane on 2 cores: core 1 gets no work at all
@@ -293,7 +296,6 @@ class TestGdnCteBwd:
             atol=tol,
         )
 
-    @pytest.mark.fast
     @pytest_parametrize(gdn_cte_bwd_params, test_cases_basic, abbrevs=_ABBREVS)
     def test_gdn_cte_bwd_basic(
         self,
@@ -340,10 +342,15 @@ class TestGdnCteBwd:
         """
         self._run_test(test_manager, platform_target, 1, 1, 1, 256, 16, 16, dtype, with_state=False)
 
-    @pytest.mark.fast
     @pytest_parametrize(
         gdn_cte_bwd_params + ", decay_scale",
-        [case + (decay_scale,) for case in test_cases_large_decay for decay_scale in (5.0, 12.0)],
+        [
+            pytest.param(*case, decay_scale, marks=pytest.mark.fast)
+            if case + (decay_scale,) in _LARGE_DECAY_FAST_KEYS
+            else case + (decay_scale,)
+            for case in test_cases_large_decay
+            for decay_scale in (5.0, 12.0)
+        ],
         abbrevs=_ABBREVS,
     )
     def test_gdn_cte_bwd_stable_under_large_decay(
@@ -421,7 +428,6 @@ class TestGdnCteBwd:
             dtype,
         )
 
-    @pytest.mark.fast
     @pytest_parametrize(gdn_cte_bwd_params, test_cases_gqa_depth, abbrevs=_ABBREVS)
     def test_gdn_cte_bwd_deep_gqa_group(
         self,
@@ -486,7 +492,6 @@ class TestGdnCteBwd:
             test_manager, platform_target, batch, n_k_heads, n_v_heads, seqlen, key_head_dim, value_head_dim, dtype
         )
 
-    @pytest.mark.fast
     @pytest_parametrize("seqlen, group_size", test_cases_grouping, abbrevs=_ABBREVS)
     def test_gdn_cte_bwd_group_residual(
         self, test_manager: Orchestrator, platform_target: Platforms, seqlen, group_size
@@ -502,7 +507,6 @@ class TestGdnCteBwd:
         """
         self._run_test(test_manager, platform_target, 1, 1, 1, seqlen, 16, 16, nl.bfloat16, group_size=group_size)
 
-    @pytest.mark.fast
     @pytest_parametrize("batch, n_k_heads, n_v_heads, logical_nc_config", test_cases_sharding, abbrevs=_ABBREVS)
     def test_gdn_cte_bwd_lane_sharding(
         self,
@@ -581,7 +585,7 @@ class TestGdnCteBwd:
         Traced via the simulator, since the kernel_assert fires before any compute.
         """
         import nki
-        from nkilib_src.nkilib.experimental.gdn.gdn_cte_bwd import MAX_GROUP_SIZE
+        from nkilib.experimental.gdn.gdn_cte_bwd import MAX_GROUP_SIZE
 
         inputs = _generate_inputs(1, 1, 1, 256, 16, 16, nl.float32, with_state=False)
         with pytest.raises(AssertionError, match="group_size must be in"):
@@ -658,7 +662,7 @@ class TestGdnCteBwd:
         no cause. Traced via the simulator, since the kernel_assert fires before any compute.
         """
         import nki
-        from nkilib_src.nkilib.experimental.gdn.gdn_cte_bwd import MAX_STATE_STASH_BYTES_PER_PARTITION
+        from nkilib.experimental.gdn.gdn_cte_bwd import MAX_STATE_STASH_BYTES_PER_PARTITION
 
         over_budget = (MAX_STATE_STASH_BYTES_PER_PARTITION // (4 * 128) + 1) * CHUNK
         inputs = _generate_inputs(1, 1, 1, over_budget, 128, 128, nl.float32, with_state=False)

@@ -17,8 +17,8 @@ from dataclasses import MISSING, dataclass, fields
 from typing import Any, List, Optional, Union
 
 import nki.language as nl
-from nkilib_src.nkilib.core.utils.common_types import QuantizationType
-from nkilib_src.nkilib.experimental.transformer.attention_block_tkg_sharding import CPCollectiveMode, KVDPCollectiveMode
+from nkilib.core.utils.common_types import QuantizationType
+from nkilib.experimental.transformer.attention_block_tkg_sharding import CPCollectiveMode, KVDPCollectiveMode
 
 from test.utils.common_dataclasses import Platforms
 

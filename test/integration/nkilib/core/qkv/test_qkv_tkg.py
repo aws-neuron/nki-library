@@ -20,25 +20,26 @@ import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.qkv.qkv import qkv as qkv_dispatch
-from nkilib_src.nkilib.core.qkv.qkv_tkg import qkv_tkg
-from nkilib_src.nkilib.core.qkv.qkv_torch import qkv_torch_ref
-from nkilib_src.nkilib.core.subkernels.layernorm_tkg import (
+from nkilib.core.qkv.qkv import qkv as qkv_dispatch
+from nkilib.core.qkv.qkv_tkg import qkv_tkg
+from nkilib.core.qkv.qkv_torch import qkv_torch_ref
+from nkilib.core.subkernels.layernorm_tkg import (
     SHARDING_THRESHOLD as layernorm_sharding_threshold,
 )
-from nkilib_src.nkilib.core.subkernels.rmsnorm_tkg import (
+from nkilib.core.subkernels.rmsnorm_tkg import (
     SHARDING_THRESHOLD as rmsnorm_sharding_threshold,
 )
-from nkilib_src.nkilib.core.utils.allocator import SbufManager
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.utils.allocator import SbufManager
+from nkilib.core.utils.common_types import (
     DtypeMode,
     NormType,
     QKVOutputLayout,
     QKVWeightLayout,
     QuantizationType,
+    SkipMode,
 )
-from nkilib_src.nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
-from nkilib_src.nkilib.core.utils.logging import Logger
+from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+from nkilib.core.utils.logging import Logger
 from typing_extensions import override
 
 from test.integration.nkilib.core.qkv.test_qkv_common import build_qkv_input, run_qkv_test
@@ -120,6 +121,7 @@ def qkv_tkg_sb2sb_wrapper_kernel(
     fp8_packed: bool = False,
     block_size: Optional[int] = None,
     slot_mapping: Optional[nl.NkiTensor] = None,
+    head_split_kv_cache: bool = False,
     # -----------------------------------------
     store_output_in_sbuf: bool = False,
     # -----------------------------------------
@@ -154,6 +156,14 @@ def qkv_tkg_sb2sb_wrapper_kernel(
     v_squared_sum_out: Optional[nl.NkiTensor] = None,  # noqa: ARG001
     # Signature parity with qkv_torch_ref; unused in wrapper (qkv_tkg is dtype-passing).
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,  # noqa: ARG001
+    # --- LoRA (unused, accepted for signature match with qkv_torch_ref)
+    lora_q_A: Optional[nl.NkiTensor] = None,
+    lora_k_A: Optional[nl.NkiTensor] = None,
+    lora_v_A: Optional[nl.NkiTensor] = None,
+    lora_qkv_B: Optional[nl.NkiTensor] = None,
+    adapter_ids: Optional[nl.NkiTensor] = None,
+    # Block-KV scatter skip (unused, accepted for signature match with qkv_torch_ref)
+    skip_dma: Optional[SkipMode] = None,  # noqa: ARG001
 ) -> nl.NkiTensor:
     hidden = input
     qkv_w = fused_qkv_weights
@@ -761,18 +771,29 @@ class TestQkvTkgKernel:
         [2, 1, 1, 8192, None, 10240, 64, 8, 128, NormType.RMS_NORM, QuantizationType.NONE, False, False, False, 1e-6, QKVOutputLayout.BSD],
         # NBSD test: PS
         [2, 1, 1, 8448, None, 1920, 5, 5, 128, NormType.NO_NORM, QuantizationType.NONE, False, False, False, 1e-6, QKVOutputLayout.NBSd],
+        # NBSD test: d_head that does not divide the 4096-wide I-block, with I spanning two blocks
+        [1, 1, 1, 512, None, 4608, 46, 1, 96, NormType.NO_NORM, QuantizationType.NONE, False, False, False, 1e-6, QKVOutputLayout.NBSd],
+        pytest.param(2, 1, 1, 3072, None, 4608, 46, 1, 96, NormType.RMS_NORM, QuantizationType.NONE, False, False, False, 1e-6, QKVOutputLayout.NBSd, marks=[
+            pytest.mark.fast,
+            pytest.mark.keep_fast(
+                reason="only fast row whose I-block is rounded down to a multiple of d_head, so a block other than the last ends in a partial tile"
+            ),
+        ]),
+        [2, 1, 1, 4096, None, 5120, 48, 8, 80, NormType.RMS_NORM, QuantizationType.NONE, False, False, False, 1e-6, QKVOutputLayout.NBSd],
         # Large eps test
         [2, 1, 1, 8192, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.NONE, True, False, False, 77.0, QKVOutputLayout.BSD],
         # static quantization
         [2, 1, 5, 8192, None, 1280, 8, 1, 128, NormType.RMS_NORM, QuantizationType.STATIC, False, False, False, 1e-6, QKVOutputLayout.BSD],
         pytest.param(2, 4, 1, 16384, None, 4352, 24, 5, 128, NormType.NO_NORM, QuantizationType.STATIC, False, False, True, 1e-6, QKVOutputLayout.NBSd, marks=pytest.mark.fast),
         pytest.param(1, 1, 1, 8192, None, 5120, 32, 4, 128, NormType.RMS_NORM, QuantizationType.STATIC, False, False, False, 1e-6, QKVOutputLayout.NBSd, marks=pytest.mark.fast),
+        [2, 4, 1, 3072, None, 4608, 46, 1, 96, NormType.NO_NORM, QuantizationType.STATIC, False, False, True, 1e-6, QKVOutputLayout.NBSd],
     ]
     # ROW quantization tests
     qkv_tkg_kernel_accuracy_test_perms += [
         [2, 1, 5, 8192, None, 1280, 8, 1, 128, NormType.RMS_NORM, QuantizationType.ROW, False, False, False, 1e-6, QKVOutputLayout.BSD],
         [2, 4, 1, 16384, None, 4352, 24, 5, 128, NormType.NO_NORM, QuantizationType.ROW, False, False, True, 1e-6, QKVOutputLayout.NBSd],
         [1, 1, 1, 8192, None, 5120, 32, 4, 128, NormType.RMS_NORM, QuantizationType.ROW, False, False, False, 1e-6, QKVOutputLayout.NBSd],
+        [1, 1, 1, 3072, None, 4608, 46, 1, 96, NormType.RMS_NORM, QuantizationType.ROW, False, False, False, 1e-6, QKVOutputLayout.NBSd],
         pytest.param(2, 1, 3, 8192, None, 1280, 8, 1, 128, NormType.RMS_NORM, QuantizationType.ROW, True, False, False, 1e-6, QKVOutputLayout.BSD, marks=pytest.mark.fast),
         pytest.param(2, 2, 1, 16384, None, 512, 2, 1, 128, NormType.NO_NORM, QuantizationType.ROW, False, False, False, 1e-6, QKVOutputLayout.BSD, marks=pytest.mark.fast),
         [2, 1, 1, 8192, None, 10240, 64, 8, 128, NormType.RMS_NORM, QuantizationType.ROW, False, False, False, 1e-6, QKVOutputLayout.BSD],
@@ -1330,25 +1351,24 @@ class TestQkvTkgKernel:
         "lnc_degree, batch, seqlen, hidden_dim, hidden_actual, fused_qkv_dim, n_q_heads, n_kv_heads, d_head, norm_type, quantization_type, is_h_dim_4h_transposed, fused_add, norm_bias, qkv_bias, eps, output_layout"
     qkv_tkg_kernel_row_mxfp_test_perms = [
         # NO_NORM
-        [2, 12, 1, 512, None, 512, 2, 1, 128, NormType.NO_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD],
-        [2, 12, 1, 4096, None, 512, 2, 1, 128, NormType.NO_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD],
+        pytest.param(2, 12, 1, 512, None, 512, 2, 1, 128, NormType.NO_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD, marks=pytest.mark.fast),
+        pytest.param(2, 12, 1, 4096, None, 512, 2, 1, 128, NormType.NO_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD, marks=pytest.mark.fast),
         [2, 8, 1, 2048, None, 512, 2, 1, 128, NormType.NO_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD],
-        [2, 4, 1, 4096, None, (2 +2*5)*128, 2, 5, 128, NormType.NO_NORM, QuantizationType.ROW_MX, True, False, False, True, 1e-6, QKVOutputLayout.BSD],
+        pytest.param(2, 4, 1, 4096, None, (2 +2*5)*128, 2, 5, 128, NormType.NO_NORM, QuantizationType.ROW_MX, True, False, False, True, 1e-6, QKVOutputLayout.BSD, marks=pytest.mark.fast),
         # RMS_NORM
-        [2, 12, 1, 512, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD],
-        [2, 12, 1, 4096, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD],
+        pytest.param(2, 12, 1, 512, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD, marks=pytest.mark.fast),
+        pytest.param(2, 12, 1, 4096, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD, marks=pytest.mark.fast),
         [2, 8, 1, 2048, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD],
-        [2, 4, 1, 4096, None, (2 +2*5)*128, 2, 5, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, True, 1e-6, QKVOutputLayout.BSD],
+        pytest.param(2, 4, 1, 4096, None, (2 +2*5)*128, 2, 5, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, True, 1e-6, QKVOutputLayout.BSD, marks=pytest.mark.fast),
         # BxS not divisible by 4
-        [2, 1, 1, 4096, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD],
-        [2, 2, 1, 4096, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD],
-        [2, 3, 1, 4096, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD],
-        [2, 1, 5, 4096, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD],
-        [2, 3, 6, 4096, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD],
+        pytest.param(2, 1, 1, 4096, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD, marks=pytest.mark.fast),
+        pytest.param(2, 2, 1, 4096, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD, marks=pytest.mark.fast),
+        pytest.param(2, 3, 1, 4096, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD, marks=pytest.mark.fast),
+        pytest.param(2, 1, 5, 4096, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD, marks=pytest.mark.fast),
+        pytest.param(2, 3, 6, 4096, None, 512, 2, 1, 128, NormType.RMS_NORM, QuantizationType.ROW_MX, True, False, False, False, 1e-6, QKVOutputLayout.BSD, marks=pytest.mark.fast),
     ]
     # fmt: on
 
-    @pytest.mark.fast
     @pytest_parametrize(
         qkv_tkg_kernel_row_mxfp_test_params,
         qkv_tkg_kernel_row_mxfp_test_perms,

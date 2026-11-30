@@ -15,7 +15,7 @@
 """Simulator-mode branch-coverage tests for TiledTensor.
 
 The tests in ``test_tiled_tensor.py`` are all marked ``@pytest.mark.trace_only``
-and are therefore SKIPPED under ``--test-mode=simulation`` (see
+and are therefore deselected under ``--test-mode=simulation`` (see
 ``test/utils/pytest_plugin.py``), contributing zero simulation-mode coverage.
 
 The tests here deliberately carry NO ``trace_only`` / ``compile_only`` /
@@ -29,8 +29,8 @@ import nki
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils.allocator import BufferManager
-from nkilib_src.nkilib.core.utils.tiled_tensor import TiledTensor
+from nkilib.core.utils.allocator import BufferManager
+from nkilib.core.utils.tiled_tensor import TiledTensor
 
 # Metadata-only kernels alias a 1-element dummy output back out; nki.simulate needs
 # an output tensor even though these kernels perform no device compute.

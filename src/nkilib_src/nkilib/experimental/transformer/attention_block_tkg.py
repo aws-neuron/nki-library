@@ -59,7 +59,7 @@ from ...core.attention.attention_tkg_seq_packed import attention_tkg_seq_packed
 from ...core.attention.attention_tkg_utils import is_batch_sharded, is_fp8_e4m3, is_qk_swapped
 from ...core.embeddings.rope import RoPE_sbuf
 from ...core.output_projection.output_projection_tkg import output_projection_tkg
-from ...core.qkv.qkv import qkv
+from ...core.qkv.qkv import SEQLEN_THRESHOLD_FOR_QKV_CTE, qkv
 from ...core.utils.allocator import SbufManager, create_auto_alloc_manager, sizeinbytes
 from ...core.utils.common_types import DtypeMode, NormType, QKVOutputLayout, QuantizationType
 from ...core.utils.kernel_assert import kernel_assert
@@ -162,6 +162,15 @@ def attention_block_tkg(
     seq_packed_seq_id_table: Optional[nl.NkiTensor] = None,
     seq_packed_accumulator_partial_route_table: Optional[nl.NkiTensor] = None,
     seq_packed_accumulator_group_state_route_table: Optional[nl.NkiTensor] = None,
+    active_attention_mask: Optional[nl.NkiTensor] = None,
+    # -- LoRA (Multi-LoRA serving)
+    lora_qkv_A: Optional[nl.NkiTensor] = None,  # [num_slots, H, rank] (Q's A)
+    lora_k_A: Optional[nl.NkiTensor] = None,  # [num_slots, H, rank] (K's A)
+    lora_v_A: Optional[nl.NkiTensor] = None,  # [num_slots, H, rank] (V's A)
+    lora_qkv_B: Optional[nl.NkiTensor] = None,  # [num_slots, rank, I] (fused B)
+    lora_o_A: Optional[nl.NkiTensor] = None,  # [num_slots, d_head*q_heads, o_rank]
+    lora_o_B: Optional[nl.NkiTensor] = None,  # [num_slots, o_rank, H]
+    adapter_ids: Optional[nl.NkiTensor] = None,  # [BxS, 1] int32
 ):
     """
     Fused Attention Block for Token Generation (TKG).
@@ -278,6 +287,12 @@ def attention_block_tkg(
             scatter each row's slot partials into sequence groups. Must be supplied with the group-state route.
         seq_packed_accumulator_group_state_route_table (Optional[nl.NkiTensor]): Tensor Indirection routes that
             gather and scatter each group's persistent sequence state. Must be supplied with the partial route.
+        active_attention_mask (Optional[nl.NkiTensor]): The active mask [S_tkg, B_attn, q_heads_attn,
+            S_tkg]. Supplying it (with pos_ids None) is what lets attention_tkg append the active KV:
+            the appended tile takes this active mask, so attention_mask must then describe prior
+            validity for all S_ctx slots. Ignored otherwise -- with pos_ids the kernel generates the
+            prior mask itself and attention_mask IS the active mask. Whether the append actually happens
+            is derived inside attention_tkg, which rejects this argument for a config that cannot append.
         softmax_scale (Optional[float]): Scaling factor for attention scores. If None, defaults to (1/√D) / k_scale.
             When using FP8 KV cache (k_scale/v_scale provided) and softmax_scale is None, the kernel automatically
             divides by k_scale to dequantize the KV cache values in the QK matmul, effectively setting
@@ -375,6 +390,23 @@ def attention_block_tkg(
         CP_collective_mode (Optional[CPCollectiveMode]): Collective mode for CP output
             redistribution (ALL_TO_ALL or REDUCE_SCATTER). Defaults to ALL_TO_ALL when None.
 
+        lora_qkv_A (Optional[nl.NkiTensor]): [num_slots, H, rank] @ HBM, LoRA A for the Q projection.
+            Slot 0 is the reserved zero-base (no-adapter) placeholder; real adapters occupy slots 1+.
+        lora_k_A (Optional[nl.NkiTensor]): [num_slots, H, rank] @ HBM, LoRA A for the K projection.
+        lora_v_A (Optional[nl.NkiTensor]): [num_slots, H, rank] @ HBM, LoRA A for the V projection.
+        lora_qkv_B (Optional[nl.NkiTensor]): [num_slots, rank, I] @ HBM, Fused LoRA B for Q/K/V.
+            When provided, QKV adds the per-token adapter delta X_norm @ {q,k,v}_A[a] @ qkv_B[a]
+            (two low-rank matmuls, never the merged A@B) inside qkv_tkg, where X_norm is the
+            RMS-normalized input (X itself when rmsnorm_X is disabled) and a = adapter_ids[row].
+            Requires B * S_tkg <= 128 and a non-MX QKV quantization type.
+        lora_o_A (Optional[nl.NkiTensor]): [num_slots, d_head*q_heads, o_rank] @ HBM, LoRA A for the
+            output projection, feature index n * d_head + d.
+        lora_o_B (Optional[nl.NkiTensor]): [num_slots, o_rank, H] @ HBM, LoRA B for the output projection.
+            When provided, output adds attn_out @ lora_o_A[a] @ lora_o_B[a] inside output_projection_tkg.
+        adapter_ids (Optional[nl.NkiTensor]): [BxS, 1] @ HBM, int32 per-token adapter slot id; id 0
+            selects the zero-base slot (pure base output). Each token's QKV and O-proj LoRA delta is
+            computed with only its own adapter (A/B read from the slot tensors by adapter id).
+
     KV Data Parallelism (KVDP > 1):
         KV-DP partitions the KV cache across ranks along the batch dimension. Each rank holds
         B/KVDP batches of the KV cache. Before attention: all_gather Q heads, slice Q/K/V batch.
@@ -409,6 +441,7 @@ def attention_block_tkg(
         CP composes with KVDP: head reduction is q_heads*KVDP*CP -> q_heads*KVDP (CP reduce)
         -> q_heads (KVDP reduce). Combined KVDP+CP works with either KVDP collective mode.
 
+
     Returns:
         out (nl.NkiTensor): Output tensor with shape depending on projection and output location:
             - Without projection (W_out=None):
@@ -440,6 +473,11 @@ def attention_block_tkg(
         if rmsnorm_X_enabled:
             X_norm = rms_norm(X, rmsnorm_X_gamma, rmsnorm_X_eps)
         QKV = matmul(X_norm, W_qkv) + bias_qkv
+        if lora_qkv_A != None:
+            # Per-token low-rank delta (never the merged A@B), a = adapter_ids[row]
+            Q += X_norm @ lora_qkv_A[a] @ lora_qkv_B[a]  # Q slice of lora_qkv_B
+            K += X_norm @ lora_k_A[a] @ lora_qkv_B[a]  # K slice of lora_qkv_B
+            V += X_norm @ lora_v_A[a] @ lora_qkv_B[a]  # V slice of lora_qkv_B
 
         # Stage 2: Q/K Processing
         Q, K = split_and_transpose(QKV)
@@ -467,6 +505,8 @@ def attention_block_tkg(
         # Stage 5: Output Projection
         if W_out is not None:
             output = matmul(attn_out, W_out) + bias_out
+            if lora_o_A != None:
+                output += attn_out @ lora_o_A[a] @ lora_o_B[a]
         else:
             output = attn_out
 
@@ -610,6 +650,18 @@ def attention_block_tkg(
     rmsnorm_X_eps = 1e-3 if rmsnorm_X_eps == None else rmsnorm_X_eps
     # MX quantization requires output on HBM (SBUF output not yet supported by qkv_tkg_mx_impl)
     output_in_sbuf = n_bxs_tiles == 1 and not quantization_type_qkv.is_mx()
+    # qkv() applies the per-token QKV LoRA: in qkv_tkg up to 128 tokens, and in 128-token blocks above.
+    kernel_assert(
+        lora_qkv_A != None or (lora_k_A == None and lora_v_A == None and lora_qkv_B == None),
+        "QKV LoRA tensors were given without lora_qkv_A",
+    )
+    kernel_assert(lora_o_A != None or lora_o_B == None, "lora_o_B was given without lora_o_A")
+    kernel_assert(adapter_ids != None or (lora_qkv_A == None and lora_o_A == None), "LoRA requires adapter_ids")
+    if lora_qkv_A != None:
+        kernel_assert(
+            S_tkg <= SEQLEN_THRESHOLD_FOR_QKV_CTE,
+            f"QKV LoRA requires S_tkg <= {SEQLEN_THRESHOLD_FOR_QKV_CTE}, got S_tkg={S_tkg}",
+        )
     QKV_out = qkv(
         input=X,
         fused_qkv_weights=W_qkv,
@@ -631,6 +683,11 @@ def attention_block_tkg(
         transposed_in=transposed_in,
         is_h_dim_4h_transposed=is_h_transposed_by_4,
         dtype_mode=dtype_mode,
+        lora_q_A=lora_qkv_A,
+        lora_k_A=lora_k_A,
+        lora_v_A=lora_v_A,
+        lora_qkv_B=lora_qkv_B,
+        adapter_ids=adapter_ids if lora_qkv_A != None else None,
     )
     QKV_out = QKV_out.reshape((B * S_tkg, I))
 
@@ -782,6 +839,7 @@ def attention_block_tkg(
 
         V_folded = V_tkg_hbm.reshape((B_folded, 1, S_tkg, d_head))
         mask_folded = None
+        active_mask_folded = None
         if not use_seq_packed_attention:
             # Swap consumes the mask bqh-major with s_prior last ([B, N, S, S_ctx]); default is
             # s_prior-major ([S_ctx, B, N, S]). attention_tkg's swap _load_mask reshapes from
@@ -790,6 +848,12 @@ def attention_block_tkg(
                 mask_folded = attention_mask.reshape((B_folded, q_per_group, S_tkg, attention_mask.shape[-1]))
             else:
                 mask_folded = attention_mask.reshape((attention_mask.shape[0], B_folded, q_per_group, S_tkg))
+            # The active mask folds on its batch/head axes just like the s_prior-major attention_mask.
+            # seq-packed has its own fork and refuses the append, so it stays None there.
+            if active_attention_mask != None:
+                active_mask_folded = active_attention_mask.reshape(
+                    (active_attention_mask.shape[0], B_folded, q_per_group, S_tkg)
+                )
         if is_block_kv and active_blocks_table is not None:
             active_blocks_table_folded = active_blocks_table.reshape((B_folded, active_blocks_table.shape[-1]))
         else:
@@ -911,6 +975,7 @@ def attention_block_tkg(
                 max_context_len=max_context_len,
                 dtype_mode=dtype_mode,
                 cp_softmax_stats_out=cp_softmax_stats_out,
+                active_mask=active_mask_folded,
             )
 
     # ========== Context Parallelism: Output Collectives ==========
@@ -1049,6 +1114,7 @@ def attention_block_tkg(
             )
             nisa.dma_copy(attn_hbm, attn_for_proj)
             attn_for_proj = attn_hbm
+
         kernel_output = output_projection_tkg(
             attention=attn_for_proj,
             weight=W_out,
@@ -1060,9 +1126,14 @@ def attention_block_tkg(
             OUT_IN_SB=out_in_sb,
             sbm=sbm,
             dtype_mode=dtype_mode,
+            lora_o_A=lora_o_A,
+            lora_o_B=lora_o_B,
+            adapter_ids=adapter_ids if lora_o_A != None else None,
         )
+
     else:
         kernel_assert(not transposed_out, "transposed_out requires output projection (W_out must be provided)")
+        kernel_assert(lora_o_A == None, "O-proj LoRA requires the output projection (W_out must be provided)")
         kernel_output = attn_out
         # When kv_heads > 1 and attn_out is the HBM buffer (no out proj, not out_in_sb, not KVDP),
         # it was allocated as (B_folded, q_per_group, d, S); unfold to (B, q_heads, d, S).
@@ -2472,10 +2543,14 @@ def _update_block_cache_vectorized(
     """Update block KV cache with new tokens using vectorized scatter DMA.
 
     When fp8_packed=False, K and V are both scattered directly.
-    When fp8_packed=True, K uses parity-split load-modify-store: two sequential
-    passes (even then odd) are required because each pass does gather-modify-scatter
-    on full packed rows. The odd pass must gather rows after the even pass has
-    scattered them back, otherwise it would overwrite the even byte that was just updated.
+    When fp8_packed=True, K does load-modify-store on full packed rows (two fp8 slots per row):
+      - S_tkg == 1: parity-split, even then odd pass (_k_update_fp8_packed). A sequence's
+        blocks are private to it, so with one new token per sequence no packed row is written
+        by two tokens of the call and the passes never touch the same row.
+      - S_tkg > 1: one pass that writes both bytes of every row it touches
+        (_k_update_fp8_packed_merged). Two tokens of a sequence can share a packed row, and
+        hardware does not order a gather after an earlier scatter to the same row, so a second
+        pass over that row could read it stale and drop the first pass's byte.
 
     Args:
         K_cache: [num_blocks, block_len, d_head] or [num_blocks, block_len//2, d_head, 2] fp8 when fp8_packed
@@ -2568,7 +2643,11 @@ def _update_block_cache_vectorized(
             K_tile_sb = nl.ndarray((tile_B, d_head), dtype=K_tkg.dtype, buffer=nl.sbuf)
             _transpose_sbuf(K_tkg[:, nl.ds(b_start, tile_B)], K_tile_sb)
 
-            if fp8_packed:
+            if fp8_packed and S_tkg > 1:
+                _k_update_fp8_packed_merged(
+                    K_cache_bf16, K_tile_sb, idx_tile, tile_B, b_start, K_tkg, kv_cache_update_idx, BxS, d_head
+                )
+            elif fp8_packed:
                 _k_update_fp8_packed(K_cache_bf16, K_tile_sb, idx_tile, tile_B, d_head)
             else:
                 nisa.dma_copy(
@@ -2682,6 +2761,142 @@ def _k_update_fp8_packed(
             indirect_dim=0,
         ),
         src=row_buf_odd,
+        oob_mode=oob_mode.skip,
+    )
+
+
+def _k_update_fp8_packed_merged(
+    K_cache_bf16: nl.NkiTensor,
+    K_tile_sb: nl.NkiTensor,
+    idx_tile: nl.NkiTensor,
+    tile_B: int,
+    tile_start: int,
+    K_tkg: nl.NkiTensor,
+    kv_cache_update_idx: nl.NkiTensor,
+    BxS: int,
+    d_head: int,
+) -> None:
+    """Single-pass load-modify-store for fp8_packed K when one call writes several tokens per sequence.
+
+    Each token of the tile gathers its packed row, writes its own fp8 K into its byte (slot & 1),
+    and, when the other slot of the row (slot ^ 1) is written by any token of the call, that
+    token's fp8 K into the other byte. Tokens that share a row therefore scatter identical rows,
+    so the order of their scatters, and which tile or core issues them, does not matter, and no
+    gather depends on a scatter of this call. Rows with one token in the call keep the other
+    byte from the gather.
+
+    The partner's K is selected with a one-hot matmul over all BxS tokens of the call:
+    M[j, i] = ((slot[j] ^ slot[i]) == 1), and M.T @ [bytes(K) | 1] gives each token i its
+    partner's fp8 K bytes and a partner count (0 or 1). Slots are compared with integer
+    bitwise ops, and the bytes travel as integers 0..255, so the selection is exact. The
+    partner can be any token of the call, in any order and on either core.
+
+    Args:
+        K_cache_bf16: [num_packed_rows, d_head] bf16 view of the packed fp8 K cache @ HBM
+        K_tile_sb: [tile_B, d_head] new K of the tile's tokens @ SBUF
+        idx_tile: [tile_B, 1] slot indices of the tile's tokens @ SBUF (uint32 max = skip)
+        tile_B: number of tokens in the tile
+        tile_start: index of the tile's first token among the BxS tokens
+        K_tkg: [d_head, BxS] new K of all tokens of the call @ SBUF
+        kv_cache_update_idx: [B, S_tkg] slot indices of all tokens of the call @ HBM
+        BxS: number of tokens in the call
+        d_head: head dimension
+    """
+    kernel_assert(
+        kv_cache_update_idx.buffer != nl.sbuf and kv_cache_update_idx.buffer != nl.psum,
+        "fp8_packed multi-token K update requires kv_cache_update_idx in HBM",
+    )
+    tile_sz = nl.tile_size.pmax
+    idx_col_hbm = kv_cache_update_idx.reshape((BxS, 1)).view(nl.int32)
+    idx_row_hbm = kv_cache_update_idx.reshape((1, BxS)).view(nl.int32)
+    idx_tile_i32 = idx_tile.view(nl.int32)
+
+    # Partner K and partner count of every tile token: psum[i, :d_head] = K of the token in slot
+    # (slot[i] ^ 1), psum[i, d_head] = 1 if that token is in the call, else 0.
+    partner_psum = nl.ndarray((tile_B, d_head + 1), dtype=nl.float32, buffer=nl.psum)
+    # Slots of the tile tokens, replicated on every partition: one row per contraction token j.
+    idx_i_rows = nl.ndarray((tile_sz, tile_B), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(
+        dst=idx_i_rows,
+        src=idx_row_hbm[:, nl.ds(tile_start, tile_B)].broadcast(dim=0, size=tile_sz),
+    )
+    for j_tile, j_start in enumerate(range(0, BxS, tile_sz)):
+        tile_j = min(tile_sz, BxS - j_start)
+        idx_j = nl.ndarray((tile_j, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=idx_j, src=idx_col_hbm[nl.ds(j_start, tile_j)])
+        slot_xor = nl.ndarray((tile_j, tile_B), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.tensor_tensor(slot_xor, idx_i_rows[nl.ds(0, tile_j), :], idx_j.broadcast(1, tile_B), nl.bitwise_xor)
+        is_partner = nl.ndarray((tile_j, tile_B), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_scalar(is_partner, slot_xor, nl.equal, 1)
+
+        # [bytes(K_j) | 1] in bf16: K_j rounded to fp8 as the token's own write rounds it, then
+        # its raw bytes as integers 0..255, which bf16 and fp32 hold exactly. Selecting bytes
+        # rather than fp8 values keeps -0.0 (a sum of -0.0 and +0.0 is +0.0) and NaN encodings.
+        k_j = nl.ndarray((tile_j, d_head), dtype=K_tkg.dtype, buffer=nl.sbuf)
+        _transpose_sbuf(K_tkg[:, nl.ds(j_start, tile_j)], k_j)
+        k_j_bytes = nl.ndarray((tile_j, d_head), dtype=nl.uint8, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=k_j_bytes.view(nl.float8_e4m3), src=k_j)
+        k_j_ext = nl.ndarray((tile_j, d_head + 1), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=k_j_ext[:, nl.ds(0, d_head)], src=k_j_bytes)
+        nisa.memset(dst=k_j_ext[:, nl.ds(d_head, 1)], value=1.0)
+        nisa.nc_matmul(partner_psum, stationary=is_partner, moving=k_j_ext, accumulate=j_tile > 0)
+
+    partner_bytes = nl.ndarray((tile_B, d_head), dtype=nl.uint8, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=partner_bytes, src=partner_psum[:, nl.ds(0, d_head)])
+    partner_fp8 = partner_bytes.view(nl.float8_e4m3)
+    has_partner = nl.ndarray((tile_B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=has_partner, src=partner_psum[:, nl.ds(d_head, 1)])
+
+    # Per-token byte masks as float32 columns: own byte low (even slot) or high (odd slot), and
+    # the partner byte opposite to the own byte when a partner is present.
+    parity_i32 = nl.ndarray((tile_B, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(parity_i32, idx_tile_i32, nl.bitwise_and, 1)
+    is_odd = nl.ndarray((tile_B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=is_odd, src=parity_i32)
+    is_even = nl.ndarray((tile_B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(is_even, is_odd, nl.subtract, 1.0, reverse0=True)
+    partner_high = nl.ndarray((tile_B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_tensor(partner_high, is_even, has_partner, nl.multiply)
+    partner_low = nl.ndarray((tile_B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_tensor(partner_low, is_odd, has_partner, nl.multiply)
+
+    # Predicates must match the destination's elements per partition: broadcast each column
+    # across d_head with a float32 add (the per-partition operand of tensor_scalar is float32).
+    zeros = nl.ndarray((tile_B, d_head), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(dst=zeros, value=0.0)
+
+    def _byte_predicate(mask_col):
+        pred = nl.ndarray((tile_B, d_head), dtype=nl.uint32, buffer=nl.sbuf)
+        nisa.tensor_scalar(pred, zeros, nl.add, mask_col)
+        return pred
+
+    own_low, own_high = _byte_predicate(is_even), _byte_predicate(is_odd)
+    other_high, other_low = _byte_predicate(partner_high), _byte_predicate(partner_low)
+
+    own_fp8 = nl.ndarray((tile_B, d_head), dtype=nl.uint8, buffer=nl.sbuf).view(nl.float8_e4m3)
+    nisa.tensor_copy(dst=own_fp8, src=K_tile_sb)
+
+    # Pad tokens (slot uint32 max -> -1) shift to row -1, which the OOB-skip DMAs drop.
+    packed_row_idx = nl.ndarray((tile_B, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(packed_row_idx, idx_tile_i32, nl.right_shift, 1)
+    row_pattern = [[d_head, tile_B], [1, d_head]]
+    row_buf = nl.ndarray((tile_B, d_head), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.memset(dst=row_buf, value=0.0)
+    nisa.dma_copy(
+        dst=row_buf,
+        src=K_cache_bf16.ap(pattern=row_pattern, offset=0, vector_offset=packed_row_idx, indirect_dim=0),
+        oob_mode=oob_mode.skip,
+    )
+    row_fp8 = row_buf.view(nl.float8_e4m3)
+    low_bytes = row_fp8.slice(1, start=0, end=d_head * 2, step=2)
+    high_bytes = row_fp8.slice(1, start=1, end=d_head * 2, step=2)
+    nisa.tensor_copy_predicated(dst=low_bytes, src=own_fp8, predicate=own_low)
+    nisa.tensor_copy_predicated(dst=high_bytes, src=own_fp8, predicate=own_high)
+    nisa.tensor_copy_predicated(dst=high_bytes, src=partner_fp8, predicate=other_high)
+    nisa.tensor_copy_predicated(dst=low_bytes, src=partner_fp8, predicate=other_low)
+    nisa.dma_copy(
+        dst=K_cache_bf16.ap(pattern=row_pattern, offset=0, vector_offset=packed_row_idx, indirect_dim=0),
+        src=row_buf,
         oob_mode=oob_mode.skip,
     )
 

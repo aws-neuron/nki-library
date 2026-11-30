@@ -24,9 +24,10 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_generic_kernel
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import matmul_mxfp8_torch_ref
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import TensorOrientation
+from nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_generic_kernel
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import matmul_mxfp8_torch_ref
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import TensorOrientation
+from nkilib.experimental.quantize_mxfp8.quantize_mxfp8_torch import quantize_block_mxfp8_torch_ref
 from typing_extensions import override
 
 from test.integration.nkilib.experimental.matmul_mxfp8 import (
@@ -119,7 +120,7 @@ def populate_tests(grid):
 
 # Base grid
 GRID = [
-    config_helper.TestConfig(M=512, K=512, N=512, description="Edge cases - single block", seed=52, fast_subset={0, 1}),
+    config_helper.TestConfig(M=512, K=512, N=512, description="Edge cases - single block", seed=52, fast_subset={1}),
     config_helper.TestConfig(
         M=1024, K=1024, N=512, description="Small matrices, various tile counts", seed=52, fast_subset={2}
     ),
@@ -646,7 +647,6 @@ GRID_UNSWIZZLED_K_DIV_128 = [
         description="Unswizzled K=128 (min, no full tiles)",
         seed=52,
         spill_reload=False,
-        fast_subset={2},
     ),
     # K=256 (no full 512-tiles, remainder=256)
     config_helper.TestConfig(
@@ -1253,7 +1253,6 @@ GRID_K_BY_F = [
         seed=52,
         lhs_orientation=TensorOrientation.K_BY_F,
         rhs_orientation=TensorOrientation.K_BY_F,
-        fast_subset={2},
     ),
     # NOTE: K-by-F requires F (M for LHS, N for RHS) to be a multiple of MIN_F_FOR_QUANTIZATION (8).
 ]
@@ -1401,6 +1400,27 @@ def build_matmul_inputs(conf):
     }
 
 
+def _k_tiling_fits_sbuf(k_value, tile_k, tiles_in_block_k):
+    """Whether a K tiling fits in SBUF with the smallest M and N blocks.
+
+    SBUF usage only grows with the M and N blocks, so a K tiling that does not fit with the
+    smallest ones fits in no configuration.
+    """
+    return config_helper.TestConfig(
+        M=128,
+        N=512,
+        K=k_value,
+        TILES_IN_BLOCK_M=1,
+        TILES_IN_BLOCK_N=1,
+        TILES_IN_BLOCK_K=tiles_in_block_k,
+        TILES_IN_LOAD_M=1,
+        TILES_IN_LOAD_N=1,
+        tile_m=128,
+        tile_n=512,
+        tile_k=tile_k,
+    ).fits_in_sbuf()
+
+
 def generate_chain(dimension):
     """Generate test parameter chains for a specific matrix dimension.
 
@@ -1419,7 +1439,7 @@ def generate_chain(dimension):
     Raises:
         ValueError: If dimension is not "M", "N", or "K".
     """
-    chain = []
+    chain: list[tuple[int, ...]] = []
     if dimension == "M":
         M_VALUES = random.sample(range(128, 8193, 32), SWEEP_NUM_VALUES)
         for m_value in M_VALUES:
@@ -1442,7 +1462,13 @@ def generate_chain(dimension):
             dummy_config = config_helper.TestConfig(M=1024, N=1024, K=k_value)
             temp = dummy_config._generate_k_dimension_tile_configs()
             temp = [(k_value, *each) for each in temp]
-            chain += random.sample(temp, 1)
+            ((_, tile_k, tiles_in_block_k),) = random.sample(temp, 1)
+            # The largest block option rounds K up to a power of two, which may not fit in SBUF
+            # in any configuration (e.g. 64 tiles of 128 for K=5120). Halve the block until it
+            # fits instead of drawing again, so the other draws keep their values.
+            while tiles_in_block_k > 1 and not _k_tiling_fits_sbuf(k_value, tile_k, tiles_in_block_k):
+                tiles_in_block_k //= 2
+            chain.append((k_value, tile_k, tiles_in_block_k))
     else:
         raise ValueError(f"Unknown dimension: {dimension}")
 
@@ -2127,7 +2153,6 @@ GRID_1X32 = [
         description="1x32 flexible-K: K=2304 tile_k=512 (256 remainder)",
         seed=52,
         quant_scheme="1x32",
-        fast_subset={0},
     ),
     # Flexible K with a K-by-F operand (the layout the fused QKV backward dX phase feeds).
     config_helper.TestConfig(
@@ -2849,10 +2874,25 @@ class TestMatmulMxfp8GenericKernel:
         )
         self.run_matmul_mxfp8_generic_test(test_manager, compiler_args, conf, gpu_golden_enabled=False)
 
-    @pytest.mark.fast
     @pytest.mark.parametrize("K", [512, 896])
     @pytest.mark.parametrize("enable_scale_packing", [False, True])
-    @pytest.mark.parametrize("spill_reload", [False, True])
+    @pytest.mark.parametrize(
+        "spill_reload",
+        [
+            False,
+            pytest.param(
+                True,
+                marks=[
+                    pytest.mark.fast(cases=[{"K": 896, "enable_scale_packing": False}]),
+                    pytest.mark.keep_fast(
+                        reason="only fast row compiling a 384 K tail (256+128 sub-tiles, staged copy) "
+                        "in the 1x32 K-by-F loader",
+                        cases=[{"K": 896, "enable_scale_packing": False}],
+                    ),
+                ],
+            ),
+        ],
+    )
     def test_matmul_mxfp8_1x32_f_tail(self, test_manager, platform_target, K, enable_scale_packing, spill_reload):
         """Validate F tails without BF16 zero-fill, including spill reload and K remainders."""
         if not platform_target.is_trn3():
@@ -2887,3 +2927,179 @@ class TestMatmulMxfp8GenericKernel:
             platform_target=platform_target,
         )
         self.run_matmul_mxfp8_generic_test(test_manager, compiler_args, conf, gpu_golden_enabled=False)
+
+    def test_matmul_mxfp8_single_tile_k_blocks_keep_fp32_psum(self, test_manager, platform_target):
+        """Cross-K-block partials with one K tile per block must not round to BF16 in PSUM.
+
+        K=1024 with TILES_IN_BLOCK_K=1 gives two K blocks. Every output sums to
+        129.5 in block 0 and -128 in block 1. Rounding the block-0 partial to BF16
+        gives 130, so the output becomes 2.0 instead of the exact 1.5. All inputs
+        are exact in MXFP8, so the kernel output must equal 1.5 exactly.
+        """
+        if not platform_target.is_trn3():
+            pytest.skip("MX is only supported on TRN3.")
+        M, K, N = 128, 1024, 512
+        conf = config_helper.TestConfig(
+            M=M,
+            K=K,
+            N=N,
+            lhs_dtype=constants.MatrixPrecision.BFLOAT16,
+            rhs_dtype=constants.MatrixPrecision.BFLOAT16,
+            lhs_is_swizzled=False,
+            rhs_is_swizzled=False,
+            output_dtype=constants.MatrixPrecision.BFLOAT16,
+            tile_m=128,
+            tile_n=512,
+            tile_k=512,
+            TILES_IN_BLOCK_K=1,
+            TILES_IN_BLOCK_M=1,
+            TILES_IN_BLOCK_N=1,
+            TILES_IN_LOAD_M=1,
+            TILES_IN_LOAD_N=1,
+            run_with_lnc2=False,
+        )
+
+        lhs = np.ones((M, K), dtype=np.float32)
+        rhs = np.zeros((K, N), dtype=np.float32)
+        rhs[0, :] = 128.0
+        rhs[32, :] = 1.0
+        rhs[64, :] = 0.5
+        rhs[512, :] = -128.0
+        expected = np.full((M, N), 1.5, dtype=nl.bfloat16)
+
+        def input_generator(test_config):
+            kernel_input = build_matmul_inputs(conf)
+            kernel_input["lhs"] = lhs.astype(nl.bfloat16)
+            kernel_input["rhs"] = np.ascontiguousarray(rhs.T.astype(nl.bfloat16))
+            return kernel_input
+
+        def output_tensors(kernel_input):
+            return {"out": np.zeros((M, N), dtype=nl.bfloat16)}
+
+        class _ExactValidator(common_dataclasses.CustomValidator):
+            @override
+            def validate(self, inference_output: npt.NDArray[Any]) -> bool:
+                out = inference_output.view(dtype=nl.bfloat16).reshape(M, N)
+                if not np.array_equal(out, expected):
+                    self._print_with_log(f"Expected 1.5 everywhere, got unique values {np.unique(out)}")
+                    return False
+                return True
+
+        def comparator(golden_dict, output_tensors):
+            return {
+                "out": common_dataclasses.CustomValidatorWithOutputTensorData(
+                    validator=_ExactValidator,
+                    output_ndarray=np.ndarray(shape=(M, N), dtype=nl.bfloat16),
+                )
+            }
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=matmul_mxfp8_generic_kernel.matmul_mxfp8,
+            torch_ref=matmul_mxfp8_torch_ref,
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensors,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=common_dataclasses.CompilerArgs(logical_nc_config=1, platform_target=platform_target),
+            custom_comparator=comparator,
+        )
+
+
+# ============================================================================
+# Pre-quantized 1x32 weights, swizzled vs logical layout, on the Qwen3-32B TP4 shapes
+# ============================================================================
+#
+# The weight-stationary GEMMs of a pre-quantized linear: a BF16 activation [M, K] (quantized in
+# the kernel) times a weight pre-quantized either swizzled ([K / 4, N * 4] data, dense [K / 32, N]
+# scales) or logical (the weight's own shape, scales blocked along K in place):
+#
+#     fprop  y  = x @ W.T    W [N, K]                 logical F-by-K: data [N, K], scales [N, K / 32]
+#     dgrad  dx = dy @ W     W [K, N] read K-by-F     logical K-by-F: data [K, N], scales [K / 32, N]
+#
+# Tilings come from the matmul's own cache lookup, which keys both layouts the same, so on
+# hardware the pair also measures what the logical layout's load-time transpose costs.
+
+# (M, K, N, name): Qwen3-32B at TP4, micro-batch 2 x 4096 tokens.
+_QWEN3_32B_TP4_SHAPES = [
+    (8192, 5120, 2560, "qkv"),
+    (8192, 2048, 5120, "o_proj"),
+    (8192, 5120, 6400, "gate_up"),
+    (8192, 6400, 5120, "down"),
+]
+
+
+def _qwen3_prequant_weight_inputs(M, K, N, logical: bool, dgrad: bool, seed=42):
+    rng = np.random.default_rng(seed)
+    lhs = rng.standard_normal((M, K)).astype(np.float32).astype(nl.bfloat16)
+    if dgrad:
+        # W as the [K, N] weight of the dgrad GEMM, contracting its dim 0.
+        weight = rng.standard_normal((K, N)).astype(np.float32).astype(nl.bfloat16)
+        orientation = TensorOrientation.K_BY_F
+    else:
+        weight = rng.standard_normal((N, K)).astype(np.float32).astype(nl.bfloat16)
+        orientation = None
+    quantized = quantize_block_mxfp8_torch_ref(
+        weight, "float8_e4m3fn", quant_scheme="1x32", src_orientation=orientation, logical_layout=logical
+    )
+    kernel_input = {
+        "lhs": lhs,
+        "rhs": quantized["quantized_data_hbm"],
+        "rhs_scales": quantized["quantized_scales_hbm"],
+        "float8_dtype": "float8_e4m3fn",
+        "output_dtype": nl.bfloat16,
+        "run_with_lnc2": True,
+        "lhs_is_swizzled": False,
+        "load_with_PE_swizzle": True,
+        "quant_scheme": "1x32",
+    }
+    if logical and dgrad:
+        kernel_input["rhs_orientation"] = TensorOrientation.K_BY_F
+    return kernel_input
+
+
+def _qwen3_prequant_weight_comparator(M, N):
+    def comparator(golden_dict, output_tensors):
+        golden = golden_dict["out"]
+
+        class _Validator(common_dataclasses.CustomValidator):
+            def validate(self, inference_output) -> bool:
+                hw = inference_output.view(dtype=golden.dtype).reshape(golden.shape)
+                passed, metrics = matmul_utils.check_correctness(hw, golden)
+                if not passed:
+                    self._print_with_log(f"logical-layout perf validation FAILED: {metrics}")
+                return passed
+
+        return {
+            "out": common_dataclasses.CustomValidatorWithOutputTensorData(
+                validator=_Validator, output_ndarray=np.ndarray((M, N), dtype=golden.dtype)
+            )
+        }
+
+    return comparator
+
+
+@pytest.mark.platforms(exclude=[common_dataclasses.Platforms.TRN1, common_dataclasses.Platforms.TRN2])
+@pytest.mark.parametrize("M,K,N,name", _QWEN3_32B_TP4_SHAPES, ids=[s[3] for s in _QWEN3_32B_TP4_SHAPES])
+@pytest.mark.parametrize("dgrad", [False, True], ids=["fprop", "dgrad"])
+@pytest.mark.parametrize("logical", [False, True], ids=["swizzled", "logical"])
+def test_matmul_mxfp8_prequant_weight_layout_qwen3_32b(test_manager, platform_target, M, K, N, name, dgrad, logical):
+    if not platform_target.is_trn3():
+        pytest.skip("MX is only supported on TRN3.")
+    if dgrad:
+        # The dgrad GEMM of the same linear contracts the forward's N.
+        K, N = N, K
+    kernel_input = _qwen3_prequant_weight_inputs(M, K, N, logical, dgrad)
+    framework = UnitTestFramework(
+        test_manager=test_manager,
+        kernel_entry=matmul_mxfp8_generic_kernel.matmul_mxfp8,
+        torch_ref=matmul_mxfp8_torch_ref,
+        kernel_input_generator=lambda _: kernel_input,
+        output_tensor_descriptor=lambda _: {"out": np.zeros((M, N), dtype=nl.bfloat16)},
+    )
+    framework.run_test(
+        test_config=None,
+        compiler_args=common_dataclasses.CompilerArgs(logical_nc_config=2, platform_target=platform_target),
+        custom_comparator=_qwen3_prequant_weight_comparator(M, N),
+    )

@@ -72,7 +72,7 @@ def _cache_key_for(data):
     config_helper.TestConfig.to_metrics_dict(); raises KeyError if any are
     missing (e.g. a record from an older sweep).
     """
-    from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_constants import QuantScheme, autotune_cache_key
+    from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_constants import QuantScheme, autotune_cache_key
 
     fast_dma = data.get("fast_dma_transpose", False)
     # Metrics store quant_scheme as a string; map it to the enum the key logic compares.

@@ -22,7 +22,7 @@ import ml_dtypes
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.kimi_k3.situ_mlp import (
+from nkilib.experimental.kimi_k3.situ_mlp import (
     kimi_k3_situ_mlp,
     kimi_k3_situ_mlp_torch_ref,
 )
@@ -39,10 +39,31 @@ _RTOL = 2**-7
 _ATOL = 2**-8
 
 _EXECUTION_CASES = [
-    pytest.param(1, 512, 512, marks=pytest.mark.fast, id="decode-t1"),
-    pytest.param(64, 512, 512, marks=pytest.mark.fast, id="prefill-t64"),
-    pytest.param(4, 224, 192, marks=pytest.mark.fast, id="tp32-tail"),
-    pytest.param(4, 224, 1056, marks=pytest.mark.fast, id="tp32-dense-tail"),
+    pytest.param(1, 512, 512, id="decode-t1"),
+    pytest.param(64, 512, 512, id="prefill-t64"),
+    pytest.param(
+        4,
+        224,
+        192,
+        marks=[
+            pytest.mark.fast,
+            pytest.mark.keep_fast(
+                reason="only fast row whose partial gate/up tile is wider than 128: "
+                "width 192 split into subtiles of 128 and 64"
+            ),
+        ],
+        id="tp32-tail",
+    ),
+    pytest.param(
+        4,
+        224,
+        1056,
+        marks=[
+            pytest.mark.fast,
+            pytest.mark.keep_fast(reason="only fast row with I > 512: three gate/up tiles of widths 512, 512 and 32"),
+        ],
+        id="tp32-dense-tail",
+    ),
 ]
 
 _PRODUCTION_COMPILE_CASES = [
@@ -134,7 +155,6 @@ class TestKimiK3SituMlp:
             intermediate=intermediate,
         )
 
-    @pytest.mark.fast
     @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
     @pytest.mark.parametrize(
         "beta, linear_beta",

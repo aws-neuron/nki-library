@@ -19,7 +19,7 @@ import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import torch
-from nkilib_src.nkilib.core.router_topk.router_topk import (
+from nkilib.core.router_topk.router_topk import (
     P_MAX,
     XHBMLayout_T_H__1,
     XSBLayout_tp2013__1,
@@ -27,8 +27,8 @@ from nkilib_src.nkilib.core.router_topk.router_topk import (
     router_topk,
     router_topk_input_x_load,
 )
-from nkilib_src.nkilib.core.router_topk.router_topk_torch import router_topk_torch_ref
-from nkilib_src.nkilib.core.utils.common_types import RouterActFnType
+from nkilib.core.router_topk.router_topk_torch import router_topk_torch_ref
+from nkilib.core.utils.common_types import RouterActFnType
 
 from test.utils.rng import NKITestsRNG
 

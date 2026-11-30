@@ -14,8 +14,6 @@
 
 """Gate and Up projection sub-kernel for MLP TKG with LHS/RHS swap mode."""
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -97,12 +95,28 @@ def gate_up_projection_lhs_rhs_swap(
     is_bias = bias is not None and dims.shard_id == 0
 
     if is_bias:
-        _load_transposed_tile(bias, bias_tile, I, I0, f"{op_name}_b", sbm, use_dge=use_dge)
+        _load_transposed_tile(
+            src_tensor=bias,
+            dst_tile=bias_tile,
+            total_size=I,
+            tile_size=I0,
+            op_name=f"{op_name}_b",
+            sbm=sbm,
+            use_dge=use_dge,
+        )
 
     # ---------- Load dequant scale ----------
     if params.quant_params.is_quant_row():
         dequant_scale_1d = dequant_scale.select(dim=0, index=0)
-        _load_transposed_tile(dequant_scale_1d, dequant_tile, I, I0, f"{op_name}_dq", sbm, use_dge=use_dge)
+        _load_transposed_tile(
+            src_tensor=dequant_scale_1d,
+            dst_tile=dequant_tile,
+            total_size=I,
+            tile_size=I0,
+            op_name=f"{op_name}_dq",
+            sbm=sbm,
+            use_dge=use_dge,
+        )
     # For 'up' projection, offset weight index to avoid anti-dependencies with gate weights.
     # The kernel shares weight tiles as a ring buffer so up weights load after gate weights.
     weight_base_idx = div_ceil(H, tiles.HTile) % num_allocated_w_tile if "up" in op_name else 0
@@ -116,7 +130,7 @@ def gate_up_projection_lhs_rhs_swap(
             dtype=nl.float32,
             name=f"{op_name}_{sbm.get_name_prefix()}_psum_{psum_idx}",
             buffer=nl.psum,
-            address=None if sbm.is_auto_alloc() else (0, psum_idx * dims._psum_fmax * 4),
+            address=None if sbm.is_auto_alloc() else (0, psum_idx * dims._psum_fmax * sizeinbytes(nl.float32)),
         )
         result_psums.append(result_psum)
 
@@ -242,13 +256,37 @@ def _gate_up_projection_fused_lhs_rhs_swap(
 
     # Gate bias loads ahead of the weight stream; up bias reuses bias_tile once gate is done
     if is_gate_bias:
-        _load_transposed_tile(gate_bias, bias_tile, I, I0, "gate_fused_b", sbm, use_dge=use_dge)
+        _load_transposed_tile(
+            src_tensor=gate_bias,
+            dst_tile=bias_tile,
+            total_size=I,
+            tile_size=I0,
+            op_name="gate_fused_b",
+            sbm=sbm,
+            use_dge=use_dge,
+        )
 
     if params.quant_params.is_quant_row():
         gate_scale = params.quant_params.gate_w_scale.select(dim=0, index=0)
         up_scale = params.quant_params.up_w_scale.select(dim=0, index=0)
-        _load_transposed_tile(gate_scale, gate_dequant_tile, I, I0, "gate_fused_dq", sbm, use_dge=use_dge)
-        _load_transposed_tile(up_scale, up_dequant_tile, I, I0, "up_fused_dq", sbm, use_dge=use_dge)
+        _load_transposed_tile(
+            src_tensor=gate_scale,
+            dst_tile=gate_dequant_tile,
+            total_size=I,
+            tile_size=I0,
+            op_name="gate_fused_dq",
+            sbm=sbm,
+            use_dge=use_dge,
+        )
+        _load_transposed_tile(
+            src_tensor=up_scale,
+            dst_tile=up_dequant_tile,
+            total_size=I,
+            tile_size=I0,
+            op_name="up_fused_dq",
+            sbm=sbm,
+            use_dge=use_dge,
+        )
 
     # Gate and up accumulators stay live together
     gate_psums = []
@@ -308,7 +346,15 @@ def _gate_up_projection_fused_lhs_rhs_swap(
         params=params,
     )
     if is_up_bias:
-        _load_transposed_tile(up_bias, bias_tile, I, I0, "up_fused_b", sbm, use_dge=use_dge)
+        _load_transposed_tile(
+            src_tensor=up_bias,
+            dst_tile=bias_tile,
+            total_size=I,
+            tile_size=I0,
+            op_name="up_fused_b",
+            sbm=sbm,
+            use_dge=use_dge,
+        )
     _copy_psums_to_output(
         psums=up_psums,
         output_tile=up_output_tile,
@@ -341,8 +387,9 @@ def run_gate_up_projection_lhs_rhs_swap(
     T_offset: int,
     share_memory_scope: bool,
     use_dge: bool = False,
-    prealloc_gate_up_buffers=None,
-    gate_up_weights: Optional[nl.NkiTensor] = None,
+    prealloc_gate_up_buffers: tuple[nl.NkiTensor, nl.NkiTensor] | None = None,
+    gate_up_weights: nl.NkiTensor | None = None,
+    weight_tile_ring: list[nl.NkiTensor] | None = None,
 ):
     """
     Runs the Gate/Up projection using the LHS/RHS swap matmul path.
@@ -351,9 +398,24 @@ def run_gate_up_projection_lhs_rhs_swap(
     `params.use_tkg_gate_up_proj_column_tiling` is False.
     gate_up_weights is this expert's optional [H, 2 * I] view, used for the fused gate/up load when it applies
     (Trn2, auto-alloc, I <= 512).
+    weight_tile_ring (auto-alloc only) keeps the gate/up weight tiles across calls: an empty list receives the
+    tiles this call allocates, and a filled one is reused instead of allocating new tiles.
+
+    Args:
+        hidden (nl.NkiTensor): Hidden states in SBUF. It is sliced on the T dimension (dims.hidden_layout.get_t_dim()) from T_offset for dims.T elements.
+        output (nl.NkiTensor): Not used by this function.
+        params (MLPParameters): MLP parameters. Uses the gate/up weight tensors, skip_gate_proj, quant_params and dtype_mode.
+        dims (MLPTKGConstantsDimensionSizes): Dimension sizes. Uses T, I, I0, H0, H_per_shard, max_I_shard_size, num_shards, H1_offset, H1_shard, _psum_bmax and hidden_layout.
+        sbm (SbufManager): SBUF manager used for all allocations.
+        T_offset (int): Start offset on the T dimension of hidden.
+        share_memory_scope (bool): Passed to calculate_gate_up_tiles. Together with sbm.is_auto_alloc() it selects the old sharding shape of the weight tiles (I wide instead of I_shard_size wide).
+        use_dge (bool): If True, uses hwdge for the dequant scale loads and passes it to the projection calls.
+        prealloc_gate_up_buffers (tuple[nl.NkiTensor, nl.NkiTensor] | None): Optional preallocated (gate, up) fp32 buffers of shape (I0, ceil(I / I0), T). They are zeroed with memset. Only used when the gate projection is not skipped.
+        gate_up_weights (nl.NkiTensor | None): Optional [H, 2 * I] view of this expert's weights, used for the fused gate/up load when it applies.
+        weight_tile_ring (list[nl.NkiTensor] | None): Optional list that keeps the weight tiles across calls.
 
     Returns:
-        tiles, gate_sb_view, up_sb_view, up_sb_fp32, gate_up_recv
+        tiles, gate_sb_view, up_sb_view, gate_up_recv
     """
     gate_w, up_w = params.gate_proj_weights_tensor, params.up_proj_weights_tensor
     gate_b, up_b, gate_w_scale, up_w_scale = prepare_gate_up_bias_and_scale(params, dims)
@@ -493,13 +555,23 @@ def run_gate_up_projection_lhs_rhs_swap(
                 I_shard_size=tiles.I_shard_size,
             )
         weight_shape = (dims.H0, HTile_h1, 2 * dims.I)
-    for w_tile_idx in range(tiles.num_allocated_w_tile):
-        weight_tile = sbm.alloc_stack(
-            weight_shape,
-            name=f"gate_up_fused_w_tile_{w_tile_idx}" if use_fused_gate_up_load else f"gate_up_w_tile_{w_tile_idx}",
-            dtype=w_tile_dtype,
+    kernel_assert(weight_tile_ring is None or sbm.is_auto_alloc(), "weight_tile_ring requires auto-alloc")
+    if weight_tile_ring:
+        kernel_assert(
+            len(weight_tile_ring) == tiles.num_allocated_w_tile and tuple(weight_tile_ring[0].shape) == weight_shape,
+            "weight_tile_ring does not match this projection's weight tiles",
         )
-        weight_tiles.append(weight_tile)
+        weight_tiles = weight_tile_ring
+    else:
+        for w_tile_idx in range(tiles.num_allocated_w_tile):
+            weight_tile = sbm.alloc_stack(
+                weight_shape,
+                name=f"gate_up_fused_w_tile_{w_tile_idx}" if use_fused_gate_up_load else f"gate_up_w_tile_{w_tile_idx}",
+                dtype=w_tile_dtype,
+            )
+            weight_tiles.append(weight_tile)
+        if weight_tile_ring is not None:
+            weight_tile_ring.extend(weight_tiles)
 
     if use_fused_gate_up_load:
         h_offset = dims.H1_offset * dims.H0
@@ -538,12 +610,12 @@ def run_gate_up_projection_lhs_rhs_swap(
     for i_tile in TiledRange(dims.I, I_tiling_size):
         I_start = i_tile.start_offset
         I_end = i_tile.end_offset
-        num_total_128_I_tiles = div_ceil(i_tile.size, dims.I0)
+        num_total_I_partition_tiles = div_ceil(i_tile.size, dims.I0)
 
         up_w_view = up_w_h_sharded.slice(dim=1, start=I_start, end=I_end)
         up_b_view = up_b.slice(dim=0, start=I_start, end=I_end) if up_b is not None else None
         i1_start = I_start // dims.I0
-        i1_end = i1_start + num_total_128_I_tiles
+        i1_end = i1_start + num_total_I_partition_tiles
         up_out_view = up_sb_view.slice(dim=1, start=i1_start, end=i1_end)
 
         if not params.skip_gate_proj:

@@ -122,6 +122,14 @@ def _golden_attention_ref(
     CP=1,
     CP_replica_group=None,
     CP_collective_mode=None,
+    active_attention_mask=None,
+    lora_qkv_A=None,
+    lora_k_A=None,
+    lora_v_A=None,
+    lora_qkv_B=None,
+    lora_o_A=None,
+    lora_o_B=None,
+    adapter_ids=None,
 ):
     """torch_ref backed by the golden ``attention_decode`` oracle.
 

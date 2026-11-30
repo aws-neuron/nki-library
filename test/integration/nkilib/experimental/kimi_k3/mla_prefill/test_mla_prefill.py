@@ -21,7 +21,7 @@ import ml_dtypes
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.kimi_k3.mla_prefill import (
+from nkilib.experimental.kimi_k3.mla_prefill import (
     kimi_k3_mla_prefill,
     kimi_k3_mla_prefill_torch_ref,
 )
@@ -41,7 +41,7 @@ _ATOL = 2**-8
 _EXECUTION_CASES = [
     pytest.param(128, 128, 3, None, marks=pytest.mark.fast, id="h3-component"),
     pytest.param(128, 256, 3, 64, marks=pytest.mark.fast, id="h3-q-offset"),
-    pytest.param(256, 256, 16, None, marks=pytest.mark.fast, id="h16-control"),
+    pytest.param(256, 256, 16, None, id="h16-control"),
 ]
 
 

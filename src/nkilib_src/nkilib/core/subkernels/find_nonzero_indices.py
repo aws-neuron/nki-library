@@ -24,6 +24,7 @@ import nki.isa as nisa
 import nki.isa.constants as nisa_constants
 import nki.language as nl
 
+from ..utils.allocator import sizeinbytes
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil
 
@@ -34,6 +35,8 @@ _NUM_GPSIMD_CORES = 8  # Number of GpSimd cores that process in parallel
 _GPSIMD_CORES_PER_QUADRANT = 2  # GpSimd cores per quadrant
 _PARTITIONS_PER_GPSIMD = 16  # Partitions between each GpSimd core (0, 16, 32, ..., 112)
 _SHUFFLE_IDENTITY = 255  # nc_stream_shuffle identity value (no shuffle for this partition)
+_DEFAULT_MAX_CHUNK_SIZE = 8192  # Largest default chunk_size when one chunk of T does not fit in SBUF
+_REQUIRED_SHARD_COUNT = 2  # The kernel requires LNC2: the indices are viewed as P_MAX rows per shard for two shards
 
 
 @nki.jit
@@ -42,7 +45,7 @@ def find_nonzero_indices(
     col_start_id: nl.NkiTensor = None,
     n_cols: int = None,
     chunk_size: int = None,
-    index_dtype: nki.dtype = nl.int32,
+    index_dtype: nl.DType = nl.int32,
 ):
     """Find indices of nonzero elements along the T dimension.
 
@@ -66,9 +69,10 @@ def find_nonzero_indices(
             If None, all C Columns are processed.
         n_cols (int): Number of columns (in C dimension) to process. Required when
             col_start_id is specified, ignored otherwise.
-        chunk_size (int): Size of chunks for processing T dimension. If None, defaults to T.
-            Must divide T evenly. Smaller chunk sizes reduce memory usage.
-        index_dtype (nki.dtype): Data type for output indices tensor. Default is nl.int32.
+        chunk_size (int): Size of chunks for processing T dimension. If None, defaults to T when
+            one chunk of T fits in SBUF (see Notes), otherwise to the largest multiple of 128 up to
+            8192 that divides T. Must divide T evenly. Smaller chunk sizes reduce memory usage.
+        index_dtype (nl.DType): Data type for output indices tensor. Default is nl.int32.
 
     Returns:
         indices (nl.NkiTensor): [C, T] or [n_cols, T], Tensor containing nonzero indices.
@@ -80,6 +84,10 @@ def find_nonzero_indices(
         - Requires LNC2 configuration (2 NeuronCores)
         - C must be divisible by 2 (for LNC2 sharding)
         - chunk_size must be divisible by 128 (partition size)
+        - One chunk needs chunk_size * (input dtype size + 4) + 4 bytes in each SBUF partition. The
+          default chunk_size keeps this within nl.tile_size.sbuf_fmax_bytes, what the compiler leaves
+          to the kernel by default; a chunk_size that needs more than the whole partition
+          (nl.tile_size.sbuf_size_bytes / 128 bytes) is rejected
         - Uses GpSimd nonzero_with_count ISA which only operates on partitions [0, 16, 32, ..., 112]
 
     Pseudocode:
@@ -112,9 +120,30 @@ def find_nonzero_indices(
     T_TILE_SIZE = P_MAX
     C_TILE_SIZE = P_MAX
 
+    # One chunk's input and its int32 indices must share an SBUF partition. The default chunk fits the share the
+    # compiler leaves to the kernel by default; the assert allows the whole partition, as compiler options can free it.
+    sbuf_usable_bytes = nl.tile_size.sbuf_fmax_bytes
+    sbuf_partition_bytes = nl.tile_size.sbuf_size_bytes // P_MAX
     if chunk_size == None:
         chunk_size = T_DIM
+        if _chunk_sbuf_bytes(T_DIM, input_tensor.dtype) > sbuf_usable_bytes:
+            # T cannot be one chunk: take the largest multiple of P_MAX up to _DEFAULT_MAX_CHUNK_SIZE that divides T.
+            kernel_assert(T_DIM % P_MAX == 0, f"T_DIM ({T_DIM}) must be a multiple of {P_MAX} to split it into chunks")
+            for candidate_chunk_size in range(_DEFAULT_MAX_CHUNK_SIZE, 0, -P_MAX):
+                if (
+                    T_DIM % candidate_chunk_size == 0
+                    and _chunk_sbuf_bytes(candidate_chunk_size, input_tensor.dtype) <= sbuf_usable_bytes
+                ):
+                    chunk_size = candidate_chunk_size
+                    break
     kernel_assert(T_DIM % chunk_size == 0, f"T_DIM ({T_DIM}) must be divisible by chunk_size ({chunk_size})")
+    chunk_sbuf_bytes = _chunk_sbuf_bytes(chunk_size, input_tensor.dtype)
+    kernel_assert(
+        chunk_sbuf_bytes <= sbuf_partition_bytes,
+        f"chunk_size ({chunk_size}) needs {chunk_sbuf_bytes} bytes per SBUF partition for one chunk and its "
+        f"int32 indices, more than the {sbuf_partition_bytes} bytes a partition holds. Pass a smaller "
+        f"chunk_size that divides T_DIM ({T_DIM}) and is a multiple of {P_MAX}",
+    )
     CHUNK_T_TILES = chunk_size // T_TILE_SIZE
     NUM_CHUNKS = T_DIM // chunk_size
 
@@ -123,7 +152,7 @@ def find_nonzero_indices(
     if NUM_CHUNKS > 1:
         sbuf_init = nl.ndarray((P_MAX, C_per_shard * T_DIM // P_MAX), dtype=index_dtype, buffer=nl.sbuf)
         nisa.memset(dst=sbuf_init, value=-1)
-        reshaped_dst = indices.reshape((P_MAX * 2, C_per_shard * T_DIM // P_MAX))
+        reshaped_dst = indices.reshape((P_MAX * _REQUIRED_SHARD_COUNT, C_per_shard * T_DIM // P_MAX))
         nisa.dma_copy(dst=reshaped_dst[P_MAX * shard_id : P_MAX * (shard_id + 1), :], src=sbuf_init)
 
     nonzero_counts = nl.ndarray((C,), dtype=nl.int32, buffer=nl.shared_hbm)
@@ -181,25 +210,25 @@ def find_nonzero_indices(
             chunk_bufs = [buf_a, buf_b]
 
             _dma_load_chunk(
-                input_tensor,
-                col_start_id_sbuf,
-                buf_a,
-                column_start_offset,
-                0 * chunk_size,
-                n_columns_this_round,
-                C_DIM,
-                CHUNK_T_TILES,
+                input_tensor=input_tensor,
+                col_start_id_sbuf=col_start_id_sbuf,
+                dst=buf_a,
+                column_start_offset=column_start_offset,
+                t_chunk_start=0 * chunk_size,
+                n_columns_this_round=n_columns_this_round,
+                C_DIM=C_DIM,
+                CHUNK_T_TILES=CHUNK_T_TILES,
             )
             if NUM_CHUNKS > 1:
                 _dma_load_chunk(
-                    input_tensor,
-                    col_start_id_sbuf,
-                    buf_b,
-                    column_start_offset,
-                    1 * chunk_size,
-                    n_columns_this_round,
-                    C_DIM,
-                    CHUNK_T_TILES,
+                    input_tensor=input_tensor,
+                    col_start_id_sbuf=col_start_id_sbuf,
+                    dst=buf_b,
+                    column_start_offset=column_start_offset,
+                    t_chunk_start=1 * chunk_size,
+                    n_columns_this_round=n_columns_this_round,
+                    C_DIM=C_DIM,
+                    CHUNK_T_TILES=CHUNK_T_TILES,
                 )
 
             indices_sbuf = nl.ndarray(
@@ -297,14 +326,14 @@ def find_nonzero_indices(
 
                 if chunk_idx + 2 < NUM_CHUNKS:
                     _dma_load_chunk(
-                        input_tensor,
-                        col_start_id_sbuf,
-                        chunk_bufs[chunk_idx % 2],
-                        column_start_offset,
-                        (chunk_idx + 2) * chunk_size,
-                        n_columns_this_round,
-                        C_DIM,
-                        CHUNK_T_TILES,
+                        input_tensor=input_tensor,
+                        col_start_id_sbuf=col_start_id_sbuf,
+                        dst=chunk_bufs[chunk_idx % 2],
+                        column_start_offset=column_start_offset,
+                        t_chunk_start=(chunk_idx + 2) * chunk_size,
+                        n_columns_this_round=n_columns_this_round,
+                        C_DIM=C_DIM,
+                        CHUNK_T_TILES=CHUNK_T_TILES,
                     )
 
                 input_2d = input_gpsimd_aligned_transposed_sbuf.reshape((C_TILE_SIZE, chunk_size))
@@ -356,45 +385,55 @@ def find_nonzero_indices(
     return indices, nonzero_counts
 
 
+def _chunk_sbuf_bytes(chunk_size: int, input_dtype: nl.DType) -> int:
+    """SBUF bytes per partition that one nonzero_with_count holds: a chunk of input, its int32 indices and count."""
+    return chunk_size * sizeinbytes(input_dtype) + (chunk_size + 1) * sizeinbytes(nl.int32)
+
+
 def _store_direct(
-    indices_sbuf,
-    indices,
-    offsets,
-    column_round_idx,
-    chunk_idx,
-    n_columns_this_round,
-    C_offset,
-    chunk_size,
-    T_DIM,
-    name_prefix,
-    is_even,
+    indices_sbuf: nl.NkiTensor,
+    indices: nl.NkiTensor,
+    offsets: nl.NkiTensor,
+    column_round_idx: int,
+    chunk_idx: int,
+    n_columns_this_round: int,
+    C_offset: int,
+    chunk_size: int,
+    T_DIM: int,
+    name_prefix: str,
+    is_even: bool,
 ):
     """DMA store helper for multi-chunk path."""
-    ot0 = nl.ndarray(
+    offset_tile_first_quadrant = nl.ndarray(
         (1, 1),
         dtype=nl.int32,
         buffer=nl.sbuf,
         name=f"{name_prefix}_offset_tile_er-{column_round_idx}_ch-{chunk_idx}_qi-0",
     )
-    ot1 = nl.ndarray(
+    offset_tile_second_quadrant = nl.ndarray(
         (1, 1),
         dtype=nl.int32,
         buffer=nl.sbuf,
         name=f"{name_prefix}_offset_tile_er-{column_round_idx}_ch-{chunk_idx}_qi-1",
     )
-    ot2 = nl.ndarray(
+    offset_tile_third_quadrant = nl.ndarray(
         (1, 1),
         dtype=nl.int32,
         buffer=nl.sbuf,
         name=f"{name_prefix}_offset_tile_er-{column_round_idx}_ch-{chunk_idx}_qi-2",
     )
-    ot3 = nl.ndarray(
+    offset_tile_fourth_quadrant = nl.ndarray(
         (1, 1),
         dtype=nl.int32,
         buffer=nl.sbuf,
         name=f"{name_prefix}_offset_tile_er-{column_round_idx}_ch-{chunk_idx}_qi-3",
     )
-    offset_tiles = [ot0, ot1, ot2, ot3]
+    offset_tiles = [
+        offset_tile_first_quadrant,
+        offset_tile_second_quadrant,
+        offset_tile_third_quadrant,
+        offset_tile_fourth_quadrant,
+    ]
 
     for quadrant_idx in range(_NUM_QUADRANTS):
         column_idx = quadrant_idx * _GPSIMD_CORES_PER_QUADRANT + (0 if is_even else 1)
@@ -442,25 +481,25 @@ def _store_direct(
 
 
 def _process_chunk_single(
-    input_tensor,
-    col_start_id_sbuf,
-    indices,
-    nonzero_counts_local,
-    identity_sb,
-    column_round_idx,
-    column_start_offset,
-    n_columns_this_round,
-    C_DIM,
-    C_offset,
-    C_per_shard,
-    chunk_size,
-    CHUNK_T_TILES,
-    T_DIM,
-    TILES_PER_GROUP,
-    NUM_GROUPS,
+    input_tensor: nl.NkiTensor,
+    col_start_id_sbuf: nl.NkiTensor | None,
+    indices: nl.NkiTensor,
+    nonzero_counts_local: nl.NkiTensor,
+    identity_sb: nl.NkiTensor,
+    column_round_idx: int,
+    column_start_offset: int,
+    n_columns_this_round: int,
+    C_DIM: int,
+    C_offset: int,
+    C_per_shard: int,
+    chunk_size: int,
+    CHUNK_T_TILES: int,
+    T_DIM: int,
+    TILES_PER_GROUP: int,
+    NUM_GROUPS: int,
 ):
     """Single-chunk path: no shuffle needed, DMA odd results directly from partition q*32+16."""
-    P_MAX = 128
+    P_MAX = nl.tile_size.pmax
     T_TILE_SIZE = P_MAX
     C_TILE_SIZE = P_MAX
 
@@ -609,14 +648,14 @@ def _process_chunk_single(
 
 
 def _dma_load_chunk(
-    input_tensor,
-    col_start_id_sbuf,
-    dst,
-    column_start_offset,
-    t_chunk_start,
-    n_columns_this_round,
-    C_DIM,
-    CHUNK_T_TILES,
+    input_tensor: nl.NkiTensor,
+    col_start_id_sbuf: nl.NkiTensor | None,
+    dst: nl.NkiTensor,
+    column_start_offset: int,
+    t_chunk_start: int,
+    n_columns_this_round: int,
+    C_DIM: int,
+    CHUNK_T_TILES: int,
 ):
     """DMA load helper for double-buffered multi-chunk input loading."""
     P_MAX = nl.tile_size.pmax

@@ -146,6 +146,16 @@ class AttentionBlockTkgTorchRef(torch.nn.Module):
         CP: int = 1,
         CP_replica_group: None = None,
         CP_collective_mode: None = None,
+        active_attention_mask: Optional[torch.Tensor] = None,
+        # -- LoRA: per-token QKV and o-proj deltas, applied by qkv_tkg_torch_ref and
+        # output_projection_tkg_torch_ref as in the kernel.
+        lora_qkv_A: Optional[torch.Tensor] = None,
+        lora_k_A: Optional[torch.Tensor] = None,
+        lora_v_A: Optional[torch.Tensor] = None,
+        lora_qkv_B: Optional[torch.Tensor] = None,
+        lora_o_A: Optional[torch.Tensor] = None,
+        lora_o_B: Optional[torch.Tensor] = None,
+        adapter_ids: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """PyTorch reference for the fused attention block TKG kernel.
 
@@ -269,6 +279,13 @@ class AttentionBlockTkgTorchRef(torch.nn.Module):
                 correction, output all_to_all) to match the kernel's per-rank behavior.
             CP_replica_group: Replica group for CP collectives.
             CP_collective_mode: Accepted for signature compatibility (kernel-only).
+            lora_qkv_A: Optional LoRA A for Q. Shape: ``[num_slots, H, rank]``.
+            lora_k_A: LoRA A for K. Shape: ``[num_slots, H, rank]``.
+            lora_v_A: LoRA A for V. Shape: ``[num_slots, H, rank]``.
+            lora_qkv_B: Fused LoRA B for Q/K/V. Shape: ``[num_slots, rank, I]``.
+            lora_o_A: Optional LoRA A for the output projection. Shape: ``[num_slots, N*D, o_rank]``.
+            lora_o_B: LoRA B for the output projection. Shape: ``[num_slots, o_rank, H]``.
+            adapter_ids: Per-token adapter slot (0 = no adapter). Shape: ``[B*S, 1]``, int32.
             Dict with keys:
                 - ``"X_out"``: Output tensor. Shape depends on ``W_out``, ``transposed_out``,
                   and ``out_in_sb`` settings.
@@ -369,6 +386,11 @@ class AttentionBlockTkgTorchRef(torch.nn.Module):
             hidden_actual=X_hidden_dim_actual,
             is_h_dim_4h_transposed=is_h_transposed_by_4,
             dtype_mode=dtype_mode,
+            lora_q_A=lora_qkv_A,
+            lora_k_A=lora_k_A if lora_qkv_A is not None else None,
+            lora_v_A=lora_v_A if lora_qkv_A is not None else None,
+            lora_qkv_B=lora_qkv_B if lora_qkv_A is not None else None,
+            adapter_ids=adapter_ids if lora_qkv_A is not None else None,
         )
         QKV = qkv_result['out'].float()  # [N+2, B, S, D]
         # Free large intermediate to reduce peak memory in SimDistRunner sequential passes
@@ -521,6 +543,12 @@ class AttentionBlockTkgTorchRef(torch.nn.Module):
                 k_scale=k_scale,
                 dtype_mode=dtype_mode,
                 return_cp_softmax_stats=is_CP,
+                # The active mask folds on its batch/head axes exactly like attention_mask above.
+                active_attention_mask=(
+                    active_attention_mask.reshape(active_attention_mask.shape[0], B_folded, q_per_group, S_tkg)
+                    if active_attention_mask is not None
+                    else None
+                ),
             )
             if is_CP:
                 # Folded result: unnormalized output + local softmax stats, [B_folded, q_per_group, ...].
@@ -574,6 +602,9 @@ class AttentionBlockTkgTorchRef(torch.nn.Module):
                 input_scale=input_dequant_scale_out,
                 TRANSPOSE_OUT=transposed_out,
                 dtype_mode=dtype_mode,
+                lora_o_A=lora_o_A,
+                lora_o_B=lora_o_B if lora_o_A is not None else None,
+                adapter_ids=adapter_ids if lora_o_A is not None else None,
             )
             output = out_result['out']
 
@@ -841,6 +872,7 @@ class AttentionBlockTkgTorchRef(torch.nn.Module):
         k_scale: Optional[torch.Tensor] = None,
         dtype_mode: DtypeMode = DtypeMode.NON_OCP,
         return_cp_softmax_stats: bool = False,
+        active_attention_mask: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         """Run scaled dot-product attention via :func:`attention_tkg_torch_ref`.
 
@@ -931,6 +963,7 @@ class AttentionBlockTkgTorchRef(torch.nn.Module):
             active_blocks_table=abt if is_block_kv else None,
             cp_softmax_stats_out=cp_softmax_stats_out,
             dtype_mode=dtype_mode,
+            active_mask=active_attention_mask.to(torch.uint8) if active_attention_mask is not None else None,
         )
         if return_cp_softmax_stats:
             return out, cp_softmax_stats_out["fa_running_max"], cp_softmax_stats_out["fa_running_sum"]

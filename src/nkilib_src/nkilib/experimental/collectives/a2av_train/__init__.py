@@ -16,6 +16,8 @@
 Public kernels:
     permute_a2av            - capacity-bounded expert-major gather + all-to-all-v
     unpermute_a2av          - capacity-bounded all-to-all-v + scatter-add
+    a2av_moe_chunked_fwd    - chunked dispatch -> packed BWMM -> combine in one device loop
+    a2av_moe_chunked_bwd    - its backward, with fp32 weight gradients
 
 Internal helpers (module-private, not part of the public API; see
 ``a2av_train_utils``):
@@ -25,10 +27,13 @@ Internal helpers (module-private, not part of the public API; see
     _validate_packed_indices_counts(packed_source_indices, counts, N, EP)
 """
 
+from .a2av_moe_chunked import a2av_moe_chunked_bwd, a2av_moe_chunked_fwd
 from .permute_a2av import permute_a2av
 from .unpermute_a2av import unpermute_a2av
 
 __all__ = [
+    "a2av_moe_chunked_bwd",
+    "a2av_moe_chunked_fwd",
     "permute_a2av",
     "unpermute_a2av",
 ]

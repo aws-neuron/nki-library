@@ -23,14 +23,14 @@ from ....core.utils.kernel_assert import kernel_assert
 from ....core.utils.kernel_helpers import div_ceil
 from ...mlp_mxfp8._common_utils import TILE_M as TILE_128
 from . import _quantize_mxfp8_utils
-from ._common_utils import get_active_sbm
-from ._load_apis import load_tile
+from ._common_utils import get_active_sbm, in_dynamic_block_loop
+from ._load_apis import alloc_fast_dgt_dst, load_tile
 from .common_dataclasses import BlockDescriptor, QuantScheme, TensorDescriptor, _RatioSchedule, _TileLocation
 
 
 def _coalesce_k_eligible(
     td: TensorDescriptor,
-    needs_masking: bool,
+    needs_k_masking: bool,
     load_tile_k: int,
     load_tiles_in_k: int,
     k_offset: int = 0,
@@ -40,7 +40,7 @@ def _coalesce_k_eligible(
 
     True only for the on-the-fly F-by-K 1x32 PE-swizzle load path (mirrors the load_tile
     dispatch: unswizzled bf16 + 1x32) on a clean, L_TILE_K-aligned, multi-tile block. F-by-K
-    gives a contiguous K row; no masking means no remainder decomposition; load_tile_k ==
+    gives a contiguous K row; no K masking means no remainder decomposition; load_tile_k ==
     L_TILE_K keeps the loader's inner-K slices mapping 1:1 onto the SBUF K-slots. A
     non-tile-aligned K-slice is excluded: its one wide DMA would over-read past the window.
     """
@@ -50,7 +50,7 @@ def _coalesce_k_eligible(
         and td.quant_scheme == QuantScheme._1x32
         and td.is_f_by_k
         and not td.fast_dma_transpose
-        and not needs_masking
+        and not needs_k_masking
         and load_tiles_in_k > 1
         and load_tile_k == _quantize_mxfp8_utils.L_TILE_K
         and not _kslice_unaligned(k_offset, k_limit, td.logical_shape[0], load_tile_k)
@@ -64,19 +64,6 @@ def _kslice_unaligned(k_offset: int, k_limit: Optional[int], logical_k: int, loa
         return False  # not sliced -> leave the coalesce decision unchanged
     slice_end = min(logical_k, k_limit)
     return k_offset % load_tile_k != 0 or (slice_end - k_offset) % load_tile_k != 0
-
-
-def _kslice_partial(td: TensorDescriptor, load_tile_k: int) -> bool:
-    """True when a K-slice window (effective_k_dim) isn't a whole number of load tiles, so its
-    final K-tile's unused partitions need zeroing (K-axis mirror of the effective_f_dim mask).
-
-    effective_k_dim is LOGICAL, so compare against the LOGICAL load-tile size: for a
-    swizzled/quantized operand load_tile_k is physical, so multiply by INTERLEAVE_FACTOR (else
-    e.g. a 768-wide logical slice reads as 768 % 128 == 0 and misses the partial K-tile)."""
-    if td is None or td.effective_k_dim is None or load_tile_k <= 0:
-        return False
-    tile_k_logical = load_tile_k * _quantize_mxfp8_utils.INTERLEAVE_FACTOR if td.is_swizzled else load_tile_k
-    return td.effective_k_dim % tile_k_logical != 0
 
 
 def _load_single_tensor(
@@ -94,6 +81,7 @@ def _load_single_tensor(
     k_limit: int = None,
     load_tiles_in_k: int = 1,
     strided_copy_swizzle_1x32_schedule: Optional[_RatioSchedule] = None,
+    dma_engine=None,
 ) -> None:
     """
     Load a single tensor tile from HBM to SBUF using load_tile API.
@@ -116,6 +104,7 @@ def _load_single_tensor(
         k_limit: If set, caps the readable K at this absolute logical-K position (a K-slice end)
             so the boundary tile stops at the slice, not over-reading. None = full K (default).
         load_tiles_in_k: K tiles in the SBUF block, bounding the last packed scale group (default 1).
+        dma_engine: Passed to load_tile for an unswizzled 1x32 tensor (see _rhs_dma_engine).
     """
     sbm = get_active_sbm()
 
@@ -187,7 +176,10 @@ def _load_single_tensor(
                 f_offset=f_sbuf_start,
             )
             load_tile(
-                load_loc, data_store_loc=data_store_loc, use_strided_copy_swizzle_1x32=use_strided_copy_swizzle_1x32
+                load_loc,
+                data_store_loc=data_store_loc,
+                use_strided_copy_swizzle_1x32=use_strided_copy_swizzle_1x32,
+                dma_engine=dma_engine,
             )
         elif load_td.fast_dma_transpose:
             # The wrapX layout of a K remainder depends on how it is split into tiles, so it uses
@@ -222,13 +214,14 @@ def _load_single_tensor(
                         load_loc,
                         data_store_loc=data_store_loc,
                         use_strided_copy_swizzle_1x32=use_strided_copy_swizzle_1x32,
+                        dma_engine=dma_engine,
                     )
                 else:
-                    # The DMA transpose cannot write at a partition offset, so load into a
-                    # full-height temporary (a fixed destination height keeps the fast DMA
-                    # transpose correct) and copy the sub-tile's partitions into place.
-                    tmp_sbuf = sbm.alloc_stack(
-                        shape=(store_td.data.shape[0], 1, 1, physical_f), dtype=nl.bfloat16, buffer=nl.sbuf
+                    # The fast DMA transpose must not write at a partition offset, so load into a
+                    # temporary that starts at partition 0 (see alloc_fast_dgt_dst) and copy the
+                    # sub-tile's partitions into place.
+                    tmp_sbuf = alloc_fast_dgt_dst(
+                        physical_k=store_td.data.shape[0], shape_tail=(1, 1, physical_f), dtype=nl.bfloat16
                     )
                     tmp_store_loc = _TileLocation(
                         tensor=TensorDescriptor(data=tmp_sbuf, is_swizzled=True),
@@ -241,6 +234,7 @@ def _load_single_tensor(
                         load_loc,
                         data_store_loc=tmp_store_loc,
                         use_strided_copy_swizzle_1x32=use_strided_copy_swizzle_1x32,
+                        dma_engine=dma_engine,
                     )
                     actual_f = min(LOAD_TILE_F, remaining_f, f_effective - f_global - f_offset)
                     valid_physical_f = actual_f * INTERLEAVE_FACTOR
@@ -273,7 +267,10 @@ def _load_single_tensor(
                 f_offset=f_sbuf_start,
             )
             load_tile(
-                load_loc, data_store_loc=data_store_loc, use_strided_copy_swizzle_1x32=use_strided_copy_swizzle_1x32
+                load_loc,
+                data_store_loc=data_store_loc,
+                use_strided_copy_swizzle_1x32=use_strided_copy_swizzle_1x32,
+                dma_engine=dma_engine,
             )
         else:
             # Remainder tile: decompose into 256 and/or 128 sub-tiles
@@ -297,7 +294,10 @@ def _load_single_tensor(
                     f_offset=f_sbuf_start,
                 )
                 load_tile(
-                    load_loc, data_store_loc=data_store_loc, use_strided_copy_swizzle_1x32=use_strided_copy_swizzle_1x32
+                    load_loc,
+                    data_store_loc=data_store_loc,
+                    use_strided_copy_swizzle_1x32=use_strided_copy_swizzle_1x32,
+                    dma_engine=dma_engine,
                 )
                 k_offset += 256
                 remaining_k -= 256
@@ -330,6 +330,7 @@ def _load_single_tensor(
                         load_loc,
                         data_store_loc=tmp_store_loc,
                         use_strided_copy_swizzle_1x32=use_strided_copy_swizzle_1x32,
+                        dma_engine=dma_engine,
                     )
                     # Copy only initialized F columns from the remainder staging tile.
                     actual_f = min(LOAD_TILE_F, remaining_f, f_effective - f_global - f_offset)
@@ -355,6 +356,7 @@ def _load_single_tensor(
                         load_loc,
                         data_store_loc=data_store_loc,
                         use_strided_copy_swizzle_1x32=use_strided_copy_swizzle_1x32,
+                        dma_engine=dma_engine,
                     )
         return
 
@@ -472,10 +474,67 @@ def _allocate_sbuf(
         else:
             physical_k = LOAD_TILE_K // INTERLEAVE_FACTOR
             physical_f = F * INTERLEAVE_FACTOR
-            sbuf = sbm.alloc_stack(
-                shape=(physical_k, LOAD_TILES_IN_K, 1, physical_f), dtype=td.data.dtype, buffer=nl.sbuf
-            )
+            if td.fast_dma_transpose and td.quant_scheme == QuantScheme.WRAPX:
+                sbuf = alloc_fast_dgt_dst(
+                    physical_k=physical_k, shape_tail=(LOAD_TILES_IN_K, 1, physical_f), dtype=td.data.dtype
+                )
+            else:
+                sbuf = sbm.alloc_stack(
+                    shape=(physical_k, LOAD_TILES_IN_K, 1, physical_f), dtype=td.data.dtype, buffer=nl.sbuf
+                )
         return sbuf, None, None
+
+
+def _block_masking(
+    td: Optional[TensorDescriptor],
+    BLOCK_K: int,
+    k_start: int,
+    k_limit: Optional[int],
+    BLOCK_F: int,
+    f_start: int,
+    f_offset: int,
+) -> Tuple[bool, Optional[int]]:
+    """Decide how much of one operand's block buffer to zero before loading it.
+
+    Mirrors the loaders' clamps, in the operand's native units (logical for unswizzled BF16,
+    physical for swizzled and quantized). effective_f_dim is the K window end for a swizzled
+    or quantized operand and the F window end for unswizzled BF16.
+
+    - K padding is contracted by the matmul (every partition of the last K tile), so a block
+      that runs past the valid K is zeroed whole.
+    - F padding only ever reaches discarded output rows/columns, so a block that runs past the
+      valid F reports only its valid F extent; _zero_sbuf zeroes that tail where the buffer must
+      be fully written (inside a dynamic block loop, and for quantized operands).
+
+    Args:
+        td (Optional[TensorDescriptor]): The operand (None returns no masking).
+        BLOCK_K (int): Block size along K.
+        k_start (int): First K row of this block, including the operand's own K offset.
+        k_limit (Optional[int]): Absolute logical K-slice end, or None for the full K.
+        BLOCK_F (int): Block size along F (M or N).
+        f_start (int): Block offset along F, excluding the caller's offset.
+        f_offset (int): The caller's F offset (e.g. an LNC2 shard start).
+
+    Returns:
+        Tuple[bool, Optional[int]]: (needs_masking, free_valid_f); free_valid_f is the valid F
+            extent in the block when only the F tail needs zeros, else None.
+    """
+    if td is None:
+        return False, None
+    eff = td.effective_f_dim
+    k_end = td.physical_shape[0]
+    if k_limit is not None:
+        k_end = min(k_end, k_limit // _quantize_mxfp8_utils.INTERLEAVE_FACTOR if td.is_swizzled else k_limit)
+    if eff is not None and td.is_swizzled:
+        k_end = min(k_end, eff)
+    if BLOCK_K > 0 and k_end - k_start < BLOCK_K:
+        return True, None
+    f_end = td.physical_shape[1] if eff is None or td.is_swizzled else min(td.physical_shape[1], eff)
+    sharded_f = td.physical_shape[1] if td.sharded_physical_shape is None else td.sharded_physical_shape[1]
+    free_valid = min(f_end - f_offset, sharded_f) - f_start
+    if BLOCK_F > 0 and free_valid < BLOCK_F:
+        return True, max(0, free_valid)
+    return False, None
 
 
 def _zero_sbuf(
@@ -499,8 +558,12 @@ def _zero_sbuf(
     Returns:
         None
     """
-    if not needs_masking or (not is_quantized and free_valid_f is not None):
-        # BF16 F padding is skipped by quantization; K padding still needs zeros.
+    if not needs_masking:
+        return
+    # F padding never reaches a kept output, so a BF16 F tail is zeroed only inside a dynamic
+    # block loop, where an unwritten tail is a loop-carried read (NCC_IGCA108). Quantized
+    # operands keep their F-tail zeroing.
+    if free_valid_f is not None and not is_quantized and not in_dynamic_block_loop():
         return
 
     def _zero(buf: nl.NkiTensor, f_scale: int) -> None:
@@ -523,6 +586,25 @@ def _zero_sbuf(
         _zero(scales_sbuf, 1)
     else:
         _zero(sbuf, _quantize_mxfp8_utils.INTERLEAVE_FACTOR if len(sbuf.shape) == 4 else 1)
+
+
+def _rhs_dma_engine(rhs_td: Optional[TensorDescriptor]):
+    """DMA engine for the RHS tile loads of one block: the Sync engine for an unswizzled 1x32 RHS
+    at a runtime row offset (routed expert weights), else None (the compiler's DGE).
+
+    The compiler's DGE for those loads is a software one whose descriptors GpSimd builds, beside
+    the indirect token DMAs; the hardware DGE applies the offset itself. A dynamic block loop
+    keeps the software DGE, the only one the backend accepts for these patterns there.
+    """
+    if (
+        rhs_td is not None
+        and rhs_td.is_unswizzled_bf16
+        and rhs_td.quant_scheme == QuantScheme._1x32
+        and (rhs_td.f_scalar_offset is not None or rhs_td.k_scalar_offset is not None)
+        and not in_dynamic_block_loop()
+    ):
+        return nisa.engine.sync
+    return None
 
 
 def load_lhs_and_rhs(
@@ -555,9 +637,11 @@ def load_lhs_and_rhs(
     Load LHS and RHS data blocks from HBM to SBUF.
 
     Loads tensor blocks from HBM into SBUF memory for matrix multiplication operations.
-    Supports both quantized (data, scales) and non-quantized tensors, with optional
-    masking for non-divisible tensor shapes. BF16 F padding can remain unwritten;
-    downstream matmul must exclude those features.
+    Supports both quantized (data, scales) and non-quantized tensors. Partial blocks are
+    zeroed before loading (see _block_masking): K padding always, because the matmul
+    contracts it; a BF16 F tail only inside a dynamic block loop, where the buffer must be
+    fully written. Padded F features form their own MX groups and are excluded downstream
+    (stores clip to the valid M/N).
 
     Args:
         lhs_td (Optional[TensorDescriptor]): LHS tensor descriptor (or None).
@@ -658,13 +742,6 @@ def load_lhs_and_rhs(
     LOAD_TILES_IN_N_RANGE = LOAD_TILES_IN_N if rhs_td != None else 1
     LOAD_TILES_IN_K_RANGE = LOAD_TILES_IN_K_LHS if lhs_td != None else LOAD_TILES_IN_K_RHS
 
-    # Compute masking locally: needed when physical dimensions aren't divisible by block sizes,
-    # or when effective_f_dim causes partial loading in stacked-expert tensors.
-    # For swizzled/quantized TDs: effective_f_dim is per-expert K → check vs BLOCK_K.
-    # For unswizzled BF16 TDs: effective_f_dim is per-expert F → check vs BLOCK_M/N.
-    # TODO: Simplify the below to reuse the effective shapes for F and K
-    lhs_eff = lhs_td.effective_f_dim if (lhs_td != None and lhs_td.effective_f_dim is not None) else None
-    rhs_eff = rhs_td.effective_f_dim if (rhs_td != None and rhs_td.effective_f_dim is not None) else None
     # effective_k_dim (K analog of effective_f_dim) + the K-start offset give the absolute slice
     # end k_limit that clamps the boundary K-tile; None => contract the full stored K.
     lhs_k_limit = (
@@ -673,60 +750,16 @@ def load_lhs_and_rhs(
     rhs_k_limit = (
         rhs_k_offset + rhs_td.effective_k_dim if (rhs_td != None and rhs_td.effective_k_dim is not None) else None
     )
-    # Zero a buffer only when this block runs past the valid extent (last block on a
-    # non-divisible axis); full blocks are DMA-overwritten. When only the free (M/N) dim is
-    # partial, zero just that last-axis tail (free_valid_f = valid F in this block). A K-dim
-    # remainder, stacked experts, or a partial K-slice keep the whole-buffer blanket.
-    # Masking is per operand (keyed on its OWN conditions) so we never memset the operand that
-    # doesn't need it; _kslice_partial adds the K-slice term (K-axis mirror of effective_f_dim).
-    lhs_free_valid = None
-    rhs_free_valid = None
-    if lhs_eff is not None or rhs_eff is not None:
-        lhs_needs_masking = (
-            (BLOCK_K_LHS > 0 and (lhs_td != None and lhs_td.physical_shape[0] % BLOCK_K_LHS != 0))
-            or (lhs_td != None and lhs_td.physical_shape[1] % BLOCK_M != 0)
-            or (lhs_eff is not None and lhs_td.is_swizzled and BLOCK_K_LHS > 0 and lhs_eff % BLOCK_K_LHS != 0)
-            or (lhs_eff is not None and not lhs_td.is_swizzled and BLOCK_M > 0 and lhs_eff % BLOCK_M != 0)
-            or _kslice_partial(lhs_td, LHS_LOAD_TILE_K)
-        )
-        rhs_needs_masking = (
-            (BLOCK_K_RHS > 0 and (rhs_td != None and rhs_td.physical_shape[0] % BLOCK_K_RHS != 0))
-            or (rhs_td != None and rhs_td.physical_shape[1] % BLOCK_N != 0)
-            or (rhs_eff is not None and rhs_td.is_swizzled and BLOCK_K_RHS > 0 and rhs_eff % BLOCK_K_RHS != 0)
-            or (rhs_eff is not None and not rhs_td.is_swizzled and BLOCK_N > 0 and rhs_eff % BLOCK_N != 0)
-            or _kslice_partial(rhs_td, RHS_LOAD_TILE_K)
-        )
-    else:
-        lhs_kslice_partial = _kslice_partial(lhs_td, LHS_LOAD_TILE_K)
-        lhs_k_partial = (
-            lhs_td != None
-            and BLOCK_K_LHS > 0
-            and lhs_td.physical_shape[0] % BLOCK_K_LHS != 0
-            and block_k_offset_lhs + BLOCK_K_LHS > lhs_td.physical_shape[0]
-        )
-        lhs_free_partial = (
-            lhs_td != None
-            and lhs_td.physical_shape[1] % BLOCK_M != 0
-            and block_m_offset + BLOCK_M > lhs_td.physical_shape[1]
-        )
-        lhs_needs_masking = lhs_k_partial or lhs_free_partial or lhs_kslice_partial
-        if lhs_free_partial and not lhs_k_partial and not lhs_kslice_partial:
-            lhs_free_valid = lhs_td.physical_shape[1] - block_m_offset
-        rhs_kslice_partial = _kslice_partial(rhs_td, RHS_LOAD_TILE_K)
-        rhs_k_partial = (
-            rhs_td != None
-            and BLOCK_K_RHS > 0
-            and rhs_td.physical_shape[0] % BLOCK_K_RHS != 0
-            and block_k_offset_rhs + BLOCK_K_RHS > rhs_td.physical_shape[0]
-        )
-        rhs_free_partial = (
-            rhs_td != None
-            and rhs_td.physical_shape[1] % BLOCK_N != 0
-            and block_n_offset + BLOCK_N > rhs_td.physical_shape[1]
-        )
-        rhs_needs_masking = rhs_k_partial or rhs_free_partial or rhs_kslice_partial
-        if rhs_free_partial and not rhs_k_partial and not rhs_kslice_partial:
-            rhs_free_valid = rhs_td.physical_shape[1] - block_n_offset
+    # Per-operand K start offset in the operand's native K units (physical for swizzled).
+    IF = _quantize_mxfp8_utils.INTERLEAVE_FACTOR
+    lhs_k_off_native = lhs_k_offset // IF if (lhs_td != None and lhs_td.is_swizzled) else lhs_k_offset
+    rhs_k_off_native = rhs_k_offset // IF if (rhs_td != None and rhs_td.is_swizzled) else rhs_k_offset
+    lhs_needs_masking, lhs_free_valid = _block_masking(
+        lhs_td, BLOCK_K_LHS, block_k_offset_lhs + lhs_k_off_native, lhs_k_limit, BLOCK_M, block_m_offset, lhs_m_offset
+    )
+    rhs_needs_masking, rhs_free_valid = _block_masking(
+        rhs_td, BLOCK_K_RHS, block_k_offset_rhs + rhs_k_off_native, rhs_k_limit, BLOCK_N, block_n_offset, rhs_n_offset
+    )
     if lhs_td != None:
         lhs_sbuf, lhs_data_sbuf, lhs_scales_sbuf = _allocate_sbuf(
             lhs_td,
@@ -737,7 +770,13 @@ def load_lhs_and_rhs(
         )
         _zero_sbuf(lhs_sbuf, lhs_data_sbuf, lhs_scales_sbuf, lhs_td.is_quantized, lhs_needs_masking, lhs_free_valid)
 
-        if lhs_td.is_unswizzled_bf16 and not lhs_td.uses_pe_swizzle and not lhs_td.fast_dma_transpose:
+        # The 1x32 loaders read no DGT vector offsets, whatever the swizzle_mode.
+        if (
+            lhs_td.is_unswizzled_bf16
+            and not lhs_td.uses_pe_swizzle
+            and not lhs_td.fast_dma_transpose
+            and lhs_td.quant_scheme != QuantScheme._1x32
+        ):
             lhs_td.set_vector_offset_patterns(LHS_LOAD_TILE_K, LHS_LOAD_TILE_M)
 
         # Build SBUF TD for load destination
@@ -763,7 +802,13 @@ def load_lhs_and_rhs(
         )
         _zero_sbuf(rhs_sbuf, rhs_data_sbuf, rhs_scales_sbuf, rhs_td.is_quantized, rhs_needs_masking, rhs_free_valid)
 
-        if rhs_td.is_unswizzled_bf16 and not rhs_td.uses_pe_swizzle and not rhs_td.fast_dma_transpose:
+        # The 1x32 loaders read no DGT vector offsets, whatever the swizzle_mode.
+        if (
+            rhs_td.is_unswizzled_bf16
+            and not rhs_td.uses_pe_swizzle
+            and not rhs_td.fast_dma_transpose
+            and rhs_td.quant_scheme != QuantScheme._1x32
+        ):
             rhs_td.set_vector_offset_patterns(RHS_LOAD_TILE_K, RHS_LOAD_TILE_N)
 
         # Build SBUF TD for load destination
@@ -818,11 +863,22 @@ def load_lhs_and_rhs(
     # tile, then transpose per slice on-chip. Eligibility is auto-detected per operand (see helper)
     # so it applies to any coalesceable operand -- LHS activation, RHS weight, or both -- while other
     # operands (K-by-F, wrapX, prequant, masked remainder) fall through to the per-tile path.
+    # Only a K overhang blocks coalescing; an F tail leaves every K row of the block whole.
     lhs_coalesce_k = _coalesce_k_eligible(
-        lhs_td, lhs_needs_masking, LHS_LOAD_TILE_K, LOAD_TILES_IN_K_LHS, lhs_k_offset, lhs_k_limit
+        lhs_td,
+        lhs_needs_masking and lhs_free_valid is None,
+        LHS_LOAD_TILE_K,
+        LOAD_TILES_IN_K_LHS,
+        lhs_k_offset,
+        lhs_k_limit,
     )
     rhs_coalesce_k = _coalesce_k_eligible(
-        rhs_td, rhs_needs_masking, RHS_LOAD_TILE_K, LOAD_TILES_IN_K_RHS, rhs_k_offset, rhs_k_limit
+        rhs_td,
+        rhs_needs_masking and rhs_free_valid is None,
+        RHS_LOAD_TILE_K,
+        LOAD_TILES_IN_K_RHS,
+        rhs_k_offset,
+        rhs_k_limit,
     )
 
     # Coalescing group size: how many contiguous K-tiles each DMA pulls. TILES_IN_LOAD_K = None
@@ -839,7 +895,7 @@ def load_lhs_and_rhs(
             (lhs_td is None or lhs_coalesce_k or LOAD_TILES_IN_K_LHS == 1)
             and (rhs_td is None or rhs_coalesce_k or LOAD_TILES_IN_K_RHS == 1),
             "TILES_IN_LOAD_K is only supported for F-by-K PE-swizzle 1x32 operands "
-            "(unswizzled bf16, is_f_by_k, no masking, LOAD_TILE_K == L_TILE_K).",
+            "(unswizzled bf16, is_f_by_k, no K remainder, LOAD_TILE_K == L_TILE_K).",
         )
         if lhs_coalesce_k:
             kernel_assert(
@@ -859,10 +915,8 @@ def load_lhs_and_rhs(
     # so the read-start offset is logical/INTERLEAVE_FACTOR; for unswizzled BF16 it stays
     # logical. Pre-quantized data and its dense scales both read from k_global. Both offsets
     # are 0 when no K-slice is active, so ordinary operands are unaffected.
-    IF = _quantize_mxfp8_utils.INTERLEAVE_FACTOR
-    lhs_k_off_native = lhs_k_offset // IF if (lhs_td != None and lhs_td.is_swizzled) else lhs_k_offset
-    rhs_k_off_native = rhs_k_offset // IF if (rhs_td != None and rhs_td.is_swizzled) else rhs_k_offset
 
+    rhs_dma_engine = _rhs_dma_engine(rhs_td)
     for tile_m in range(LOAD_TILES_IN_M_RANGE):
         for tile_n in range(LOAD_TILES_IN_N_RANGE):
             for tile_k in range(max_tiles_in_k):
@@ -924,6 +978,7 @@ def load_lhs_and_rhs(
                                 k_limit=rhs_k_limit,
                                 load_tiles_in_k=LOAD_TILES_IN_K_RHS,
                                 strided_copy_swizzle_1x32_schedule=rhs_strided_copy_swizzle_1x32_schedule,
+                                dma_engine=rhs_dma_engine,
                             )
 
     """

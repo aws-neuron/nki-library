@@ -28,8 +28,12 @@ from ...core.attention.attention_bwd import (
     setup_config,
     transpose_tiles,
 )
+from ...core.utils.allocator import sizeinbytes
 from ...core.utils.kernel_assert import kernel_assert
 from ...core.utils.stream_shuffle_broadcast import stream_shuffle_broadcast
+
+# The collective runtime moves a buffer larger than this with twice the DMA traffic.
+_MAX_PERMUTE_BYTES = 2 * 1024 * 1024
 
 
 @nki.jit
@@ -68,7 +72,9 @@ def ring_attention_spmd_bwd(
         q_ref (nl.NkiTensor): [B, N, D, S], Query tensor in HBM.
         k_ref (nl.NkiTensor): [B, N, D, S], Key tensor in HBM.
         v_ref (nl.NkiTensor): [B, N, D, S], Value tensor in HBM.
-        o_ref (nl.NkiTensor): [B, N, D, S], Forward output tensor in HBM.
+        o_ref (nl.NkiTensor): [B, N, D, S], Forward output tensor in HBM. Same dtype as q_ref, or
+            float32 (recommended for training: a bf16 O corrupts dP - D for the argmax key of rows
+            whose top attention probability exceeds ~0.998).
         dy_ref (nl.NkiTensor): [B, N, D, S], Upstream gradient tensor in HBM.
         lse_ref (nl.NkiTensor): [B, N, 128, S//128], Log-sum-exp from forward pass in HBM.
         use_causal_mask (bool): Whether to apply causal masking. Default: False.
@@ -151,14 +157,24 @@ def ring_attention_spmd_bwd(
 
     qbs = dh * sl
     lbs = 128 * (sl // 128)
-    sq = nl.ndarray((lnc_size * qbs, 1), dtype=q_ref.dtype, buffer=nl.shared_hbm, name="sq")
-    rq = nl.ndarray((lnc_size * qbs, 1), dtype=q_ref.dtype, buffer=nl.shared_hbm, name="rq")
-    sdy = nl.ndarray((lnc_size * qbs, 1), dtype=q_ref.dtype, buffer=nl.shared_hbm, name="sdy")
-    rdy = nl.ndarray((lnc_size * qbs, 1), dtype=q_ref.dtype, buffer=nl.shared_hbm, name="rdy")
-    slse = nl.ndarray((lnc_size * lbs, 1), dtype=nl.float32, buffer=nl.shared_hbm, name="slse")
-    rlse = nl.ndarray((lnc_size * lbs, 1), dtype=nl.float32, buffer=nl.shared_hbm, name="rlse")
-    sdos = nl.ndarray((lnc_size * lbs, 1), dtype=nl.float32, buffer=nl.shared_hbm, name="sdos")
-    rdos = nl.ndarray((lnc_size * lbs, 1), dtype=nl.float32, buffer=nl.shared_hbm, name="rdos")
+    """
+    Q and dY share one buffer, and LSE and dy_o_sum another, so that each pair moves to the next rank in one
+    collective: LNC shard s holds its Q at s * qbs and its dY at (lnc_size + s) * qbs, and likewise its LSE and
+    dy_o_sum with lbs. When both fit in _MAX_PERMUTE_BYTES, they share one float32 buffer instead, Q and dY in a view
+    of the input dtype and LSE and dy_o_sum from float32 offset lse_base, and move in one collective.
+    """
+    lse_base = 2 * lnc_size * qbs * sizeinbytes(q_ref.dtype) // 4
+    merged = (lse_base + 2 * lnc_size * lbs) * 4 <= _MAX_PERMUTE_BYTES
+    if merged:
+        slsedos = nl.ndarray((lse_base + 2 * lnc_size * lbs, 1), dtype=nl.float32, buffer=nl.shared_hbm, name="sring")
+        rlsedos = nl.ndarray((lse_base + 2 * lnc_size * lbs, 1), dtype=nl.float32, buffer=nl.shared_hbm, name="rring")
+        sqdy, rqdy = slsedos.view(q_ref.dtype), rlsedos.view(q_ref.dtype)
+    else:
+        lse_base = 0
+        sqdy = nl.ndarray((2 * lnc_size * qbs, 1), dtype=q_ref.dtype, buffer=nl.shared_hbm, name="sqdy")
+        rqdy = nl.ndarray((2 * lnc_size * qbs, 1), dtype=q_ref.dtype, buffer=nl.shared_hbm, name="rqdy")
+        slsedos = nl.ndarray((2 * lnc_size * lbs, 1), dtype=nl.float32, buffer=nl.shared_hbm, name="slsedos")
+        rlsedos = nl.ndarray((2 * lnc_size * lbs, 1), dtype=nl.float32, buffer=nl.shared_hbm, name="rlsedos")
     sdq = nl.ndarray((lnc_size * qbs, 1), dtype=nl.float32, buffer=nl.shared_hbm, name="sdq")
     rdq = nl.ndarray((lnc_size * qbs, 1), dtype=nl.float32, buffer=nl.shared_hbm, name="rdq")
     dq_scratch0 = nl.ndarray((lnc_size * qbs, 1), dtype=nl.float32, buffer=nl.shared_hbm, name="dq_scratch0")
@@ -204,14 +220,12 @@ def ring_attention_spmd_bwd(
             out_dq_eff,
             out_dk_eff,
             out_dv_eff,
-            sq,
-            rq,
-            sdy,
-            rdy,
-            slse,
-            rlse,
-            sdos,
-            rdos,
+            sqdy,
+            rqdy,
+            slsedos,
+            rlsedos,
+            lse_base,
+            merged,
             sdq,
             rdq,
             dq_scratch0,
@@ -348,19 +362,16 @@ def _load_rank_sb(iota_nw, scalar_rank, qts):
     return sb
 
 
-def _permute_all(sq, rq, sdy, rdy, slse, rlse, sdos, rdos, rg, ch, lnc, barrier=True):
+def _permute_all(sqdy, rqdy, slsedos, rlsedos, merged, rg, ch, lnc, barrier=True):
     """
-    Collective permute Q, dY, LSE, and dy_o_sum buffers to the next ring step.
+    Collective permute the Q/dY and LSE/dy_o_sum buffers to the next ring step.
 
     Args:
-        sq (nl.NkiTensor): Send buffer for Q.
-        rq (nl.NkiTensor): Receive buffer for Q.
-        sdy (nl.NkiTensor): Send buffer for dY.
-        rdy (nl.NkiTensor): Receive buffer for dY.
-        slse (nl.NkiTensor): Send buffer for LSE.
-        rlse (nl.NkiTensor): Receive buffer for LSE.
-        sdos (nl.NkiTensor): Send buffer for dy_o_sum.
-        rdos (nl.NkiTensor): Receive buffer for dy_o_sum.
+        sqdy (nl.NkiTensor): Send buffer for Q and dY.
+        rqdy (nl.NkiTensor): Receive buffer for Q and dY.
+        slsedos (nl.NkiTensor): Send buffer for LSE and dy_o_sum.
+        rlsedos (nl.NkiTensor): Receive buffer for LSE and dy_o_sum.
+        merged (bool): Whether sqdy and rqdy are views of slsedos and rlsedos, which then move in one collective.
         rg (ReplicaGroup): Replica group for collective communication.
         ch (int): Channel ID for collective permute.
         lnc (int): LNC size (number of logical cores).
@@ -369,21 +380,15 @@ def _permute_all(sq, rq, sdy, rdy, slse, rlse, sdos, rdos, rg, ch, lnc, barrier=
             Not needed with ping-pong when send buffer was written by CC.
     """
     if barrier and lnc > 1:
-        nisa.core_barrier(sq, (0, 1))
-        nisa.core_barrier(sdy, (0, 1))
-        nisa.core_barrier(slse, (0, 1))
-        nisa.core_barrier(sdos, (0, 1))
+        if not merged:
+            nisa.core_barrier(sqdy, (0, 1))
+        nisa.core_barrier(slsedos, (0, 1))
+    if not merged:
+        ncc.collective_permute_implicit(
+            srcs_by_channel=((sqdy,),), dsts_by_channel=((rqdy,),), replica_group=rg, channel_ids=(ch,)
+        )
     ncc.collective_permute_implicit(
-        srcs_by_channel=((sq,),), dsts_by_channel=((rq,),), replica_group=rg, channel_ids=(ch,)
-    )
-    ncc.collective_permute_implicit(
-        srcs_by_channel=((sdy,),), dsts_by_channel=((rdy,),), replica_group=rg, channel_ids=(ch,)
-    )
-    ncc.collective_permute_implicit(
-        srcs_by_channel=((slse,),), dsts_by_channel=((rlse,),), replica_group=rg, channel_ids=(ch,)
-    )
-    ncc.collective_permute_implicit(
-        srcs_by_channel=((sdos,),), dsts_by_channel=((rdos,),), replica_group=rg, channel_ids=(ch,)
+        srcs_by_channel=((slsedos,),), dsts_by_channel=((rlsedos,),), replica_group=rg, channel_ids=(ch,)
     )
 
 
@@ -412,6 +417,7 @@ def _compute_step(
     global_k_offset,
     q_shard_off,
     dq_shard_off,
+    dy_shard_off,
     range_select_bounds=None,
     striped=False,
     bound_min_sbuf=None,
@@ -445,8 +451,9 @@ def _compute_step(
         d_head_tile_size (int): d_head tile size.
         seqlen (int): Sequence length.
         global_k_offset (int): Global K sequence offset.
-        q_shard_off (int): Q shard offset into flat buffers.
-        dq_shard_off (int): dQ shard offset into flat buffers.
+        q_shard_off (int): Q shard offset into q_buf.
+        dq_shard_off (int): dQ shard offset into dq_buf.
+        dy_shard_off (int): dY shard offset into dy_buf.
         range_select_bounds (tuple): Optional (ub, lb) for range_select causal masking.
         striped (bool): Whether striped attention layout is used. When True, enables
             compile-time tile skipping even when range_select_bounds is set, since
@@ -467,7 +474,7 @@ def _compute_step(
             q_seq_tile_size=group_seqlen,
             seqlen_q=seqlen,
             offset_q=q_shard_off + q_tile_idx * q_seq_tile_size,
-            offset_dy=q_shard_off + q_tile_idx * q_seq_tile_size,
+            offset_dy=dy_shard_off + q_tile_idx * q_seq_tile_size,
         )
 
         trans_q_stride = d_head_tile_size * current_group
@@ -549,14 +556,12 @@ def _ring_bwd_impl(
     out_dq,
     out_dk,
     out_dv,
-    sq,
-    rq,
-    sdy,
-    rdy,
-    slse,
-    rlse,
-    sdos,
-    rdos,
+    sqdy,
+    rqdy,
+    slsedos,
+    rlsedos,
+    lse_base,
+    merged,
     sdq,
     rdq,
     dq_scr0,
@@ -592,14 +597,12 @@ def _ring_bwd_impl(
         out_dq (nl.NkiTensor): Output dQ buffer in HBM.
         out_dk (nl.NkiTensor): Output dK buffer in HBM.
         out_dv (nl.NkiTensor): Output dV buffer in HBM.
-        sq (nl.NkiTensor): Send buffer for Q.
-        rq (nl.NkiTensor): Receive buffer for Q.
-        sdy (nl.NkiTensor): Send buffer for dY.
-        rdy (nl.NkiTensor): Receive buffer for dY.
-        slse (nl.NkiTensor): Send buffer for LSE.
-        rlse (nl.NkiTensor): Receive buffer for LSE.
-        sdos (nl.NkiTensor): Send buffer for dy_o_sum.
-        rdos (nl.NkiTensor): Receive buffer for dy_o_sum.
+        sqdy (nl.NkiTensor): Send buffer for Q and dY.
+        rqdy (nl.NkiTensor): Receive buffer for Q and dY.
+        slsedos (nl.NkiTensor): Send buffer for LSE and dy_o_sum.
+        rlsedos (nl.NkiTensor): Receive buffer for LSE and dy_o_sum.
+        lse_base (int): Offset of LSE and dy_o_sum in slsedos and rlsedos.
+        merged (bool): Whether sqdy and rqdy are views of slsedos and rlsedos.
         sdq (nl.NkiTensor): Send buffer for dQ.
         rdq (nl.NkiTensor): Receive buffer for dQ.
         dq_scr0 (nl.NkiTensor): dQ scratch buffer 0.
@@ -650,8 +653,10 @@ def _ring_bwd_impl(
     knt = cfg.k_seq_n_tiles
 
     # Shard offsets into flat buffers
-    q_so = lnc_id * qbs  # Q/dY/dQ shard offset
-    l_so = lnc_id * lbs  # LSE/dos shard offset
+    q_so = lnc_id * qbs  # Q/dQ shard offset
+    dy_so = (lnc + lnc_id) * qbs  # dY shard offset in the Q/dY buffers
+    l_so = lse_base + lnc_id * lbs  # LSE shard offset
+    dos_so = lse_base + (lnc + lnc_id) * lbs  # dy_o_sum shard offset in the LSE/dy_o_sum buffers
 
     # Access patterns
     q_pat = [[sl, dts], [1, sl]]
@@ -716,7 +721,7 @@ def _ring_bwd_impl(
             offset_q=off_q + q_tile_idx * qts,
             offset_dy=off_q + q_tile_idx * qts,
         )
-        o_l = ndarray((dnt,), (dts, group_seqlen), kdt)
+        o_l = ndarray((dnt,), (dts, group_seqlen), o_ref.dtype)
         for d_tile_idx in range(dnt):
             nisa.dma_copy(
                 dst=o_l[d_tile_idx],
@@ -763,22 +768,22 @@ def _ring_bwd_impl(
     # Copy local Q, dY, LSE, dy_o_sum into send buffers
     for d_tile_idx in range(dnt):
         nisa.dma_copy(
-            dst=sq.ap(pattern=q_pat, offset=q_so + d_tile_idx * dts * sl),
+            dst=sqdy.ap(pattern=q_pat, offset=q_so + d_tile_idx * dts * sl),
             src=q_ref.ap(pattern=q_pat, offset=off_q + d_tile_idx * dts * sl),
         )
         nisa.dma_copy(
-            dst=sdy.ap(pattern=q_pat, offset=q_so + d_tile_idx * dts * sl),
+            dst=sqdy.ap(pattern=q_pat, offset=dy_so + d_tile_idx * dts * sl),
             src=dy_ref.ap(pattern=q_pat, offset=off_q + d_tile_idx * dts * sl),
         )
-    nisa.dma_copy(dst=slse.ap(pattern=lse_pat, offset=l_so), src=lse_ref.ap(pattern=lse_pat, offset=off_lse))
-    nisa.dma_copy(dst=sdos.ap(pattern=dos_pat, offset=l_so), src=dos_sb[0])
+    nisa.dma_copy(dst=slsedos.ap(pattern=lse_pat, offset=l_so), src=lse_ref.ap(pattern=lse_pat, offset=off_lse))
+    nisa.dma_copy(dst=slsedos.ap(pattern=dos_pat, offset=dos_so), src=dos_sb[0])
 
     """
     Step 0: compute local Q against local K/V (gko = 0).
-    Start permuting Q, dY, LSE, dos BEFORE compute — they're already in send buffers
-    and compute only reads from them, so CC and compute can overlap.
+    Start permuting Q, dY, LSE, dos BEFORE compute. Step 0 reads Q and dY from q_ref and dy_ref rather than the send
+    buffer, since reads of a buffer issued after a collective that sends it wait for that collective.
     """
-    _permute_all(sq, rq, sdy, rdy, slse, rlse, sdos, rdos, rg, ch, lnc)
+    _permute_all(sqdy, rqdy, slsedos, rlsedos, merged, rg, ch, lnc)
 
     # Step 0: no range_select_bounds needed — gko=0 means affine_select handles causal
     # correctly, and this enables compile-time tile skipping for upper-triangle tiles.
@@ -799,8 +804,8 @@ def _ring_bwd_impl(
         )
     _compute_step(
         cfg,
-        sq,
-        sdy,
+        q_ref,
+        dy_ref,
         seb[0],
         dos_sb[0],
         dq_scr0,
@@ -820,8 +825,9 @@ def _ring_bwd_impl(
         dts,
         sl,
         0,
+        off_q,
         q_so,
-        q_so,
+        off_q,
         range_select_bounds=None,
         striped=striped,
         bound_min_sbuf=bound_min_sb if is_seq_packed else None,
@@ -844,10 +850,8 @@ def _ring_bwd_impl(
 
     # Ping-pong: after first permute, data is in recv buffers.
     # Alternate which buffer holds current data vs receives next data.
-    cur_q, nxt_q = rq, sq
-    cur_dy, nxt_dy = rdy, sdy
-    cur_lse, nxt_lse = rlse, slse
-    cur_dos, nxt_dos = rdos, sdos
+    cur_qdy, nxt_qdy = rqdy, sqdy
+    cur_ld, nxt_ld = rlsedos, slsedos
     cur_dq_recv, cur_dq_send = rdq, sdq
 
     # my_rank_sb was precomputed above (before step 0) since step 0 may also need it.
@@ -856,13 +860,15 @@ def _ring_bwd_impl(
     for ring_step_idx in nl.sequential_range(1, nw):
         # Reload exp_bias and dy_o_sum from current (just-received) buffers
         step_eb = ndarray((1,), (qts, qnt), mdt)
-        nisa.dma_copy(dst=step_eb[0], src=cur_lse.ap(pattern=lse_pat, offset=l_so))
+        nisa.dma_copy(dst=step_eb[0], src=cur_ld.ap(pattern=lse_pat, offset=l_so))
         nisa.tensor_scalar(step_eb[0], step_eb[0], nl.multiply, -1.0)
 
         step_dos = ndarray((1,), (qts, qnt), dtype=mdt)
-        nisa.dma_copy(dst=step_dos[0], src=cur_dos.ap(pattern=dos_pat, offset=l_so))
+        nisa.dma_copy(dst=step_dos[0], src=cur_ld.ap(pattern=dos_pat, offset=dos_so))
 
-        dq_s = dq_scr1
+        # Alternate the dQ scratch buffers, so this step's dQ stores need not wait for the previous step's
+        # reduction to finish reading its source.
+        dq_s = dq_scr0 if ring_step_idx % 2 == 0 else dq_scr1
 
         # Get the rank ID of the Q data we're currently processing
         recv_rank = ncc.collective_permute_implicit_current_processing_rank_id(
@@ -912,14 +918,16 @@ def _ring_bwd_impl(
                 else:
                     rs_bounds = _build_causal_bounds(qts, qnt, striped=False, gko_sb=gko_sb)
 
-        # No barrier needed: send buffer was written by CC, not NCs
-        _permute_all(cur_q, nxt_q, cur_dy, nxt_dy, cur_lse, nxt_lse, cur_dos, nxt_dos, rg, ch, lnc, barrier=False)
+        # The last step's Q, dY, LSE and dy_o_sum go to no further step.
+        if ring_step_idx < nw - 1:
+            # No barrier needed: send buffer was written by CC, not NCs
+            _permute_all(cur_qdy, nxt_qdy, cur_ld, nxt_ld, merged, rg, ch, lnc, barrier=False)
 
         # Compute reads from current data buffer
         _compute_step(
             cfg,
-            cur_q,
-            cur_dy,
+            cur_qdy,
+            cur_qdy,
             step_eb[0],
             step_dos[0],
             dq_s,
@@ -941,6 +949,7 @@ def _ring_bwd_impl(
             0,
             q_so,
             q_so,
+            dy_so,
             range_select_bounds=rs_bounds,
             striped=striped,
             bound_min_sbuf=bound_min_sb if is_seq_packed else None,
@@ -960,10 +969,8 @@ def _ring_bwd_impl(
         )
 
         # Ping-pong: swap buffer roles (no DMA needed)
-        cur_q, nxt_q = nxt_q, cur_q
-        cur_dy, nxt_dy = nxt_dy, cur_dy
-        cur_lse, nxt_lse = nxt_lse, cur_lse
-        cur_dos, nxt_dos = nxt_dos, cur_dos
+        cur_qdy, nxt_qdy = nxt_qdy, cur_qdy
+        cur_ld, nxt_ld = nxt_ld, cur_ld
         cur_dq_recv, cur_dq_send = cur_dq_send, cur_dq_recv
 
     # Write dK, dV

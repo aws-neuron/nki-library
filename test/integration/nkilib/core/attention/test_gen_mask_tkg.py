@@ -26,27 +26,31 @@ covering all code paths:
 The golden function uses gen_mask_tkg_torch_ref from gen_mask_tkg_torch.py.
 """
 
-import os
 from typing import Optional, final
 
+import nki
 import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.core.attention.attention_tkg_utils import (
+from nkilib.core.attention.attention_tkg_utils import (
     AttnTKGConfig,
     is_s_prior_sharded,
     resize_cache_block_len_for_attention_tkg_kernel,
 )
-from nkilib_src.nkilib.core.attention.attention_tkg_utils import (
+from nkilib.core.attention.attention_tkg_utils import (
     is_batch_sharded as is_batch_sharded_fn,
 )
-from nkilib_src.nkilib.core.attention.gen_mask_tkg import gen_mask_tkg, gen_mask_tkg_hbm
-from nkilib_src.nkilib.core.attention.gen_mask_tkg_torch import gen_mask_tkg_hbm_torch_ref, gen_mask_tkg_torch_ref
-from nkilib_src.nkilib.core.utils.allocator import SbufManager
-from nkilib_src.nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info, reduce
-from nkilib_src.nkilib.core.utils.logging import Logger
+from nkilib.core.attention.gen_mask_tkg import gen_mask_tkg, gen_mask_tkg_hbm
+from nkilib.core.attention.gen_mask_tkg_torch import (
+    build_attention_mask,
+    gen_mask_tkg_hbm_torch_ref,
+    gen_mask_tkg_torch_ref,
+)
+from nkilib.core.utils.allocator import SbufManager
+from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info, reduce
+from nkilib.core.utils.logging import Logger
 
 from test.integration.nkilib.core.attention.test_attention_tkg import build_active_attention_mask, build_swa_positions
 from test.utils.common_dataclasses import (
@@ -97,6 +101,7 @@ def gen_mask_tkg_wrapper(
     is_batch_sharded: bool = False,
     batch_offset: int = 0,
     transposed_out: bool = False,
+    n_sprior_tile_total: int = 0,
 ) -> nl.NkiTensor:
     """Wrapper kernel that handles HBM↔SBUF transfers for testing gen_mask_tkg.
 
@@ -150,6 +155,7 @@ def gen_mask_tkg_wrapper(
         is_batch_sharded=is_batch_sharded,
         batch_offset=batch_offset,
         transposed_out=transposed_out,
+        n_sprior_tile_total=n_sprior_tile_total,
     )
 
     if lnc == 1:
@@ -182,6 +188,7 @@ def gen_mask_tkg_torch_ref_adapter(
     is_batch_sharded: bool = False,
     batch_offset: int = 0,
     transposed_out: bool = False,
+    n_sprior_tile_total: int = 0,
 ) -> dict[str, torch.Tensor]:
     """Torch ref adapter matching gen_mask_tkg_wrapper signature.
 
@@ -509,6 +516,83 @@ def generate_gen_mask_inputs(
             result["batch_offset"] = batch_offset
 
     return result
+
+
+def gen_mask_tkg_no_sbm_torch_ref(
+    pos_ids_hbm,
+    mask_out_hbm,
+    bs: int,
+    q_head: int,
+    s_active: int,
+    is_s_prior_sharded: bool,
+    s_prior_per_shard: int,
+    strided_mm1: bool = True,
+):
+    """Torch reference matching gen_mask_tkg_no_sbm_wrapper's signature."""
+    return gen_mask_tkg_torch_ref_adapter(
+        pos_ids_hbm=pos_ids_hbm,
+        mask_out_hbm=mask_out_hbm,
+        bs=bs,
+        q_head=q_head,
+        s_active=s_active,
+        is_s_prior_sharded=is_s_prior_sharded,
+        s_prior_per_shard=s_prior_per_shard,
+        strided_mm1=strided_mm1,
+    )
+
+
+def gen_mask_tkg_no_sbm_wrapper(
+    pos_ids_hbm: nl.NkiTensor,
+    mask_out_hbm: nl.NkiTensor,
+    bs: int,
+    q_head: int,
+    s_active: int,
+    is_s_prior_sharded: bool,
+    s_prior_per_shard: int,
+    strided_mm1: bool = True,
+) -> nl.NkiTensor:
+    """Same as gen_mask_tkg_wrapper, but lets gen_mask_tkg create its own SbufManager."""
+    _, lnc, shard_id = get_verified_program_sharding_info("gen_mask_no_sbm_wrapper", (0, 1))
+
+    mask_out_sbuf_shape = mask_out_hbm.shape if lnc == 1 else mask_out_hbm.shape[1:]
+    num_elts = reduce("mul", list(mask_out_sbuf_shape), 1)
+
+    sbm = SbufManager(0, num_elts * 8, Logger("gen_mask_no_sbm_wrapper"), use_auto_alloc=True)
+    sbm.open_scope(name="gen_mask_no_sbm_wrapper")
+
+    pos_ids_sbuf = sbm.alloc_stack((P_MAX, bs * s_active), dtype=pos_ids_hbm.dtype, buffer=nl.sbuf, name="pos_ids_sbuf")
+    mask_out_sbuf = sbm.alloc_stack(
+        mask_out_sbuf_shape,
+        dtype=mask_out_hbm.dtype,
+        buffer=nl.sbuf,
+        name="mask_out_sbuf",
+    )
+
+    nisa.dma_copy(dst=pos_ids_sbuf, src=pos_ids_hbm)
+
+    # No sbm=: gen_mask_tkg allocates its own SbufManager.
+    gen_mask_tkg(
+        pos_ids=pos_ids_sbuf,
+        mask_out=mask_out_sbuf,
+        bs=bs,
+        q_head=q_head,
+        s_active=s_active,
+        is_s_prior_sharded=is_s_prior_sharded,
+        s_prior_per_shard=s_prior_per_shard,
+        strided_mm1=strided_mm1,
+    )
+
+    if lnc == 1:
+        golden_mask = nl.ndarray(
+            mask_out_sbuf_shape, dtype=mask_out_hbm.dtype, buffer=nl.shared_hbm, name="golden_mask"
+        )
+        nisa.dma_copy(dst=golden_mask, src=mask_out_sbuf)
+    else:
+        golden_mask = nl.ndarray(mask_out_hbm.shape, dtype=mask_out_hbm.dtype, buffer=nl.shared_hbm, name="golden_mask")
+        nisa.dma_copy(dst=golden_mask.select(0, shard_id), src=mask_out_sbuf)
+
+    sbm.close_scope()
+    return golden_mask
 
 
 @pytest_test_metadata(name="Gen Mask TKG")
@@ -1160,6 +1244,57 @@ class TestGenMaskTkg:
 
         self._run_test(test_manager, collector, platform_target, lnc, input_generator)
 
+    def test_gen_mask_tkg_no_sbm(
+        self,
+        test_manager: Orchestrator,
+        collector: MetricsCollector,
+        platform_target: Platforms,
+    ):
+        """gen_mask_tkg called without sbm= allocates its own SbufManager."""
+        np.random.seed(42)
+        lnc = 1
+        batch, q_head, s_ctx, s_active = 4, 2, 256, 1
+
+        def input_generator(test_config, input_tensor_def=None):
+            inp = generate_gen_mask_inputs(
+                batch=batch,
+                q_head=q_head,
+                s_ctx=s_ctx,
+                s_active=s_active,
+                block_len=0,
+                lnc=lnc,
+                strided_mm1=True,
+            )
+            # Keep only the keys gen_mask_tkg_no_sbm_wrapper accepts.
+            return {
+                "pos_ids_hbm": inp["pos_ids_hbm"],
+                "mask_out_hbm": inp["mask_out_hbm"],
+                "bs": batch,
+                "q_head": q_head,
+                "s_active": s_active,
+                "is_s_prior_sharded": inp["is_s_prior_sharded"],
+                "s_prior_per_shard": inp["s_prior_per_shard"],
+                "strided_mm1": True,
+            }
+
+        def output_tensors_desc(kernel_input):
+            return {"golden_mask": kernel_input["mask_out_hbm"]}
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=gen_mask_tkg_no_sbm_wrapper,
+            torch_ref=torch_ref_wrapper(gen_mask_tkg_no_sbm_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensors_desc,
+            collector=collector,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=CompilerArgs(logical_nc_config=lnc, platform_target=platform_target),
+            rtol=0,
+            atol=0,
+        )
+
 
 # ============================================================================
 # HBM WRAPPER TESTS
@@ -1262,11 +1397,11 @@ class TestGenMaskTkgHbm:
             sliding_window=sliding_window,
             lnc=1,
         )
-        os.environ["NKI_NC_VERSION"] = platform_target.get_nc_gen()
         outputs = simulate_kernel(
             gen_mask_tkg_hbm,
             filter_kernel_input(kernel_input, gen_mask_tkg_hbm),
             1,  # lnc=1
+            platform_target=platform_target,
         )
         assert len(outputs) == 1, f"expected 1 output tensor, got {len(outputs)}"
         mask = np.asarray(outputs[0])
@@ -1287,7 +1422,7 @@ class TestGenMaskTkgHbm:
         (4, 2, 2048, 7, True, 1),
         (16, 4, 4096, 5, True, 1),
         # Non-strided MM1, LNC=1
-        pytest.param(4, 1, 256, 1, False, 1, marks=pytest.mark.fast),
+        (4, 1, 256, 1, False, 1),
         (4, 1, 1024, 5, False, 1),
         (8, 2, 4096, 7, False, 1),
         # LNC=2 s_prior-sharded (BQS <= 128)
@@ -1871,6 +2006,422 @@ class TestGenMaskTkgHbm:
                 block_len=block_len,
                 strided_mm1=False,
                 sliding_window=sliding_window,
+                lnc=lnc,
+                transposed_out=True,
+            )
+
+        self._run_test(test_manager, collector, platform_target, lnc, input_generator)
+
+
+# ============================================================================
+# ACTIVE-MASK FA-TILE TESTS
+# ============================================================================
+
+
+@nki.jit
+def gen_mask_tkg_swap_zero_sprior_wrapper(
+    pos_ids_hbm: nl.NkiTensor,
+    active_mask_hbm: nl.NkiTensor,
+    bs: int,
+    q_head: int,
+    s_active: int,
+    block_len: int,
+) -> nl.NkiTensor:
+    """Call gen_mask_tkg with transposed_out=True and s_prior_per_shard=0.
+
+    _load_active_mask_block_kv_swap falls back to s_prior_per_shard =
+    n_bsq_tiles * P_MAX, which places every active position past the end of
+    the single [0, P_MAX * block_len) tile, so all of them are skipped.
+    """
+    P_MAX = nl.tile_size.pmax
+    n_bsq = bs * q_head * s_active // P_MAX
+    tile_sz = P_MAX * block_len  # one fold: fold_size = P_MAX * block_len
+
+    # SbufManager budget: mask tile + pos_ids row
+    mask_elts = P_MAX * n_bsq * tile_sz
+    pos_elts = P_MAX * bs * s_active
+    sbm = SbufManager(0, (mask_elts + pos_elts) * 4, Logger("swap_z"), use_auto_alloc=True)
+    sbm.open_scope(name="swap_z")
+
+    pos_ids_sbuf = sbm.alloc_stack((1, bs * s_active), dtype=nl.float32, buffer=nl.sbuf, name="pos_z")
+    mask_out_sbuf = sbm.alloc_stack((P_MAX, n_bsq, tile_sz), dtype=nl.float32, buffer=nl.sbuf, name="mask_z")
+    nisa.dma_copy(dst=pos_ids_sbuf, src=pos_ids_hbm)
+
+    gen_mask_tkg(
+        pos_ids=pos_ids_sbuf,
+        mask_out=mask_out_sbuf,
+        bs=bs,
+        q_head=q_head,
+        s_active=s_active,
+        is_s_prior_sharded=False,
+        s_prior_per_shard=0,  # single-tile fallback
+        s_prior_offset=0,
+        block_len=block_len,
+        strided_mm1=False,
+        active_mask=active_mask_hbm,  # non-None so the branch is entered
+        sbm=sbm,
+        is_batch_sharded=False,
+        transposed_out=True,
+    )
+
+    out = nl.ndarray(mask_out_sbuf.shape, dtype=mask_out_sbuf.dtype, buffer=nl.shared_hbm, name="out_z")
+    nisa.dma_copy(dst=out, src=mask_out_sbuf)
+    sbm.close_scope()
+    return out
+
+
+def _gen_mask_swap_zero_sprior_torch_ref(
+    pos_ids_hbm: torch.Tensor,
+    active_mask_hbm: torch.Tensor,
+    bs: int,
+    q_head: int,
+    s_active: int,
+    block_len: int,
+) -> dict[str, torch.Tensor]:
+    """Torch reference for gen_mask_tkg_swap_zero_sprior_wrapper.
+
+    Builds the mask with the kernel's fallback s_prior_per_shard = n_bsq * P_MAX
+    and slices out the first tile. The active positions lie past that tile, so
+    no active mask is applied.
+    """
+    P_MAX = 128
+    n_bsq = bs * q_head * s_active // P_MAX
+    tile_sz = P_MAX * block_len
+    s_prior_fallback = n_bsq * P_MAX  # mirrors the kernel's s_prior_per_shard == 0 fallback
+
+    # Build a reference mask using the effective s_prior_per_shard
+    pos_ids_1row = pos_ids_hbm.float()
+    mask_out_ref = torch.zeros((P_MAX, n_bsq, s_prior_fallback), dtype=torch.float32)
+
+    gen_mask_tkg_torch_ref.shard_id = 0
+    gen_mask_tkg_torch_ref[1](
+        pos_ids=pos_ids_1row,
+        mask_out=mask_out_ref,
+        bs=bs,
+        q_head=q_head,
+        s_active=s_active,
+        is_s_prior_sharded=False,
+        s_prior_per_shard=s_prior_fallback,
+        s_prior_offset=0,
+        block_len=block_len,
+        strided_mm1=False,
+        active_mask=None,  # active positions are outside [0, tile_sz); omit
+        is_batch_sharded=False,
+        batch_offset=0,
+        transposed_out=True,
+    )
+    # Slice to the tile that the wrapper produces: [P_MAX, n_bsq, tile_sz]
+    return {"out_z": mask_out_ref[:, :, :tile_sz]}
+
+
+def _fa_tile_skip_torch_ref(
+    pos_ids_hbm: torch.Tensor,
+    mask_out_hbm: torch.Tensor,
+    bs: int,
+    q_head: int,
+    s_active: int,
+    is_s_prior_sharded: bool,
+    s_prior_per_shard: int,
+    start_pos_hbm: torch.Tensor | None = None,
+    s_prior_offset: int = 0,
+    block_len: int = 0,
+    strided_mm1: bool = True,
+    active_mask_hbm: torch.Tensor | None = None,
+    is_batch_sharded: bool = False,
+    batch_offset: int = 0,
+    transposed_out: bool = False,
+    n_sprior_tile_total: int = 0,
+) -> dict[str, torch.Tensor]:
+    """Torch reference for gen_mask_tkg_wrapper with an FA-tiled strided layout.
+
+    With n_sprior_tile_total > 0 and strided_mm1=True, output (p, f_local) holds
+    global token p * n_sprior_tile_total + s_prior_offset // P_MAX + f_local. Build
+    the full mask, reshape to expose that stride, and select this tile's columns.
+    """
+    n_sprior_tile = mask_out_hbm.shape[1]  # shape [P_MAX, n_sprior_tile, bs, q_head, s_active]
+
+    # Build the full s_prior_per_shard-wide mask (active_mask at the tail).
+    # torch_ref_wrapper has already converted numpy inputs to torch.Tensor.
+    cache_lens = pos_ids_hbm[0, ::s_active][:bs].float()
+    if active_mask_hbm is not None:
+        active_std = active_mask_hbm[:, :bs, :, :].permute(1, 2, 3, 0).float()
+    else:
+        active_std = None
+    mask = build_attention_mask(
+        cache_lens=cache_lens,
+        batch=bs,
+        num_heads=q_head,
+        s_active=s_active,
+        s_ctx=s_prior_per_shard,
+        active_mask=active_std,
+    )
+    # mask: [bs, q_head, s_active, s_prior_per_shard]
+
+    if n_sprior_tile_total > 0 and strided_mm1 and block_len == 0:
+        # Global-stride layout: reshape to expose the (P_MAX, n_sprior_tile_total) partition.
+        # Position k maps to (p = k // n_sprior_tile_total, f_global = k % n_sprior_tile_total).
+        # This tile occupies f_global in [s_prior_offset//P_MAX, s_prior_offset//P_MAX + n_sprior_tile).
+        f_start = s_prior_offset // P_MAX
+        mask_r = mask.reshape(bs, q_head, s_active, P_MAX, n_sprior_tile_total)
+        tile_cols = mask_r[:, :, :, :, f_start : f_start + n_sprior_tile]
+        # Permute to [P_MAX, n_sprior_tile, bs, q_head, s_active]
+        result = tile_cols.permute(3, 4, 0, 1, 2).contiguous()
+    else:
+        # Contiguous FA-tile slice.
+        tile_size = n_sprior_tile * P_MAX
+        tile_mask = mask[:, :, :, s_prior_offset : s_prior_offset + tile_size]
+        result = tile_mask.reshape(bs, q_head, s_active, P_MAX, n_sprior_tile).permute(3, 4, 0, 1, 2).contiguous()
+
+    return {"golden_mask": result}
+
+
+@pytest_marks(["attention", "tkg", "subkernel"])
+@final
+class TestGenMaskTkgCoverageArcs:
+    """Active-mask placement when only some (or none) of the active positions fall in the FA tile."""
+
+    @pytest.mark.fast
+    def test_fa_tile_active_skip(
+        self,
+        test_manager: Orchestrator,
+        collector: MetricsCollector,
+        platform_target: Platforms,
+    ):
+        """Strided active mask on the last FA tile skips active positions owned by other tiles.
+
+        s_ctx=1024 in four 256-wide FA tiles (n_sprior_tile_total=8). The five
+        active positions have f_global in [3, 7]; the last tile spans
+        f_global [6, 8), so f_global 3..5 are skipped.
+        """
+        lnc = 1
+        batch, q_head, s_ctx, s_active = 4, 1, 1024, 5
+        fa_tile_size = 256
+        # Last FA tile: it ends past s_prior_per_shard - s_active, so the active mask is loaded.
+        s_prior_offset = 3 * fa_tile_size
+        n_sprior_tile_total = s_ctx // P_MAX  # 8
+        n_sprior_tile = fa_tile_size // P_MAX  # 2
+
+        np.random.seed(42)
+        # cache_lens=1019 puts all 5 active tokens at positions [1019,1024), inside the last tile.
+        cache_lens = np.array([1019, 1019, 1019, 1019], dtype=np.int32)
+        pos_ids_data = create_pos_ids_tensor(cache_lens, batch, s_active)
+
+        mask_out_data = np.zeros((P_MAX, n_sprior_tile, batch, q_head, s_active), dtype=np.float32)
+        # Build active_mask: [s_active, bs_full, q_head, s_active]
+        active_mask_data = (
+            build_active_attention_mask(batch=batch, num_heads=q_head, s_active=s_active, transposed=True)
+            .numpy()
+            .astype(np.float32)
+        )
+
+        def input_generator(test_config, input_tensor_def=None):
+            return {
+                "pos_ids_hbm": pos_ids_data,
+                "mask_out_hbm": mask_out_data,
+                "bs": batch,
+                "q_head": q_head,
+                "s_active": s_active,
+                "is_s_prior_sharded": False,
+                "s_prior_per_shard": s_ctx,
+                "s_prior_offset": s_prior_offset,
+                "block_len": 0,
+                "strided_mm1": True,
+                "active_mask_hbm": active_mask_data,
+                "is_batch_sharded": False,
+                "transposed_out": False,
+                "n_sprior_tile_total": n_sprior_tile_total,
+            }
+
+        def output_tensors(kernel_input):
+            return {"golden_mask": kernel_input["mask_out_hbm"]}
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=gen_mask_tkg_wrapper,
+            torch_ref=torch_ref_wrapper(_fa_tile_skip_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensors,
+            collector=collector,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=CompilerArgs(logical_nc_config=lnc, platform_target=platform_target),
+            rtol=0,
+            atol=0,
+        )
+
+    @pytest.mark.fast
+    def test_swap_zero_sprior(
+        self,
+        test_manager: Orchestrator,
+        collector: MetricsCollector,
+        platform_target: Platforms,
+    ):
+        """Transposed block-KV mask with s_prior_per_shard=0 uses the single-tile fallback.
+
+        The fallback gives s_prior_per_shard = n_bsq * P_MAX = 512, so the active
+        positions [504, 512) all lie past the one 128-wide tile and are skipped.
+        """
+        lnc = 1
+        bs, q_head, s_active, block_len = 4, 16, 8, 1
+        # n_bsq = bs * q_head * s_active // P_MAX = 4*16*8 // 128 = 4
+        n_bsq = bs * q_head * s_active // P_MAX
+        tile_sz = P_MAX * block_len  # 128
+
+        np.random.seed(42)
+        # cache_lens in [1, n_bsq*P_MAX - s_active]: each pos < 512 - 8 = 504
+        cache_lens = np.random.randint(1, n_bsq * P_MAX - s_active, size=(bs,)).astype(np.int32)
+        pos_ids_data = create_pos_ids_tensor(cache_lens, bs, s_active).astype(np.float32)[:1, :]
+
+        active_mask_data = (
+            build_active_attention_mask(batch=bs, num_heads=q_head, s_active=s_active, transposed=True)
+            .numpy()
+            .astype(np.float32)
+        )
+
+        def input_generator(test_config, input_tensor_def=None):
+            return {
+                "pos_ids_hbm": pos_ids_data,
+                "active_mask_hbm": active_mask_data,
+                "bs": bs,
+                "q_head": q_head,
+                "s_active": s_active,
+                "block_len": block_len,
+            }
+
+        def output_tensors(kernel_input):
+            return {"out_z": np.zeros((P_MAX, n_bsq, tile_sz), dtype=np.float32)}
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=gen_mask_tkg_swap_zero_sprior_wrapper,
+            torch_ref=torch_ref_wrapper(_gen_mask_swap_zero_sprior_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensors,
+            collector=collector,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=CompilerArgs(logical_nc_config=lnc, platform_target=platform_target),
+            rtol=0,
+            atol=0,
+        )
+
+
+# ============================================================================
+# HBM TILING TESTS (gen_mask_tkg_hbm s_prior and batch tiling)
+# ============================================================================
+
+
+@pytest_marks(["attention", "tkg", "subkernel"])
+@final
+class TestGenMaskTkgHbmCoverage:
+    """Shapes that drive gen_mask_tkg_hbm's s_prior and batch tile sizing."""
+
+    def _run_test(self, test_manager, collector, platform_target, lnc, input_generator):
+        def output_tensors(kernel_input):
+            s_prior = kernel_input["s_prior"]
+            bs = kernel_input["bs"]
+            q_head = kernel_input["q_head"]
+            s_active = kernel_input["s_active"]
+            if kernel_input.get("transposed_out", False):
+                shape = (bs, q_head, s_active, s_prior)
+            else:
+                shape = (s_prior, bs, q_head, s_active)
+            return {"mask_out_hbm": np.zeros(shape, dtype=np.uint8)}
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=gen_mask_tkg_hbm,
+            torch_ref=torch_ref_wrapper(gen_mask_tkg_hbm_torch_ref_adapter_factory(lnc)),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensors,
+            collector=collector,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=CompilerArgs(logical_nc_config=lnc, platform_target=platform_target),
+            rtol=0,
+            atol=0,
+        )
+
+    @pytest.mark.fast
+    def test_even_tile_alignment_while(
+        self,
+        test_manager: Orchestrator,
+        collector: MetricsCollector,
+        platform_target: Platforms,
+    ):
+        """Even-tile adjustment shrinks the s_prior tile count to a divisor.
+
+        Batch-sharded with n_sprior_tile_per_shard=10; the SBUF budget allows 6
+        tiles, which is reduced to 5 so all s_prior tiles have the same shape.
+        """
+        lnc = 2
+
+        def input_generator(test_config, input_tensor_def=None):
+            return generate_gen_mask_hbm_inputs(
+                batch=64,
+                q_head=8,
+                s_ctx=1280,
+                s_active=5,
+                block_len=0,
+                strided_mm1=True,
+                lnc=lnc,
+            )
+
+        self._run_test(test_manager, collector, platform_target, lnc, input_generator)
+
+    @pytest.mark.fast
+    def test_batch_tile_no_overlap(
+        self,
+        test_manager: Orchestrator,
+        collector: MetricsCollector,
+        platform_target: Platforms,
+    ):
+        """Batch-sharded mask with a batch tile that misses one NC's batch range.
+
+        The SBUF budget caps the batch tile at 28, giving tiles [0, 28) and
+        [28, 32); the second has no overlap with NC0's batches [0, 16).
+        """
+        lnc = 2
+
+        def input_generator(test_config, input_tensor_def=None):
+            return generate_gen_mask_hbm_inputs(
+                batch=32,
+                q_head=64,
+                s_ctx=256,
+                s_active=9,
+                block_len=0,
+                strided_mm1=True,
+                lnc=lnc,
+            )
+
+        self._run_test(test_manager, collector, platform_target, lnc, input_generator)
+
+    @pytest.mark.fast
+    def test_transposed_batch_tile_loop(
+        self,
+        test_manager: Orchestrator,
+        collector: MetricsCollector,
+        platform_target: Platforms,
+    ):
+        """Transposed block-KV mask whose batch tile must shrink to fit SBUF.
+
+        fold_size = P_MAX * 64 = 8192 exceeds the s_prior budget, so the s_prior
+        tile is clamped up to one fold. The batch-tile search (bs_quantum=16) then
+        rejects 64 on size, skips the non-divisor 48, and settles on a smaller tile.
+        """
+        lnc = 1
+
+        def input_generator(test_config, input_tensor_def=None):
+            return generate_gen_mask_hbm_inputs(
+                batch=64,
+                q_head=8,
+                s_ctx=16384,
+                s_active=3,
+                block_len=64,
+                strided_mm1=False,
                 lnc=lnc,
                 transposed_out=True,
             )

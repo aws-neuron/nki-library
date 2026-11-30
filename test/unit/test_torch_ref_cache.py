@@ -26,6 +26,7 @@ import re
 import sys
 import tempfile
 import textwrap
+import types
 from unittest.mock import MagicMock, patch
 
 import ml_dtypes
@@ -217,6 +218,32 @@ class TestDependencyHash:
                     del sys.modules[m]
             inval.dependency_hash.cache_clear()
 
+    def test_helper_importing_neuronxcc_declines(self, monkeypatch):
+        # The version hash doesn't fingerprint the compiler, so a reference whose numeric
+        # source reaches neuronxcc must be declined (recomputed every run), never served a
+        # golden computed under another compiler build. The helper imports it inside its body:
+        # the scan sees it statically, and the test needs no compiler.
+        tmp = tempfile.mkdtemp(prefix="trc_nxcc_")
+        pkg = self._make_pkg(tmp, "def helper(x):\n    return x + 1\n")
+        sys.path.insert(0, tmp)
+        monkeypatch.setattr(inval, "_PKG_PREFIXES", (pkg,))
+        monkeypatch.setattr(inval, "_NUMERIC_SOURCE_PREFIXES", (pkg,))
+        try:
+            mod = importlib.import_module(f"{pkg}.root")
+            inval.dependency_hash.cache_clear()
+            assert inval.ref_dependency_hash(mod.ref) is not None, "the reference must cache without neuronxcc"
+
+            with open(os.path.join(tmp, pkg, "leaf.py"), "w") as f:
+                f.write("def helper(x):\n    from neuronxcc.nki import language\n    return x + 1\n")
+            inval.dependency_hash.cache_clear()
+            assert inval.ref_dependency_hash(mod.ref) is None, "a helper that imports neuronxcc must decline"
+        finally:
+            sys.path.remove(tmp)
+            for m in list(sys.modules):
+                if m.startswith(pkg):
+                    del sys.modules[m]
+            inval.dependency_hash.cache_clear()
+
     def test_sourceless_ref_returns_none(self):
         # A builtin has no module .py file and no obtainable source, so we cannot
         # produce a hash that tracks its content — must signal uncacheable (None),
@@ -259,6 +286,220 @@ class TestDependencyHash:
                 if m.startswith(pkg):
                     del sys.modules[m]
             inval.dependency_hash.cache_clear()
+
+
+class TestReferenceRoot:
+    """functools.wraps copies __module__ and __qualname__ from what it wraps. A test's wrapper that
+    takes an @nki.jit kernel's signature reports the kernel's module, and torch_ref_wrapper over a
+    functools.partial reports functools. The key must follow the reference's own code instead, or
+    edits to it never change the key and a stale golden is served."""
+
+    PKG = "_trc_root_probe"
+    EXTERNAL = "_trc_root_external"  # outside _PKG_PREFIXES, as nki.framework.kernel is
+
+    WRAPS_KERNEL = (
+        "import functools\n"
+        "from _trc_root_external import KERNEL\n"
+        "from _trc_root_probe.helper import scale\n"
+        "\n"
+        "@functools.wraps(KERNEL)\n"
+        "def ref(a, b):\n"
+        "    return {'out': scale(a)}\n"
+    )
+    PARTIALS = (
+        "import functools\n"
+        "from _trc_root_probe.helper import scale\n"
+        "\n"
+        "def ref(a, factor):\n"
+        "    return {'out': scale(a) * factor}\n"
+        "\n"
+        "BY_2 = functools.partial(ref, factor=2)\n"
+    )
+
+    def _probe(self, monkeypatch, tmp_path, wrapper_src, others=None):
+        """Import a probe package's wrapper module and return it with the module's path. others
+        maps the names of further modules of the package to their source."""
+        for m in [m for m in sys.modules if m.split(".")[0] in (self.PKG, self.EXTERNAL)]:
+            monkeypatch.delitem(sys.modules, m)
+        (tmp_path / self.EXTERNAL).mkdir()
+        (tmp_path / self.EXTERNAL / "__init__.py").write_text(
+            "class Kernel:\n    def __call__(self, a, b):\n        return a\n\n\nKERNEL = Kernel()\n"
+        )
+        (tmp_path / self.PKG).mkdir()
+        (tmp_path / self.PKG / "__init__.py").write_text("")
+        (tmp_path / self.PKG / "helper.py").write_text("def scale(x):\n    return 2 * x\n")
+        (tmp_path / self.PKG / "wrapper.py").write_text(wrapper_src)
+        for name, src in (others or {}).items():
+            (tmp_path / self.PKG / f"{name}.py").write_text(src)
+        monkeypatch.syspath_prepend(str(tmp_path))
+        monkeypatch.setattr(inval, "_PKG_PREFIXES", (self.PKG,))
+        inval.dependency_hash.cache_clear()
+        return importlib.import_module(f"{self.PKG}.wrapper"), tmp_path / self.PKG / "wrapper.py"
+
+    @staticmethod
+    def _key_after_edit(ref, path, src):
+        """The reference's dependency hash after rewriting its defining module with src."""
+        path.write_text(src)
+        inval.dependency_hash.cache_clear()
+        return inval.ref_dependency_hash(ref)
+
+    def test_wrapper_of_a_kernel_is_keyed_on_its_own_module(self, monkeypatch, tmp_path):
+        from nkilib_src.nkilib.core.utils.torch_ref_wrapper import torch_ref_wrapper
+
+        mod, path = self._probe(monkeypatch, tmp_path, self.WRAPS_KERNEL)
+        ref = torch_ref_wrapper(mod.ref)
+        assert ref.__module__ == self.EXTERNAL, "wraps copies the kernel's module"
+        assert inval._reference_modules(ref) == (f"{self.PKG}.wrapper",)
+        assert inval.ref_qualname(ref) == "ref"
+        assert inval.ref_partial_bindings(ref) == []
+        before = inval.ref_dependency_hash(ref)
+        assert before is not None
+        after = self._key_after_edit(ref, path, self.WRAPS_KERNEL.replace("scale(a)", "scale(a) + 1"))
+        assert after is not None and after != before, "an edit to the wrapper's module must change its key"
+        inval.dependency_hash.cache_clear()
+
+    def test_partial_is_keyed_on_its_functions_module(self, monkeypatch, tmp_path):
+        from nkilib_src.nkilib.core.utils.torch_ref_wrapper import torch_ref_wrapper
+
+        mod, path = self._probe(monkeypatch, tmp_path, self.PARTIALS)
+        ref = torch_ref_wrapper(mod.BY_2)
+        assert ref.__module__ == "functools", "wraps copies the partial's module"
+        assert inval._reference_modules(ref) == (f"{self.PKG}.wrapper",)
+        assert inval.ref_qualname(ref) == "ref"
+        assert inval.ref_partial_bindings(ref) == [
+            {"func": f"{self.PKG}.wrapper.ref", "args": (), "keywords": {"factor": 2}}
+        ]
+        before = inval.ref_dependency_hash(ref)
+        assert before is not None
+        after = self._key_after_edit(ref, path, self.PARTIALS.replace("* factor", "* factor + 1"))
+        assert after is not None and after != before, "an edit to the partial's function must change its key"
+        inval.dependency_hash.cache_clear()
+
+    def test_wrapper_of_another_modules_function_is_keyed_on_both(self, monkeypatch, tmp_path):
+        # The wrapper reports the wrapped function's module, but its own code runs too: an edit
+        # to either module must change the key.
+        from nkilib_src.nkilib.core.utils.torch_ref_wrapper import torch_ref_wrapper
+
+        wrapper_src = (
+            "import functools\n"
+            "from _trc_root_probe.inner import inner\n"
+            "\n"
+            "@functools.wraps(inner)\n"
+            "def outer(**kwargs):\n"
+            "    return {'out': inner(**kwargs)['out'] + 1}\n"
+        )
+        inner_src = "from _trc_root_probe.helper import scale\n\ndef inner(a):\n    return {'out': scale(a)}\n"
+        mod, path = self._probe(monkeypatch, tmp_path, wrapper_src, others={"inner": inner_src})
+        inner_path = path.with_name("inner.py")
+        ref = torch_ref_wrapper(mod.outer)
+        assert ref.__module__ == f"{self.PKG}.inner", "wraps copies the wrapped function's module"
+        assert inval._reference_modules(ref) == (f"{self.PKG}.wrapper", f"{self.PKG}.inner")
+        assert inval.ref_qualname(ref) == "inner"
+        before = inval.ref_dependency_hash(ref)
+        assert before is not None
+        after_wrapper = self._key_after_edit(ref, path, wrapper_src.replace("+ 1", "+ 2"))
+        assert after_wrapper not in (None, before), "an edit to the wrapper's module must change its key"
+        after_inner = self._key_after_edit(ref, inner_path, inner_src.replace("scale(a)", "scale(a) - 1"))
+        assert after_inner not in (None, before, after_wrapper), "an edit to the wrapped function must too"
+        inval.dependency_hash.cache_clear()
+
+    def test_plain_reference_keeps_its_root(self, monkeypatch, tmp_path):
+        # torch_ref_wrapper's adapter copies the reference's own module, so the root is unchanged.
+        from nkilib_src.nkilib.core.utils.torch_ref_wrapper import torch_ref_wrapper
+
+        mod, _ = self._probe(monkeypatch, tmp_path, self.PARTIALS)
+        ref = torch_ref_wrapper(mod.ref)
+        assert inval._reference_modules(ref) == (ref.__module__,) == (f"{self.PKG}.wrapper",)
+        assert inval.ref_qualname(ref) == "ref"
+        inval.dependency_hash.cache_clear()
+
+
+class TestPublicKernelLibraryName:
+    """A reference that imports the kernel library as nkilib hashes the same modules as nkilib_src.nkilib."""
+
+    @staticmethod
+    def _probe(monkeypatch, tmp_path, source):
+        """Import a throwaway package whose root module has ``source``, and return the root's name."""
+        pkg = "_trc_public_name_probe"
+        for m in [m for m in sys.modules if m == pkg or m.startswith(pkg + ".")]:
+            monkeypatch.delitem(sys.modules, m)
+        (tmp_path / pkg).mkdir(parents=True)
+        (tmp_path / pkg / "__init__.py").write_text("")
+        (tmp_path / pkg / "root.py").write_text(source)
+        monkeypatch.syspath_prepend(str(tmp_path))
+        monkeypatch.setattr(inval, "_PKG_PREFIXES", (pkg, "nkilib_src", "nkilib"))
+        inval.dependency_hash.cache_clear()
+        importlib.import_module(f"{pkg}.root")
+        return f"{pkg}.root"
+
+    @staticmethod
+    def _cumsum_relative_imports():
+        """The modules that cumsum.py imports relatively, read from its source."""
+        # The package re-exports a function named cumsum, so take the module from the import system.
+        cumsum = importlib.import_module("nkilib_src.nkilib.core.cumsum.cumsum")
+        with open(cumsum.__file__, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        nodes = [node for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level]
+        return {inval._resolve_relative(cumsum.__name__, node) for node in nodes}
+
+    def test_public_name_reaches_the_relative_imports(self, monkeypatch, tmp_path):
+        import nkilib
+        import nkilib_src.nkilib
+
+        assert nkilib is nkilib_src.nkilib, "the test session runs against this package"
+        root = self._probe(monkeypatch, tmp_path, "from nkilib.core.cumsum.cumsum import cumsum\n")
+        reached = set(inval._transitive_module_files(root))
+        expected = self._cumsum_relative_imports()
+        assert expected, "cumsum.py should import helpers relatively"
+        # Relative imports load under the source-tree name only, so a walk by the public name must map to it.
+        assert expected <= reached, sorted(expected - reached)
+        assert not any(name.startswith("nkilib.") for name in reached), sorted(reached)
+
+    def test_both_names_reach_the_same_library_modules(self, monkeypatch, tmp_path):
+        hashes = []
+        for import_root in ("nkilib", "nkilib_src.nkilib"):
+            root = self._probe(
+                monkeypatch, tmp_path / import_root, f"from {import_root}.core.cumsum.cumsum import cumsum\n"
+            )
+            assert len(inval._transitive_module_files(root)) > 2, "the walk should reach cumsum and its helpers"
+            # Both probes have the same name; only the line that names the library differs between them.
+            hashes.append({name: path for name, path in inval._transitive_module_files(root).items() if name != root})
+        assert hashes[0] == hashes[1]
+
+    def test_an_alias_onto_another_copy_keeps_that_copys_names(self, monkeypatch, tmp_path):
+        """When nkilib_src.nkilib is an alias of a separate nkilib, the walk follows nkilib's own modules."""
+        helper = tmp_path / "helper.py"
+        helper.write_text("def f():\n    return 1\n")
+        bundled = types.ModuleType("nkilib")
+        bundled.__path__ = []
+        loaded = types.ModuleType("nkilib.core.fake")
+        loaded.__file__ = str(helper)
+        vars(loaded)["f"] = lambda: 1
+        monkeypatch.setitem(sys.modules, "nkilib", bundled)
+        monkeypatch.setitem(sys.modules, "nkilib_src.nkilib", bundled)
+        monkeypatch.setitem(sys.modules, "nkilib.core.fake", loaded)
+        root = self._probe(monkeypatch, tmp_path / "probe", "from nkilib.core.fake import f\n")
+        assert "nkilib.core.fake" in inval._transitive_module_files(root)
+
+    def test_a_root_without_source_is_not_cached(self, monkeypatch, tmp_path):
+        """An empty or partial walk would hash to a key that edits to the reference do not change."""
+        root = self._probe(monkeypatch, tmp_path, "X = 1\n")
+        monkeypatch.setitem(sys.modules, root, types.ModuleType(root))
+        assert inval.dependency_hash(root) is None
+
+    def test_relative_imports_in_a_package_init_resolve_inside_the_package(self, monkeypatch, tmp_path):
+        """``from .impl import helper`` in pkg/__init__.py names pkg.impl, not a sibling of pkg."""
+        pkg = "_trc_reexport_probe"
+        for m in [m for m in sys.modules if m == pkg or m.startswith(pkg + ".")]:
+            monkeypatch.delitem(sys.modules, m)
+        (tmp_path / pkg).mkdir()
+        (tmp_path / pkg / "__init__.py").write_text("from .impl import helper\n")
+        (tmp_path / pkg / "impl.py").write_text("def helper():\n    return 1\n")
+        (tmp_path / pkg / "root.py").write_text(f"from {pkg} import helper\n")
+        monkeypatch.syspath_prepend(str(tmp_path))
+        monkeypatch.setattr(inval, "_PKG_PREFIXES", (pkg,))
+        importlib.import_module(f"{pkg}.root")
+        assert f"{pkg}.impl" in inval._transitive_module_files(f"{pkg}.root")
 
 
 class TestSideEffectWrite:
@@ -454,12 +695,13 @@ class TestPurityGuard:
 
     def test_test_module_scaffolding_not_scanned(self):
         # A torch-ref can live in / wrap through a test module that pulls in the test
-        # framework: unpinned imports (pytest, fabric2, ...) and file reads (model-config
-        # loaders). None of that computes the golden, so a test module is not purity-
-        # scanned and must not decline caching. The numeric golden code lives in
-        # nkilib_src, which IS scanned.
+        # framework: unpinned imports (pytest, fabric2, neuronxcc for the NEFF cache's
+        # version key, ...) and file reads (model-config loaders). None of that computes
+        # the golden, so a test module is not purity-scanned and must not decline
+        # caching. The numeric golden code lives in nkilib_src, which IS scanned.
         src = (
             "import pytest\n"
+            "import neuronxcc\n"
             "from test.utils.common_dataclasses import CustomValidator\n"
             "def ref():\n"
             "    open('model_config.json')\n"
@@ -476,6 +718,19 @@ class TestPurityGuard:
     def test_dynamic_import_declines(self):
         src = "import importlib\ndef ref():\n    importlib.import_module('x')\n    return {}\n"
         self._assert_declined(src, "dynamic import")
+
+    def test_neuronxcc_import_declines(self):
+        # The version hash doesn't pin the compiler (see _VERSION_LIBS), so numeric source
+        # that imports neuronxcc in any form, including the legacy neuronxcc.nki namespace
+        # and a function-local import, must decline rather than serve a golden of another
+        # compiler build.
+        for src in (
+            "import neuronxcc\n",
+            "import neuronxcc.nki.language as nl\n",
+            "from neuronxcc import nki\n",
+            "def ref():\n    from neuronxcc.nki.language import bfloat16\n    return {}\n",
+        ):
+            self._assert_declined(src, "unpinned package 'neuronxcc'")
 
     def test_open_declines(self):
         self._assert_declined("def ref():\n    open('t.bin')\n    return {}\n", "reads a file")
@@ -499,6 +754,7 @@ class TestPurityGuard:
         # import: in-package, version-pinned, stdlib, or known test-infra. Any other
         # top-level import fails closed, forcing a decision (pin it, or move the numeric
         # code to nkilib_src) — a new numeric lib can't silently slip past the skip.
+        # neuronxcc is not pinned, so this also keeps the compiler out of these files.
         test_infra_ok = {"pytest", "typing_extensions"}
         allowed = inval._PINNED_TOP_LEVEL | test_infra_ok | set(sys.stdlib_module_names)
         defines_ref = re.compile(r"def\s+\w*(torch_ref|torch_wrapper)\w*\s*\(")
@@ -553,6 +809,35 @@ class TestVersionHash:
         bumped = inval.dependency_version_hash()
         inval.dependency_version_hash.cache_clear()
         assert base != bumped, "numpy version bump must change the version hash"
+
+    def test_ignores_the_compiler_version(self, monkeypatch):
+        # Each compiler build has a new neuronxcc version and no reference uses the
+        # compiler, so a neuronxcc bump must keep the namespace (else every build starts
+        # the cache over). An nki bump, whose wheel also ships neuron_dtypes, still counts.
+        inval.dependency_version_hash.cache_clear()
+        base = inval.dependency_version_hash()
+
+        real_import = importlib.import_module
+        bumped: dict[str, str] = {}
+
+        def fake_import(name):
+            if name in bumped:
+                fake = MagicMock()
+                fake.__version__ = bumped[name]
+                return fake
+            return real_import(name)
+
+        monkeypatch.setattr(inval.importlib, "import_module", fake_import)
+        try:
+            bumped["neuronxcc"] = "9.9.9-bumped"
+            inval.dependency_version_hash.cache_clear()
+            assert inval.dependency_version_hash() == base, "a neuronxcc bump must not change the version hash"
+
+            bumped["nki"] = "9.9.9-bumped"
+            inval.dependency_version_hash.cache_clear()
+            assert inval.dependency_version_hash() != base, "an nki bump must change the version hash"
+        finally:
+            inval.dependency_version_hash.cache_clear()
 
     def test_changes_when_python_minor_version_changes(self, monkeypatch):
         # A Python interpreter minor bump must re-namespace the cache: hash()/dict

@@ -23,14 +23,14 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.core.rmsnorm.rmsnorm_mx_prefill import rmsnorm_mx_prefill
-from nkilib_src.nkilib.core.rmsnorm.rmsnorm_mx_prefill_torch import (
+from nkilib.core.rmsnorm.rmsnorm_mx_prefill import rmsnorm_mx_prefill
+from nkilib.core.rmsnorm.rmsnorm_mx_prefill_torch import (
     decode_packed_output,
     reference_mx_dequant,
     rmsnorm_mx_prefill_torch_ref,
     swizzle_h_index,
 )
-from nkilib_src.nkilib.core.utils.common_types import RouterActFnType
+from nkilib.core.utils.common_types import RouterActFnType
 from typing_extensions import override
 
 from test.utils.common_dataclasses import (
@@ -67,7 +67,7 @@ from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
 # RMSNorm + MX-quant only (no router, no residual). (batch, seqlen, hidden, lnc, pack_scales);
 # H multiple of 512. pack_scales=False selects the unpacked (legacy) token-major scale layout.
 _NO_ROUTER_PARAMS = [
-    pytest.param(1, 128, 512, 1, True, marks=pytest.mark.fast),  # smallest: 1 token tile, 1 H512 block (fast)
+    (1, 128, 512, 1, True),     # smallest: 1 token tile, 1 H512 block
     pytest.param(1, 128, 512, 1, False, marks=pytest.mark.fast),  # unpacked scale layout (fast)
     (1, 128, 3072, 1, True),    # running example H, 1 token tile
     (1, 256, 3072, 1, True),    # 2 token tiles
@@ -221,7 +221,7 @@ class TestRmsNormMxPrefill:
         # Odd E: E*2 not a multiple of 4, so the packed row is padded up to the next multiple of 4 fp8 cols.
         (1, 256, 2048, 2048, 17, 2, RouterActFnType.SOFTMAX, 2, False, True, True, False),  # odd-E row-pad, packed affinities
         # 4-way interleaved hidden (gpt-oss MXFP4 residual-stream layout, no caller-side de-interleave).
-        pytest.param(1, 128, 512, 512, 16, 2, RouterActFnType.SOFTMAX, 1, False, False, True, True, marks=pytest.mark.fast),  # fast, interleaved
+        (1, 128, 512, 512, 16, 2, RouterActFnType.SOFTMAX, 1, False, False, True, True),  # interleaved
         (1, 384, 2048, 2048, 16, 1, RouterActFnType.SOFTMAX, 2, False, False, True, True),  # interleaved, uneven last tile
         (1, 2048, 3072, 2880, 128, 4, RouterActFnType.SOFTMAX, 2, True, True, True, True),  # interleaved gpt-oss prefill A/B
     ]
@@ -504,7 +504,7 @@ class TestRmsNormMxPrefill:
     # optionally packed into the row tail (as fp32). (batch, seqlen, hidden, E, n_group, topk_group,
     # top_k, routed_scaling_factor, lnc, pack_affinities)
     _NOAUX_PARAMS = [
-        pytest.param(1, 128, 512, 32, 4, 2, 2, 2.5, 1, False, marks=pytest.mark.fast),
+        (1, 128, 512, 32, 4, 2, 2, 2.5, 1, False),
         pytest.param(1, 128, 512, 32, 4, 2, 2, 2.5, 1, True, marks=pytest.mark.fast),  # fast, packed fp32 affinities
         # E=16, n_group=4 -> experts_per_group=4 (< 8): exercises the small-group pad+copy arc.
         pytest.param(1, 128, 512, 16, 4, 2, 2, 2.5, 1, False, marks=pytest.mark.fast),  # fast, experts_per_group < 8
@@ -732,7 +732,7 @@ class TestRmsNormMxPrefill:
     # norm_bf16 is natural H on BOTH arcs (the interleaved arc de-interleaves the activation read), so
     # its golden needs no un-permute; output_residual is the pre-norm sum in the INPUT's H order.
     _NORM_BF16_PARAMS = [
-        pytest.param(1, 128, 512, False, 1, False, marks=pytest.mark.fast),  # smallest, 1 tile
+        (1, 128, 512, False, 1, False),     # smallest, 1 tile
         pytest.param(1, 128, 512, False, 1, True, marks=pytest.mark.fast),  # fast, interleaved
         (1, 512, 2048, False, 2, False),    # LNC=2, multi-tile
         (1, 128, 7168, False, 2, False),    # no residual

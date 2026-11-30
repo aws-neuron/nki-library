@@ -21,6 +21,7 @@ import nki.language as nl
 
 from ..quantization.fp8_quantize import pre_combine_dequant_scales, static_quantization
 from ..utils.common_types import QuantizationType
+from ..utils.dma_names import dma_name, inst_name
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil, get_program_sharding_info
 from ..utils.stream_shuffle_broadcast import stream_shuffle_broadcast
@@ -147,6 +148,7 @@ def _change_layout_and_fold_attention(attn_sb):
             ],
         ),
         dst=attn_move_pack_sb.reshape((D_packed, B, N, S, _MX_PACK_FACTOR))[...],
+        name=inst_name("wout_mx_move_pack"),
     )
 
     D_packed_folded, N_folded, FOLD_FACTOR = _calculate_head_folded_dimensions(N, D_packed)
@@ -185,6 +187,7 @@ def _change_layout_and_fold_attention(attn_sb):
                         + head_group_idx * BxS * _MX_PACK_FACTOR
                     ),
                 ),
+                name=inst_name(f"wout_mx_fold_n{head_idx}"),
             )
     else:
         ''''
@@ -215,6 +218,7 @@ def _change_layout_and_fold_attention(attn_sb):
                 ],
             ),
             dst=attn_swapped_N_B_sb[...],
+            name=inst_name("wout_mx_swap_nb"),
         )
 
         # Step 2b: DMA to HBM
@@ -227,6 +231,7 @@ def _change_layout_and_fold_attention(attn_sb):
         nisa.dma_copy(
             dst=attn_swapped_N_B_hbm,
             src=attn_swapped_N_B_sb.reshape((D_packed, N, BxS, _MX_PACK_FACTOR)),
+            name=dma_name("wout_mx_attn_fold_hbm_store"),
         )
 
         # Step 2c: DMA back to SBUF with fold (N -> partition dim via FOLD_FACTOR)
@@ -237,6 +242,7 @@ def _change_layout_and_fold_attention(attn_sb):
             nisa.dma_copy(
                 dst=attn_folded_sb[nl.ds(head_offset * D_packed, D_packed), head_group_idx, :, :],
                 src=attn_swapped_N_B_hbm[:, head_idx, :, :],
+                name=dma_name(f"wout_mx_attn_fold_load_n{head_idx}"),
             )
 
     return attn_folded_sb
@@ -279,6 +285,7 @@ def _load_weights_folded(weights_qtz, D_packed_folded, N_folded, H_sharded, H_BL
                     nl.ds(h_offset_global, h_block.size),
                     nl.ds(0, _MX_PACK_FACTOR),
                 ],
+                name=dma_name(f"wout_mx_w_h{h_block.index}_g{head_group_idx}"),
             )
             w_tensor = w_tensor.view(nl.float8_e4m3fn_x4)
             weights_h_block_sb.append(w_tensor)
@@ -336,6 +343,7 @@ def _load_weight_scales_folded(
                         offset=hbm_row_offset * H + h_offset_global,
                         dtype=nl.uint8,
                     ),
+                    name=dma_name(f"wout_mx_wscale_h{h_block.index}_g{head_group_idx}_q{quad_idx}"),
                 )
             scales_h_block_sb.append(scale_tensor)
         weight_scales_sb.append(scales_h_block_sb)
@@ -395,6 +403,7 @@ def _output_projection_tkg_mx_without_transpose_out(
                 offset=prg_id * H_sharded,
             ),
             dst=bias_sb[0:1, :],
+            name=dma_name("wout_mx_bias_load"),
         )
         stream_shuffle_broadcast(bias_sb[0:1, :], bias_sb)
 
@@ -409,13 +418,14 @@ def _output_projection_tkg_mx_without_transpose_out(
     nisa.dma_copy(
         src=attention.reshape((D_packed, _MX_PACK_FACTOR, B * N * S)),
         dst=attn_sb.reshape((D_packed, _MX_PACK_FACTOR, B * N * S)),
+        name=dma_name("wout_mx_attn_load"),
     )
 
     # Phase 1.5: STATIC_MX software quantization (before layout transform)
     # Divide input by input_scale and clip to FP8 range.
     if is_static_mx:
         input_scale_sb = nl.ndarray((P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf, name="input_scale_sb")
-        nisa.dma_copy(dst=input_scale_sb, src=input_scale_hbm)
+        nisa.dma_copy(dst=input_scale_sb, src=input_scale_hbm, name=dma_name("wout_mx_input_scale_load"))
         attn_flat = attn_sb.reshape((D_packed, _MX_PACK_FACTOR * B * N * S))
         attn_quantized, _ = static_quantization(attn_flat, input_scale_sb[:D_packed, :])
         attn_sb = attn_quantized.reshape((D_packed, _MX_PACK_FACTOR, B, N, S))
@@ -443,8 +453,8 @@ def _output_projection_tkg_mx_without_transpose_out(
             buffer=nl.sbuf,
             name="attn_for_quant_padded",
         )
-        nisa.memset(dst=attn_padded, value=0)
-        nisa.tensor_copy(dst=attn_padded[:, :, :BxS, :], src=attn_for_quant_sb)
+        nisa.memset(dst=attn_padded, value=0, name=inst_name("wout_mx_attn_pad_memset"))
+        nisa.tensor_copy(dst=attn_padded[:, :, :BxS, :], src=attn_for_quant_sb, name=inst_name("wout_mx_attn_pad_copy"))
         attn_for_quant_sb = attn_padded
 
     # Phase 3: Quantize attention
@@ -458,7 +468,7 @@ def _output_projection_tkg_mx_without_transpose_out(
         attn_scale_sb = nl.ndarray(
             (D_packed_folded, N_folded, T_padded), dtype=nl.uint8, buffer=nl.sbuf, name='attn_scale_dummy'
         )
-        nisa.memset(dst=attn_scale_sb, value=127)
+        nisa.memset(dst=attn_scale_sb, value=127, name=inst_name("wout_mx_attn_scale_dummy_memset"))
     else:
         attn_qtz_sb = nl.ndarray(
             (D_packed_folded, N_folded, T_padded), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf, name='attn_qtz_sb'
@@ -466,7 +476,9 @@ def _output_projection_tkg_mx_without_transpose_out(
         attn_scale_sb = nl.ndarray(
             (D_packed_folded, N_folded, T_padded), dtype=nl.uint8, buffer=nl.sbuf, name='attn_scale_sb'
         )
-        nisa.quantize_mx(dst=attn_qtz_sb, src=attn_for_quant_sb, dst_scale=attn_scale_sb)
+        nisa.quantize_mx(
+            dst=attn_qtz_sb, src=attn_for_quant_sb, dst_scale=attn_scale_sb, name=inst_name("wout_mx_attn_quantize")
+        )
 
     # Phase 4: Load weights (and MX scales for MX path)
     H_BLOCK_SIZE = min(2048, H_sharded)
@@ -482,12 +494,12 @@ def _output_projection_tkg_mx_without_transpose_out(
             buffer=nl.sbuf,
             name='weight_scale_dummy',
         )
-        nisa.memset(dst=weight_scale_dummy_sb, value=127)
+        nisa.memset(dst=weight_scale_dummy_sb, value=127, name=inst_name("wout_mx_weight_scale_dummy_memset"))
 
         # This are real weight scales, used for dequantization.
         # Pre-combine dequant scales: combined = input_scale * weight_scale
         weight_scale_sb = nl.ndarray((P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf, name="weight_scale_sb")
-        nisa.dma_copy(dst=weight_scale_sb, src=weight_scales_hbm)
+        nisa.dma_copy(dst=weight_scale_sb, src=weight_scales_hbm, name=dma_name("wout_mx_weight_scale_load"))
         combined_dequant_scale = pre_combine_dequant_scales(input_scale_sb, weight_scale_sb)
     else:
         weight_scales_sb = _load_weight_scales_folded(
@@ -518,9 +530,11 @@ def _output_projection_tkg_mx_without_transpose_out(
                     moving=weights_qtz_sb[h_block.index][head_group_idx][:, nl.ds(h_tile.start_offset, h_tile.size)],
                     stationary_scale=attn_scale_sb[:, head_group_idx, :],
                     moving_scale=moving_scale,
+                    name=inst_name(f"wout_mx_matmul_h{h_block.index}_t{h_tile.index}_g{head_group_idx}"),
                 )
 
             h_offset = h_block.start_offset + h_tile.start_offset
+            evict_suffix = f"h{h_block.index}_t{h_tile.index}"
             if is_static_mx:
                 # Post-matmul dequant: copy from PSUM with combined scale
                 nisa.activation(
@@ -528,6 +542,7 @@ def _output_projection_tkg_mx_without_transpose_out(
                     op=nl.copy,
                     data=mm_result_psum[:T_padded, : h_tile.size],
                     scale=combined_dequant_scale[:T_padded, :],
+                    name=inst_name(f"wout_mx_dequant_{evict_suffix}"),
                 )
                 if bias != None:
                     nisa.tensor_tensor(
@@ -535,6 +550,7 @@ def _output_projection_tkg_mx_without_transpose_out(
                         data1=output_sb[:T_padded, nl.ds(h_offset, h_tile.size)],
                         data2=bias_sb[:T_padded, nl.ds(h_offset, h_tile.size)],
                         op=nl.add,
+                        name=inst_name(f"wout_mx_bias_add_{evict_suffix}"),
                     )
             else:
                 if bias != None:
@@ -543,17 +559,20 @@ def _output_projection_tkg_mx_without_transpose_out(
                         data1=mm_result_psum[:T_padded, : h_tile.size],
                         data2=bias_sb[:T_padded, nl.ds(h_offset, h_tile.size)],
                         op=nl.add,
+                        name=inst_name(f"wout_mx_bias_add_{evict_suffix}"),
                     )
                 else:
                     nisa.tensor_copy(
                         dst=output_sb[:T_padded, nl.ds(h_offset, h_tile.size)],
                         src=mm_result_psum[:T_padded, : h_tile.size],
+                        name=inst_name(f"wout_mx_evict_{evict_suffix}"),
                     )
 
     # Store only physical BxS rows to HBM output
     nisa.dma_copy(
         dst=out_hbm_buffer[:BxS, nl.ds(prg_id * H_sharded, H_sharded)],
         src=output_sb[:BxS, :H_sharded],
+        name=dma_name("wout_mx_out_store"),
     )
 
     return out_hbm_buffer

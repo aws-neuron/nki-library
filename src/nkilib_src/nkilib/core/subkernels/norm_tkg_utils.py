@@ -15,7 +15,6 @@
 """Utility functions for normalization kernels in token generation mode."""
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
 
 import nki.isa as nisa
 import nki.language as nl
@@ -23,7 +22,7 @@ import nki.language as nl
 from ..utils.allocator import SbufManager, sizeinbytes
 from ..utils.interleave_copy import interleave_copy
 from ..utils.kernel_assert import kernel_assert
-from ..utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
+from ..utils.kernel_helpers import PSUM_BANK_SIZE, div_ceil, get_verified_program_sharding_info
 from ..utils.tiled_range import TiledRange
 
 # DMA engine mode
@@ -48,18 +47,18 @@ _MX_UNPACKED_PACKED_MAP = {
 }
 
 # Transpose config
-_UINT8_TP_VIEW_DTYPE = nl.float8_e5m2
-_1B_XPOSE_PSUM_STEP = 2
+_FP8_TRANSPOSE_VIEW_DTYPE = nl.float8_e5m2
+_ONE_BYTE_TRANSPOSE_PSUM_STEP = 2
 
 # rmsnorm_mx_quantize_tkg BxS sharding threshold
 _RMSNORM_QMX_SHARDING_THRESHOLD = 4
 
 
 def pe_transpose(
-    src,
-    dst,
+    src: nl.NkiTensor,
+    dst: nl.NkiTensor,
     tile_size: int,
-    dtype,
+    dtype: nl.DType,
     sbm: SbufManager,
     psum_bank_base: int = 0,
 ):
@@ -82,7 +81,7 @@ def pe_transpose(
         sbm: SbufManager for PSUM address control.
         psum_bank_base: starting PSUM bank index offset, cycled modulo _PSUM_BANK_COUNT.
     """
-    _psum_fmax = nl.tile_size.psum_fmax
+    _psum_fmax = nl.tile_size.psum_bank_fmax
 
     P = src.shape[0]
     num_tiles = src.shape[2]
@@ -103,7 +102,7 @@ def pe_transpose(
             (tile_size, cur_tiles_per_psum * padded_tile_size),
             dtype=dtype,
             buffer=nl.psum,
-            address=None if sbm.is_auto_alloc() else (0, psum_bank_idx * _psum_fmax * 4),
+            address=None if sbm.is_auto_alloc() else (0, psum_bank_idx * PSUM_BANK_SIZE),
         )
 
         for i in range(cur_tiles_per_psum):
@@ -129,7 +128,7 @@ def validate_shapes(
     input_view: nl.NkiTensor,
     gamma_view: nl.NkiTensor,
     output_view: nl.NkiTensor,
-) -> Tuple[int, int, int, int]:
+) -> tuple[int, int, int, int]:
     """
     Validate tensor shapes for normalization operations.
 
@@ -177,7 +176,7 @@ def validate_shapes_shard_on_h(
     input_view: nl.NkiTensor,
     gamma_view: nl.NkiTensor,
     output_view: nl.NkiTensor,
-) -> Tuple[int, int, int, int, int, int]:
+) -> tuple[int, int, int, int, int, int]:
     """
     Validate tensor shapes for normalization with H-dimension sharding.
 
@@ -329,7 +328,7 @@ def load_input_to_sbuf(
     num_H_shards: int,
     hidden_dim_tp: bool = False,
     shard_on_h: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ) -> nl.NkiTensor:
     """
     Load input data from HBM to SBUF with appropriate layout transformation.
@@ -369,7 +368,7 @@ def load_input_to_sbuf(
     elif shard_on_h:
         if use_contiguous_load:
             kernel_assert(sbm != None, "sbm required for contiguous load path")
-            contiguous_load_transpose(input_hbm, input_sb, 1, sbm)
+            contiguous_load_transpose(input_hbm=input_hbm, input_sb=input_sb, num_H_shards=1, sbm=sbm)
         else:
             # (BxS, sharded_H) -> (BxS, H0, H1) -> (H0, BxS, H1)
             input_hbm_view = input_hbm.reshape_dim(dim=1, shape=[H0, H1]).permute(dims=[1, 0, 2])
@@ -382,7 +381,7 @@ def load_input_to_sbuf(
         # (BxS, H) -> (BxS, num_H_shards, H0, H2) -> (H0, BxS, num_H_shards, H2)
         if use_contiguous_load:
             kernel_assert(sbm != None, "sbm required for contiguous load path")
-            contiguous_load_transpose(input_hbm, input_sb, num_H_shards, sbm)
+            contiguous_load_transpose(input_hbm=input_hbm, input_sb=input_sb, num_H_shards=num_H_shards, sbm=sbm)
         else:
             if H1 % num_H_shards == 0:
                 # Balanced sharding: single vectorized reshape
@@ -578,30 +577,59 @@ class RmsNormMXQuantizeConfig(nl.NKIObject):
 
 
 def validate_rmsnorm_mx_quantize_tkg(
-    input_shape,
-    gamma_shape,
-    output_shape,
-    output_quant_dtype,
-    output_quant_shape,
-    output_quant_buffer,
-    output_scale_shape,
-    output_scale_buffer,
-    output_dtype,
-    eps=1e-6,
-    hidden_actual=None,
-    hidden_dim_tp=True,
-    has_residual=False,
-    residual_shape=None,
-    has_output_residual=False,
-    output_residual_shape=None,
-    is_static_mx=False,
-    has_output_input_dequant_scale=False,
+    input_shape: tuple[int, ...],
+    gamma_shape: tuple[int, ...],
+    output_shape: tuple[int, ...],
+    output_quant_dtype: nl.DType | None,
+    output_quant_shape: tuple[int, ...] | None,
+    output_quant_buffer: nl.MemoryRegion | None,
+    output_scale_shape: tuple[int, ...] | None,
+    output_scale_buffer: nl.MemoryRegion | None,
+    output_dtype: nl.DType,
+    eps: float = 1e-6,
+    hidden_actual: int | None = None,
+    hidden_dim_tp: bool = True,
+    has_residual: bool = False,
+    residual_shape: tuple[int, ...] | None = None,
+    has_output_residual: bool = False,
+    output_residual_shape: tuple[int, ...] | None = None,
+    is_static_mx: bool = False,
+    has_output_input_dequant_scale: bool = False,
 ):
     """
     Validate inputs and build RmsNormMXQuantizeDims and RmsNormMXQuantizeConfig.
 
+    Args:
+        input_shape (tuple[int, ...]): Shape of the input. Passed to RmsNormMXQuantizeDims, which provides H0, H1, BxS and H.
+        gamma_shape (tuple[int, ...]): Shape of gamma. Must equal (1, H).
+        output_shape (tuple[int, ...]): Shape of the normalized output. Must equal (H0, BxS, H1).
+        output_quant_dtype (nl.DType | None): Dtype of the quantized output. None skips output quantization config.
+        output_quant_shape (tuple[int, ...] | None): Shape of the quantized output. (BxS, H + H // 4) marks the packed layout.
+        output_quant_buffer (nl.MemoryRegion | None): Buffer of the quantized output. nl.sbuf sets is_output_quant_in_sbuf.
+        output_scale_shape (tuple[int, ...] | None): Shape of the scale output. When output_quant_dtype is not None and this is given, it must equal output_quant_shape.
+        output_scale_buffer (nl.MemoryRegion | None): Buffer of the scale output. It must equal output_quant_buffer when output_quant_dtype is not None and output_scale_shape is given.
+        output_dtype (nl.DType): Dtype of the normalized output. Must be nl.float16 or nl.bfloat16.
+        eps (float): Epsilon stored in the config. Defaults to 1e-6.
+        hidden_actual (int | None): Passed to RmsNormMXQuantizeDims. Defaults to None.
+        hidden_dim_tp (bool): Must be True. Defaults to True.
+        has_residual (bool): Whether a residual add is fused. Defaults to False.
+        residual_shape (tuple[int, ...] | None): Shape of the residual. Must equal input_shape when has_residual is True. Defaults to None.
+        has_output_residual (bool): Whether an output residual is provided. Must be True when has_residual is True. Defaults to False.
+        output_residual_shape (tuple[int, ...] | None): Shape of the output residual. Must equal (BxS, H) when has_residual is True. Defaults to None.
+        is_static_mx (bool): Whether the STATIC_MX mode is used. Defaults to False.
+        has_output_input_dequant_scale (bool): Whether output_input_dequant_scale is provided. Must be True for STATIC_MX with quantized output. Defaults to False.
+
     Returns:
         Tuple[RmsNormMXQuantizeDims, RmsNormMXQuantizeConfig]: (dims, cfg)
+
+    Notes:
+        - Requires gen4 or later and LNC of 1 or 2.
+        - H must be divisible by dims.psum_fmax and by H0.
+        - H1 must be divisible by 8 with a fused residual add, else by 4.
+        - A fused residual add requires BxS >= 256.
+        - The token dim is sharded across LNC only when lnc > 1, BxS % lnc == 0 and BxS >= _RMSNORM_QMX_SHARDING_THRESHOLD.
+        - STATIC_MX with quantized output requires the output in SBUF.
+        - When output_quant_dtype is set and output_scale_shape is None, output_quant_shape must be (BxS, H + H // 4) with a dtype in _QMX_UNPACKED_OUTPUT_DTYPES.
     """
     dims = RmsNormMXQuantizeDims(input_shape=input_shape, hidden_actual=hidden_actual)
     H0, H1, BxS, H = dims.H0, dims.H1, dims.BxS, dims.H
@@ -618,7 +646,9 @@ def validate_rmsnorm_mx_quantize_tkg(
     kernel_assert(gamma_shape == (1, H), f"Malformed shape of gamma {gamma_shape}")
     kernel_assert(hidden_dim_tp, "Only hidden_dim_tp=True is supported")
     kernel_assert(output_shape == (H0, BxS, H1), f"Expected output.shape = {(H0, BxS, H1)}")
-    kernel_assert(output_dtype in [nl.float16, nl.bfloat16], "output.dtype must be float16 or bfloat16")
+    kernel_assert(
+        output_dtype in [nl.float16, nl.bfloat16], f"output.dtype must be float16 or bfloat16 ({output_dtype=})"
+    )
 
     # Output quantization config (skip when output_quant=None for bf16-only mode)
     is_output_quant_in_sbuf = output_quant_buffer == nl.sbuf if output_quant_buffer != None else False
@@ -655,7 +685,9 @@ def validate_rmsnorm_mx_quantize_tkg(
     # Residual validation
     is_residual_add = has_residual
     if is_residual_add:
-        kernel_assert(input_shape == residual_shape, "input and residual shapes must match")
+        kernel_assert(
+            input_shape == residual_shape, f"input and residual shapes must match ({input_shape=}, {residual_shape=})"
+        )
         kernel_assert(has_output_residual, "output_residual required when residual provided")
         kernel_assert(output_residual_shape == (BxS, H), f"expected output_residual shape (B*S, H)={(BxS, H)}")
         kernel_assert(H1 % 8 == 0, f"Expected H1 divisible by 8 with fused residual add")
@@ -673,7 +705,10 @@ def validate_rmsnorm_mx_quantize_tkg(
     # Tiling strategy
     BxS_tile_size = get_token_tile_size(shard_size)
     num_BxS_tiles = shard_size // BxS_tile_size
-    kernel_assert(shard_size % BxS_tile_size == 0, "shard_size must be divisible by BxS_tile_size")
+    kernel_assert(
+        shard_size % BxS_tile_size == 0,
+        f"shard_size must be divisible by BxS_tile_size ({shard_size=}, {BxS_tile_size=})",
+    )
 
     # STATIC_MX validation
     if is_static_mx and output_quant_shape != None:

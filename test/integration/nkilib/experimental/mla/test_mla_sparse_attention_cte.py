@@ -20,11 +20,11 @@ import ml_dtypes
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.mla.deepseek.mla_common_cte import MlaPrecision
-from nkilib_src.nkilib.experimental.mla.deepseek.mla_sparse_attention_cte import (
+from nkilib.experimental.mla.deepseek.mla_common_cte import MlaPrecision
+from nkilib.experimental.mla.deepseek.mla_sparse_attention_cte import (
     mla_sparse_attention_cte_kernel,
 )
-from nkilib_src.nkilib.experimental.mla.deepseek.mla_sparse_attention_cte_torch import (
+from nkilib.experimental.mla.deepseek.mla_sparse_attention_cte_torch import (
     _owned_global_pos,
     mla_sparse_attention_cte_torch_ref,
 )
@@ -576,7 +576,6 @@ class TestSparseMlaLatentAttnCte:
         )
 
     @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
-    @pytest.mark.fast
     @pytest.mark.parametrize(PARAM_NAMES, DENSE_PACKED_PARAMS_BF16[:1])
     def test_dense_mla_latent_attn_cte_packed_fp8_fast(
         self,

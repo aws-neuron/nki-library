@@ -35,15 +35,14 @@ from ....core.moe.moe_cte.moe_cte_utils import (
     SkipMode,
     calculate_expert_affinities,
     compute_intermediate_states,
-    div_ceil,
     load_block_expert,
-    stream_shuffle_broadcast,
 )
 from ....core.utils import common_types
 from ....core.utils.allocator import SbufManager, sizeinbytes
 from ....core.utils.kernel_assert import kernel_assert
-from ....core.utils.kernel_helpers import get_program_sharding_info
+from ....core.utils.kernel_helpers import div_ceil, get_program_sharding_info
 from ....core.utils.logging import get_logger
+from ....core.utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 
 BLOCK_PARALLEL_FACTOR = 1
 FUSE_AFFINITY_INTO_OUTPUT = (
@@ -256,7 +255,7 @@ def bwmm_shard_on_block(
     This kernel implements blockwise matrix multiplication for mixture-of-experts (MoE) layers, processing tokens
     through expert-specific gate, up, and down projections. The computation combines static optimization benefits
     with dynamic early-exit capabilities by using a hybrid loop structure. Optimized for block-level sharding
-    with PING_PONG strategy and supports FP8 quantization, multiple expert affinity scaling modes, and TopK > 1
+    with PING_PONG strategy and supports multiple expert affinity scaling modes and TopK > 1
     accumulation patterns. Optimized for block sizes 128-512 tokens, 8-64 experts, and sequence lengths up to 32K
     tokens. Best performance when I_TP >= 512 and batch size * sequence length <= 4096.
 
@@ -278,8 +277,8 @@ def bwmm_shard_on_block(
         block_to_expert (nl.NkiTensor): [N, 1], Expert assignment for each block in HBM
         gate_and_up_proj_bias (nl.NkiTensor, optional): [E, 2, I_TP], Bias terms for gate/up projections in HBM
         down_proj_bias (nl.NkiTensor, optional): [E, 1, H], Bias terms for down projection in HBM
-        gate_up_proj_scale (nl.NkiTensor, optional): [E, 1, 2*I_TP], Dequantization scales for gate/up weights in HBM
-        down_proj_scale (nl.NkiTensor, optional): [E, 1, H], Dequantization scales for down weights in HBM
+        gate_up_proj_scale (nl.NkiTensor, optional): FP8 weight scales are not supported; must be None
+        down_proj_scale (nl.NkiTensor, optional): FP8 weight scales are not supported; must be None
         down_activations (nl.NkiTensor, optional): [N, B, H], Storage for intermediate activations in HBM
         activation_function (ActFnType): Activation function type (SiLU, GELU, etc.)
         skip_dma (SkipMode): DMA skip configuration for memory optimization
@@ -298,7 +297,7 @@ def bwmm_shard_on_block(
         down_bias_tp_degree (int, optional): TP degree for down projection bias sharding.
         down_bias_tp_rank (int, optional): TP rank for down projection bias sharding.
         non_overlapping_shards (bool): When True, shards write to the same output slot (slot 0)
-            and skip zero-init and cross-shard reduce. Requires non-overlapping token routing
+            and skip cross-shard reduce. Requires non-overlapping token routing
             across shards (e.g., HI_LO strategy with sequence-level sharding). Default: False.
 
     Returns:
@@ -310,7 +309,7 @@ def bwmm_shard_on_block(
         - Currently only supports PING_PONG block sharding strategy
         - Static loop processes N-E blocks with compile-time optimizations
         - Dynamic loop handles remaining blocks with early-exit capability
-        - Supports FP8 quantization with dequantization scales
+        - FP8 weight scales are rejected. Use the core bwmm_shard_on_block kernel or shard_on_i for FP8 weights
         - Expert affinity scaling modes: PRE_SCALE, POST_SCALE, PRE_SCALE_DELAYED
         - Multi-shard execution requires num_shards == 2 for accumulation
 
@@ -349,6 +348,7 @@ def bwmm_shard_on_block(
         block_sharding_strategy == BlockShardStrategy.PING_PONG or block_sharding_strategy == BlockShardStrategy.HI_LO,
         "Only support PING_PONG and HI_LO sharding strategies",
     )
+    _reject_fp8_scales(gate_up_proj_scale, down_proj_scale)
 
     if sbm is None:
         sbm = SbufManager(
@@ -410,15 +410,17 @@ def bwmm_shard_on_block(
         # Initialize output to zero — needed for block_old accumulation
         bwmm_output_initialization(
             output,
-            shard_id=_output_shard_id,
+            shard_id=shard_id,
             sbm=sbm,
             expert_affinities_masked=expert_affinities_masked
             if expert_affinities_scaling_mode == common_types.ExpertAffinityScaleMode.POST_SCALE
             else None,
             E=E,
             H=dims.H,
-            skip_zero_init=non_overlapping_shards,
         )
+        if non_overlapping_shards and num_shards > 1:
+            # Both shards accumulate into slot 0; wait for its initialization before reading it.
+            nisa.core_barrier(output, (0, 1))
     else:
         output = nl.ndarray((dims.T, dims.H), dtype=hidden_states.dtype, buffer=nl.shared_hbm)
 
@@ -1239,6 +1241,7 @@ def bwmm_shard_on_block_hybrid(
         block_sharding_strategy == BlockShardStrategy.PING_PONG or block_sharding_strategy == BlockShardStrategy.HI_LO,
         "Only support PING_PONG and HI_LO sharding strategies",
     )
+    _reject_fp8_scales(gate_up_proj_scale, down_proj_scale)
 
     T, H = hidden_states.shape
     B = block_size
@@ -2016,6 +2019,18 @@ def bwmm_shard_on_block_hybrid(
 
     core_barrier(output, (0, 1))
     return output
+
+
+def _reject_fp8_scales(gate_up_proj_scale: Optional[nl.NkiTensor], down_proj_scale: Optional[nl.NkiTensor]):
+    """These kernels do not apply FP8 weight scales, so fail instead of returning unscaled results."""
+    gate_up_scale_shape = None if gate_up_proj_scale is None else gate_up_proj_scale.shape
+    down_scale_shape = None if down_proj_scale is None else down_proj_scale.shape
+    kernel_assert(
+        gate_up_scale_shape is None and down_scale_shape is None,
+        "FP8 weight scales are not supported by the shard-on-block v2 kernels; use the core bwmm_shard_on_block "
+        "kernel (moe_cte shard_on_block without non_overlapping_shards) or shard_on_i "
+        f"({gate_up_scale_shape=}, {down_scale_shape=})",
+    )
 
 
 def compute_same_weights_block_parallel_hbm(
@@ -2988,7 +3003,7 @@ def bwmm_output_initialization(
         E (int): Number of experts.
         H (int): Hidden dimension (excluding affinity columns).
         skip_zero_init (bool): Skip zero initialization of output[:, shard_id, :H].
-            Used with non_overlapping_shards where zero-init is unnecessary.
+            Only valid when the caller has already initialized the accumulation buffer.
     """
     if shard_id == None:
         T, H_full = output.shape

@@ -22,8 +22,7 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 import torch
-
-from nkilib_src.nkilib.experimental import neurotile as nt
+from nkilib.experimental import neurotile as nt
 
 
 @nki.jit

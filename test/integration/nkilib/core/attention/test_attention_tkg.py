@@ -14,8 +14,9 @@
 import contextlib
 import math
 import os
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import lru_cache
+from unittest import mock
 
 import nki
 
@@ -46,7 +47,7 @@ try:
 except ImportError:
     attention_tkg_model_configs = []
 
-from typing import Any, Optional, final
+from typing import Any, Callable, Optional, final
 
 import neuron_dtypes as dt
 import nki.isa as nisa
@@ -55,7 +56,8 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from nkilib_src.nkilib.core.attention.attention_tkg import (
+from nkilib.core.attention import attention_tkg as tkg
+from nkilib.core.attention.attention_tkg import (
     AttnTKGConfig,
     TileConstants,
     _compute_tile_params,
@@ -65,14 +67,14 @@ from nkilib_src.nkilib.core.attention.attention_tkg import (
     resize_cache_block_len_for_attention_tkg_kernel,
     uses_flash_attention,
 )
-from nkilib_src.nkilib.core.attention.attention_tkg_torch import attention_tkg_torch_ref
-from nkilib_src.nkilib.core.attention.attention_tkg_utils import (
+from nkilib.core.attention.attention_tkg_torch import attention_tkg_torch_ref
+from nkilib.core.attention.attention_tkg_utils import (
     is_qk_swapped,
     uses_batch_tiling,
 )
-from nkilib_src.nkilib.core.attention.gen_mask_tkg_torch import build_full_attention_mask
-from nkilib_src.nkilib.core.utils.allocator import SbufManager, create_auto_alloc_manager, sizeinbytes
-from nkilib_src.nkilib.core.utils.logging import Logger
+from nkilib.core.attention.gen_mask_tkg_torch import build_full_attention_mask
+from nkilib.core.utils.allocator import SbufManager, create_auto_alloc_manager, sizeinbytes
+from nkilib.core.utils.logging import Logger
 from typing_extensions import override
 
 from test.integration.nkilib.utils.tensor_generators import np_random_sample, np_random_sample_fp8
@@ -114,6 +116,7 @@ def attn_tkg_wrapper(
     start_pos_ids,
     sink,
     active_blocks_table,
+    append_active_mask,
     attn_out_shape,
     attn_out_sb_shape,
     k_out_shape,
@@ -231,6 +234,7 @@ def attn_tkg_wrapper(
         k_out,
         DBG_TENSORS=DBG_TENSORS,
         max_context_len=max_context_len,
+        active_mask=append_active_mask,
     )
 
     # Handle output if needed
@@ -277,7 +281,20 @@ def run_attention_tkg_test(
     use_auto_alloc: bool = False,
     max_context_len_value: Optional[int] = None,
     sequence_lengths: Optional[list[int]] = None,
+    input_transform: Optional[Callable[[dict], dict]] = None,
+    append_active_kv: bool = False,
 ):
+    """Run one attention_tkg config against the torch reference.
+
+    input_transform, when given, rewrites the generated inputs before both the kernel and the
+    reference see them. Use it to make a test SENSITIVE: with i.i.d. inputs the softmax is flat, so
+    one key out of s_prior moves the output by roughly 1/s_prior, which at s_prior 1024 sits under the
+    bf16 tolerance and would pass even if the kernel dropped that key entirely.
+
+    append_active_kv builds append inputs (a window that may be full; with a pre-generated mask, a
+    prior-only mask plus active_mask) and asserts the kernel took the append. The reference needs no
+    flag: it appends whenever use_pos_id is set or active_mask is given, except under DBG_TENSORS.
+    """
     np.random.seed(42)
 
     lnc = compiler_args.logical_nc_config
@@ -326,7 +343,10 @@ def run_attention_tkg_test(
         lengths = np.asarray(sequence_lengths, dtype=np.int32)
         assert lengths.shape == (cfg.bs,)
         assert np.all(lengths >= cfg.s_active)
-        assert np.all(lengths <= cfg.curr_sprior)
+        # Without append the caller owes the kernel s_active spare slots, so the prior content can only
+        # reach curr_sprior - s_active. Appending removes that debt, so a sequence may fill the window.
+        max_len = cfg.curr_sprior + (cfg.s_active if append_active_kv else 0)
+        assert np.all(lengths <= max_len)
         pos_id = lengths[:, None] - cfg.s_active
     else:
         pos_id = generate_cache_lens(cfg.bs, cfg.curr_sprior, cfg.s_active, mode="normal")
@@ -377,7 +397,7 @@ def run_attention_tkg_test(
                     s_ctx=cfg.curr_sprior,
                     lnc=lnc,
                     block_len=cfg.block_len,
-                    include_active_mask=True,
+                    include_active_mask=not append_active_kv,
                     transposed=True,
                     enable_fa_s_prior_tiling=cfg.enable_fa_s_prior_tiling,
                     fuse_rope=cfg.fuse_rope,
@@ -400,6 +420,16 @@ def run_attention_tkg_test(
             ):
                 active_mask = np.ascontiguousarray(active_mask.transpose(1, 2, 3, 0))  # [s_ctx,B,N,S]->[B,N,S,s_ctx]
         active_mask = np.ascontiguousarray(active_mask, dtype=np.uint8)
+
+        # With a pre-generated mask, appending needs the active mask as a separate input: `mask` above
+        # is prior-only. With use_pos_id, `mask` already IS the active mask.
+        append_active_mask = None
+        if append_active_kv and not cfg.use_pos_id:
+            append_active_mask = (
+                build_active_attention_mask(batch=cfg.bs, num_heads=cfg.q_head, s_active=cfg.s_active, transposed=True)
+                .numpy()
+                .astype(np.uint8)
+            )
 
         inv_freqs = np.random.random(size=(cfg.d_head // 2, 1)).astype(np.float32) if cfg.fuse_rope else None
         start_pos_ids, rope_pos_ids = None, None
@@ -439,6 +469,7 @@ def run_attention_tkg_test(
             "start_pos_ids": start_pos_ids,
             "sink": sink,
             "active_blocks_table": active_blocks_table,
+            "append_active_mask": append_active_mask,
             "attn_out_shape": attn_out_shape,
             "attn_out_sb_shape": attn_out_sb_shape,
             "k_out_shape": k_out_shape,
@@ -452,6 +483,12 @@ def run_attention_tkg_test(
             else None,
         }
 
+    if input_transform is not None:
+        _base_input_generator = input_generator
+
+        def input_generator(test_config):
+            return input_transform(_base_input_generator(test_config))
+
     def attn_tkg_torch_wrapper(
         q,
         k_active,
@@ -464,6 +501,7 @@ def run_attention_tkg_test(
         start_pos_ids,
         sink,
         active_blocks_table,
+        append_active_mask,
         attn_out_shape,
         attn_out_sb_shape,
         k_out_shape,
@@ -543,6 +581,7 @@ def run_attention_tkg_test(
             k_out=k_out,
             DBG_TENSORS=DBG_TENSORS,
             max_context_len=max_context_len,
+            active_mask=append_active_mask,
         )
 
         # These tensors are padded and have "don't care" values that are removed by this custom comparator
@@ -697,14 +736,28 @@ def run_attention_tkg_test(
         kernel_input_generator=input_generator,
         output_tensor_descriptor=output_tensors,
     )
-    framework.run_test(
-        test_config=None,
-        compiler_args=compiler_args,
-        inference_args=TKG_INFERENCE_ARGS,
-        rtol=relative_tolerance,
-        atol=absolute_tolerance,
-        is_negative_test=is_negative_test_case,
-    )
+    # Record the kernel's own decision: on block KV a silent fallback to the overwrite differs from the
+    # appending reference by less than tolerance, so only this catches an append run that did not append.
+    derive_reason = tkg._append_active_kv_unsupported_reason
+    derived_reasons: list = []
+
+    def _record_reason(*args, **kwargs):
+        derived_reasons.append(derive_reason(*args, **kwargs))
+        return derived_reasons[-1]
+
+    with mock.patch.object(tkg, "_append_active_kv_unsupported_reason", _record_reason):
+        framework.run_test(
+            test_config=None,
+            compiler_args=compiler_args,
+            inference_args=TKG_INFERENCE_ARGS,
+            rtol=relative_tolerance,
+            atol=absolute_tolerance,
+            is_negative_test=is_negative_test_case,
+        )
+    if append_active_kv and not is_negative_test_case:
+        assert derived_reasons and all(reason is None for reason in derived_reasons), (
+            f"attention_tkg was asked for the append arm but did not take it: {derived_reasons}"
+        )
 
 
 def filter_invalid_tests(
@@ -974,13 +1027,29 @@ attention_tkg_fast_configs = [
     [AttnTKGConfig(1, 2, 5, 26624, 36896, 128, 32, tp_k_prior=True, strided_mm1=False, qk_in_sb=True, enable_fa_s_prior_tiling=False), AttnTKGTestParams(fp8_kv=True)],
     # FP8 KV with Block KV large batch
     [AttnTKGConfig(128, 1, 1, 2048, 2048, 128, 16, tp_k_prior=True, strided_mm1=False, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True), AttnTKGTestParams(fp8_kv=True)],
+    # FP8 KV with Block KV, auto allocation and 64K cached tokens per core: the d-pair K load (fp8_dpair) on trn2.
+    # With the pre-generated mask the active K is stitched into the last tile; with use_pos_id=True it is appended.
+    pytest.param(AttnTKGConfig(64, 2, 4, 2048, 2048, 128, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=False, qk_in_sb=True, k_out_in_sb=False, out_in_sb=False), AttnTKGTestParams(fp8_kv=True, use_auto_alloc=True), marks=pytest.mark.fast(cases=[{"platform_target": Platforms.TRN2, "lnc": 1}, {"platform_target": Platforms.TRN3_A0, "lnc": 2}])),
+    [AttnTKGConfig(64, 2, 4, 2048, 2048, 128, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=False, out_in_sb=False), AttnTKGTestParams(fp8_kv=True, use_auto_alloc=True)],
+    # Pre-generated mask, auto allocation, 2 batches x 1 q head and 9K prior positions per core at LNC2: the mask loads
+    # by rows and is transposed on chip (_load_mask_rows_transposed) on trn2.
+    pytest.param(AttnTKGConfig(2, 1, 1, 18432, 18432, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=False, qk_in_sb=True), AttnTKGTestParams(use_auto_alloc=True), marks=pytest.mark.fast),
     # FP8 KV with Block KV fp8_packed
     [AttnTKGConfig(4, 1, 5, 8192, 8192, 128, 16, tp_k_prior=True, strided_mm1=False, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True, fp8_packed=True), AttnTKGTestParams(fp8_kv=True)],
     [AttnTKGConfig(8, 8, 5, 4096, 4096, 64, 32, tp_k_prior=True, strided_mm1=False, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True, fp8_packed=True), AttnTKGTestParams(fp8_kv=True)],
     # FP8 KV with Block KV fp8_packed d_head=64 - validates k_active stitching with position packing
     [AttnTKGConfig(4, 8, 4, 4096, 4096, 64, 64, tp_k_prior=True, strided_mm1=False, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True, fp8_packed=True), AttnTKGTestParams(fp8_kv=True)],
     [AttnTKGConfig(16, 8, 4, 16384, 16384, 64, 64, tp_k_prior=True, strided_mm1=False, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True, fp8_packed=True), AttnTKGTestParams(fp8_kv=True)],
-    pytest.param(AttnTKGConfig(2, 8, 5, 256, 256, 128, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True, fp8_packed=True), AttnTKGTestParams(fp8_kv=True, sliding_window=128), marks=pytest.mark.fast),
+    pytest.param(AttnTKGConfig(2, 8, 5, 256, 256, 128, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True, fp8_packed=True), AttnTKGTestParams(fp8_kv=True, sliding_window=128), marks=[
+        pytest.mark.fast,
+        pytest.mark.keep_fast(
+            reason="only fast LNC2 fp8_packed row batch-sharded solely by curr_sprior <= 2*p_max, "
+            "keeping resized block_len >= 2",
+            cases=[{"lnc": 2}],
+        ),
+    ]),
+    # Pre-generated mask: no active mask, so the fp8_packed active KV is stitched over the window tail
+    pytest.param(AttnTKGConfig(2, 8, 5, 256, 256, 128, 16, tp_k_prior=True, strided_mm1=False, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True, fp8_packed=True), AttnTKGTestParams(fp8_kv=True), marks=pytest.mark.fast(cases=[{"lnc": 1}])),
     # Block KV Tests with gen_mask_tkg mask generation (use_pos_id=True)
     [AttnTKGConfig(4, 1, 5, 8192, 8192, 128, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True), AttnTKGTestParams(test_sink=True)],
     [AttnTKGConfig(4, 1, 5, 10240, 10240, 128, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True), AttnTKGTestParams(test_sink=True)],
@@ -999,14 +1068,14 @@ attention_tkg_fast_configs = [
     [AttnTKGConfig(5, 7, 7, 24576, 24576, 64, 0, use_pos_id=True, qk_in_sb=True), AttnTKGTestParams(test_sink=True)],
 
     #################### QK-swap + SWA ####################
-    pytest.param(AttnTKGConfig(4, 16, 8, 2048, 2048, 64, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True, fp8_packed=True), AttnTKGTestParams(fp8_kv=True, sliding_window=128), marks=pytest.mark.fast),
+    pytest.param(AttnTKGConfig(4, 16, 8, 2048, 2048, 64, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True, fp8_packed=True), AttnTKGTestParams(fp8_kv=True, sliding_window=128), marks=pytest.mark.fast(cases=[{"lnc": 2}])),
     [AttnTKGConfig(4, 16, 8, 2048, 2048, 64, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True, fp8_packed=True), AttnTKGTestParams(fp8_kv=True, sliding_window=256)],
 
     #################### d_head = 256 (num_d_tiles=2, Qwen3.5 decode path) ####################
     # Flat KV, single active token
     [AttnTKGConfig(4, 1, 1, 2048, 2048, 256, 0, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True), AttnTKGTestParams()],
     # Block KV, single active token (Qwen3.5 decode)
-    pytest.param(AttnTKGConfig(4, 1, 1, 2048, 2048, 256, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True), AttnTKGTestParams(), marks=pytest.mark.fast),
+    pytest.param(AttnTKGConfig(4, 1, 1, 2048, 2048, 256, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True), AttnTKGTestParams(), marks=pytest.mark.fast(cases=[{"lnc": 1}])),
     # Block KV, speculative decode (s_active > 1)
     [AttnTKGConfig(4, 1, 5, 2048, 2048, 256, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True), AttnTKGTestParams()],
 
@@ -1029,12 +1098,12 @@ attention_tkg_fast_configs = [
     [AttnTKGConfig(64, 2, 1, 1024, 1024, 512, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=False, qk_in_sb=True, k_out_in_sb=False, out_in_sb=False), AttnTKGTestParams(fp8_kv=True)],
     # Same, at TP=32 (q_head=1): s_active * q_head == 1 with out in HBM, which takes the
     # unit-stride output store instead of the permuted per-element strided store.
-    pytest.param(AttnTKGConfig(64, 1, 1, 1024, 1024, 512, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=False, qk_in_sb=True, k_out_in_sb=False, out_in_sb=False), AttnTKGTestParams(fp8_kv=True), marks=pytest.mark.fast),
+    pytest.param(AttnTKGConfig(64, 1, 1, 1024, 1024, 512, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=False, qk_in_sb=True, k_out_in_sb=False, out_in_sb=False), AttnTKGTestParams(fp8_kv=True), marks=pytest.mark.fast(cases=[{"lnc": 2}])),
     # Same family with flat KV instead of block KV, and at bs == pmax, which is the upper bound
     # the unit-stride store is gated on (the transposed staging tile is [bs, d_head]).
     # Not fast: its branch coverage is a subset of the other fast configs.
     [AttnTKGConfig(4, 1, 1, 1024, 1024, 128, 0, tp_k_prior=True, strided_mm1=False, use_pos_id=False, qk_in_sb=True, k_out_in_sb=False, out_in_sb=False), AttnTKGTestParams()],
-    pytest.param(AttnTKGConfig(128, 1, 1, 1024, 1024, 128, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=False, qk_in_sb=True, k_out_in_sb=False, out_in_sb=False), AttnTKGTestParams(), marks=pytest.mark.fast),
+    pytest.param(AttnTKGConfig(128, 1, 1, 1024, 1024, 128, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=False, qk_in_sb=True, k_out_in_sb=False, out_in_sb=False), AttnTKGTestParams(), marks=pytest.mark.fast(cases=[{"platform_target": Platforms.TRN2, "lnc": 2}])),
 
     #################### SWA (Sliding Window Attention) Tests ####################
     # SWA requires use_pos_id=True, sliding_window > 0
@@ -1081,6 +1150,161 @@ attention_tkg_fast_configs = [
 
 
 # Long sequence length tests (test up to 512k to keep test time reasonable)
+# Configs for the active-KV append, each run with the window FULL (prior content reaching curr_sprior),
+# which the tail overwrite cannot serve. One config per code path.
+def _isolate_append_boundary_v(inputs: dict) -> dict:
+    """Zero V except at the append boundary, so the output IS the softmax weight on those slots.
+
+    With the harness's inputs (V uniform in [0, 1)) a dropped key moves the output ~1e-4 relative, under
+    tolerance. With V zeroed elsewhere, a dropped or misplaced active token takes the output to zero. For
+    flat KV the last s_active prior slots are kept too, which also catches the prior tail being masked out;
+    under block KV their addresses depend on the block table, so only the active side is isolated.
+    """
+    inputs = dict(inputs)
+    cfg = inputs["cfg"]
+    v_active = inputs["v_active"]
+    v_prior = inputs["v_prior"]
+
+    inputs["v_active"] = np.ones_like(v_active)
+    v_prior_new = np.zeros_like(v_prior)
+    if cfg.block_len == 0:
+        # Flat KV: v_prior is [bs, 1, full_sprior, d], so the window tail is addressable directly. With
+        # the active tokens also at 1.0, the output is (tail weight + active weight) and each mutation
+        # removes one of the two terms.
+        v_prior_new[:, :, cfg.curr_sprior - cfg.s_active : cfg.curr_sprior, :] = 1.0
+    inputs["v_prior"] = v_prior_new
+    if inputs["k_prior"].dtype == FP8_TEST_DTYPE:
+        # The fp8 test range (+-240) makes the softmax one-hot on a random key, which V isolation cannot see.
+        # Prior K 0 and active K 200/d_head give each active token a score near 100 (q ~ U[0, 1)), so the
+        # output is the mean V of the active tokens a query sees; V = token index + 1 makes a dropped or
+        # unmasked active token move that mean, and a max that leaves the active scores out overflows exp.
+        inputs["k_prior"] = np.zeros(inputs["k_prior"].shape, dtype=np.float32).astype(FP8_TEST_DTYPE)
+        inputs["k_active"] = np.full(inputs["k_active"].shape, 200.0 / cfg.d_head, dtype=np.float32).astype(FP8_TEST_DTYPE)
+        token_v = np.arange(1, cfg.s_active + 1, dtype=np.float32)[None, None, :, None]
+        inputs["v_active"] = np.broadcast_to(token_v, v_active.shape).astype(FP8_TEST_DTYPE)
+    return inputs
+
+
+attention_tkg_append_active_kv_configs = [
+    # Llama3-70B TP32 decode dims per rank: bs 8 folded with one KV head, 2 q heads, block 32, BF16 KV.
+    # effective block_len 4 at LNC2, so this is the PE-transpose K path.
+    pytest.param(
+        AttnTKGConfig(8, 2, 1, 1024, 1024, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True),
+        AttnTKGTestParams(),
+    ),
+    # bs 1: batch cannot shard, so s_prior stays sharded with the fewest tiles per shard.
+    pytest.param(
+        AttnTKGConfig(1, 2, 1, 1024, 1024, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True),
+        AttnTKGTestParams(),
+    ),
+    # effective block_len 8, which keeps use_dma_transpose on for the K load.
+    pytest.param(
+        AttnTKGConfig(4, 2, 1, 2048, 2048, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True),
+        AttnTKGTestParams(),
+    ),
+    # Speculative decode. s_active > 1 is the case the old contract never covered even without CP.
+    pytest.param(
+        AttnTKGConfig(4, 2, 4, 1024, 1024, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True),
+        AttnTKGTestParams(),
+    ),
+    # Pre-generated mask: `mask` is prior-only and the active mask arrives as its own input.
+    pytest.param(
+        AttnTKGConfig(4, 2, 1, 1024, 1024, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=False, qk_in_sb=True, out_in_sb=True),
+        AttnTKGTestParams(),
+        marks=pytest.mark.fast(cases=[{"use_auto_alloc": True}]),
+    ),
+    # d_head 64 reaches qk_row_tile_factor 2 under auto allocation, packing two K positions per column.
+    pytest.param(
+        AttnTKGConfig(4, 4, 1, 2048, 2048, 64, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True),
+        AttnTKGTestParams(),
+    ),
+    # Attention sink. The sink is folded into the softmax max/sum once per FA tile (or once in finalize
+    # when s_prior is sharded), and the appended tile is an extra s_prior tile INSIDE the last FA tile
+    # rather than a new FA tile, so it must not disturb that. This config is what checks it.
+    pytest.param(
+        AttnTKGConfig(4, 1, 5, 1024, 1024, 128, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True),
+        AttnTKGTestParams(test_sink=True),
+    ),
+    # FP8 KV, unpacked. The appended tile takes k_active_sb straight as a matmul stationary and stages V
+    # at the KV tile dtype, so the FP8 dequant-into-softmax-scale path has to still line up.
+    pytest.param(
+        AttnTKGConfig(4, 2, 1, 1024, 1024, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True),
+        AttnTKGTestParams(fp8_kv=True),
+    ),
+    # 32k context: the ONLY config here that turns FA tiling on. uses_flash_attention needs the
+    # per-shard s_prior above 8192, and s_prior is curr_sprior // sprior_n_prgs, so everything at or
+    # below 16384 runs with num_fa_tiles == 1 and never exercises the appended tile living on the LAST
+    # FA tile only, the buffer-size change on that tile shifting later allocations, cross-tile online
+    # softmax, interleaved FA tiles, or the "Last FA tile size >= s_active" assert. A DCP rank at 32k
+    # over CP2 sees 16384 locally, which is the case the flag exists for.
+    pytest.param(
+        AttnTKGConfig(1, 2, 1, 32768, 32768, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True),
+        AttnTKGTestParams(),
+    ),
+    # Flat KV, non-strided MM1, spec decode: the prior tail is addressable, so this pins the in-kernel
+    # mask-gating term as well as the active side.
+    pytest.param(
+        AttnTKGConfig(2, 2, 2, 512, 512, 128, 0, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True),
+        AttnTKGTestParams(),
+        marks=pytest.mark.fast(cases=[{"use_auto_alloc": True}]),
+    ),
+    # Packed FP8 with a sliding window, and batch-sharded rather than s_prior-sharded at LNC2. Covers
+    # three things the configs above do not: the packed K layout, the SWA prior mask (which the append
+    # must leave without an active section), and both NCs owning active tokens at once.
+    pytest.param(
+        AttnTKGConfig(2, 8, 5, 256, 256, 128, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True, fp8_packed=True),
+        AttnTKGTestParams(fp8_kv=True, sliding_window=128),
+    ),
+    # Strided-MM1 flat KV with fused RoPE: the flat layout attention_block_tkg emits.
+    pytest.param(
+        AttnTKGConfig(4, 1, 5, 1024, 2048, 128, 0, tp_k_prior=True, use_pos_id=True, fuse_rope=True),
+        AttnTKGTestParams(),
+    ),
+    # d_head 256: two d tiles in the appended MM1 and MM2.
+    pytest.param(
+        AttnTKGConfig(4, 1, 1, 2048, 2048, 256, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True),
+        AttnTKGTestParams(),
+    ),
+    # QK-swap (Q stationary, K moving), spec decode: s_active_qh 32 fills one column tile per batch.
+    pytest.param(
+        AttnTKGConfig(8, 8, 4, 2048, 2048, 128, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True),
+        AttnTKGTestParams(),
+        marks=pytest.mark.fast(cases=[{"lnc": 2, "use_auto_alloc": True}]),
+    ),
+    # QK-swap with packed columns: s_active_qh 8, so four batches share each 32-wide column tile.
+    pytest.param(
+        AttnTKGConfig(32, 8, 1, 1024, 1024, 128, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True),
+        AttnTKGTestParams(),
+    ),
+    # QK-swap with a pre-generated mask: active_mask goes (batch, head, query) on partitions, key on the free axis.
+    pytest.param(
+        AttnTKGConfig(8, 8, 4, 2048, 2048, 128, 16, tp_k_prior=True, strided_mm1=False, use_pos_id=False, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True),
+        AttnTKGTestParams(),
+    ),
+    # QK-swap with packed FP8, d_head 64 row tiling and a sliding window.
+    pytest.param(
+        AttnTKGConfig(4, 16, 8, 2048, 2048, 64, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, k_out_in_sb=True, out_in_sb=True, fp8_packed=True),
+        AttnTKGTestParams(fp8_kv=True, sliding_window=128),
+    ),
+]
+
+
+# Perf A/B pairs for append_active_kv. Both arms take identical dims, block table, mask kind and
+# sequence_lengths, so the only difference between them is the appended s_prior tile. The append adds
+# no HBM traffic (k_active/v_active are already in SBUF), so what these measure is whether the extra
+# compute fits in the KV-DMA shadow of a bandwidth-bound decode.
+attention_tkg_append_perf_configs = [
+    # Llama3-70B TP32 / DCP2 decode at SL2048: the kernel sees cap_local 1024 per DCP rank.
+    AttnTKGConfig(8, 2, 1, 1024, 1024, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True),
+    # bs 1 is the worst relative case: batch cannot shard, so s_prior stays sharded with the fewest
+    # tiles per shard and the appended tile is the largest fraction of the work.
+    AttnTKGConfig(1, 2, 1, 1024, 1024, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True),
+    # Twice the context: the appended tile is a smaller fraction, and effective block_len 8 keeps the
+    # K load on the DMA-transpose path.
+    AttnTKGConfig(8, 2, 1, 2048, 2048, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True),
+]
+
+
 attention_tkg_slow_configs = [
     # Without block KV (b_l=0), b=4, q=1
     [AttnTKGConfig(4, 1, 5, 16640, 16640, 128, 0, use_pos_id=True, fuse_rope=True), AttnTKGTestParams()],
@@ -1185,6 +1409,104 @@ class TestAttentionTkgKernel:
     ):
         compiler_args = CompilerArgs(logical_nc_config=lnc, platform_target=platform_target)
         run_attention_tkg_test(test_manager=test_manager, compiler_args=compiler_args, cfg=attn_cfg, **asdict(test_cfg))
+
+    @pytest.mark.parametrize("use_auto_alloc", [False, True], ids=["manualalloc", "autoalloc"])
+    @pytest.mark.parametrize("lnc", [1, 2])
+    @pytest.mark.parametrize("attn_cfg, test_cfg", attention_tkg_append_active_kv_configs, ids=cfg_repr)
+    def test_attn_tkg_append_active_kv(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        attn_cfg: AttnTKGConfig,
+        test_cfg: AttnTKGTestParams,
+        lnc: int,
+        use_auto_alloc: bool,
+    ):
+        """The append on a full window, with V isolated at the append boundary.
+
+        The reference appends, run_attention_tkg_test asserts the kernel derived the append too, and the
+        isolated V makes a dropped or misplaced active token fail by far more than tolerance.
+        """
+        # sequence_lengths counts prior content + the active tokens, so this fills the window.
+        compiler_args = CompilerArgs(logical_nc_config=lnc, platform_target=platform_target)
+        run_attention_tkg_test(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            cfg=attn_cfg,
+            append_active_kv=True,
+            sequence_lengths=[attn_cfg.curr_sprior + attn_cfg.s_active] * attn_cfg.bs,
+            input_transform=_isolate_append_boundary_v,
+            **asdict(replace(test_cfg, use_auto_alloc=use_auto_alloc)),
+        )
+
+    @pytest.mark.fast
+    def test_attn_tkg_append_active_mask_rejected_when_append_unavailable(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+    ):
+        """A supplied active_mask on a config that cannot append (here: DBG_TENSORS) must fail at trace time.
+
+        The caller's `mask` is then prior-only, so falling back to the tail overwrite would mask the active
+        tokens with prior validity bits.
+        """
+        cfg = AttnTKGConfig(
+            4, 2, 1, 1024, 1024, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=False, qk_in_sb=True
+        )
+        compiler_args = CompilerArgs(logical_nc_config=1, platform_target=platform_target)
+        # The negative-test harness accepts any kernel validation error, so record which check failed.
+        failed_checks: list = []
+        real_kernel_assert = tkg.kernel_assert
+
+        def _recording_kernel_assert(condition, error_text):
+            if not condition:
+                failed_checks.append(error_text)
+            real_kernel_assert(condition, error_text)
+
+        with mock.patch.object(tkg, "kernel_assert", _recording_kernel_assert):
+            run_attention_tkg_test(
+                test_manager=test_manager,
+                compiler_args=compiler_args,
+                cfg=cfg,
+                append_active_kv=True,
+                is_negative_test_case=True,
+                **asdict(AttnTKGTestParams(DBG=True)),
+            )
+        assert any("active_mask was supplied" in text for text in failed_checks), (
+            f"expected the active_mask rejection, got {failed_checks}"
+        )
+
+    @pytest.mark.parametrize("use_auto_alloc", [False, True], ids=["manualalloc", "autoalloc"])
+    @pytest.mark.parametrize("append_active_kv", [False, True], ids=["overwrite", "append"])
+    @pytest.mark.parametrize("attn_cfg", attention_tkg_append_perf_configs, ids=cfg_repr)
+    def test_attn_tkg_append_active_kv_perf(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        attn_cfg: AttnTKGConfig,
+        append_active_kv: bool,
+        use_auto_alloc: bool,
+    ):
+        """Cost of append_active_kv, as the paired difference against the tail overwrite.
+
+        Both arms run at sequence_lengths == curr_sprior, which the overwrite arm accepts and which
+        leaves the append arm nothing extra to do, so the comparison isolates the appended tile rather
+        than a different amount of live context. Read the cycle count and ActiveInferenceTime the
+        metrics collector records; a single pair is not a result, so run the selection several times
+        and compare the spread within an arm against the difference between arms.
+        """
+        compiler_args = CompilerArgs(logical_nc_config=2, platform_target=platform_target)
+        # The kernel derives the append, so the overwrite arm is forced through its own fallback.
+        force_overwrite = mock.patch.object(tkg, "_append_active_kv_unsupported_reason", return_value="overwrite arm")
+        with contextlib.nullcontext() if append_active_kv else force_overwrite:
+            run_attention_tkg_test(
+                test_manager=test_manager,
+                compiler_args=compiler_args,
+                cfg=attn_cfg,
+                append_active_kv=append_active_kv,
+                sequence_lengths=[attn_cfg.curr_sprior] * attn_cfg.bs,
+                **asdict(AttnTKGTestParams(use_auto_alloc=use_auto_alloc)),
+            )
 
     def test_attn_tkg_unpacked_mixed32k8k_lnc2_d64_baseline(
         self,
@@ -1552,11 +1874,16 @@ attention_tkg_dynamic_fa_configs = [
     [AttnTKGConfig(1, 8, 1, 131072, 131072, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True), 65536],
     # Odd values (not tile-aligned, tests ceil behavior)
     [AttnTKGConfig(1, 8, 1, 131072, 131072, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True), 16385],
-    pytest.param(AttnTKGConfig(1, 8, 1, 131072, 131072, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True), 30000, marks=pytest.mark.fast),
+    pytest.param(AttnTKGConfig(1, 8, 1, 131072, 131072, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True), 30000, marks=pytest.mark.fast(cases=[{"lnc": 2}])),
     # bs=2 variants
     [AttnTKGConfig(2, 8, 1, 131072, 131072, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True), 4096],
     [AttnTKGConfig(2, 8, 1, 131072, 131072, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True), 24576],
     [AttnTKGConfig(2, 8, 1, 131072, 131072, 128, 32, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True), 131072],
+    # block_len > 64: the block table is resized, and each dynamic tile must read its own blocks
+    pytest.param(AttnTKGConfig(1, 8, 1, 131072, 131072, 128, 128, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True), 24576, marks=pytest.mark.fast(cases=[{"lnc": 1}])),
+    [AttnTKGConfig(2, 8, 1, 131072, 131072, 128, 128, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True), 65536],
+    [AttnTKGConfig(1, 8, 1, 131072, 131072, 128, 256, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True), 30000],
+    [AttnTKGConfig(2, 8, 1, 131072, 131072, 128, 256, tp_k_prior=True, strided_mm1=False, use_pos_id=True, qk_in_sb=True, out_in_sb=True), 131072],
 ]
 # fmt: on
 

@@ -21,7 +21,7 @@ with lightweight tensor stubs, without a kernel trace.
 
 import nki.language as nl
 import pytest
-from nkilib_src.nkilib.core.mlp.mlp_parameters import (
+from nkilib.core.mlp.mlp_parameters import (
     MLPParameters,
     get_T_from_hidden_input,
 )

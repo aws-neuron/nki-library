@@ -21,10 +21,15 @@ import nki.language as nl
 from nki.collectives import ReplicaGroup
 
 from ...core.attention.attention_cte import (
+    _K_TILE_SIZE as _K_TILE_SZ,
+)
+from ...core.attention.attention_cte import (
     _MIN_SEQLEN_FOR_LNC2_SHARDING,
-    _Q_GRP_SZ,
     _SEQLEN_SHARDING_SPLIT_FACTOR_DEFAULT,
     attention_cte,
+)
+from ...core.attention.attention_cte import (
+    _Q_GROUP_SIZE as _Q_GRP_SZ,
 )
 from ...core.utils.kernel_assert import kernel_assert
 from ...core.utils.kernel_helpers import div_ceil
@@ -888,6 +893,7 @@ def ring_attention_spmd_fwd(
     tp_k: bool = False,
     bound_min: nl.NkiTensor = None,
     bound_max: nl.NkiTensor = None,
+    out_dtype: nki.dtype = None,
 ):
     """
     Ring attention forward using attention_cte with HBM I/O.
@@ -929,6 +935,9 @@ def ring_attention_spmd_fwd(
         striped_input (bool): Whether input is striped (requires use_causal_mask=True).
         training (bool): Whether to output LSE for backward pass. Default: False.
         lse_dtype (nki.dtype): Data type for the LSE output tensor. Default: nl.float32.
+        out_dtype (nki.dtype): Data type of the attention output. Default: q.dtype. The output is
+            normalized in float32 and cast only at the store, so nl.float32 costs no extra compute;
+            use it for training, where ring_attention_bwd forms rowsum(dy * o) from this tensor.
         tp_q (bool): Query tensor transpose flag. When True, q is in non-transposed layout
             (batch, seqlen, d) and attention_cte will transpose internally via dma_transpose.
             When False (default), q must be pre-transposed to (batch, d, seqlen).
@@ -1023,7 +1032,7 @@ def ring_attention_spmd_fwd(
     v = v.reshape((bs, seqlen, d))
 
     # Final output tensors
-    o = nl.ndarray((bs, seqlen, d), dtype=q.dtype, buffer=nl.shared_hbm)
+    o = nl.ndarray((bs, seqlen, d), dtype=out_dtype or q.dtype, buffer=nl.shared_hbm)
     lse = None
     if training:
         lse = nl.ndarray(
@@ -1121,7 +1130,22 @@ def ring_attention_spmd_fwd(
     With skip_output_normalization=True, returns unnormalized output and raw S.
     Outputs are in shared_hbm. For LNC2 odd bs, the remainder batch is
     seqlen-sharded across NCs — core barrier needed before reduction.
+
+    Step 0 attends to the local K/V, whose causal mask is the plain diagonal on
+    every rank (cp_offset 0). With contiguous input, the CP mask makes
+    attention_cte compute every K tile, while plain causal attention skips the
+    tiles above the diagonal, of which there are none with a single K tile.
+    Striped input already skips them in CP mode. The LNC2 remainder batch keeps
+    the CP call, whose 50/50 Q split the reduction below mirrors.
     """
+    plain_causal_step0 = (
+        use_causal_mask
+        and not striped_input
+        and not is_sequence_packed
+        and seqlen > _K_TILE_SZ
+        and not (has_remainder and seqlen >= _MIN_SEQLEN_FOR_LNC2_SHARDING)
+    )
+    use_cp_step0 = use_causal_mask and not plain_causal_step0
     o_prev, neg_max_prev, sum_prev = attention_cte(
         q,
         k,
@@ -1132,8 +1156,8 @@ def ring_attention_spmd_fwd(
         tp_k=tp_k,
         tp_out=False,
         cache_softmax=True,
-        cp_offset=cp_offset_hbm[:, 0:1] if use_causal_mask else None,
-        global_cp_deg=num_workers if use_causal_mask else None,
+        cp_offset=cp_offset_hbm[:, 0:1] if use_cp_step0 else None,
+        global_cp_deg=num_workers if use_cp_step0 else None,
         cp_striped_input=striped_input,
         skip_output_normalization=True,
         bound_min=bound_min,

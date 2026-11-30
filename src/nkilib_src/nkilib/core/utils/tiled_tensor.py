@@ -20,8 +20,6 @@ element of the TiledTensor represents a tile in the base tensor. TiledTensor
 is fully interoperable with NkiTensor.
 """
 
-from typing import Tuple
-
 import nki.language as nl
 
 
@@ -62,22 +60,22 @@ class TiledTensor(nl.NKIObject):
     # The source tensor wrapped as a NkiTensor for uniform handling
     _source_view: nl.NkiTensor
     # The logical shape of the source tensor (used for tile boundary clipping)
-    _source_shape: Tuple[int, ...]
+    _source_shape: tuple[int, ...]
     # The tile size for each source dimension (one entry per source dim)
-    _tile_size: Tuple[int, ...]
+    _tile_size: tuple[int, ...]
     # The original grid shape at construction time (one entry per source dim),
     # used to unravel flat tile indices back to per-source-dim coordinates
-    _full_grid_shape: Tuple[int, ...]
+    _full_grid_shape: tuple[int, ...]
     # The current grid shape after select/slice/reshape_dim/etc. operations
-    _grid_shape: Tuple[int, ...]
+    _grid_shape: tuple[int, ...]
     # Strides in flat tile-index space, mirroring NkiTensor's stride model;
     # grid_strides[i] is the flat-index step when advancing one position in grid dim i
-    _grid_strides: Tuple[int, ...]
+    _grid_strides: tuple[int, ...]
     # Offset into the flat tile-index space (the flat index of the first selected tile)
     _grid_offset: int
     # Maps each current grid dimension to its originating source dimension index;
     # -1 indicates a virtual dim (from expand_dim) or mixed dim (from flatten across source dims)
-    _dim_map: Tuple[int, ...]
+    _dim_map: tuple[int, ...]
     # The dtype of the source tensor (may change via reinterpret_cast)
     _dtype: object
 

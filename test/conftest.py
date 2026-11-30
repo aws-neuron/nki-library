@@ -19,6 +19,8 @@ options, fixtures, and hooks.  This conftest adds nkilib-internal behavior only.
 
 from __future__ import annotations
 
+import functools
+import importlib.util
 import json
 import logging
 import os
@@ -54,7 +56,6 @@ from .utils.common_dataclasses import (
     PYTEST_XDIST_WORKER_ENV,
     HostProvisioningMode,
     HostProvisioningResult,
-    NKICompilationMode,
     Platforms,
     TargetHost,
     TraceMode,
@@ -68,8 +69,10 @@ from .utils.feature_flag_helper import (
     get_feature_flag,
     resolve_base_output_directory,
 )
+from .utils.fetched_weights import FETCHED_WEIGHT_BINDING_KEY, resolve_fetched_weight
 from .utils.host_management import HostManager
 from .utils.host_state import OwnerHostStateStore
+from .utils.kernel_library import FORCE_BUNDLED_ENV_VAR, STANDALONE_NAME, ConfigWarnings, resolve_kernel_library
 from .utils.memory_monitor import ProcessTreeMemoryMonitor
 from .utils.metrics_collector import (
     IMetricsCollector,
@@ -82,6 +85,7 @@ from .utils.pytest_plugin import (
     CONTROLLER_SETUP_COLLECTOR_KEY,
     QOR_SESSION_ID_KEY,
     SESSION_CONTEXT_KEY,
+    add_junit_property,
     apply_host_provisioning_result,
     get_platform_targets,
     is_recoverable_run,
@@ -107,6 +111,30 @@ from .utils.sqs_emitter import SQSEmitter
 _RNG_SEED_ENV_KEY = "NEURON_PYTHONHASHSEED"
 if is_xdist_worker() and _RNG_SEED_ENV_KEY not in os.environ:
     os.environ[_RNG_SEED_ENV_KEY] = "0"
+
+# Module that registers extra pytest plugins; present only in internal checkouts.
+_PRIVATE_PLUGINS = ".utils.private_pytest_plugins"
+
+
+def _register_private_plugins(pluginmanager: pytest.PytestPluginManager) -> None:
+    """Register the extra pytest plugins this checkout provides, if any.
+
+    The module that registers them is found with ``find_spec`` rather than a guarded import, so an ``ImportError``
+    raised inside it propagates instead of passing for an absent module.
+    """
+    if importlib.util.find_spec(_PRIVATE_PLUGINS, package=__package__) is None:
+        return
+    importlib.import_module(_PRIVATE_PLUGINS, package=__package__).register(pluginmanager)
+
+
+@pytest.hookimpl(specname="pytest_addoption")
+def pytest_register_private_plugins(pluginmanager: pytest.PytestPluginManager) -> None:
+    """Register the extra plugins while options are declared, so that their options are accepted.
+
+    This is a second implementation of the hook rather than a parameter of ``pytest_addoption``, which stays callable
+    with a parser alone.
+    """
+    _register_private_plugins(pluginmanager)
 
 
 def pytest_addoption(parser):
@@ -303,7 +331,7 @@ def host_manager(request: pytest.FixtureRequest) -> HostManager:
 
 @pytest.fixture(scope="session")
 def session_trace_mode(request: pytest.FixtureRequest) -> TraceMode:
-    """Session-wide trace mode from CLI flags. Individual tests may override via markers."""
+    """Session-wide trace mode from CLI flags. Markers override it only when --test-mode is not given."""
     return resolve_session_trace_mode(request.config)
 
 
@@ -350,19 +378,30 @@ def test_manager(
 
     dice_endpoint = os.environ.get("DICE_ENDPOINT")
     if dice_endpoint:
-        from .utils.container_service_private import DiceOrchestrator
+        # The container service re-dumps every input as a .npy file, which would write out the stand-ins of the
+        # stored arguments and ignore the store, so a test bound to a store cannot run on it.
+        if request.node.stash.get(FETCHED_WEIGHT_BINDING_KEY, None) is not None:
+            reason = "fetched weights are not supported by the container-service inference backend"
+            pytest.fail(reason)
 
-        return DiceOrchestrator(
+        from .utils.container_service_private import dice_kernel_backend_factory
+        from .utils.kernel_options import KernelOptions
+        from .utils.test_orchestrator import Orchestrator
+
+        options = KernelOptions.from_config(
+            request.config,
+            perf_analysis_enabled=perf_analysis_enabled,
+            hw_profile_enabled=hw_profile_enabled,
+            fetched_weight=None,
+        )
+        return Orchestrator(
             request.config,
             trace_mode,
             host_manager,
             collector,
-            perf_analysis_enabled=perf_analysis_enabled,
-            hw_profile_enabled=hw_profile_enabled,
+            dice_kernel_backend_factory(options, dice_endpoint=dice_endpoint),
+            record_property=functools.partial(add_junit_property, request.node),
             kernel_name=kernel_name,
-            dice_endpoint=dice_endpoint,
-            nki_compilation_mode=NKICompilationMode[get_feature_flag(request.config, "nki_compilation_mode")],
-            compile_mode=get_feature_flag(request.config, "compile_mode"),
         )
 
     return make_test_manager(
@@ -373,6 +412,10 @@ def test_manager(
         perf_analysis_enabled=perf_analysis_enabled,
         hw_profile_enabled=hw_profile_enabled,
         kernel_name=kernel_name,
+        record_property=functools.partial(add_junit_property, request.node),
+        fetched_weight=resolve_fetched_weight(
+            request.node, collector, profile=get_feature_flag(request.config, "aws_profile")
+        ),
     )
 
 
@@ -631,7 +674,35 @@ def _setup_host_state(config: Config, profile: str | None) -> None:
     state_store.reset()
 
 
+def _require_nkilib_to_be_the_standalone_package(config: ConfigWarnings) -> None:
+    """Stop the session when ``nkilib`` is not the standalone package, unless the bundled copy is forced.
+
+    The tests import the kernel library as ``nkilib``, and the copy of nkilib bundled in neuronx-cc
+    loads the standalone package in its place. If it did not, the tests would silently run the
+    bundled kernels.
+    """
+    library = resolve_kernel_library()
+    if library.forced_bundled:
+        if library.is_standalone:
+            raise pytest.UsageError(
+                f"{FORCE_BUNDLED_ENV_VAR} is set, but nkilib already resolved to the standalone package at "
+                f"{library.path}. Set it before Python starts to test the kernels bundled in neuronx-cc."
+            )
+        config.issue_config_time_warning(pytest.PytestConfigWarning(library.describe()), stacklevel=2)
+        return
+    if library.is_standalone:
+        return
+    raise pytest.UsageError(
+        f"The tests import the kernel library as nkilib, which resolved to {library.path} instead of the "
+        f"standalone package {STANDALONE_NAME}. neuronx-cc 2.26 and later load {STANDALONE_NAME} in place "
+        f"of their bundled copy when it is importable. Make it importable, or set {FORCE_BUNDLED_ENV_VAR}=1 "
+        "to test the bundled kernels on purpose."
+    )
+
+
 def pytest_configure(config: Config):
+    _require_nkilib_to_be_the_standalone_package(config)
+
     # Set env var early so model_config modules see it at import time during collection
     if get_feature_flag(config, "skip_model_tests", False):
         os.environ["SKIP_MODEL_TESTS"] = "1"

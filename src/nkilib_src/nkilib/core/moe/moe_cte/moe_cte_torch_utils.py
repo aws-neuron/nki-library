@@ -19,6 +19,9 @@ import torch.nn.functional as F
 
 from ...utils.common_types import ActFnType
 
+# Scale applied to x inside the sigmoid of the Swish activation: x * sigmoid(1.702 * x)
+_SWISH_SIGMOID_SCALE = 1.702
+
 
 def torch_act_fn(x: torch.Tensor, act_fn: ActFnType) -> torch.Tensor:
     """Apply activation function to tensor.
@@ -37,7 +40,7 @@ def torch_act_fn(x: torch.Tensor, act_fn: ActFnType) -> torch.Tensor:
     elif act_fn == ActFnType.GELU_Tanh_Approx:
         return F.gelu(x, approximate="tanh")
     elif act_fn == ActFnType.Swish:
-        return x * torch.sigmoid(1.702 * x)
+        return x * torch.sigmoid(_SWISH_SIGMOID_SCALE * x)
     elif act_fn == ActFnType.SquaredReLU:
         return torch.pow(F.relu(x), 2)
     else:

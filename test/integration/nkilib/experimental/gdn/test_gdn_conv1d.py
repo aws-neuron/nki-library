@@ -17,8 +17,8 @@ import neuron_dtypes as dt
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.gdn.gdn_conv1d import gdn_conv1d_decode, gdn_conv1d_prefill
-from nkilib_src.nkilib.experimental.gdn.gdn_conv1d_torch import (
+from nkilib.experimental.gdn.gdn_conv1d import gdn_conv1d_decode, gdn_conv1d_prefill
+from nkilib.experimental.gdn.gdn_conv1d_torch import (
     gdn_conv1d_decode_torch_ref,
     gdn_conv1d_prefill_torch_ref,
 )
@@ -79,15 +79,14 @@ class TestGdnConv1d:
     _DECODE_ABBREVS = {"batch": "b", "conv_dim": "c", "kernel_width": "k", "dtype": "dt"}
 
     prefill_cases = [
-        (1, 256, 8, 4, nl.bfloat16),
+        pytest.param(1, 256, 8, 4, nl.bfloat16, marks=pytest.mark.fast),
         (2, 1024, 16, 4, nl.bfloat16),
     ]
     decode_cases = [
-        (1, 256, 4, nl.bfloat16),
+        pytest.param(1, 256, 4, nl.bfloat16, marks=pytest.mark.fast),
         (2, 1024, 4, nl.bfloat16),
     ]
 
-    @pytest.mark.fast
     @pytest_parametrize(_PREFILL_PARAMS, prefill_cases, abbrevs=_PREFILL_ABBREVS)
     def test_prefill(
         self, test_manager: Orchestrator, platform_target: Platforms, batch, conv_dim, seqlen, kernel_width, dtype
@@ -110,7 +109,6 @@ class TestGdnConv1d:
             output_tensor_descriptor=outputs,
         ).run_test(test_config=None, compiler_args=CompilerArgs(platform_target=platform_target), rtol=2e-2, atol=2e-2)
 
-    @pytest.mark.fast
     @pytest_parametrize(_DECODE_PARAMS, decode_cases, abbrevs=_DECODE_ABBREVS)
     def test_decode(self, test_manager: Orchestrator, platform_target: Platforms, batch, conv_dim, kernel_width, dtype):
         def inputs(test_config, input_tensor_def=None):

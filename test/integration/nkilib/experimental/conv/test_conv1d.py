@@ -19,9 +19,9 @@ from typing import Optional, final
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils.common_types import ActFnType
-from nkilib_src.nkilib.experimental.conv.conv1d import conv1d
-from nkilib_src.nkilib.experimental.conv.conv1d_torch import conv1d_torch_ref
+from nkilib.core.utils.common_types import ActFnType
+from nkilib.experimental.conv.conv1d import conv1d
+from nkilib.experimental.conv.conv1d_torch import conv1d_torch_ref
 
 from test.integration.nkilib.utils.tensor_generators import gaussian_tensor_generator
 from test.utils.common_dataclasses import CompilerArgs, Platforms
@@ -166,6 +166,28 @@ CONV1D_WHISPER_PARAMS = [
 CONV1D_ALL_PARAMS = CONV1D_BASIC_PARAMS + CONV1D_WHISPER_PARAMS
 # fmt: on
 
+# Rows of CONV1D_BASIC_PARAMS that carry the fast mark in test_conv1d_basic.
+_FAST_CONV1D_BASIC_PARAMS = frozenset(
+    {
+        (1, 48, 64, 128, 100, 1, 1, 1, 1, True, None, False, nl.float32),
+        (1, 64, 128, 150, 5, 2, 4, 6, 2, False, ActFnType.SiLU, False, nl.float32),
+        (1, 128, 256, 200, 5, 2, 2, 2, 1, True, ActFnType.GELU, True, nl.float32),
+        (1, 16, 32, 20, 3, 1, 0, 0, 1, False, None, False, nl.bfloat16),
+        (1, 64, 128, 100, 5, 1, 2, 2, 1, True, ActFnType.GELU, False, nl.bfloat16),
+    }
+)
+
+# Row of CONV1D_WHISPER_PARAMS that carries the fast mark in test_conv1d_whisper.
+_FAST_CONV1D_WHISPER_PARAMS = frozenset(
+    {
+        (2, 384, 384, 1500, 3, 2, 1, 1, 1, True, ActFnType.GELU, False, nl.float32),
+    }
+)
+_FAST_CONV1D_WHISPER_MARKS = [
+    pytest.mark.fast,
+    pytest.mark.keep_fast(reason="only fast conv1d row with B>1 and multiple C_in, C_out and L_out tiles"),
+]
+
 
 @pytest_test_metadata(name="Conv1D")
 @pytest_marks(["conv", "conv1d"])
@@ -173,8 +195,14 @@ CONV1D_ALL_PARAMS = CONV1D_BASIC_PARAMS + CONV1D_WHISPER_PARAMS
 class TestConv1DKernel:
     """Test class for Conv1D kernel validation using UnitTestFramework."""
 
-    @pytest.mark.fast
-    @pytest_parametrize(CONV1D_PARAM_NAMES, CONV1D_BASIC_PARAMS, abbrevs=_ABBREVS)
+    @pytest_parametrize(
+        CONV1D_PARAM_NAMES,
+        [
+            pytest.param(*params, marks=pytest.mark.fast) if params in _FAST_CONV1D_BASIC_PARAMS else params
+            for params in CONV1D_BASIC_PARAMS
+        ],
+        abbrevs=_ABBREVS,
+    )
     def test_conv1d_basic(
         self,
         test_manager: Orchestrator,
@@ -212,8 +240,14 @@ class TestConv1DKernel:
             dtype=dtype,
         )
 
-    @pytest.mark.fast
-    @pytest_parametrize(CONV1D_PARAM_NAMES, CONV1D_WHISPER_PARAMS, abbrevs=_ABBREVS)
+    @pytest_parametrize(
+        CONV1D_PARAM_NAMES,
+        [
+            pytest.param(*params, marks=_FAST_CONV1D_WHISPER_MARKS) if params in _FAST_CONV1D_WHISPER_PARAMS else params
+            for params in CONV1D_WHISPER_PARAMS
+        ],
+        abbrevs=_ABBREVS,
+    )
     def test_conv1d_whisper(
         self,
         test_manager: Orchestrator,

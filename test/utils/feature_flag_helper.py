@@ -98,6 +98,16 @@ def resolve_ssh_config_path(config: OptionLookup) -> str:
     return os.path.expanduser(get_feature_flag(config, "ssh_config_path", "~/.ssh/config"))
 
 
+def resolve_neuron_binary_path(config: OptionLookup, binary: str) -> str:
+    """The path of the Neuron tool ``binary``: in ``--neuron-tools-bin-path`` when that is an absolute directory, else
+    the bare name, which is looked up on the PATH."""
+    neuron_base_binary_path: str = get_feature_flag(config, "neuron_tools_bin_path")
+    if os.path.isabs(neuron_base_binary_path):
+        return os.path.join(neuron_base_binary_path, binary)
+    else:
+        return binary  # assume that binary is going to be inside PATH
+
+
 def get_platform_targets(config: OptionLookup) -> list[Platforms]:
     """Return the list of target platforms from CLI (or default to [TRN2])."""
     valid_names = [p.value for p in Platforms]

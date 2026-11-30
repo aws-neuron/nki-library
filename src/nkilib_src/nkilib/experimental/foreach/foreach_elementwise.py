@@ -185,9 +185,11 @@ def _tensor_reciprocal_kernel_body(
         t2 = nl.ndarray((P_MAX, masked_f), dtype=data2.dtype, buffer=nl.sbuf)
         nisa.dma_copy(t1, data1.ap([[masked_f, P_MAX], [1, masked_f]], offset))
         nisa.dma_copy(t2, data2.ap([[masked_f, P_MAX], [1, masked_f]], offset))
-        nisa.reciprocal(t2, t2)
+        # The reciprocal runs on the Scalar Engine: on the Vector Engine it made that engine the bottleneck of the loop
+        recip = nl.ndarray((P_MAX, masked_f), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.activation(dst=recip, op=nl.reciprocal, data=t2)
         res = nl.ndarray((P_MAX, masked_f), dtype=data1.dtype, buffer=nl.sbuf)
-        nisa.tensor_tensor(res, t1, t2, nl.multiply)
+        nisa.tensor_tensor(res, t1, recip, nl.multiply)
         nisa.dma_copy(out_hbm.ap([[masked_f, P_MAX], [1, masked_f]], offset), res)
     if tail > 0:
         tail_offset = core_base + core_n_aligned
@@ -531,9 +533,11 @@ def addcdiv_kernel(
         nisa.dma_copy(t0, data.ap([[masked_f, P_MAX], [1, masked_f]], offset))
         nisa.dma_copy(t1, data1.ap([[masked_f, P_MAX], [1, masked_f]], offset))
         nisa.dma_copy(t2, data2.ap([[masked_f, P_MAX], [1, masked_f]], offset))
-        nisa.reciprocal(t2, t2)
-        nisa.tensor_tensor(t1, t1, t2, nl.multiply)
-        nisa.tensor_scalar(t1, t1, nl.multiply, value_sb)
+        # The reciprocal runs on the Scalar Engine (on the Vector Engine it made that engine the bottleneck of the
+        # loop); the Vector Engine computes (data1 * value) * recip, then adds data
+        recip = nl.ndarray((P_MAX, masked_f), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.activation(dst=recip, op=nl.reciprocal, data=t2)
+        nisa.scalar_tensor_tensor(dst=t1, data=t1, op0=nl.multiply, operand0=value_sb, op1=nl.multiply, operand1=recip)
         nisa.tensor_tensor(t0, t0, t1, nl.add)
         nisa.dma_copy(out_hbm.ap([[masked_f, P_MAX], [1, masked_f]], offset), t0)
     if tail > 0:

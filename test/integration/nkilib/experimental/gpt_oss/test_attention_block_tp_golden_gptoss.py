@@ -41,8 +41,8 @@ import pytest
 import torch
 import torch.distributed as dist
 from nki.collectives import ReplicaGroup
-from nkilib_src.nkilib.experimental.collectives.distributed_adapter import get_pg
-from nkilib_src.nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.attention_block_tp import (
+from nkilib.experimental.collectives.distributed_adapter import get_pg
+from nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.attention_block_tp import (
     attention_block_tp_kernel,
 )
 
@@ -220,7 +220,6 @@ _KERNEL_KEYS = (
 @pytest_test_metadata(name="GPT-OSS Attention TP vs golden - collectives")
 @pytest_marks(["collectives"])
 @pytest.mark.high_rank
-@pytest.mark.skip_simulation
 class TestAttentionBlockTpGolden:
     """TP8 attention+collectives validated directly against the HF golden (LNC=1)."""
 

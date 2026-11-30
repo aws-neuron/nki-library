@@ -16,16 +16,16 @@
 import ml_dtypes
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.neurotile.examples._02_matmul import (
+from nkilib.experimental.neurotile.examples._02_matmul import (
     _01_matmul_patterns as patterns_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._02_matmul import (
+from nkilib.experimental.neurotile.examples._02_matmul import (
     _01_matmul_patterns_torch as patterns_refs,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._02_matmul import (
+from nkilib.experimental.neurotile.examples._02_matmul import (
     _02_matmul_coalesced as coalesced_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._02_matmul import (
+from nkilib.experimental.neurotile.examples._02_matmul import (
     _02_matmul_coalesced_torch as coalesced_refs,
 )
 
@@ -155,8 +155,7 @@ class TestNeurotileMatmulCoalescedStreamed:
     """K-streamed coalesced matmul (matmul_coalesced_streamed), block-aligned
     and remainder (non-block-aligned M and N) shapes."""
 
-    @pytest.mark.fast
-    @pytest.mark.parametrize("variant", ["aligned", "remainder"])
+    @pytest.mark.parametrize("variant", ["aligned", pytest.param("remainder", marks=pytest.mark.fast)])
     def test_matmul_coalesced_streamed(self, test_manager, platform_target, variant):
         shape = _STREAMED_SHAPES[variant]
         framework = UnitTestFramework(

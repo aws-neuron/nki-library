@@ -14,8 +14,6 @@
 
 """RoPE kernel for HuggingFace tensor layout [batch, heads, seq, head_dim]."""
 
-from typing import Optional, Tuple
-
 import nki
 import nki.isa as nisa
 import nki.language as nl
@@ -32,16 +30,17 @@ def rope_hf(
     k: nl.NkiTensor,
     q_out: nl.NkiTensor,
     k_out: nl.NkiTensor,
-    cos: Optional[nl.NkiTensor] = None,
-    sin: Optional[nl.NkiTensor] = None,
-    rope_cache: Optional[nl.NkiTensor] = None,
+    cos: nl.NkiTensor | None = None,
+    sin: nl.NkiTensor | None = None,
+    rope_cache: nl.NkiTensor | None = None,
     backward: bool = False,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Apply Rotary Position Embedding (RoPE) to query and key tensors using HuggingFace layout.
 
     This kernel uses tensor layout [batch, heads, seq, head_dim], common in HuggingFace
     models (e.g., Llama). Optimized for seq_len divisible by 128 * num_lnc_shards.
+    TODO: Specify intended usage range
 
     Dimensions:
         batch_size: Batch size
@@ -89,7 +88,7 @@ def rope_hf(
                     k_out[batch_id, head_id, seq_start:seq_end] = rotate(k_tile, cos_tile, sin_tile)
     """
     _, num_shards, shard_id = get_verified_program_sharding_info()
-    _validate_apply_rope_inputs(q, k, cos, sin, rope_cache, num_shards)
+    _validate_apply_rope_inputs(q=q, k=k, cos=cos, sin=sin, rope_cache=rope_cache, num_shards=num_shards)
 
     batch_size, _, seq_len, head_dim = q.shape
 
@@ -126,8 +125,24 @@ def rope_hf(
             nisa.dma_copy(cos_tile, cos_ap_src)
             nisa.dma_copy(sin_tile, sin_ap_src)
 
-            _apply_rope_all_heads(q, q_out, cos_tile, sin_tile, batch_id, seq_start, backward)
-            _apply_rope_all_heads(k, k_out, cos_tile, sin_tile, batch_id, seq_start, backward)
+            _apply_rope_all_heads(
+                x=q,
+                x_out=q_out,
+                cos_tile=cos_tile,
+                sin_tile=sin_tile,
+                batch_id=batch_id,
+                seq_start=seq_start,
+                backward=backward,
+            )
+            _apply_rope_all_heads(
+                x=k,
+                x_out=k_out,
+                cos_tile=cos_tile,
+                sin_tile=sin_tile,
+                batch_id=batch_id,
+                seq_start=seq_start,
+                backward=backward,
+            )
 
     return q_out, k_out
 
@@ -135,9 +150,9 @@ def rope_hf(
 def _validate_apply_rope_inputs(
     q: nl.NkiTensor,
     k: nl.NkiTensor,
-    cos: Optional[nl.NkiTensor],
-    sin: Optional[nl.NkiTensor],
-    rope_cache: Optional[nl.NkiTensor],
+    cos: nl.NkiTensor | None,
+    sin: nl.NkiTensor | None,
+    rope_cache: nl.NkiTensor | None,
     num_shards: int,
 ) -> None:
     """
@@ -237,7 +252,7 @@ def _apply_rope_all_heads(
         )
         nisa.dma_copy(x_tile, x_ap_src)
 
-        x_rotated = _apply_rope_single(x_tile, cos_tile, sin_tile, backward)
+        x_rotated = _apply_rope_single(x_tile=x_tile, cos_tile=cos_tile, sin_tile=sin_tile, backward=backward)
         x_out_view = (
             x_out[batch_id, head_id, seq_start : seq_start + num_tiles * seq_tile_size, :]
             .reshape_dim(0, (num_tiles, seq_tile_size))

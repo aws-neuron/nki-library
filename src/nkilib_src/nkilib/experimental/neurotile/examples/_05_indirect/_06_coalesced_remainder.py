@@ -23,8 +23,7 @@ import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import torch
-
-from nkilib_src.nkilib.experimental import neurotile as nt
+from nkilib.experimental import neurotile as nt
 
 # ============================================================================
 # Kernels

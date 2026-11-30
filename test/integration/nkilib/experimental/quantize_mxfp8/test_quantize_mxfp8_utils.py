@@ -20,17 +20,18 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import torch
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._dense_scales import get_dense_scale_shape
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._quantize_mxfp8_utils import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils._dense_scales import get_dense_scale_shape
+from nkilib.experimental.mxfp_utils.mxfp8_utils._quantize_mxfp8_utils import (
     INTERLEAVE_FACTOR,
     QUANT_SCHEME_1X32,  # noqa: F401 - re-exported for test_quantize_mxfp8
     QUANT_SCHEME_WRAPX,
     get_fp8_dtype,
     get_fp8_dtype_x4,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import TensorOrientation
-from nkilib_src.nkilib.experimental.quantize_mxfp8.quantize_mxfp8_torch import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import TensorOrientation
+from nkilib.experimental.quantize_mxfp8.quantize_mxfp8_torch import (
     _quantize_mx_alt_emax,
+    _swizzled_1x32_to_logical,
     interleave_tensor,
     quantize_block_mxfp8_torch_ref,  # noqa: F401 - re-exported for test_quantize_mxfp8
 )
@@ -130,11 +131,13 @@ def generate_quantize_mxfp8_inputs(
     quant_scheme: str = QUANT_SCHEME_WRAPX,
     use_fast_dma_transpose: bool = False,
     src_orientation: TensorOrientation | None = None,
+    logical_layout: bool = False,
 ) -> dict:
     """Generate kernel inputs as a dict matching kernel signature.
 
     With src_orientation K_BY_F the kernel input is the [K, F] transpose of the generated
     [F, K] tensor, and the key is passed through; otherwise it is omitted (kernel default).
+    logical_layout is passed through only when set.
     """
     dist_name, params = get_random_distributions(num=1, seed=42)[0]
     dist = DistributionRegistry.get(dist_name)
@@ -149,7 +152,18 @@ def generate_quantize_mxfp8_inputs(
     if src_orientation == TensorOrientation.K_BY_F:
         kernel_input["src_tensor"] = np.ascontiguousarray(input_tensor.T)
         kernel_input["src_orientation"] = src_orientation
+    if logical_layout:
+        kernel_input["logical_layout"] = True
     return kernel_input
+
+
+def _output_shapes(kernel_input: dict, K: int, F: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    """(data shape, scale shape) the kernel returns for kernel_input."""
+    if kernel_input.get("logical_layout", False):
+        if kernel_input.get("src_orientation") == TensorOrientation.K_BY_F:
+            return (K, F), get_dense_scale_shape(K, F)
+        return (F, K), get_dense_scale_shape(K, F)[::-1]
+    return (K // INTERLEAVE_FACTOR, F * INTERLEAVE_FACTOR), get_dense_scale_shape(K, F)
 
 
 def _f_by_k_source(kernel_input: dict) -> np.ndarray:
@@ -166,11 +180,11 @@ def build_output_tensors(kernel_input: dict) -> dict:
     return_fp8_dtype = kernel_input["return_fp8_dtype"]
 
     non_x4_dtype = get_fp8_dtype(return_fp8_dtype)
-    scale_P, scale_F = get_dense_scale_shape(K, F)
+    data_shape, scale_shape = _output_shapes(kernel_input, K, F)
 
     return {
-        "quantized_scales_hbm": np.zeros((scale_P, scale_F), dtype=nl.float8_e8m0fnu),
-        "quantized_data_hbm": np.zeros((K // INTERLEAVE_FACTOR, F * INTERLEAVE_FACTOR), dtype=non_x4_dtype),
+        "quantized_scales_hbm": np.zeros(scale_shape, dtype=nl.float8_e8m0fnu),
+        "quantized_data_hbm": np.zeros(data_shape, dtype=non_x4_dtype),
     }
 
 
@@ -182,9 +196,13 @@ def build_custom_validation_args(kernel_input: dict) -> ValidationArgs:
     quant_scheme = kernel_input.get("quant_scheme", QUANT_SCHEME_WRAPX)
 
     non_x4_dtype = get_fp8_dtype(return_fp8_dtype)
-    scale_P, scale_F = get_dense_scale_shape(K, F)
+    data_shape, scale_shape = _output_shapes(kernel_input, K, F)
 
     golden_data, golden_scales_raw = _generate_golden(src_tensor, K, F, return_fp8_dtype, quant_scheme)
+    if kernel_input.get("logical_layout", False):
+        golden_data, golden_scales_raw = _swizzled_1x32_to_logical(
+            golden_data, golden_scales_raw, kernel_input.get("src_orientation") == TensorOrientation.K_BY_F
+        )
     # Dense [K // 32, F] exponents, viewed as e8m0 to keep the bytes.
     golden_scales = golden_scales_raw.view(nl.float8_e8m0fnu)
 
@@ -202,11 +220,11 @@ def build_custom_validation_args(kernel_input: dict) -> ValidationArgs:
         golden_output={
             "quantized_scales_hbm": CustomValidatorWithOutputTensorData(
                 validator=_BoundScalesValidator,
-                output_ndarray=np.ndarray(shape=(scale_P, scale_F), dtype=nl.float8_e8m0fnu),
+                output_ndarray=np.ndarray(shape=scale_shape, dtype=nl.float8_e8m0fnu),
             ),
             "quantized_data_hbm": CustomValidatorWithOutputTensorData(
                 validator=_BoundDataValidator,
-                output_ndarray=np.ndarray(shape=(K // INTERLEAVE_FACTOR, F * INTERLEAVE_FACTOR), dtype=non_x4_dtype),
+                output_ndarray=np.ndarray(shape=data_shape, dtype=non_x4_dtype),
             ),
         },
     )

@@ -13,7 +13,7 @@
 # limitations under the License.
 """PyTorch reference implementation for bwmm_shard_on_block (core v1) kernel."""
 
-from typing import Any, Optional
+from typing import Any
 
 import torch
 
@@ -31,21 +31,21 @@ def bwmm_shard_on_block_torch_ref(
     block_size: int,
     token_position_to_id: torch.Tensor,
     block_to_expert: torch.Tensor,
-    gate_and_up_proj_bias: Optional[torch.Tensor] = None,
-    down_proj_bias: Optional[torch.Tensor] = None,
-    gate_up_proj_scale: Optional[torch.Tensor] = None,
-    down_proj_scale: Optional[torch.Tensor] = None,
-    down_activations: Optional[torch.Tensor] = None,
+    gate_and_up_proj_bias: torch.Tensor | None = None,
+    down_proj_bias: torch.Tensor | None = None,
+    gate_up_proj_scale: torch.Tensor | None = None,
+    down_proj_scale: torch.Tensor | None = None,
+    down_activations: torch.Tensor | None = None,
     activation_function: ActFnType = ActFnType.SiLU,
     skip_dma: SkipMode = SkipMode(False, False),
     compute_dtype: Any = None,
     is_tensor_update_accumulating: bool = True,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.POST_SCALE,
     n_block_per_iter: int = 1,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
     block_sharding_strategy: BlockShardStrategy = BlockShardStrategy.PING_PONG,
 ) -> dict:
     """Torch reference for bwmm_shard_on_block (core v1)."""

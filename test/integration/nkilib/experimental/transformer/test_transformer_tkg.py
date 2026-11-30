@@ -15,9 +15,6 @@
 
 import math
 import os
-
-os.environ["NKI_FRONTEND"] = "beta2"
-
 from typing import List, Optional, final
 
 import ml_dtypes
@@ -28,8 +25,8 @@ import numpy as np
 import pytest
 import torch
 from nkilib.core.attention.gen_mask_tkg_torch import build_full_attention_mask
-from nkilib_src.nkilib.experimental.transformer.transformer_tkg import transformer_tkg
-from nkilib_src.nkilib.experimental.transformer.transformer_tkg_torch import llama3_transformer_fwd_tkg_torch
+from nkilib.experimental.transformer.transformer_tkg import transformer_tkg
+from nkilib.experimental.transformer.transformer_tkg_torch import llama3_transformer_fwd_tkg_torch
 
 from test.integration.nkilib.core.attention.test_attention_tkg_utils import generate_cache_lens
 from test.utils.common_dataclasses import CompilerArgs, InferenceArgs, Platforms

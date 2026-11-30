@@ -29,8 +29,8 @@ TP4 shapes: fused QKV is 4096x4096x2304 (N = (Q*h + 2*KV*h)/TP = 2304); O-proj i
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_generic_kernel
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import matmul_mxfp8_torch_ref
+from nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_generic_kernel
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import matmul_mxfp8_torch_ref
 
 from test.integration.nkilib.experimental.matmul_mxfp8 import (
     config_helper,

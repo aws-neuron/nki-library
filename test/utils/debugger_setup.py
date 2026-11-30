@@ -20,6 +20,9 @@ This module is only imported when debugger mode is active.
 import logging
 from typing import Optional
 
+from .common_dataclasses import Platforms, strip_must_alias_suffix
+from .simulation_setup import simulated_platform_target
+
 
 def run_debugger_inference(
     kernel_func,
@@ -30,7 +33,7 @@ def run_debugger_inference(
     rtol: float = 1e-2,
     atol: float = 1e-1,
     lnc: int = 1,
-    platform_target: Optional[str] = None,
+    platform_target: Optional[Platforms] = None,
 ):
     """Run kernel through nki.debug against device dumps.
 
@@ -46,13 +49,11 @@ def run_debugger_inference(
         rtol: Relative tolerance for comparison.
         atol: Absolute tolerance for comparison.
         lnc: lnc count (must match the compilation setting).
-        platform_target: Hardware target (e.g. "trn2") to match the compilation
-            setting.  When provided the env var NEURON_PLATFORM_TARGET_OVERRIDE
-            is set so that the debugger's resolve_target() returns the same
-            target that was used during compilation.
+        platform_target: Hardware target to match the compilation setting.  When
+            provided, NEURON_PLATFORM_TARGET_OVERRIDE is set to its compile target
+            for the run (see simulated_platform_target) so that the debugger's
+            resolve_target() returns the target that was used during compilation.
     """
-    import os
-
     from nki.debugger import debug_kernel  # ty: ignore[unresolved-import]
 
     logging.info(
@@ -61,26 +62,23 @@ def run_debugger_inference(
         f"interactive={interactive}, rtol={rtol}, atol={atol}"
     )
 
-    # Strip ".must_alias_input" suffix from parameter names - this suffix is added
-    # for the graph compiler but nki.debug expects original param names
-    cleaned_input = {k.removesuffix(".must_alias_input"): v for k, v in kernel_input.items()}
+    # nki.debug expects the kernel's parameter names, without the graph compiler's suffix.
+    cleaned_input = strip_must_alias_suffix(kernel_input)
 
     # Ensure the debugger uses the same hardware target as compilation.
     # Without this, resolve_target() falls back to _detect_target() which
     # may return a different target (e.g. trn3 on a dev machine without
     # Trainium hardware), causing the kernel to take different code paths
     # and desyncing the device-dump counter.
-    if platform_target is not None:
-        os.environ["NEURON_PLATFORM_TARGET_OVERRIDE"] = platform_target
-
-    debug_kernel(
-        kernel_func,
-        (),
-        cleaned_input,
-        dump_dir,
-        core_id=core_id,
-        _lnc=lnc,
-        rtol=rtol,
-        atol=atol,
-        interactive=interactive,
-    )
+    with simulated_platform_target(platform_target):
+        debug_kernel(
+            kernel_func,
+            (),
+            cleaned_input,
+            dump_dir,
+            core_id=core_id,
+            _lnc=lnc,
+            rtol=rtol,
+            atol=atol,
+            interactive=interactive,
+        )

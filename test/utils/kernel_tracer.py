@@ -21,7 +21,7 @@ from typing import Any, Optional, Tuple
 
 import numpy as np
 from nki.compiler.driver import compile_to_bir  # ty: ignore[unresolved-import]
-from nki.compiler.frontend import ParserFrontend, TracerFrontend  # ty: ignore[unresolved-import]
+from nki.compiler.frontend import TracerFrontend  # ty: ignore[unresolved-import]
 from nki.compiler.ncc_driver import CompileOptions, compile_bir_to_neff  # ty: ignore[unresolved-import]
 
 from .bir_neff_cache import CompiledKernel, compute_cache_key, lookup_cache, store_cache
@@ -36,6 +36,7 @@ from .common_dataclasses import (
     TraceMode,
     ValidationArgs,
     normalize_golden_output,
+    strip_must_alias_suffix,
 )
 from .metrics_collector import IMetricsCollector, MetricName
 
@@ -191,8 +192,7 @@ def trace_kernel(
 ) -> Optional[CompiledKernel]:
     """Compile NKI kernel to MLIR, and optionally to NEFF.
 
-    Uses the given frontend (ParserFrontend or TracerFrontend) for
-    Python → MLIR compilation. The frontend handles _unwrap_kernel
+    Uses TracerFrontend for Python → MLIR compilation. The frontend handles _unwrap_kernel
     internally, so @nki.jit-decorated kernels work transparently.
 
     compile_mode selects the allocator/scheduler flow, one of
@@ -202,17 +202,11 @@ def trace_kernel(
 
     Returns a CompiledKernel for CompileAndInfer mode, None otherwise.
     """
-    if frontendMode == NKICompilationMode.parser:
-        frontend = ParserFrontend()
-    elif frontendMode == NKICompilationMode.tracer:
-        frontend = TracerFrontend()
-    else:
-        raise RuntimeError(f"Unrecognized NKI compilation mode: {frontendMode}, only valid modes are tracer and parser")
+    if frontendMode != NKICompilationMode.tracer:
+        raise RuntimeError(f"Unrecognized NKI compilation mode: {frontendMode}, only valid mode is tracer")
+    frontend = TracerFrontend()
 
     enable_device_dump = kernel_under_test.compiler_input.enable_device_dump
-    if enable_device_dump:
-        # ParserFrontend doesn't support device_dump, switch to TracerFrontend
-        frontend = TracerFrontend()
 
     # Build cleaned input dict (strip .must_alias_input suffixes)
     cleaned_input = {}
@@ -221,7 +215,7 @@ def trace_kernel(
             raw_input = kernel_under_test.kernel_input.for_rank(0)
         else:
             raw_input = kernel_under_test.kernel_input
-        cleaned_input = {k.removesuffix(".must_alias_input"): v for k, v in raw_input.items()}
+        cleaned_input = strip_must_alias_suffix(raw_input)
 
     platform_target = str(kernel_under_test.compiler_input.platform_target.get_compile_target())
     grid = kernel_under_test.compiler_input.logical_nc_config

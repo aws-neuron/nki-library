@@ -17,11 +17,22 @@ Pytorch reference for attention_cte kernel
 
 """
 
-from typing import Optional
-
 import torch
 
 from ..utils.kernel_assert import assert_shape, kernel_assert
+
+
+def _unblock_k(k: torch.Tensor, k_blocks: int) -> torch.Tensor:
+    """(bs_kv, d, seqlen) tensor whose memory is [k_blocks, bs_kv, d, seqlen / k_blocks] -> plain layout."""
+    bs_kv, d, seqlen = k.shape
+    blocks = k.contiguous().reshape(k_blocks, bs_kv, d, seqlen // k_blocks)
+    return blocks.permute(1, 2, 0, 3).reshape(bs_kv, d, seqlen)
+
+
+def _untoken_major_v(v: torch.Tensor) -> torch.Tensor:
+    """(bs_kv, seqlen, d) tensor whose memory is token-major [seqlen, bs_kv, d] -> plain layout."""
+    bs_kv, seqlen, d = v.shape
+    return v.contiguous().reshape(seqlen, bs_kv, d).permute(1, 0, 2)
 
 
 def attention_cte_torch_ref(
@@ -41,7 +52,7 @@ def attention_cte_torch_ref(
     cache_softmax=False,
     softmax_dtype=torch.float32,
     mm_out_dtype=torch.float32,
-    cp_offset: Optional[torch.Tensor] = None,
+    cp_offset: torch.Tensor | None = None,
     global_cp_deg: int = None,
     cp_strided_q_slicing: bool = False,
     cp_striped_input: bool = False,
@@ -52,6 +63,10 @@ def attention_cte_torch_ref(
     bias_layout=None,
     bias_band_params=None,
     allow_vector_exp: bool = True,
+    out_dtype=None,
+    k_blocks: int = 1,
+    v_token_major: bool = False,
+    prior_full: bool = False,
 ):
     """PyTorch reference implementation for attention_cte NKI kernel.
 
@@ -80,6 +95,7 @@ def attention_cte_torch_ref(
         cache_softmax (bool, optional): Whether to cache softmax statistics. Default: False
         softmax_dtype (torch.dtype, optional): Data type for softmax outputs. Default: torch.float32
         mm_out_dtype (torch.dtype, optional): Matmul output dtype (unused in ref). Default: torch.float32
+        out_dtype (optional): Output dtype (unused in ref, which always returns float32). Default: None
         cp_offset (torch.tensor, optional): Context parallel offset. Default: None
         global_cp_deg (int, optional): Global context parallel degree. Default: None
         cp_strided_q_slicing (bool, optional): Whether Q is strided. Default: False
@@ -98,6 +114,13 @@ def attention_cte_torch_ref(
             reference. Default: None
         bias_band_params (dict, optional): Kernel-only knob; accepted for signature
             compatibility and ignored here. Default: None
+        k_blocks (int, optional): Number of memory blocks K and K prior are stored in
+            (see attention_cte): their memory is [k_blocks, bs_kv, d, seqlen / k_blocks].
+            Default: 1
+        v_token_major (bool, optional): V and V prior memory is token-major, [seqlen, bs_kv, d]
+            (see attention_cte). Default: False
+        prior_full (bool, optional): The caller's guarantee that prior_used_len is the prior's whole
+            length (see attention_cte); checked here. Default: False
 
     Returns:
         dict[str, torch.tensor]: Dictionary with key "out" for the attention output tensor.
@@ -123,6 +146,24 @@ def attention_cte_torch_ref(
     q = q.to(torch.float32)
     k = k.to(torch.float32)
     v = v.to(torch.float32)
+
+    if k_blocks > 1:
+        # K memory is [k_blocks, bs_kv, d, seqlen / k_blocks]: restore the (bs_kv, d, seqlen) key order
+        k = _unblock_k(k, k_blocks)
+        if is_prefix_caching:
+            k_prior = _unblock_k(k_prior.to(torch.float32), k_blocks)
+    if v_token_major:
+        # V memory is [seqlen, bs_kv, d]: restore the (bs_kv, seqlen, d) layout
+        v = _untoken_major_v(v)
+        if is_prefix_caching:
+            v_prior = _untoken_major_v(v_prior.to(torch.float32))
+    if prior_full:
+        kernel_assert(is_prefix_caching, "prior_full needs prefix caching (k_prior, v_prior and prior_used_len)")
+        used, seqlen_prior = int(prior_used_len.reshape(-1)[0].item()), v_prior.shape[1]
+        kernel_assert(
+            used == seqlen_prior,
+            f"prior_full needs prior_used_len equal to the prior's length {seqlen_prior}, got {used}",
+        )
 
     # Transpose inputs as per flag
     if not tp_q:

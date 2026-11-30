@@ -211,6 +211,7 @@ class GateUpOutputGradBlocking(nl.NKIObject):
         affinity_option=None,
         is_tensor_update_accumulating=True,
         grad_accum_dtype=None,
+        affinity_grad_dtype=None,
     ):
         """
         Estimate peak SBUF bytes for _compute_gate_up_projection_output_grad.
@@ -234,6 +235,7 @@ class GateUpOutputGradBlocking(nl.NKIObject):
         # fp32-capable tiles (silu_dx_gate, silu_gate_grad, gate_silu_activation,
         # partial_block_gate_up_mult_grad, sendrecv_recv_buf) follow grad_accum_dtype.
         grad_elem = sizeinbytes(grad_accum_dtype) if grad_accum_dtype is not None else elem
+        affinity_grad_elem = sizeinbytes(affinity_grad_dtype) if affinity_grad_dtype is not None else elem
 
         is_shard_on_h = shard_option == ShardOption.SHARD_ON_HIDDEN if shard_option is not None else False
 
@@ -274,8 +276,7 @@ class GateUpOutputGradBlocking(nl.NKIObject):
         if is_affinity_i:
             affinity_i_bytes = (
                 self.buffer_degree * H_BLOCK_SIZE * elem  # grad_load_temp (P, H_BLOCK)
-                + NUM_B_TILES_TOTAL * 4  # recv_buf (P, 1) fp32
-                + NUM_B_TILES_TOTAL * elem  # ea_grad_reduced (P, 1)
+                + NUM_B_TILES_TOTAL * affinity_grad_elem  # ea_grad_reduced (P, 1)
                 + NUM_B_TILES_TOTAL * 4  # ea_grad_accum (P, 1) fp32
                 + I_TP_BLOCK_SIZE * 4  # ea_product_temp (P, I_TP_BLOCK) fp32
                 + 1 * 4  # ea_reduce_temp (P, 1) fp32
@@ -285,10 +286,12 @@ class GateUpOutputGradBlocking(nl.NKIObject):
                 + NUM_B_TILES_TOTAL * 4  # addr_tmp (P, 1) int32 × NUM_B_TILES_TOTAL
                 + NUM_B_TILES_TOTAL * 4  # ea_load (P, 1) fp32 × NUM_B_TILES_TOTAL
             )
+            if num_shards > 1:
+                affinity_i_bytes += NUM_B_TILES_TOTAL * 4  # recv_buf (P, 1) fp32
 
         # Shard-on-H adds sendrecv buffer (P, b_tiles_per_core, I_TP_BLOCK_SIZE)
         shard_h_bytes = 0
-        if is_shard_on_h:
+        if is_shard_on_h and num_shards > 1:
             b_tiles_per_core = max(1, NUM_B_TILES // num_shards)
             shard_h_bytes = b_tiles_per_core * I_TP_BLOCK_SIZE * grad_elem
 

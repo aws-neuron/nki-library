@@ -18,6 +18,7 @@ import nki.isa as nisa
 import nki.language as nl
 
 from ...utils.allocator import SbufManager
+from ...utils.dma_names import dma_name, inst_name
 from ...utils.interleave_copy import interleave_copy
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import div_ceil, get_nl_act_fn_from_type, resolve_fp8_e4m3_dtype
@@ -153,6 +154,7 @@ def gate_up_projection(
             dst=bias_tile_view,
             src=bias_hbm_view,
             dge_mode=_DGE_MODE_NONE,
+            name=dma_name(f"gu_col_{op_name}_{sbm.get_name_prefix()}_bias"),
         )
 
     # ---------- Load dequant scale ----------
@@ -162,6 +164,7 @@ def gate_up_projection(
             dst=dequant_tile.slice(dim=1, start=0, end=I),
             src=dequant_scale_view,
             dge_mode=_DGE_MODE_NONE,
+            name=dma_name(f"gu_col_{op_name}_{sbm.get_name_prefix()}_dq_row"),
         )
 
     # ---------- Matrix multiplication ----------
@@ -185,6 +188,7 @@ def gate_up_projection(
             dst=weight_sb_tile_slice,
             src=weight_view,
             dge_mode=_DGE_MODE_NONE,
+            name=dma_name(f"gu_col_{op_name}_{sbm.get_name_prefix()}_w_h{hidden_tiles.index}"),
         )
 
         # Matmul
@@ -203,6 +207,10 @@ def gate_up_projection(
                         ),
                         tile_position=(0, dims.column_tiling_dim * column_idx),
                         tile_size=(H0, dims.column_tiling_dim),
+                        name=inst_name(
+                            f"gu_col_{op_name}_{sbm.get_name_prefix()}_mm_h{hidden_tiles.index}_i{i_tile.index}"
+                            f"_ct{column_tile.index}_ci{column_idx}"
+                        ),
                     )
             # Update used column numbers
             used_columns = max(used_columns, column_tile.size)
@@ -216,6 +224,7 @@ def gate_up_projection(
             dst=sliced_output,
             data=result_psums[i_tile.index][0:T, 0 : i_tile.size],
             op=nl.copy,
+            name=inst_name(f"gu_col_{op_name}_{sbm.get_name_prefix()}_act_i{i_tile.index}"),
         )
 
         # Accumulate PSUMs to SBUF
@@ -225,6 +234,7 @@ def gate_up_projection(
                 data1=result_psums[i_tile.index][nl.ds(dims.column_tiling_dim * factor_idx, T), 0 : i_tile.size],
                 data2=sliced_output,
                 op=nl.add,
+                name=inst_name(f"gu_col_{op_name}_{sbm.get_name_prefix()}_acc_i{i_tile.index}_f{factor_idx}"),
             )
 
     if params.quant_params.is_quant():
@@ -247,6 +257,7 @@ def gate_up_projection(
             data1=output_tile,
             data2=bias_tile_view,
             op=nl.add,
+            name=inst_name(f"gu_col_{op_name}_{sbm.get_name_prefix()}_bias_add"),
         )
 
 
@@ -312,8 +323,14 @@ def run_gate_up_projection_non_lhs_rhs_swap(
             dst=gate_dequant_tile,
             src=gate_w_scale_view,
             dge_mode=adaptive_dge_mode(gate_w_scale_view),
+            name=dma_name(f"gu_col_{sbm.get_name_prefix()}_gate_scale_static"),
         )
-        nisa.dma_copy(dst=up_dequant_tile, src=up_w_scale_view, dge_mode=adaptive_dge_mode(up_w_scale_view))
+        nisa.dma_copy(
+            dst=up_dequant_tile,
+            src=up_w_scale_view,
+            dge_mode=adaptive_dge_mode(up_w_scale_view),
+            name=dma_name(f"gu_col_{sbm.get_name_prefix()}_up_scale_static"),
+        )
 
     elif params.quant_params.is_quant_row():
         row_dequant_shape = (dims.T, I_shard_size)
@@ -437,16 +454,26 @@ def _post_process_gate_up(
                 send_to_rank=(1 - dims.shard_id),
                 recv_from_rank=(1 - dims.shard_id),
                 pipe_id=0,
+                name=inst_name(f"gu_post_sendrecv_skip_{sbm.get_name_prefix()}"),
             )
-            nisa.tensor_tensor(dst=up_sb_view, data1=up_sb_view, data2=gate_up_recv, op=nl.add)
+            nisa.tensor_tensor(
+                dst=up_sb_view,
+                data1=up_sb_view,
+                data2=gate_up_recv,
+                op=nl.add,
+                name=inst_name(f"gu_post_add_skip_{sbm.get_name_prefix()}"),
+            )
 
-        _clamp_lower_upper_limit(up_sb_view, params.up_clamp_lower_limit, params.up_clamp_upper_limit)
+        _clamp_lower_upper_limit(
+            up_sb_view, params.up_clamp_lower_limit, params.up_clamp_upper_limit, name_tag="up_skip"
+        )
 
         nisa.activation(
             dst=up_sb_view if params.use_tkg_gate_up_proj_column_tiling else output,
             op=get_nl_act_fn_from_type(params.activation_fn),
             data=up_sb_view,
             scale=1.0,
+            name=inst_name(f"gu_post_act_skip_{sbm.get_name_prefix()}"),
         )
     else:
         if dims.num_shards > 1:
@@ -457,8 +484,15 @@ def _post_process_gate_up(
                     send_to_rank=(1 - dims.shard_id),
                     recv_from_rank=(1 - dims.shard_id),
                     pipe_id=0,
+                    name=inst_name(f"gu_post_sendrecv_fused_{sbm.get_name_prefix()}"),
                 )
-                nisa.tensor_tensor(dst=gate_up_sb_fp32, data1=gate_up_sb_fp32, data2=gate_up_recv, op=nl.add)
+                nisa.tensor_tensor(
+                    dst=gate_up_sb_fp32,
+                    data1=gate_up_sb_fp32,
+                    data2=gate_up_recv,
+                    op=nl.add,
+                    name=inst_name(f"gu_post_add_fused_{sbm.get_name_prefix()}"),
+                )
             else:
                 nisa.sendrecv(
                     src=gate_sb_view,
@@ -466,8 +500,15 @@ def _post_process_gate_up(
                     send_to_rank=(1 - dims.shard_id),
                     recv_from_rank=(1 - dims.shard_id),
                     pipe_id=0,
+                    name=inst_name(f"gu_post_sendrecv_gate_{sbm.get_name_prefix()}"),
                 )
-                nisa.tensor_tensor(dst=gate_sb_view, data1=gate_sb_view, data2=gate_up_recv, op=nl.add)
+                nisa.tensor_tensor(
+                    dst=gate_sb_view,
+                    data1=gate_sb_view,
+                    data2=gate_up_recv,
+                    op=nl.add,
+                    name=inst_name(f"gu_post_add_gate_{sbm.get_name_prefix()}"),
+                )
 
                 nisa.sendrecv(
                     src=up_sb_view,
@@ -475,22 +516,38 @@ def _post_process_gate_up(
                     send_to_rank=(1 - dims.shard_id),
                     recv_from_rank=(1 - dims.shard_id),
                     pipe_id=0,
+                    name=inst_name(f"gu_post_sendrecv_up_{sbm.get_name_prefix()}"),
                 )
-                nisa.tensor_tensor(dst=up_sb_view, data1=up_sb_view, data2=gate_up_recv, op=nl.add)
+                nisa.tensor_tensor(
+                    dst=up_sb_view,
+                    data1=up_sb_view,
+                    data2=gate_up_recv,
+                    op=nl.add,
+                    name=inst_name(f"gu_post_add_up_{sbm.get_name_prefix()}"),
+                )
 
-        _clamp_lower_upper_limit(gate_sb_view, params.gate_clamp_lower_limit, params.gate_clamp_upper_limit)
+        _clamp_lower_upper_limit(
+            gate_sb_view, params.gate_clamp_lower_limit, params.gate_clamp_upper_limit, name_tag="gate"
+        )
 
         nisa.activation(
             dst=gate_sb_view,
             op=get_nl_act_fn_from_type(params.activation_fn),
             data=gate_sb_view,
             scale=1.0,
+            name=inst_name(f"gu_post_act_gate_{sbm.get_name_prefix()}"),
         )
 
-        _clamp_lower_upper_limit(up_sb_view, params.up_clamp_lower_limit, params.up_clamp_upper_limit)
+        _clamp_lower_upper_limit(up_sb_view, params.up_clamp_lower_limit, params.up_clamp_upper_limit, name_tag="up")
 
         mul_dst = up_sb_view if params.use_tkg_gate_up_proj_column_tiling else output
-        nisa.tensor_tensor(dst=mul_dst, data1=gate_sb_view, data2=up_sb_view, op=nl.multiply)
+        nisa.tensor_tensor(
+            dst=mul_dst,
+            data1=gate_sb_view,
+            data2=up_sb_view,
+            op=nl.multiply,
+            name=inst_name(f"gu_post_mul_{sbm.get_name_prefix()}"),
+        )
 
     # ---------- Transpose hidden if column tiling is enabled ----------
     if params.use_tkg_gate_up_proj_column_tiling:
@@ -508,12 +565,14 @@ def _post_process_gate_up(
                 data=up_sb_view.slice(dim=0, start=0, end=dims.T).slice(
                     dim=1, start=i_tile.index * dims.I0, end=i_tile.index * dims.I0 + i_tile.size
                 ),
+                name=inst_name(f"gu_post_transpose_{sbm.get_name_prefix()}i{i_tile.index}"),
             )
             nisa.tensor_copy(
                 dst=output.slice(dim=0, start=0, end=i_tile.size)
                 .slice(dim=1, start=i_tile.index, end=i_tile.index + 1)
                 .slice(dim=2, start=0, end=dims.T),
                 src=tp_psum,
+                name=inst_name(f"gu_post_copy_{sbm.get_name_prefix()}i{i_tile.index}"),
             )
 
     return tiles

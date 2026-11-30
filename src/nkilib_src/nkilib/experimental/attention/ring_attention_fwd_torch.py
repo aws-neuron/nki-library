@@ -121,6 +121,7 @@ def ring_attention_spmd_fwd_torch_ref(
     tp_k: bool = False,
     bound_min: np.ndarray = None,
     bound_max: np.ndarray = None,
+    out_dtype=None,
 ) -> dict:
     """PyTorch reference for ring_attention_spmd_fwd. Same signature as the kernel.
 

@@ -77,7 +77,7 @@ import math
 from test.utils.common_dataclasses import ModelTestType
 
 import nki.language as nl
-from nkilib_src.nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
+from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
 
 from typing import Any, TypedDict
 

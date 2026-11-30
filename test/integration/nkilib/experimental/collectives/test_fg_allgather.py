@@ -16,10 +16,10 @@
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.collectives.fg_allgather import (
+from nkilib.experimental.collectives.fg_allgather import (
     fine_grained_allgather,
 )
-from nkilib_src.nkilib.experimental.collectives.fg_allgather_torch import (
+from nkilib.experimental.collectives.fg_allgather_torch import (
     fine_grained_allgather_torch_ref,
 )
 

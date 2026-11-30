@@ -18,13 +18,13 @@ import torch
 
 
 def l2_norm_torch_ref(data: torch.Tensor, numel: int) -> torch.Tensor:
-    """L2 norm reference: sqrt(sum(x^2))."""
-    return torch.linalg.vector_norm(data.float(), ord=2).to(data.dtype).reshape(1, 1)
+    """L2 norm reference: sqrt(sum(x^2)), summed in float64 (a float32 sum drifts on tensors of millions of elements)."""
+    return torch.linalg.vector_norm(data.double(), ord=2).to(data.dtype).reshape(1, 1)
 
 
 def l1_norm_torch_ref(data: torch.Tensor, numel: int) -> torch.Tensor:
-    """L1 norm reference: sum(|x|)."""
-    return torch.linalg.vector_norm(data.float(), ord=1).to(data.dtype).reshape(1, 1)
+    """L1 norm reference: sum(|x|), summed in float64 (a float32 sum is 2% low on 16M standard normal elements)."""
+    return torch.linalg.vector_norm(data.double(), ord=1).to(data.dtype).reshape(1, 1)
 
 
 def linf_norm_torch_ref(data: torch.Tensor, numel: int) -> torch.Tensor:

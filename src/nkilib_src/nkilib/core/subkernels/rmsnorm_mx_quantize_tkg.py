@@ -14,17 +14,25 @@
 
 """Fused optional residual add + RMSNorm + MX quantization kernel optimized for token generation (decoding) phase."""
 
-from typing import Optional
-
 import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from ..mlp.mlp_tkg.projection_mx_constants import _q_width
+from ..mlp.mlp_tkg.projection_mx_constants import _Q_WIDTH
 from ..quantization.fp8_quantize import row_quantization, static_quantization
 from ..utils.kernel_helpers import div_ceil
 from ..utils.stream_shuffle_broadcast import stream_shuffle_broadcast
-from .norm_tkg_utils import _1B_XPOSE_PSUM_STEP, _MX_SCALE_DTYPE, _UINT8_TP_VIEW_DTYPE, validate_rmsnorm_mx_quantize_tkg
+from .norm_tkg_utils import (
+    _FP8_TRANSPOSE_VIEW_DTYPE,
+    _MX_SCALE_DTYPE,
+    _ONE_BYTE_TRANSPOSE_PSUM_STEP,
+    RmsNormMXQuantizeConfig,
+    RmsNormMXQuantizeDims,
+    validate_rmsnorm_mx_quantize_tkg,
+)
+
+# Dummy MX scale written for the quantized output, encodes a scale of 1.0
+_DUMMY_MX_SCALE = 127
 
 
 @nki.jit
@@ -32,18 +40,18 @@ def rmsnorm_mx_quantize_tkg(
     input: nl.NkiTensor,
     gamma: nl.NkiTensor,
     output: nl.NkiTensor,
-    output_quant: Optional[nl.NkiTensor] = None,
-    output_scale: Optional[nl.NkiTensor] = None,
-    residual: Optional[nl.NkiTensor] = None,
-    output_residual: Optional[nl.NkiTensor] = None,
+    output_quant: nl.NkiTensor | None = None,
+    output_scale: nl.NkiTensor | None = None,
+    residual: nl.NkiTensor | None = None,
+    output_residual: nl.NkiTensor | None = None,
     eps: float = 1e-6,
-    hidden_actual: Optional[int] = None,
+    hidden_actual: int | None = None,
     hidden_dim_tp: bool = True,
-    gate_up_in_scale: Optional[nl.NkiTensor] = None,
-    output_input_dequant_scale: Optional[nl.NkiTensor] = None,
+    gate_up_in_scale: nl.NkiTensor | None = None,
+    output_input_dequant_scale: nl.NkiTensor | None = None,
     is_row_quant: bool = False,
     is_static_mx: bool = False,
-    output_row_dequant_scale: Optional[nl.NkiTensor] = None,
+    output_row_dequant_scale: nl.NkiTensor | None = None,
     skip_output_gather: bool = False,
 ):
     """
@@ -52,6 +60,7 @@ def rmsnorm_mx_quantize_tkg(
     When output_quant=None, performs RMSNorm (+ optional residual add) only, producing bf16 output
     without any quantization. This mode is used by STATIC_MX all-expert to defer quantization
     to the per-expert loop downstream.
+    Supports H divisible by 512 (1024 when the fused residual add is used), and B*S >= 256 when the fused residual add is used. Trn3+ (gen4+) only.
 
     Dimensions:
         B: Batch size
@@ -86,6 +95,9 @@ def rmsnorm_mx_quantize_tkg(
         output_row_dequant_scale (Optional[nl.NkiTensor]): [pmax, B*S, 1], Pre-allocated SBUF buffer for
             per-token dequant scales. Required when is_row_quant is True. Populated with per-token
             scales from row_quantization, with LNC sendrecv exchange across cores.
+        skip_output_gather (bool): If True, skips the LNC sendrecv exchange of the unquantized output, so each core
+            holds only its own BxS shard of output. Use when the downstream router_topk also shards on BxS.
+            Default is False.
 
     Returns:
         None. Results are written to pre-allocated output tensors:
@@ -204,7 +216,7 @@ def rmsnorm_mx_quantize_tkg(
 
         input_tile_sb = nl.ndarray((dims.H0, cfg.BxS_tile_size, dims.H1), dtype=input.dtype, buffer=nl.sbuf)
         output_tile_swizzled = nl.ndarray(
-            (dims.H0, dims.num_H512_tiles, cfg.BxS_tile_size, _q_width), dtype=output.dtype, buffer=nl.sbuf
+            (dims.H0, dims.num_H512_tiles, cfg.BxS_tile_size, _Q_WIDTH), dtype=output.dtype, buffer=nl.sbuf
         )
 
         # Step 3.2: Load input, optionally compute residual
@@ -323,9 +335,9 @@ def rmsnorm_mx_quantize_tkg(
         )
 
         # Reinterpret u8 -> f8 for transpose, since PE does not allow transpose with u8
-        output_scale_sb = output_scale_sb.view(_UINT8_TP_VIEW_DTYPE)
+        output_scale_sb = output_scale_sb.view(_FP8_TRANSPOSE_VIEW_DTYPE)
         output_scale_transposed_sb = nl.ndarray(
-            (dims.pmax, n_BxS_tiles, H_packed), dtype=_UINT8_TP_VIEW_DTYPE, buffer=nl.sbuf
+            (dims.pmax, n_BxS_tiles, H_packed), dtype=_FP8_TRANSPOSE_VIEW_DTYPE, buffer=nl.sbuf
         )
         _transpose_qmx_output(dims=dims, cfg=cfg, src_sb=output_scale_sb, dst_sb=output_scale_transposed_sb)
 
@@ -373,15 +385,15 @@ def rmsnorm_mx_quantize_tkg(
 
 
 def _load_hidden_compute_residual(
-    dims,
-    cfg,
-    input_hbm_view,
-    residual_hbm_view,
-    input_tile_sb,
-    residual_sb,
-    hbm_tile_offset,
-    tile_BxS_start_idx,
-    residual_tile_BxS_slice,
+    dims: RmsNormMXQuantizeDims,
+    cfg: RmsNormMXQuantizeConfig,
+    input_hbm_view: nl.NkiTensor,
+    residual_hbm_view: nl.NkiTensor | None,
+    input_tile_sb: nl.NkiTensor,
+    residual_sb: nl.NkiTensor | None,
+    hbm_tile_offset: int,
+    tile_BxS_start_idx: int,
+    residual_tile_BxS_slice: nl.DynamicSlice,
 ):
     """Load input (+ optional residual) from HBM with DMA transpose and compute residual add."""
     input_src_view = (
@@ -425,16 +437,16 @@ def _load_hidden_compute_residual(
 
 
 def _compute_rmsnorm(
-    dims,
-    cfg,
-    hidden_sb,
-    input_tile_sb,
-    output,
-    gamma_sb,
-    zero_bias,
-    reduction_const_matrix,
-    eps_loaded,
-    output_tile_BxS_slice,
+    dims: RmsNormMXQuantizeDims,
+    cfg: RmsNormMXQuantizeConfig,
+    hidden_sb: nl.NkiTensor,
+    input_tile_sb: nl.NkiTensor,
+    output: nl.NkiTensor,
+    gamma_sb: nl.NkiTensor,
+    zero_bias: nl.NkiTensor,
+    reduction_const_matrix: nl.NkiTensor,
+    eps_loaded: nl.NkiTensor,
+    output_tile_BxS_slice: nl.DynamicSlice,
 ):
     """Compute RMSNorm on tile: output = (hidden * gamma) / RMS(hidden)."""
 
@@ -466,24 +478,24 @@ def _compute_rmsnorm(
 
 
 def _swizzle_quantize_mx(
-    dims,
-    cfg,
-    output,
-    output_tile_swizzled,
-    output_quant,
-    output_quant_sb,
-    output_scale,
-    output_scale_sb,
-    output_input_dequant_scale,
-    output_tile_BxS_slice,
-    quant_tile_BxS_slice,
-    is_row_quant,
-    output_row_dequant_scale,
-    tile_BxS_offset,
+    dims: RmsNormMXQuantizeDims,
+    cfg: RmsNormMXQuantizeConfig,
+    output: nl.NkiTensor,
+    output_tile_swizzled: nl.NkiTensor,
+    output_quant: nl.NkiTensor,
+    output_quant_sb: nl.NkiTensor,
+    output_scale: nl.NkiTensor | None,
+    output_scale_sb: nl.NkiTensor,
+    output_input_dequant_scale: nl.NkiTensor | None,
+    output_tile_BxS_slice: nl.DynamicSlice,
+    quant_tile_BxS_slice: nl.DynamicSlice,
+    is_row_quant: bool,
+    output_row_dequant_scale: nl.NkiTensor | None,
+    tile_BxS_offset: int,
 ):
     """Swizzle normalized output and quantize to MX format."""
 
-    # Swizzle from [H0, BxS_tile_size, H1] to [H0, num_H512_tiles, BxS_tile_size, _q_width]
+    # Swizzle from [H0, BxS_tile_size, H1] to [H0, num_H512_tiles, BxS_tile_size, _Q_WIDTH]
     if is_row_quant:
         # ROW_QUANT: quantize first, then swizzle the quantized data
         output_tile_fresh = nl.ndarray((dims.H0, cfg.BxS_tile_size, dims.H1), dtype=output.dtype, buffer=nl.sbuf)
@@ -494,7 +506,7 @@ def _swizzle_quantize_mx(
             src=tile_dequant_scale,
         )
         for h512_tile_idx in nl.affine_range(dims.num_H512_tiles):
-            for q_idx in nl.affine_range(_q_width):
+            for q_idx in nl.affine_range(_Q_WIDTH):
                 nisa.tensor_copy(
                     dst=output_tile_swizzled[0 : dims.H0, h512_tile_idx, 0 : cfg.BxS_tile_size, q_idx],
                     src=quantized_tile_bf16[
@@ -504,7 +516,7 @@ def _swizzle_quantize_mx(
     else:
         # STATIC_MX / HW_MX: swizzle directly from normalized output
         for h512_tile_idx in nl.affine_range(dims.num_H512_tiles):
-            for q_idx in nl.affine_range(_q_width):
+            for q_idx in nl.affine_range(_Q_WIDTH):
                 nisa.tensor_copy(
                     dst=output_tile_swizzled[0 : dims.H0, h512_tile_idx, 0 : cfg.BxS_tile_size, q_idx],
                     src=output[0 : dims.H0, output_tile_BxS_slice, q_idx * dims.num_H512_tiles + h512_tile_idx],
@@ -513,7 +525,7 @@ def _swizzle_quantize_mx(
     # Quantize
     if is_row_quant:
         # ROW_QUANT: cast swizzled bf16 → fp8 → fp8_x4, dummy 127 MX scales
-        total_free = dims.num_H512_tiles * cfg.BxS_tile_size * _q_width
+        total_free = dims.num_H512_tiles * cfg.BxS_tile_size * _Q_WIDTH
         swizzled_flat = output_tile_swizzled.reshape((dims.H0, total_free))
         quantized_fp8 = nl.ndarray(swizzled_flat.shape, dtype=nl.float8_e4m3fn, buffer=nl.sbuf)
         nisa.tensor_copy(dst=quantized_fp8, src=swizzled_flat)
@@ -531,11 +543,12 @@ def _swizzle_quantize_mx(
                 src=temp_quant_3d[:, h512_tile_idx : h512_tile_idx + 1, :],
             )
             nisa.memset(
-                dst=output_scale[0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, quant_tile_BxS_slice], value=127
+                dst=output_scale[0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, quant_tile_BxS_slice],
+                value=_DUMMY_MX_SCALE,
             )
     elif cfg.is_static_mx:
         # STATIC_MX: software static quantization + dummy 127 MX scales
-        total_free = dims.num_H512_tiles * cfg.BxS_tile_size * _q_width
+        total_free = dims.num_H512_tiles * cfg.BxS_tile_size * _Q_WIDTH
         swizzled_flat = output_tile_swizzled.reshape((dims.H0, total_free))
         quantized_flat, _ = static_quantization(swizzled_flat, output_input_dequant_scale)
         # Cast bf16 → fp8, then reinterpret as fp8_x4
@@ -552,7 +565,8 @@ def _swizzle_quantize_mx(
                 src=temp_quant_3d[:, h512_tile_idx : h512_tile_idx + 1, :],
             )
             nisa.memset(
-                dst=output_scale[0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, quant_tile_BxS_slice], value=127
+                dst=output_scale[0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, quant_tile_BxS_slice],
+                value=_DUMMY_MX_SCALE,
             )
     else:
         # Hardware MX quantization
@@ -560,25 +574,27 @@ def _swizzle_quantize_mx(
         for h512_tile_idx in nl.sequential_range(dims.num_H512_tiles):
             nisa.quantize_mx(
                 src=output_tile_swizzled[
-                    0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, 0 : cfg.BxS_tile_size, 0:_q_width
+                    0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, 0 : cfg.BxS_tile_size, 0:_Q_WIDTH
                 ],
                 dst=output_quant_sb[0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, quant_tile_BxS_slice],
                 dst_scale=output_scale_sb[0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, quant_tile_BxS_slice],
             )
 
 
-def _transpose_qmx_output(dims, cfg, src_sb, dst_sb):
+def _transpose_qmx_output(
+    dims: RmsNormMXQuantizeDims, cfg: RmsNormMXQuantizeConfig, src_sb: nl.NkiTensor, dst_sb: nl.NkiTensor
+):
     """Transpose from [H0, num_H512_tiles, shard_size] to [pmax, shard_size/pmax, num_H512_tiles * H0].
 
     Determines PSUM sizing and strided transpose based on src dtype:
     - 4-byte types (f32): non-strided PSUM, tile_H = psum_fmax
-    - 1-byte types (f8): strided PSUM with _1B_XPOSE_PSUM_STEP, tile_H = psum_fmax * 2
+    - 1-byte types (f8): strided PSUM with _ONE_BYTE_TRANSPOSE_PSUM_STEP, tile_H = psum_fmax * 2
     """
 
     # Tiling strategy
     n_BxS_tiles = div_ceil(cfg.shard_size, dims.pmax)
     src_dtype = src_sb.dtype
-    is_1byte = src_dtype == _UINT8_TP_VIEW_DTYPE
+    is_1byte = src_dtype == _FP8_TRANSPOSE_VIEW_DTYPE
     transpose_tile_H = dims.psum_fmax * 2 if is_1byte else dims.psum_fmax
     num_H_tiles_per_psum = transpose_tile_H // dims.H0
     num_H_tile_groups = div_ceil(dims.num_H512_tiles, num_H_tiles_per_psum)
@@ -591,15 +607,17 @@ def _transpose_qmx_output(dims, cfg, src_sb, dst_sb):
             H_tiles_in_group = min(num_H_tiles_per_psum, dims.num_H512_tiles - H_group_idx * num_H_tiles_per_psum)
             psum_tile_H = H_tiles_in_group * dims.H0
             psum_shape = (
-                (dims.pmax, transpose_tile_H, _1B_XPOSE_PSUM_STEP) if is_1byte else (dims.pmax, transpose_tile_H)
+                (dims.pmax, transpose_tile_H, _ONE_BYTE_TRANSPOSE_PSUM_STEP)
+                if is_1byte
+                else (dims.pmax, transpose_tile_H)
             )
             transposed_psum = nl.ndarray(psum_shape, dtype=src_dtype, buffer=nl.psum)
-            for H_tile_grp_idx in nl.affine_range(H_tiles_in_group):
-                H_tile_idx = H_group_idx * num_H_tiles_per_psum + H_tile_grp_idx
+            for H_tile_group_idx in nl.affine_range(H_tiles_in_group):
+                H_tile_idx = H_group_idx * num_H_tiles_per_psum + H_tile_group_idx
                 dst_tile = (
-                    transposed_psum[0:tile_tokens, nl.ds(H_tile_grp_idx * dims.H0, dims.H0), 0]
+                    transposed_psum[0:tile_tokens, nl.ds(H_tile_group_idx * dims.H0, dims.H0), 0]
                     if is_1byte
-                    else transposed_psum[0:tile_tokens, nl.ds(H_tile_grp_idx * dims.H0, dims.H0)]
+                    else transposed_psum[0:tile_tokens, nl.ds(H_tile_group_idx * dims.H0, dims.H0)]
                 )
                 nisa.nc_transpose(
                     data=src_sb[0 : dims.H0, H_tile_idx, nl.ds(bxs_start, tile_tokens)],
@@ -618,7 +636,7 @@ def _transpose_qmx_output(dims, cfg, src_sb, dst_sb):
             )
 
 
-def _transpose_residual(dims, cfg, residual_sb):
+def _transpose_residual(dims: RmsNormMXQuantizeDims, cfg: RmsNormMXQuantizeConfig, residual_sb: nl.NkiTensor):
     """
     PE transpose residual_sb from [H0, shard_size, H1] to [pmax, num_pmax_token_tiles, H].
 
@@ -666,7 +684,14 @@ def _transpose_residual(dims, cfg, residual_sb):
     return residual_transposed_sb
 
 
-def _spill_tiled_sb_to_hbm(src_sb, dst_hbm, shard_size, BxS_offset, total_free, dst_free_offset=0):
+def _spill_tiled_sb_to_hbm(
+    src_sb: nl.NkiTensor,
+    dst_hbm: nl.NkiTensor,
+    shard_size: int,
+    BxS_offset: int,
+    total_free: int,
+    dst_free_offset: int = 0,
+):
     """DMA spill from tiled SBUF [pmax, n_tiles, total_free] to a region of HBM [..., dst_total_free].
 
     Args:
@@ -678,8 +703,7 @@ def _spill_tiled_sb_to_hbm(src_sb, dst_hbm, shard_size, BxS_offset, total_free, 
         dst_free_offset: Starting offset along the free (last) dimension of dst_hbm.
     """
     pmax = nl.tile_size.pmax
-    num_full_tiles = shard_size // pmax
-    remainder = shard_size % pmax
+    num_full_tiles, remainder = divmod(shard_size, pmax)
     src_view = src_sb
     dst_view = dst_hbm
     dst_total_free = dst_view.shape[-1]

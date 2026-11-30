@@ -24,12 +24,12 @@ from types import SimpleNamespace
 
 import nki.language as nl
 import pytest
-from nkilib_src.nkilib.core.moe.moe_tkg.all_expert_mx_utils import (
+from nkilib.core.moe.moe_tkg.all_expert_mx_utils import (
     _is_valid_block_size,
     validate_all_expert_mx_inputs,
 )
-from nkilib_src.nkilib.core.moe.moe_tkg.projection_mx_constants import MX_SCALE_DTYPE
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.moe.moe_tkg.projection_mx_constants import MX_SCALE_DTYPE
+from nkilib.core.utils.common_types import (
     MoEAllToAllVStrategy,
     MoELNCShardingStrategy,
 )

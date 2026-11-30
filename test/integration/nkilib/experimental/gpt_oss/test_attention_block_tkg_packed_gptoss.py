@@ -50,10 +50,10 @@ tile-size coupling so it cannot drift silently.
 from dataclasses import replace
 
 import pytest
-from nkilib_src.nkilib.models.gpt_oss.c128_giga_kernel.core.utils.common_types import (
+from nkilib.models.gpt_oss.c128_giga_kernel.core.utils.common_types import (
     QuantizationType as QuantizationTypeC128,
 )
-from nkilib_src.nkilib.models.gpt_oss.c128_giga_kernel.experimental.transformer.attention_block_tkg import (
+from nkilib.models.gpt_oss.c128_giga_kernel.experimental.transformer.attention_block_tkg import (
     attention_block_tkg as attention_block_tkg_c128,
 )
 
@@ -89,7 +89,7 @@ def _reset_vendored_trace_state():
     requirement on whoever invokes it -- a future reader has no way to know to run one process per
     item.
     """
-    from nkilib_src.nkilib.models.gpt_oss.c128_giga_kernel.experimental.trace_caches import (
+    from nkilib.models.gpt_oss.c128_giga_kernel.experimental.trace_caches import (
         reset_trace_state,
     )
 
@@ -116,7 +116,7 @@ def test_packed_fa_tile_size_matches_builder_assumption():
     the count is 3, so that mode is block-length specific. Assert the coupling here
     instead of meeting it as a trace-time error.
     """
-    from nkilib_src.nkilib.models.gpt_oss.c128_giga_kernel.core.attention.attention_tkg_utils import (
+    from nkilib.models.gpt_oss.c128_giga_kernel.core.attention.attention_tkg_utils import (
         _FA_TILE_SIZE,
     )
 

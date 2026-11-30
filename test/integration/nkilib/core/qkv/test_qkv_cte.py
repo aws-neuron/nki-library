@@ -39,27 +39,30 @@ except ImportError:
     qkv_cte_model_configs = no_model_configs()
 
 import math
-from typing import Optional, TypedDict, cast, final
+from typing import Any, Optional, TypedDict, cast, final
 
 import nki
 import nki.language as nl
 import numpy as np
+import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.core.qkv.qkv import qkv
-from nkilib_src.nkilib.core.qkv.qkv_torch import qkv_torch_ref
-from nkilib_src.nkilib.core.utils.allocator import SbufManager
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.qkv.qkv import qkv
+from nkilib.core.qkv.qkv_torch import qkv_torch_ref
+from nkilib.core.utils.allocator import SbufManager
+from nkilib.core.utils.common_types import (
     DtypeMode,
     NormType,
     QKNormConfig,
     QKVOutputLayout,
     QKVWeightLayout,
     QuantizationType,
+    SkipMode,
     StridedInputConfig,
 )
-from nkilib_src.nkilib.core.utils.logging import Logger
-from nkilib_src.nkilib.experimental.qkv.qkv_cte_mla import qkv_mla_mx, qkv_mla_mx_deepseek_v4
-from nkilib_src.nkilib.experimental.qkv.qkv_cte_mla_torch import qkv_mla_mx_deepseek_v4_torch_ref, qkv_mla_mx_torch_ref
+from nkilib.core.utils.logging import Logger
+from nkilib.experimental.qkv.qkv_cte_mla import qkv_mla_mx, qkv_mla_mx_deepseek_v4
+from nkilib.experimental.qkv.qkv_cte_mla_torch import qkv_mla_mx_deepseek_v4_torch_ref, qkv_mla_mx_torch_ref
+from typing_extensions import override
 
 from test.integration.nkilib.core.qkv.test_qkv_common import (
     build_noncontiguous_slot_mapping,
@@ -78,11 +81,14 @@ from test.integration.nkilib.utils.tensor_generators import (
 )
 from test.utils.common_dataclasses import (
     CompilerArgs,
+    CustomValidator,
+    CustomValidatorWithOutputTensorData,
     ModelTestType,
     Platforms,
     TraceMode,
     prepare_model_parametrize,
 )
+from test.utils.comparators import max_all_close_with_accuracy
 from test.utils.coverage_parametrized_tests import BoundedRange
 from test.utils.metrics_collector import IMetricsCollector
 from test.utils.pytest_parametrize import pytest_parametrize
@@ -196,6 +202,416 @@ def _qkv_cte_mx_explicit_sbm_wrapper_ref(input, fused_qkv_weights, qkv_w_scale, 
     )
 
 
+########################################################################################################################
+# Block-KV scatter with skip_dma.skip_token: helpers for test_qkv_cte_block_kv_skip_oob_slots
+########################################################################################################################
+
+
+def _qkv_block_kv_skip_dma_call(
+    input,
+    fused_qkv_weights,
+    k_cache,
+    v_cache,
+    slot_mapping,
+    d_head,
+    num_q_heads,
+    num_kv_heads,
+    block_size,
+    kv_dtype,
+    k_scale,
+    v_scale,
+    fp8_max,
+    fp8_min,
+    skip_dma,
+    head_split_kv_cache,
+):
+    """Block-KV cache write through qkv(), with only the arguments the skip_dma tests vary."""
+    return qkv(
+        input=input,
+        fused_qkv_weights=fused_qkv_weights,
+        output_layout=QKVOutputLayout.BSD,
+        fused_residual_add=False,
+        fused_norm_type=NormType.NO_NORM,
+        d_head=d_head,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        fp8_max=fp8_max,
+        fp8_min=fp8_min,
+        kv_dtype=kv_dtype,
+        use_block_kv=True,
+        block_size=block_size,
+        slot_mapping=slot_mapping,
+        head_split_kv_cache=head_split_kv_cache,
+        skip_dma=skip_dma,
+    )
+
+
+@nki.jit
+def _qkv_skip_dma_joint_kv_wrapper(
+    input,
+    fused_qkv_weights,
+    kv_cache,
+    slot_mapping,
+    d_head,
+    num_q_heads,
+    num_kv_heads,
+    block_size,
+    kv_dtype,
+    k_scale=None,
+    v_scale=None,
+    fp8_max=None,
+    fp8_min=None,
+    skip_dma=None,
+    head_split_kv_cache=False,
+):
+    """K and V caches as slabs 1 and 2 of one allocation [3, num_blocks, block_size, kv_dim]
+    ([3, num_blocks, num_kv_heads, block_size, d_head] with head_split_kv_cache), after guard slab 0.
+
+    K and V reproduce the physical adjacency of vLLM's per-layer KV buffer, where the V cache base
+    directly follows the last row of K. The guard slab in front of K is memory that nothing may
+    write. If the row of a skipped slot were written anyway, at the view base plus slot * kv_dim,
+    the test would see it for both caches: V's slot -1 lands on K's last row and V's -num_slots on
+    K's first row, K's slot -1 lands on the guard's last row and K's -num_slots on the guard's
+    first row. vLLM still hands the kernel K and V as two arguments, each with its own skip bound.
+    Slicing them here, inside NKI, widens the bound to the whole allocation, which is why the joint
+    cases use no positive out-of-range slot below 3 * num_blocks * block_size. Returns the Q output
+    and the whole allocation; the K/V views that qkv() returns are not separate outputs.
+    """
+    q_tensor_hbm, _, _ = _qkv_block_kv_skip_dma_call(
+        input=input,
+        fused_qkv_weights=fused_qkv_weights,
+        k_cache=kv_cache[1],
+        v_cache=kv_cache[2],
+        slot_mapping=slot_mapping,
+        d_head=d_head,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        block_size=block_size,
+        kv_dtype=kv_dtype,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        fp8_max=fp8_max,
+        fp8_min=fp8_min,
+        skip_dma=skip_dma,
+        head_split_kv_cache=head_split_kv_cache,
+    )
+    return q_tensor_hbm, kv_cache
+
+
+@nki.jit
+def _qkv_skip_dma_split_kv_wrapper(
+    input,
+    fused_qkv_weights,
+    k_cache,
+    v_cache,
+    slot_mapping,
+    d_head,
+    num_q_heads,
+    num_kv_heads,
+    block_size,
+    kv_dtype,
+    k_scale=None,
+    v_scale=None,
+    fp8_max=None,
+    fp8_min=None,
+    skip_dma=None,
+    head_split_kv_cache=False,
+):
+    """K and V caches as separate inputs, so each has its own slot bound of num_blocks * block_size."""
+    return _qkv_block_kv_skip_dma_call(
+        input=input,
+        fused_qkv_weights=fused_qkv_weights,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        slot_mapping=slot_mapping,
+        d_head=d_head,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        block_size=block_size,
+        kv_dtype=kv_dtype,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        fp8_max=fp8_max,
+        fp8_min=fp8_min,
+        skip_dma=skip_dma,
+        head_split_kv_cache=head_split_kv_cache,
+    )
+
+
+def _in_range_slots(slot_mapping: np.ndarray, num_slots: int) -> np.ndarray:
+    """Slots the scatter writes under skip_token: the entries of slot_mapping inside [0, num_slots)."""
+    slots = np.asarray(slot_mapping).reshape(-1)
+    return slots[(slots >= 0) & (slots < num_slots)]
+
+
+def _qkv_block_kv_skip_dma_golden(
+    input,
+    fused_qkv_weights,
+    k_cache,
+    v_cache,
+    slot_mapping,
+    d_head,
+    num_q_heads,
+    num_kv_heads,
+    block_size,
+    kv_dtype,
+    k_scale,
+    v_scale,
+    fp8_max,
+    fp8_min,
+    skip_dma,
+    head_split_kv_cache,
+):
+    """Reference Q output and K/V caches: the initial caches with only the in-range slots rewritten.
+
+    qkv_torch_ref builds its block caches from zeros, where an untouched row and a zeroed row look
+    the same, so take its rows at the in-range slots and keep every other row as given. It models
+    only the [num_blocks, block_size, kv_dim] cache, which with one KV head is the head-split
+    layout too, so a head-split cache is handed to it in that shape.
+    """
+    kv_dim = num_kv_heads * d_head
+    num_blocks = k_cache.shape[0]
+    assert not head_split_kv_cache or num_kv_heads == 1, "skip_token supports head_split_kv_cache with one KV head"
+    ref = torch_ref_wrapper(qkv_torch_ref)(
+        input=input,
+        fused_qkv_weights=fused_qkv_weights,
+        output_layout=QKVOutputLayout.BSD,
+        fused_residual_add=False,
+        fused_norm_type=NormType.NO_NORM,
+        d_head=d_head,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        k_cache=k_cache.reshape(num_blocks, block_size, kv_dim),
+        v_cache=v_cache.reshape(num_blocks, block_size, kv_dim),
+        k_scale=k_scale,
+        v_scale=v_scale,
+        fp8_max=fp8_max,
+        fp8_min=fp8_min,
+        kv_dtype=kv_dtype,
+        use_block_kv=True,
+        block_size=block_size,
+        slot_mapping=slot_mapping,
+        skip_dma=skip_dma,
+    )
+    in_range = _in_range_slots(slot_mapping, num_blocks * block_size)
+    expected = []
+    for name, initial in (("k_cache", k_cache), ("v_cache", v_cache)):
+        rows = np.array(initial, copy=True).reshape(-1, kv_dim)
+        rows[in_range] = np.asarray(ref[name]).reshape(-1, kv_dim)[in_range]
+        expected.append(rows.reshape(initial.shape))
+    return ref["q_tensor_hbm"], expected[0], expected[1]
+
+
+def _qkv_skip_dma_joint_kv_wrapper_ref(
+    input,
+    fused_qkv_weights,
+    kv_cache,
+    slot_mapping,
+    d_head,
+    num_q_heads,
+    num_kv_heads,
+    block_size,
+    kv_dtype,
+    k_scale=None,
+    v_scale=None,
+    fp8_max=None,
+    fp8_min=None,
+    skip_dma=None,
+    head_split_kv_cache=False,
+):
+    """Reference matching _qkv_skip_dma_joint_kv_wrapper's signature. The guard slab comes back unchanged."""
+    q_tensor_hbm, k_expected, v_expected = _qkv_block_kv_skip_dma_golden(
+        input=input,
+        fused_qkv_weights=fused_qkv_weights,
+        k_cache=kv_cache[1],
+        v_cache=kv_cache[2],
+        slot_mapping=slot_mapping,
+        d_head=d_head,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        block_size=block_size,
+        kv_dtype=kv_dtype,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        fp8_max=fp8_max,
+        fp8_min=fp8_min,
+        skip_dma=skip_dma,
+        head_split_kv_cache=head_split_kv_cache,
+    )
+    guard = np.array(kv_cache[0], copy=True)
+    return {"q_tensor_hbm": q_tensor_hbm, "kv_cache": np.stack([guard, k_expected, v_expected])}
+
+
+def _qkv_skip_dma_split_kv_wrapper_ref(
+    input,
+    fused_qkv_weights,
+    k_cache,
+    v_cache,
+    slot_mapping,
+    d_head,
+    num_q_heads,
+    num_kv_heads,
+    block_size,
+    kv_dtype,
+    k_scale=None,
+    v_scale=None,
+    fp8_max=None,
+    fp8_min=None,
+    skip_dma=None,
+    head_split_kv_cache=False,
+):
+    """Reference matching _qkv_skip_dma_split_kv_wrapper's signature."""
+    q_tensor_hbm, k_expected, v_expected = _qkv_block_kv_skip_dma_golden(
+        input=input,
+        fused_qkv_weights=fused_qkv_weights,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        slot_mapping=slot_mapping,
+        d_head=d_head,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        block_size=block_size,
+        kv_dtype=kv_dtype,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        fp8_max=fp8_max,
+        fp8_min=fp8_min,
+        skip_dma=skip_dma,
+        head_split_kv_cache=head_split_kv_cache,
+    )
+    return {"q_tensor_hbm": q_tensor_hbm, "k_cache": k_expected, "v_cache": v_expected}
+
+
+def _build_partial_chunk_slot_mapping(
+    batch: int,
+    seqlen: int,
+    n_valid: int,
+    num_blocks: int,
+    block_size: int,
+    interior_oob_slots: tuple[int, ...],
+) -> np.ndarray:
+    """slot_mapping [batch, seqlen] of a partially filled prefill chunk.
+
+    Each sequence's first n_valid tokens get distinct in-range slots on scattered physical blocks,
+    and its tail is the -1 padding sentinel. The last block is kept free except for the row just
+    above its final row, so K's last row has no writer while its neighbour has one. Each value in
+    interior_oob_slots replaces one in-range entry of the first sequence, spread over its valid
+    tokens. Caller sets np.random.seed.
+    """
+    num_slots = num_blocks * block_size
+    blocks_per_seq = math.ceil(n_valid / block_size)
+    assert batch * blocks_per_seq <= num_blocks - 1, "not enough free blocks for the valid tokens"
+    physical_blocks = np.random.choice(num_blocks - 1, size=batch * blocks_per_seq, replace=False)
+    slot_mapping = np.full((batch, seqlen), -1, dtype=np.int32)
+    for i_batch in range(batch):
+        for i_token in range(n_valid):
+            block = physical_blocks[i_batch * blocks_per_seq + i_token // block_size]
+            slot_mapping[i_batch, i_token] = block * block_size + i_token % block_size
+    slot_mapping[0, n_valid - 1] = num_slots - 2
+    for i, oob_slot in enumerate(interior_oob_slots):
+        slot_mapping[0, (i + 1) * n_valid // (len(interior_oob_slots) + 1)] = oob_slot
+    return slot_mapping
+
+
+def _skip_dma_cache_validator(
+    output_name: str,
+    expected: np.ndarray,
+    num_slots: int,
+    kv_dim: int,
+    in_range_slots: np.ndarray,
+    slabs: tuple[str, ...],
+    rtol: float,
+    atol: float,
+) -> type[CustomValidator]:
+    """Validator for a block-KV cache output under skip_dma.skip_token.
+
+    Why a custom validator: the default comparator (max_all_close_with_accuracy, mode "max") checks
+    the whole cache against one tolerance scaled by the cache's largest value. That is right for the
+    rows the kernel writes, but it would accept a small change to a row that must not be written at
+    all, and its report does not say which row changed. This test needs both: a tolerance for the
+    written rows and a bit-exact check of every row a skipped slot must leave alone, with the rows a
+    skip that is not honored would hit reported by name.
+
+    expected is the reference cache viewed as [len(slabs), num_slots, kv_dim]. slabs names each slab
+    in memory order: "K", "V", or "guard" for memory that nothing writes (("K",) or ("V",) for a lone
+    cache, ("guard", "K", "V") for the joint allocation). Checks, each reported on its own:
+      (a) K and V rows at in-range slots match the reference within rtol/atol;
+      (b) every other row, and every guard row, is bit-identical to its initial value;
+      (c) K's last row (slot num_slots - 1) is bit-identical, the row a V write from slot -1 would
+          hit when V directly follows K;
+      (d) the guard's last row is bit-identical, the row a K write from slot -1 would hit when the
+          guard directly precedes K.
+    (c) and (d) are rows that (b) covers too; they are reported apart because they are the rows a
+    skipped slot -1 lands on if the skip is not honored.
+    """
+    expected_rows = expected.reshape(-1, num_slots, kv_dim)
+    assert expected_rows.shape[0] == len(slabs), f"{output_name}: {expected_rows.shape[0]} slabs, names {slabs}"
+    untouched = np.ones(num_slots, dtype=bool)
+    untouched[in_range_slots] = False
+    last_slot = num_slots - 1
+    assert untouched[last_slot], "test setup error: an in-range slot maps to K's last row"
+
+    class SkipDmaCacheValidator(CustomValidator):
+        @override
+        def validate(self, inference_output: npt.NDArray[Any]) -> bool:
+            actual_rows = np.frombuffer(inference_output, dtype=expected.dtype).reshape(expected_rows.shape)
+            row_bits_equal = np.all(
+                actual_rows.view(np.uint8).reshape(*expected_rows.shape[:2], -1)
+                == expected_rows.view(np.uint8).reshape(*expected_rows.shape[:2], -1),
+                axis=-1,
+            )
+            passed = True
+            for slab, role in enumerate(slabs):
+                label = f"{output_name}[slab {slab}, {role}]"
+                if role == "guard":
+                    slab_untouched = np.ones(num_slots, dtype=bool)
+                    in_range_ok = True
+                else:
+                    slab_untouched = untouched
+                    self._print_with_log(f"(a) {label}: {len(in_range_slots)} rows at in-range slots vs reference:")
+                    in_range_ok = max_all_close_with_accuracy(
+                        actual_rows[slab, in_range_slots].astype(np.float32),
+                        expected_rows[slab, in_range_slots].astype(np.float32),
+                        rtol=rtol,
+                        atol=atol,
+                        verbose=1,
+                        logfile=self.logfile,
+                    ).passed
+                changed = np.flatnonzero(slab_untouched & ~row_bits_equal[slab])
+                self._print_with_log(
+                    f"(b) {label}: {int(slab_untouched.sum())} rows without an in-range slot, "
+                    f"{len(changed)} changed, first changed slots {changed[:8].tolist()}"
+                )
+                passed = passed and in_range_ok and len(changed) == 0
+
+            def last_row_intact(check, slab, what):
+                intact = bool(row_bits_equal[slab, last_slot])
+                self._print_with_log(f"({check}) {output_name}: {what} {'intact' if intact else 'CHANGED'}")
+                if not intact:
+                    self._print_with_log(
+                        f"    expected {expected_rows[slab, last_slot, :8].astype(np.float32).tolist()}, "
+                        f"got {actual_rows[slab, last_slot, :8].astype(np.float32).tolist()}"
+                    )
+                return intact
+
+            if "K" in slabs:
+                k_slab = slabs.index("K")
+                k_row = f"K last row (slot {last_slot}, the row just below the V cache base when V follows K)"
+                k_ok = last_row_intact("c", k_slab, k_row)
+                guard_ok = True
+                if k_slab > 0 and slabs[k_slab - 1] == "guard":
+                    guard_row = "guard last row (the row just before K's base, where K's slot -1 would land)"
+                    guard_ok = last_row_intact("d", k_slab - 1, guard_row)
+                passed = passed and k_ok and guard_ok
+            return passed
+
+    return SkipDmaCacheValidator
+
+
 @pytest_test_metadata(name="QKV CTE", tags=["model"])
 @pytest_marks(["qkv", "cte", "mx"])
 @final
@@ -233,6 +649,7 @@ class TestQkvCteKernel:
         fp8_min: float = -240.0,
         use_block_kv: bool = False,
         fp8_packed: bool = False,
+        head_split_kv_cache: bool = False,
         transpose_k_cache: bool = False,
         num_blocks: int | None = None,
         block_size: int | None = None,
@@ -287,6 +704,7 @@ class TestQkvCteKernel:
             fp8_min=fp8_min,
             use_block_kv=use_block_kv,
             fp8_packed=fp8_packed,
+            head_split_kv_cache=head_split_kv_cache,
             num_blocks=num_blocks,
             block_size=block_size,
             slot_mapping=slot_mapping,
@@ -1884,6 +2302,192 @@ class TestQkvCteKernel:
             atol=1e-5,
         )
 
+    ####################################################################################################################
+    # QKV CTE Test - I-group tiling (I > 4096)
+    ####################################################################################################################
+    # I > 4096 needs more than the 8 PSUM banks, so the matmul tiles the output width into I-groups of
+    # 8 // degree banks (degree = S tiles in flight per block, so a short last block keeps the width).
+    # fused_qkv_dim = (n_q_heads + 2 * n_kv_heads) * d_head; 4608 = 9 banks gives a partial last group,
+    # 4224 = 9 banks with a 128-wide last bank. H stays off the simulator's
+    # large-shape skip list. H<=2048 prefetches the weights; H=3072 (I = 6144) takes the chunked weight reload.
+    # fmt: off
+    qkv_cte_i_tiling_test_params = \
+        "vnc_degree, batch, seqlen, hidden_dim, n_q_heads, n_kv_heads, d_head, norm_type, use_dma_transpose, fused_add, add_bias, output_layout, quantization_type"
+    qkv_cte_i_tiling_test_perms = [
+        # 1 S tile -> 8 banks per group, groups (8, 1)
+        [1, 1, 128, 512, 32, 2, 128, NormType.NO_NORM, True, False, False, QKVOutputLayout.BSD, QuantizationType.NONE],
+        # RMS norm + residual add + bias, 2 S tiles per shard -> groups (4, 4, 1)
+        pytest.param(2, 1, 512, 2048, 32, 2, 128, NormType.RMS_NORM, True, True, True, QKVOutputLayout.BSD, QuantizationType.NONE, marks=pytest.mark.fast),
+        # 5 S tiles -> 1 bank per group, 9 groups; non-512-aligned last bank
+        [1, 1, 640, 2048, 29, 2, 128, NormType.NO_NORM, True, False, True, QKVOutputLayout.BSD, QuantizationType.NONE],
+        # PE-transpose input path, LayerNorm, NBSd, I = 6144 (12 banks); chunked weights, 3 S tiles at
+        # degree 2 -> the short last S block keeps the degree-2 group width (4 banks)
+        [1, 1, 384, 3072, 40, 4, 128, NormType.LAYER_NORM, False, False, False, QKVOutputLayout.NBSd, QuantizationType.NONE],
+        # multi-batch, non-tile-aligned S
+        [2, 2, 300, 1024, 29, 2, 128, NormType.RMS_NORM, True, False, False, QKVOutputLayout.BSD, QuantizationType.NONE],
+        # STATIC: per-Q/K/V dequant runs after the last group
+        [1, 1, 256, 2048, 32, 2, 128, NormType.NO_NORM, True, False, True, QKVOutputLayout.BSD, QuantizationType.STATIC],
+        # STATIC with chunked weights: H = 3072 (I = 6144), 3 S tiles at degree 2 like the BF16 row above
+        [1, 1, 384, 3072, 40, 4, 128, NormType.NO_NORM, True, False, True, QKVOutputLayout.BSD, QuantizationType.STATIC],
+        [2, 1, 512, 512, 32, 2, 128, NormType.NO_NORM, False, False, False, QKVOutputLayout.BSD, QuantizationType.STATIC],
+        # ROW: per-column dequant runs after the last group
+        [2, 1, 512, 2048, 32, 2, 128, NormType.NO_NORM, True, False, True, QKVOutputLayout.BSD, QuantizationType.ROW],
+    ]
+    # fmt: on
+
+    @pytest_parametrize(qkv_cte_i_tiling_test_params, qkv_cte_i_tiling_test_perms)
+    def test_qkv_cte_i_tiling_unit(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        vnc_degree,
+        batch,
+        seqlen,
+        hidden_dim,
+        n_q_heads,
+        n_kv_heads,
+        d_head,
+        norm_type,
+        use_dma_transpose,
+        fused_add,
+        add_bias,
+        output_layout,
+        quantization_type,
+    ):
+        compiler_args = CompilerArgs(logical_nc_config=vnc_degree, platform_target=platform_target)
+        is_quantized = quantization_type != QuantizationType.NONE
+        self.run_qkv_cte_test_utf(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            B=batch,
+            H=hidden_dim,
+            S=seqlen,
+            fused_qkv_dim=(n_q_heads + 2 * n_kv_heads) * d_head,
+            lnc_degree=vnc_degree,
+            dtype=nl.bfloat16,
+            eps=1e-6,
+            norm_type=norm_type,
+            use_dma_transpose=use_dma_transpose,
+            fused_add=fused_add,
+            qkv_bias=add_bias,
+            output_layout=output_layout,
+            n_q_heads=n_q_heads,
+            n_kv_heads=n_kv_heads,
+            d_head=d_head,
+            quantization_type=quantization_type,
+            rtol=5e-2 if is_quantized else 2e-2,
+            atol=2e-2 if is_quantized else 1e-5,
+        )
+
+    # fmt: off
+    qkv_cte_mx_i_tiling_test_params = \
+        "vnc_degree, batch, seqlen, hidden_dim, n_q_heads, n_kv_heads, d_head, norm_type, add_bias, output_layout, is_h_dim_4h_transposed"
+    qkv_cte_mx_i_tiling_test_perms = [
+        # 1 S tile per shard -> groups (8, 1); H=512 prefetches the weights
+        [2, 1, 256, 512, 32, 2, 128, NormType.NO_NORM, False, QKVOutputLayout.BSD, False],
+        # H=6656 (13 H tiles) takes the chunked weight reload; 2 S tiles -> groups (4, 4, 1)
+        [2, 1, 512, 6656, 32, 2, 128, NormType.RMS_NORM, True, QKVOutputLayout.BSD, False],
+        # H=13312 chunked weights, 3 S tiles at degree 2 -> the short last S block keeps the degree-2
+        # group width (4 banks)
+        [1, 1, 384, 13312, 32, 2, 128, NormType.NO_NORM, False, QKVOutputLayout.BSD, False],
+        # swizzled input, NBSd, I = 6144
+        [2, 1, 1024, 1024, 40, 4, 128, NormType.NO_NORM, False, QKVOutputLayout.NBSd, True],
+        # non-512-aligned last bank, bias
+        [2, 1, 384, 1024, 29, 2, 128, NormType.NO_NORM, True, QKVOutputLayout.BSD, False],
+    ]
+    # fmt: on
+
+    @pytest_parametrize(qkv_cte_mx_i_tiling_test_params, qkv_cte_mx_i_tiling_test_perms)
+    @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+    def test_qkv_cte_mx_i_tiling_unit(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        vnc_degree,
+        batch,
+        seqlen,
+        hidden_dim,
+        n_q_heads,
+        n_kv_heads,
+        d_head,
+        norm_type,
+        add_bias,
+        output_layout,
+        is_h_dim_4h_transposed,
+    ):
+        compiler_args = CompilerArgs(logical_nc_config=vnc_degree, platform_target=platform_target)
+        self.run_qkv_cte_test_utf(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            B=batch,
+            H=hidden_dim,
+            S=seqlen,
+            fused_qkv_dim=(n_q_heads + 2 * n_kv_heads) * d_head,
+            lnc_degree=vnc_degree,
+            dtype=nl.bfloat16,
+            eps=1e-6,
+            norm_type=norm_type,
+            quantization_type=QuantizationType.MX,
+            fused_add=False,
+            qkv_bias=add_bias,
+            output_layout=output_layout,
+            n_q_heads=n_q_heads,
+            n_kv_heads=n_kv_heads,
+            d_head=d_head,
+            tensor_gen=rope_gaussian_tensor_generator(),
+            is_h_dim_4h_transposed=is_h_dim_4h_transposed,
+            rtol=5e-2,
+            atol=1e-4,
+        )
+
+    # fmt: off
+    qkv_cte_i_tiling_rejects_test_params = "fused_rope, qk_norm, quantization_type"
+    qkv_cte_i_tiling_rejects_test_perms = [
+        # Per-head and per-segment epilogues read every I bank at once, so I > 4096 is rejected.
+        pytest.param(True, False, QuantizationType.NONE, marks=pytest.mark.fast),
+        [False, True, QuantizationType.NONE],
+        [False, False, QuantizationType.STATIC_MX],
+    ]
+    # fmt: on
+
+    @pytest_parametrize(qkv_cte_i_tiling_rejects_test_params, qkv_cte_i_tiling_rejects_test_perms)
+    def test_qkv_cte_i_tiling_rejects_per_head_epilogue(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        fused_rope,
+        qk_norm,
+        quantization_type,
+    ):
+        if quantization_type.is_mx() and not platform_target.is_trn3():
+            pytest.skip("MX quantization is only supported on TRN3.")
+        compiler_args = CompilerArgs(logical_nc_config=2, platform_target=platform_target)
+        n_q_heads, n_kv_heads, d_head = 32, 2, 128
+        qk_norm_pre_rope_config = (
+            {"eps": 1e-6, "q_norm": NormType.RMS_NORM, "k_norm": NormType.RMS_NORM} if qk_norm else None
+        )
+        self.run_qkv_cte_test_utf(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            B=1,
+            H=512,
+            S=256,
+            fused_qkv_dim=(n_q_heads + 2 * n_kv_heads) * d_head,
+            lnc_degree=2,
+            dtype=nl.bfloat16,
+            eps=1e-6,
+            norm_type=NormType.NO_NORM,
+            fused_add=False,
+            fused_rope=fused_rope,
+            n_q_heads=n_q_heads,
+            n_kv_heads=n_kv_heads,
+            d_head=d_head,
+            quantization_type=quantization_type,
+            tensor_gen=rope_gaussian_tensor_generator(),
+            qk_norm_pre_rope_config=qk_norm_pre_rope_config,
+            is_negative_test=True,
+        )
+
     @pytest.mark.fast
     @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
     @pytest.mark.parametrize("quantization_type", [QuantizationType.MX, QuantizationType.STATIC_MX])
@@ -1921,9 +2525,8 @@ class TestQkvCteKernel:
             atol=2e-2,
         )
 
-    @pytest.mark.fast
     @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
-    @pytest.mark.parametrize("is_h_dim_4h_transposed", [True, False])
+    @pytest.mark.parametrize("is_h_dim_4h_transposed", [True, pytest.param(False, marks=pytest.mark.fast)])
     def test_qkv_cte_mxfp8_auto_allocation(
         self,
         test_manager: Orchestrator,
@@ -2202,6 +2805,56 @@ class TestQkvCteKernel:
             atol=1e-5,
         )
 
+    # On trn2 and on trn3_a0, one test per dtype stays fast, together covering both transpose_k_cache values.
+    @pytest.mark.fast(
+        cases=[
+            {"transpose_k_cache": False, "dtype": np.float32},
+            {"platform_target": Platforms.TRN2, "transpose_k_cache": False, "dtype": nl.bfloat16},
+            {"platform_target": Platforms.TRN2, "transpose_k_cache": True, "dtype": np.float16},
+            {"platform_target": Platforms.TRN3_A0, "transpose_k_cache": False, "dtype": np.float16},
+            {"platform_target": Platforms.TRN3_A0, "transpose_k_cache": True, "dtype": nl.bfloat16},
+        ]
+    )
+    @pytest.mark.parametrize("dtype", [nl.bfloat16, np.float16, np.float32])
+    @pytest.mark.parametrize("transpose_k_cache", [False, True])
+    def test_qkv_cte_fp8_cache_rounds_projection_before_scaling(
+        self, test_manager: Orchestrator, platform_target: Platforms, dtype, transpose_k_cache
+    ):
+        def boundary_tensor_gen(shape, dtype, name):
+            values = np.zeros(shape, dtype=dtype)
+            if name == "input":
+                values[..., :2] = 1.0
+            elif name == "fused_qkv_weights":
+                values[0, :] = -227.0
+                values[1, :] = -0.25
+            return values
+
+        self.run_qkv_cte_test_utf(
+            test_manager=test_manager,
+            compiler_args=CompilerArgs(logical_nc_config=2, platform_target=platform_target),
+            B=1,
+            H=256,
+            S=128,
+            fused_qkv_dim=384,
+            lnc_degree=2,
+            dtype=dtype,
+            eps=1e-6,
+            norm_type=NormType.NO_NORM,
+            fused_add=False,
+            output_layout=QKVOutputLayout.BSD,
+            n_q_heads=1,
+            n_kv_heads=1,
+            d_head=128,
+            tensor_gen=boundary_tensor_gen,
+            fp8_kv_cache=True,
+            transpose_k_cache=transpose_k_cache,
+            max_seq_len=256,
+            k_scale_val=1.67,
+            v_scale_val=1.67,
+            rtol=1e-1,
+            atol=1e-5,
+        )
+
     qkv_cte_fp8_extreme_test_params = "vnc_degree, batch, seqlen, hidden_dim, n_q_heads, n_kv_heads, d_head, max_seq_len, k_scale_val, v_scale_val, input_scale, weight_scale, fp8_max, fp8_min"
     qkv_cte_fp8_extreme_test_perms = [
         # Original test case - triggers clamping
@@ -2442,6 +3095,7 @@ class TestQkvCteKernel:
             fused_qkv_dim=fused_qkv_dim,
             lnc_degree=vnc_degree,
             dtype=nl.bfloat16,
+            tensor_gen=gaussian_tensor_generator(seed=386),
             eps=1e-6,
             norm_type=NormType.NO_NORM,
             fused_add=False,
@@ -2463,6 +3117,354 @@ class TestQkvCteKernel:
             rtol=2e-2 if _is_bf16 else 1e-1,
             atol=1e-5,
         )
+
+    ####################################################################################################################
+    # QKV CTE Head-Split Block KV Test
+    ####################################################################################################################
+
+    # fmt: off
+    # k_scale_val=None selects a BF16 cache; a value selects an unpacked FP8 cache.
+    qkv_cte_block_kv_head_split_test_params = "vnc_degree, batch, seqlen, hidden_dim, n_q_heads, n_kv_heads, d_head, num_blocks, block_size, k_scale_val"
+    qkv_cte_block_kv_head_split_test_perms = [
+        pytest.param(2, 1, 256, 2048, 4, 2, 128, 32, 32, None, marks=pytest.mark.fast),
+        [2, 1, 512, 2048, 8, 2, 64, 16, 128, None],
+        # GQA, multiple S tiles
+        [2, 1, 512, 2048, 8, 4, 64, 64, 32, None],
+        # Single KV head: head-split and default layouts coincide
+        [2, 1, 128, 2048, 1, 1, 128, 16, 64, None],
+        # Partial last tile and partial last block
+        [2, 1, 224, 2048, 4, 2, 128, 32, 64, None],
+        # FP8 cache
+        [2, 1, 256, 2048, 4, 2, 128, 32, 32, 1.67],
+    ]
+    # fmt: on
+
+    @pytest_parametrize(
+        qkv_cte_block_kv_head_split_test_params,
+        qkv_cte_block_kv_head_split_test_perms,
+    )
+    def test_qkv_cte_block_kv_head_split(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        vnc_degree,
+        batch,
+        seqlen,
+        hidden_dim,
+        n_q_heads,
+        n_kv_heads,
+        d_head,
+        num_blocks,
+        block_size,
+        k_scale_val,
+    ):
+        """Test the head-major [num_blocks, num_kv_heads, block_size, d_head] block K/V cache
+        write through the qkv() dispatcher, with non-contiguous blocks."""
+        compiler_args = CompilerArgs(logical_nc_config=vnc_degree, platform_target=platform_target)
+        fused_qkv_dim = (n_q_heads + n_kv_heads * 2) * d_head
+        _is_bf16 = k_scale_val is None
+
+        np.random.seed(42)
+        slot_mapping = build_noncontiguous_slot_mapping(seqlen, batch, block_size, num_blocks)
+
+        self.run_qkv_cte_test_utf(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            B=batch,
+            H=hidden_dim,
+            S=seqlen,
+            fused_qkv_dim=fused_qkv_dim,
+            lnc_degree=vnc_degree,
+            dtype=nl.bfloat16,
+            eps=1e-6,
+            norm_type=NormType.NO_NORM,
+            fused_add=False,
+            output_layout=QKVOutputLayout.BSD,
+            n_q_heads=n_q_heads,
+            n_kv_heads=n_kv_heads,
+            d_head=d_head,
+            fp8_kv_cache=not _is_bf16,
+            bf16_kv_cache=_is_bf16,
+            k_scale_val=k_scale_val,
+            v_scale_val=k_scale_val,
+            use_block_kv=True,
+            head_split_kv_cache=True,
+            num_blocks=num_blocks,
+            block_size=block_size,
+            slot_mapping=slot_mapping,
+            tensor_gen=gaussian_tensor_generator(seed=42),
+            rtol=2e-2 if _is_bf16 else 1e-1,
+            atol=1e-5,
+        )
+
+    ####################################################################################################################
+    # QKV CTE Block KV Out-of-Range Slot Skip Test (skip_dma.skip_token)
+    ####################################################################################################################
+
+    # fmt: off
+    # kv_layout "joint": K and V are kv_cache[1] and kv_cache[2] of one allocation, after a guard slab kv_cache[0].
+    #   K and V reproduce the physical adjacency of vLLM's per-layer KV buffer (V's base directly follows K's last
+    #   row), which check (c) relies on, and the guard slab gives check (d) the row just before K's base. Slicing
+    #   inside NKI also makes the skip bound the whole allocation (vLLM passes K and V as two arguments, each with
+    #   its own bound), so a positive out-of-range slot here has to be at least 3 * num_blocks * block_size.
+    # kv_layout "joint_head_split": the same with head-major slabs [num_blocks, 1, block_size, d_head], the one-KV-head
+    #   head_split_kv_cache layout vLLM uses for GPT-OSS at TP8.
+    # kv_layout "split": K and V are separate inputs, which also tests num_blocks * block_size, the first slot past the end.
+    # interior_oob=False keeps only the -1 padding tail.
+    # k_scale_val=None selects a BF16 cache (scatters from a sub-view of output_sb); a value selects an unpacked FP8
+    #   cache (scatters from the clamped tile).
+    qkv_cte_block_kv_skip_oob_test_params = "vnc_degree, batch, seqlen, hidden_dim, n_q_heads, n_kv_heads, d_head, num_blocks, block_size, n_valid, kv_layout, interior_oob, k_scale_val"
+    qkv_cte_block_kv_skip_oob_test_perms = [
+        pytest.param(2, 1, 256, 2048, 4, 2, 128, 32, 32, 200, "joint", True, None, marks=pytest.mark.fast),
+        # Only the -1 padding tail
+        [2, 1, 256, 2048, 4, 2, 128, 32, 32, 200, "joint", False, None],
+        # GPT-OSS-20B heads per rank at TP8 (8 Q, 1 KV, d_head 64): 2 S tiles per core, the last one partly padding
+        [2, 1, 512, 3072, 8, 1, 64, 64, 32, 389, "joint", True, None],
+        # S not a multiple of 128: a partial S tile on each core
+        [2, 1, 200, 2048, 4, 2, 128, 16, 64, 150, "joint", True, None],
+        # Two sequences, each with its own padding tail
+        [2, 2, 128, 2048, 4, 2, 128, 32, 32, 100, "joint", True, None],
+        # Separate K and V inputs
+        [2, 1, 256, 2048, 4, 2, 128, 32, 32, 200, "split", True, None],
+        # FP8 cache: scatters from the clamped tile
+        [2, 1, 256, 2048, 4, 2, 128, 32, 32, 200, "joint", True, 1.67],
+        # head_split_kv_cache with one KV head, GPT-OSS-20B heads per rank at TP8
+        [2, 1, 512, 3072, 8, 1, 64, 64, 32, 389, "joint_head_split", True, None],
+        pytest.param(2, 1, 512, 3072, 8, 1, 64, 64, 32, 389, "joint_head_split", False, None, marks=pytest.mark.fast),
+        [2, 1, 256, 2048, 4, 1, 128, 32, 32, 200, "joint_head_split", True, 1.67],
+    ]
+    # fmt: on
+
+    @pytest_parametrize(
+        qkv_cte_block_kv_skip_oob_test_params,
+        qkv_cte_block_kv_skip_oob_test_perms,
+    )
+    def test_qkv_cte_block_kv_skip_oob_slots(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        vnc_degree,
+        batch,
+        seqlen,
+        hidden_dim,
+        n_q_heads,
+        n_kv_heads,
+        d_head,
+        num_blocks,
+        block_size,
+        n_valid,
+        kv_layout,
+        interior_oob,
+        k_scale_val,
+    ):
+        """skip_dma=SkipMode(skip_token=True) on the block-KV scatter (plain, and head-split with one KV
+        head) of a partial prefill chunk.
+
+        The caches start as non-zero data. Rows at in-range slots must hold the reference K/V and
+        every other row must keep its initial bits. On the BF16 path both scatters read a sub-view of
+        output_sb, and core/moe/moe_tkg/all_expert_mx_impl.py notes that oob_mode.skip may not fully
+        suppress writes from a sub-tensor view. If the row of a skipped slot were written anyway, at
+        the view base plus slot * kv_dim, the joint layouts would show it for both caches: V's slot -1
+        on K's last row (check (c)) and V's -num_slots on K's first row, K's slot -1 on the guard
+        slab's last row (check (d)) and K's -num_slots on the guard's first row. A positive
+        out-of-range slot, and every out-of-range slot in the split layout, would land outside the
+        tensors, where the test cannot look. The simulator drops a skipped row exactly, so a
+        hardware run of this test is the evidence that the skip holds for both scatters at slots -1
+        and -num_slots.
+        """
+        compiler_args = CompilerArgs(logical_nc_config=vnc_degree, platform_target=platform_target)
+        fused_qkv_dim = (n_q_heads + 2 * n_kv_heads) * d_head
+        kv_dim = n_kv_heads * d_head
+        num_slots = num_blocks * block_size
+        is_bf16 = k_scale_val is None
+        joint = kv_layout in ("joint", "joint_head_split")
+        head_split = kv_layout == "joint_head_split"
+        if not interior_oob:
+            interior_oob_slots = ()
+        elif joint:
+            # The skip bound is the whole three-slab allocation, so the positive value must be past its end.
+            interior_oob_slots = (-num_slots, 3 * num_slots)
+        else:
+            interior_oob_slots = (num_slots, -num_slots, 2 * num_slots)
+
+        np.random.seed(42)
+        slot_mapping = _build_partial_chunk_slot_mapping(
+            batch, seqlen, n_valid, num_blocks, block_size, interior_oob_slots
+        )
+        in_range_slots = _in_range_slots(slot_mapping, num_slots)
+
+        cache_dtype = nl.bfloat16 if is_bf16 else nl.float8_e4m3
+        rng = np.random.default_rng(7)
+        slab_shape = (num_blocks, n_kv_heads, block_size, d_head) if head_split else (num_blocks, block_size, kv_dim)
+        # Joint: guard, K, V slabs in one allocation. Split: K and V, passed as two inputs.
+        kv_shape = (3 if joint else 2, *slab_shape)
+        initial_kv = (rng.uniform(0.5, 3.0, size=kv_shape) * rng.choice([-1.0, 1.0], size=kv_shape)).astype(cache_dtype)
+
+        def input_generator(test_config):
+            full_input = build_qkv_input(
+                batch=batch,
+                seqlen=seqlen,
+                hidden_dim=hidden_dim,
+                fused_qkv_dim=fused_qkv_dim,
+                dtype=nl.bfloat16,
+                d_head=d_head,
+                eps=1e-6,
+                norm_type=NormType.NO_NORM,
+                fused_add=False,
+                lnc_degree=vnc_degree,
+                num_q_heads=n_q_heads,
+                num_kv_heads=n_kv_heads,
+                tensor_gen=gaussian_tensor_generator(seed=42),
+                fp8_kv_cache=not is_bf16,
+                bf16_kv_cache=is_bf16,
+                k_scale_val=k_scale_val,
+                v_scale_val=k_scale_val,
+                use_block_kv=True,
+                num_blocks=num_blocks,
+                block_size=block_size,
+                slot_mapping=slot_mapping,
+            )
+            forwarded = ["input", "fused_qkv_weights", "d_head", "num_q_heads", "num_kv_heads"]
+            forwarded += ["block_size", "slot_mapping", "kv_dtype"]
+            if not is_bf16:
+                forwarded += ["k_scale", "v_scale", "fp8_max", "fp8_min"]
+            kernel_input = {key: full_input[key] for key in forwarded}
+            kernel_input["skip_dma"] = SkipMode(skip_token=True)
+            if head_split:
+                kernel_input["head_split_kv_cache"] = True
+            # Fresh copies: in simulation the kernel writes back into the input arrays.
+            if joint:
+                kernel_input["kv_cache.must_alias_input"] = initial_kv.copy()
+            else:
+                kernel_input["k_cache.must_alias_input"] = initial_kv[0].copy()
+                kernel_input["v_cache.must_alias_input"] = initial_kv[1].copy()
+            return kernel_input
+
+        def output_tensor_descriptor(kernel_input):
+            outputs = {"q_tensor_hbm": np.zeros((batch, seqlen, n_q_heads * d_head), dtype=nl.bfloat16)}
+            if joint:
+                outputs["kv_cache"] = np.zeros(kv_shape, dtype=cache_dtype)
+            else:
+                outputs["k_cache"] = np.zeros(slab_shape, dtype=cache_dtype)
+                outputs["v_cache"] = np.zeros(slab_shape, dtype=cache_dtype)
+            return outputs
+
+        rtol = 2e-2 if is_bf16 else 1e-1
+        atol = 1e-5
+        # Output name -> the slabs it holds, in memory order.
+        cache_outputs = {"kv_cache": ("guard", "K", "V")} if joint else {"k_cache": ("K",), "v_cache": ("V",)}
+
+        def skip_dma_comparator(golden_dict, output_tensors):
+            validators = {"q_tensor_hbm": golden_dict["q_tensor_hbm"]}
+            for name, slabs in cache_outputs.items():
+                validators[name] = CustomValidatorWithOutputTensorData(
+                    validator=_skip_dma_cache_validator(
+                        name, golden_dict[name], num_slots, kv_dim, in_range_slots, slabs, rtol, atol
+                    ),
+                    output_ndarray=output_tensors[name],
+                )
+            return validators
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=_qkv_skip_dma_joint_kv_wrapper if joint else _qkv_skip_dma_split_kv_wrapper,
+            torch_ref=_qkv_skip_dma_joint_kv_wrapper_ref if joint else _qkv_skip_dma_split_kv_wrapper_ref,
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensor_descriptor,
+            check_unused_params=True,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=compiler_args,
+            rtol=rtol,
+            atol=atol,
+            custom_comparator=skip_dma_comparator,
+        )
+
+    # fmt: off
+    qkv_cte_block_kv_skip_rejected_test_params = "case_id, use_block_kv, transpose_k_cache, fp8_packed, head_split_kv_cache, k_scale_val"
+    qkv_cte_block_kv_skip_rejected_test_perms = [
+        # head_split_kv_cache with 2 KV heads (one KV head is supported, see test_qkv_cte_block_kv_skip_oob_slots)
+        pytest.param("head_split_2_kv_heads", True, False, False, True, None, marks=pytest.mark.fast),
+        ["transpose_k_cache", True, True, False, False, None],
+        ["fp8_packed", True, False, True, False, 1.67],
+        ["flat_kv_cache", False, False, False, False, None],
+    ]
+    # fmt: on
+
+    @pytest_parametrize(
+        qkv_cte_block_kv_skip_rejected_test_params,
+        qkv_cte_block_kv_skip_rejected_test_perms,
+    )
+    def test_qkv_cte_block_kv_skip_dma_rejected(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        case_id,
+        use_block_kv,
+        transpose_k_cache,
+        fp8_packed,
+        head_split_kv_cache,
+        k_scale_val,
+    ):
+        """skip_dma.skip_token needs the plain block-KV scatter (or the head-split one with one KV head);
+        other cache stores reject it."""
+        vnc_degree, batch, seqlen, hidden_dim, n_q_heads, n_kv_heads, d_head = 2, 1, 256, 2048, 4, 2, 128
+        num_blocks, block_size = 32, 32
+        compiler_args = CompilerArgs(logical_nc_config=vnc_degree, platform_target=platform_target)
+        fused_qkv_dim = (n_q_heads + 2 * n_kv_heads) * d_head
+        is_bf16 = k_scale_val is None
+
+        np.random.seed(42)
+        slot_mapping = build_noncontiguous_slot_mapping(seqlen, batch, block_size, num_blocks) if use_block_kv else None
+
+        def input_generator(test_config):
+            kernel_input = build_qkv_input(
+                batch=batch,
+                seqlen=seqlen,
+                hidden_dim=hidden_dim,
+                fused_qkv_dim=fused_qkv_dim,
+                dtype=nl.bfloat16,
+                d_head=d_head,
+                eps=1e-6,
+                norm_type=NormType.NO_NORM,
+                fused_add=False,
+                lnc_degree=vnc_degree,
+                num_q_heads=n_q_heads,
+                num_kv_heads=n_kv_heads,
+                tensor_gen=gaussian_tensor_generator(seed=42),
+                fp8_kv_cache=not is_bf16,
+                bf16_kv_cache=is_bf16,
+                k_scale_val=k_scale_val,
+                v_scale_val=k_scale_val,
+                transpose_k_cache=transpose_k_cache,
+                max_seq_len=None if use_block_kv else seqlen,
+                use_block_kv=use_block_kv,
+                fp8_packed=fp8_packed,
+                head_split_kv_cache=head_split_kv_cache,
+                num_blocks=num_blocks if use_block_kv else None,
+                block_size=block_size if use_block_kv else None,
+                slot_mapping=slot_mapping,
+            )
+            kernel_input["skip_dma"] = SkipMode(skip_token=True)
+            return kernel_input
+
+        def output_tensor_descriptor(kernel_input):
+            return {
+                "q_tensor_hbm": np.zeros((batch, seqlen, n_q_heads * d_head), dtype=nl.bfloat16),
+                "k_cache": np.zeros_like(kernel_input["k_cache.must_alias_input"]),
+                "v_cache": np.zeros_like(kernel_input["v_cache.must_alias_input"]),
+            }
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=qkv,
+            torch_ref=torch_ref_wrapper(qkv_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensor_descriptor,
+            check_unused_params=True,
+        )
+        framework.run_test(test_config=None, compiler_args=compiler_args, is_negative_test=True)
 
     ####################################################################################################################
     # QKV CTE FP8 Packed Block KV Test
@@ -3977,6 +4979,9 @@ class TestQkvCteKernel:
         [1, 128, 896, 2, 1, 128, QKVOutputLayout.BSD, False, (1, None), True, False, False],
         # large S
         [1, 2048, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, None), False, False, False],
+        # I-group tiling: I = 4608 (9 PSUM banks) with bias, I = 6144 NBSd with [128, I] w_scale
+        [1, 256, 512, 32, 2, 128, QKVOutputLayout.BSD, True, (1, None), False, False, False],
+        [1, 384, 1024, 40, 4, 128, QKVOutputLayout.NBSd, False, (128, None), False, False, False],
         # --- ROW_MX + QK-norm ---
         # QK-norm only (no RoPE)
         [1, 128, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, None), False, True, True],
@@ -4124,8 +5129,10 @@ class TestQkvCteKernel:
         framework = UnitTestFramework(
             test_manager=test_manager,
             kernel_entry=qkv,
+            # Keep the golden in fp32. With preserve_lower_precision it is cast to the dtype of the
+            # first low-precision input, here the FP8 activations, which adds up to 6.25% rounding.
             torch_ref=row_mx_unpack_ref(
-                torch_ref_wrapper(qkv_torch_ref, preserve_lower_precision=True),
+                torch_ref_wrapper(qkv_torch_ref, preserve_lower_precision=False),
                 unpacked_fp8_data=fp8_data,
                 row_scales=row_scales,
             ),
@@ -4344,6 +5351,13 @@ class TestQkvCteKernel:
             k_squared_sum_out=None,
             q_squared_sum_out=None,
             v_squared_sum_out=None,
+            lora_q_A=None,
+            lora_k_A=None,
+            lora_v_A=None,
+            lora_qkv_B=None,
+            adapter_ids=None,
+            head_split_kv_cache=None,
+            skip_dma=None,
         ):
             """Reference for native MX weights + row-quantized FP8 input.
 
@@ -5287,6 +6301,24 @@ class TestQkvCteModel:
                 )
             else:
                 pytest.skip(f"No MX variant defined for model {model_name}")
+        elif quant_config == QuantizationType.ROW_MX:
+            # RoPE stays outside the kernel: fused RoPE and QK-norm need a single I-group.
+            kernel.test_qkv_cte_row_mx(
+                test_manager=test_manager,
+                platform_target=platform_target,
+                batch=batch,
+                seqlen=seqlen,
+                hidden_dim=hidden_dim,
+                n_q_heads=n_q_heads,
+                n_kv_heads=n_kv_heads,
+                d_head=d_head,
+                output_layout=QKVOutputLayout.BSD,
+                qkv_bias=qkv_bias,
+                w_scale_shape=(1, None),
+                fused_rope=False,
+                qk_norm=False,
+                use_gamma=False,
+            )
 
     @pytest.mark.optimal
     @pytest.mark.parametrize(_QKV_MODEL_PARAMS, _OPTIMAL_PARAMS, ids=_OPTIMAL_IDS)

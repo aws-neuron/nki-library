@@ -45,6 +45,7 @@ from ..utils.allocator import (
     sizeinbytes,
 )
 from ..utils.common_types import DtypeMode, NormType, QKVOutputLayout, QuantizationType
+from ..utils.dma_names import dma_name, inst_name
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil, get_max_positive_value_for_dtype, get_verified_program_sharding_info
 from ..utils.logging import get_logger
@@ -63,6 +64,43 @@ NUM_TILES_PER_H_BLOCK = H_BLOCK_SIZE // P_MAX
 _DGE_MODE_NONE = 3
 
 logger = get_logger("qkv_tkg")
+
+
+# ── PROTOTYPE cross-layer W_qkv prefetch (tracer frontend only) ──────────────────────
+# _qkv_projection_I_column_tiled streams the per-rank QKV weight HBM->SBUF as num_H_blocks
+# tiles right before each block's matmul. In the c512 decode config the whole (TP-sharded)
+# weight is small enough to stay fully resident (num_w_blocks == num_H_blocks, single
+# I-block), so the load can be hoisted into the PREVIOUS layer to overlap it with that
+# layer's MoE compute: prefetch layer i+1's W_qkv into SBUF, enqueue it, and have the
+# matmul pop it (FIFO) instead of alloc+DMA. Mirrors the MoE gate/up prefetch
+# (gate_up_projection_mx.py). The consumer falls back to alloc+DMA on an empty FIFO, so a
+# caller that never prefetches is unaffected. Not thread-safe / prototype only; the caller
+# MUST clear the FIFO on every kernel entry (module global recycled across traces).
+_WQKV_PREFETCH_FIFO: list = []
+
+
+def prefetch_wqkv_sb(qkv_w, name):
+    """DMA the per-rank QKV weight HBM->SBUF early and enqueue it (matmul pops the FIFO).
+
+    Builds the SAME [H0, num_H_blocks, NUM_TILES_PER_H_BLOCK, I] buffer + per-H-block DMA
+    layout as _qkv_projection_I_column_tiled's full-residency path (num_shards==1, single
+    I-block -- the c512 decode config), so the enqueued buffer is layout-identical to what
+    that function would otherwise alloc+load. ``qkv_w`` is that layer's per-rank weight
+    [H, I] (H a multiple of 128)."""
+    H, I = qkv_w.shape
+    H0 = P_MAX
+    kernel_assert(H % H0 == 0, f"prefetch_wqkv_sb expects H divisible by {H0}, got H={H}")
+    H1_shard = H // H0
+    num_H_blocks = div_ceil(H1_shard * H0, H_BLOCK_SIZE)
+    # Match the matmul's [H0, H1_shard, I] view (num_shards==1 => plain reshape + select).
+    qkv_w_hbm = qkv_w.reshape_dim(dim=0, shape=(1, H0, H1_shard)).select(dim=0, index=0)
+    qkv_w_sb = nl.ndarray((H0, num_H_blocks, NUM_TILES_PER_H_BLOCK, I), dtype=qkv_w.dtype, buffer=nl.sbuf, name=name)
+    for h_block in TiledRange(H1_shard, NUM_TILES_PER_H_BLOCK):
+        qkv_w_block = qkv_w_hbm.slice(dim=1, start=h_block.start_offset, end=h_block.end_offset)
+        qkv_w_sb_block = qkv_w_sb.select(dim=1, index=h_block.index).slice(dim=1, start=0, end=h_block.size)
+        nisa.dma_copy(qkv_w_sb_block, qkv_w_block, name=dma_name(f"{name}_h{h_block.index}"))
+    _WQKV_PREFETCH_FIFO.append(qkv_w_sb)
+    return qkv_w_sb
 
 
 def qkv_tkg(
@@ -310,18 +348,36 @@ def qkv_tkg(
             shape=(P_MAX, 3), dtype=qkv_w_scale.dtype, name=sbm.get_name_prefix() + "qkv_w_scale_sb", buffer=nl.sbuf
         )
         if qkv_w_scale.shape[0] == 1:
-            nisa.dma_copy(dst=w_scale_tile[0, :], src=qkv_w_scale[0, :], dge_mode=_DGE_MODE_NONE)
+            nisa.dma_copy(
+                dst=w_scale_tile[0, :],
+                src=qkv_w_scale[0, :],
+                dge_mode=_DGE_MODE_NONE,
+                name=dma_name("qkv_w_scale_load"),
+            )
             stream_shuffle_broadcast(w_scale_tile, w_scale_tile)
         else:
-            nisa.dma_copy(dst=w_scale_tile, src=qkv_w_scale, dge_mode=_DGE_MODE_NONE)
+            nisa.dma_copy(dst=w_scale_tile, src=qkv_w_scale, dge_mode=_DGE_MODE_NONE, name=dma_name("qkv_w_scale_load"))
 
         in_scale_tile = sbm.alloc_heap(shape=(P_MAX, 1), dtype=qkv_in_scale.dtype)
         if qkv_in_scale.shape[0] == 1:
-            nisa.dma_copy(dst=in_scale_tile[0, :], src=qkv_in_scale[0, :], dge_mode=_DGE_MODE_NONE)
+            nisa.dma_copy(
+                dst=in_scale_tile[0, :],
+                src=qkv_in_scale[0, :],
+                dge_mode=_DGE_MODE_NONE,
+                name=dma_name("qkv_in_scale_load"),
+            )
             stream_shuffle_broadcast(in_scale_tile, in_scale_tile)
         else:
-            nisa.dma_copy(dst=in_scale_tile, src=qkv_in_scale, dge_mode=_DGE_MODE_NONE)
-        nisa.activation(dst=w_scale_tile, op=nl.copy, data=w_scale_tile, scale=in_scale_tile)
+            nisa.dma_copy(
+                dst=in_scale_tile, src=qkv_in_scale, dge_mode=_DGE_MODE_NONE, name=dma_name("qkv_in_scale_load")
+            )
+        nisa.activation(
+            dst=w_scale_tile,
+            op=nl.copy,
+            data=w_scale_tile,
+            scale=in_scale_tile,
+            name=inst_name("static_combined_scale_act"),
+        )
         quant_config = StaticQuantConfig(combined_scale_sb=w_scale_tile, in_scale_tile=in_scale_tile)
     elif quantization_type == QuantizationType.ROW:
         quant_config = RowQuantConfig(weight_scale_hbm=qkv_w_scale)
@@ -772,6 +828,7 @@ def _fused_residual_add_hbm2hbm(
             ),
             scales=(1.0, 1.0, 1.0),
             reduce_op=nl.add,
+            name=inst_name("fused_add_dma_compute_shard_h"),
         )
     elif norm_type != NormType.NO_NORM and num_shards > 1 and BxS > sharding_threshold:
         kernel_assert(
@@ -791,6 +848,7 @@ def _fused_residual_add_hbm2hbm(
             ),
             scales=(1.0, 1.0, 1.0),
             reduce_op=nl.add,
+            name=inst_name("fused_add_dma_compute_shard_bxs"),
         )
     else:
         hidden_hbm = hidden_hbm.reshape((1, BxS * H))
@@ -802,6 +860,7 @@ def _fused_residual_add_hbm2hbm(
             (hidden_hbm, attn_prev_hbm, mlp_prev_hbm),
             scales=(1.0, 1.0, 1.0),
             reduce_op=nl.add,
+            name=inst_name("fused_add_dma_compute_flat"),
         )
 
     return fused_hidden.reshape((B, S, H))
@@ -881,11 +940,14 @@ def _fused_norm_and_load(
         nisa.dma_copy(
             dst=x_raw_sb.reshape((H0, nc_size)),
             src=hidden.reshape((H0, flat_size))[:, nc_offset : nc_offset + nc_size],
+            name=dma_name("hidden_transposed_shard_load"),
         )
 
         # Step 2: Permute [H0, H1_sharded, BxS] → [H0, BxS, H1_sharded]
         x_shard_sb = nl.ndarray((H0, BxS, H1_sharded), dtype=hidden.dtype, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=x_shard_sb, src=x_raw_sb.permute(dims=(0, 2, 1)))
+        nisa.tensor_copy(
+            dst=x_shard_sb, src=x_raw_sb.permute(dims=(0, 2, 1)), name=inst_name("transposed_permute_copy")
+        )
 
         # Step 3: RMSNorm with shard_on_h (if enabled)
         if norm_type == NormType.RMS_NORM:
@@ -950,8 +1012,14 @@ def _fused_norm_and_load(
     # optionally quantize the inputs
     if quantization_type == QuantizationType.STATIC:
         in_scale_tile = quant_config.in_scale_tile
-        nisa.reciprocal(dst=in_scale_tile, data=in_scale_tile)
-        nisa.activation(dst=hidden_sb, op=nl.copy, data=hidden_sb, scale=in_scale_tile[:H0, :])
+        nisa.reciprocal(dst=in_scale_tile, data=in_scale_tile, name=inst_name("static_in_scale_reciprocal"))
+        nisa.activation(
+            dst=hidden_sb,
+            op=nl.copy,
+            data=hidden_sb,
+            scale=in_scale_tile[:H0, :],
+            name=inst_name("static_input_scale_act"),
+        )
         max_pos_val = get_max_positive_value_for_dtype(quant_dtype)
         nisa.tensor_scalar(
             dst=hidden_sb_quantized,
@@ -960,6 +1028,7 @@ def _fused_norm_and_load(
             operand0=max_pos_val,
             op1=nl.maximum,
             operand1=-max_pos_val,
+            name=inst_name("static_input_clamp"),
         )
         if not hidden_in_sbuf and not transposed_in:
             sbm.pop_heap()  # hidden_sb
@@ -995,12 +1064,12 @@ def _input_load(
         # Reshape (B, S, H) to (BxS, num_shards, H0, H1_sharded), select shard, permute to (H0, BxS, H1_sharded)
         hidden_hbm = hidden_hbm.reshape((BxS, num_shards, H0, H1_sharded))
         hidden_hbm = hidden_hbm.select(dim=1, index=shard_id).permute((1, 0, 2))
-        nisa.dma_copy(hidden_sb, hidden_hbm)
+        nisa.dma_copy(hidden_sb, hidden_hbm, name=dma_name("hidden_load"))
     else:
         # Reshape (B, S, H) to (BxS, H0, H1), permute to (H0, BxS, H1)
         hidden_hbm = hidden_hbm.reshape((BxS, H0, H1))
         hidden_hbm = hidden_hbm.permute((1, 0, 2))
-        nisa.dma_copy(hidden_sb, hidden_hbm)
+        nisa.dma_copy(hidden_sb, hidden_hbm, name=dma_name("hidden_load"))
 
     return hidden_sb
 
@@ -1036,13 +1105,13 @@ def _initialize_qkv_out(
             buffer=nl.sbuf,
             name=buffer_name,
         )
-        nisa.dma_copy(qkv_bias_sb, qkv_bias)
+        nisa.dma_copy(qkv_bias_sb, qkv_bias, name=dma_name(f"qkv_bias_init_i{i_block_idx}"))
         # Broadcast bias to all BxS partitions
         print(f'QKV pre-applying bias')
         stream_shuffle_broadcast(qkv_bias_sb, qkv_out_sb)
         sbm.close_scope()
     else:
-        nisa.memset(qkv_out_sb, value=0)
+        nisa.memset(qkv_out_sb, value=0, name=inst_name(f"qkv_out_zero_init_i{i_block_idx}"))
 
 
 def _static_dequantize(
@@ -1064,6 +1133,7 @@ def _static_dequantize(
             op0=nl.multiply,
             operand0=dequant_scale_sb[:pdim, 0:1],
             engine=nisa.vector_engine,
+            name=inst_name(f"static_dequant_q_i{I_start}"),
         )
 
     # K head dequant
@@ -1075,6 +1145,7 @@ def _static_dequantize(
             data=output_sb[:pdim, k_start:k_end],
             op=nl.copy,
             scale=dequant_scale_sb[:pdim, 1:2],
+            name=inst_name(f"static_dequant_k_i{I_start}"),
         )
     # V head dequant
     v_start = max(I_start, cfg.d_head * (cfg.n_q_heads + cfg.n_kv_heads)) - I_start
@@ -1085,6 +1156,7 @@ def _static_dequantize(
             data=output_sb[:pdim, v_start:v_end],
             op=nl.copy,
             scale=dequant_scale_sb[:pdim, 2:3],
+            name=inst_name(f"static_dequant_v_i{I_start}"),
         )
     return output_sb
 
@@ -1111,11 +1183,17 @@ def _row_dequantize(
 
     weight_scale_sb = sbm.alloc_heap((P_MAX, i_size), dtype=weight_scale.dtype, buffer=nl.sbuf)
     if weight_scale.shape[0] == 1:
-        nisa.dma_copy(dst=weight_scale_sb[0:1, :], src=weight_scale)
+        nisa.dma_copy(dst=weight_scale_sb[0:1, :], src=weight_scale, name=dma_name("qkv_row_weight_scale_load"))
         stream_shuffle_broadcast(weight_scale_sb, weight_scale_sb)
     else:
-        nisa.dma_copy(dst=weight_scale_sb, src=weight_scale)
-    nisa.tensor_tensor(dst=output_sb, data1=output_sb, data2=weight_scale_sb[:BxS, :], op=nl.multiply)
+        nisa.dma_copy(dst=weight_scale_sb, src=weight_scale, name=dma_name("qkv_row_weight_scale_load"))
+    nisa.tensor_tensor(
+        dst=output_sb,
+        data1=output_sb,
+        data2=weight_scale_sb[:BxS, :],
+        op=nl.multiply,
+        name=inst_name("qkv_row_dequant_mul"),
+    )
     sbm.pop_heap()  # weight_scale_sb
 
 
@@ -1138,16 +1216,16 @@ def _apply_bias(
     # DMA based broacast is usually faster, especially for high batch.
     use_stream_shuffle_bias_broadcast = False
     if use_stream_shuffle_bias_broadcast:
-        nisa.dma_copy(qkv_bias_sb[0:1, :], qkv_bias)
+        nisa.dma_copy(qkv_bias_sb[0:1, :], qkv_bias, name=dma_name("qkv_bias_bcast_stream_load"))
         stream_shuffle_broadcast(qkv_bias_sb, qkv_bias_sb)
     else:
         # Single DMA that broadcasts the bias (HBM, shape (1, i_size)) across all
         # BxS partitions by setting the partition-dim stride to 0 on the source.
         BxS = output_sb.shape[0]
         qkv_bias_bcast = qkv_bias.broadcast(dim=0, size=BxS)
-        nisa.dma_copy(qkv_bias_sb, qkv_bias_bcast)
+        nisa.dma_copy(qkv_bias_sb, qkv_bias_bcast, name=dma_name("qkv_bias_bcast_load"))
 
-    nisa.tensor_tensor(dst=output_sb, data1=output_sb, data2=qkv_bias_sb, op=nl.add)
+    nisa.tensor_tensor(dst=output_sb, data1=output_sb, data2=qkv_bias_sb, op=nl.add, name=inst_name("qkv_bias_add"))
     sbm.pop_heap()  # qkv_bias_sb
 
 
@@ -1237,8 +1315,11 @@ def _compute_qkv_i_block(
             send_to_rank=other_core,
             recv_from_rank=other_core,
             pipe_id=0,
+            name=inst_name(f"qkv_sendrecv_i{i_block.index}"),
         )
-        nisa.tensor_tensor(output_sb, output_sb, qkv_recv, op=nl.add)
+        nisa.tensor_tensor(
+            output_sb, output_sb, qkv_recv, op=nl.add, name=inst_name(f"qkv_crosscore_add_i{i_block.index}")
+        )
         sbm.close_scope()
 
     return output_sb
@@ -1403,7 +1484,9 @@ def _store_qkv_output_to_hbm(
         cfg: QKV TKG config
     """
     if output_layout == QKVOutputLayout.BSD:
-        nisa.dma_copy(output_hbm[:, I_block_start:I_block_end], output_sb)
+        nisa.dma_copy(
+            output_hbm[:, I_block_start:I_block_end], output_sb, name=dma_name(f"qkv_out_bsd_store_i{I_block_start}")
+        )
 
     elif output_layout == QKVOutputLayout.NBSd:
         # TODO: Change to nl.NkiTensor
@@ -1419,6 +1502,7 @@ def _store_qkv_output_to_hbm(
             nisa.dma_copy(
                 output_hbm.ap(pattern=output_pattern, offset=output_offset),
                 output_sb.ap(pattern=output_sb_pattern, offset=output_sb_offset),
+                name=dma_name(f"qkv_out_nbsd_store_i{I_block_start}_n{i_n}"),
             )
 
 
@@ -1514,7 +1598,7 @@ def _qkv_projection_H_column_tiled(
 
         w_block_slot = h_block.index % num_w_blocks
         qkv_w_sb_block = qkv_w_sb.select(dim=1, index=w_block_slot).slice(dim=1, start=0, end=h_block.size)
-        nisa.dma_copy(qkv_w_sb_block, qkv_w_block)
+        nisa.dma_copy(qkv_w_sb_block, qkv_w_block, name=dma_name(f"qkv_w_i{i_block_idx}_h{h_block.index}"))
 
         for h1_tile in range(array_tiled_H1):
             array_tile_offset = array_tiling_factor * h1_tile
@@ -1534,6 +1618,7 @@ def _qkv_projection_H_column_tiled(
                         qkv_w_sb_tile,
                         tile_position=(0, array_tiling_dim * factor),
                         tile_size=(cfg.H0, array_tiling_dim),
+                        name=inst_name(f"qkv_matmul_i{i_block_idx}_h{h_block.index}_ht{h1_tile_idx}_it{i_tile.index}"),
                     )
 
     # Accumulate: reduce array-tiled PSUM partitions
@@ -1552,6 +1637,7 @@ def _qkv_projection_H_column_tiled(
                 qkv_out_sb[0 : cfg.BxS, i_tile.start_offset : i_tile.end_offset],
                 result_psum[i_tile.index][result_psum_slice_start : result_psum_slice_start + cfg.BxS, 0 : i_tile.size],
                 op=nl.add,
+                name=inst_name(f"qkv_reduce_i{i_block_idx}_it{i_tile.index}_f{factor}"),
             )
 
     sbm.close_scope()
@@ -1591,13 +1677,27 @@ def _qkv_projection_I_column_tiled(
         num_w_blocks = max(1, num_w_blocks)
     kernel_assert(num_w_blocks > 0, f"Not enough SBUF space for qkv projection weight")
 
-    qkv_w_sb = sbm.alloc_stack(
-        (cfg.H0, num_w_blocks, NUM_TILES_PER_H_BLOCK, I),
-        name=f"{sbm.get_name_prefix()}qkv_w_sb_block_{i_block_idx}",
-        dtype=weight_dtype,
-        buffer=nl.sbuf,
-    )
-    qkv_w_sb = qkv_w_sb
+    # PROTOTYPE cross-layer prefetch: if a previous layer pre-loaded this weight into SBUF
+    # (see prefetch_wqkv_sb), pop it and skip the alloc + per-H-block DMA below. The
+    # prefetched buffer is full-residency (num_w_blocks == num_H_blocks), so the slot index
+    # equals h_block.index. FIFO == sequential per-layer prefetch-then-consume; layout
+    # identical. Empty FIFO -> alloc+DMA fallback (unchanged behavior).
+    _pref = _WQKV_PREFETCH_FIFO.pop(0) if _WQKV_PREFETCH_FIFO else None
+    if _pref is not None:
+        kernel_assert(
+            tuple(_pref.shape) == (cfg.H0, num_H_blocks, NUM_TILES_PER_H_BLOCK, I),
+            f"prefetched W_qkv buffer shape {tuple(_pref.shape)} != expected "
+            f"{(cfg.H0, num_H_blocks, NUM_TILES_PER_H_BLOCK, I)}",
+        )
+        qkv_w_sb = _pref
+        num_w_blocks = num_H_blocks
+    else:
+        qkv_w_sb = sbm.alloc_stack(
+            (cfg.H0, num_w_blocks, NUM_TILES_PER_H_BLOCK, I),
+            name=f"{sbm.get_name_prefix()}qkv_w_sb_block_{i_block_idx}",
+            dtype=weight_dtype,
+            buffer=nl.sbuf,
+        )
 
     # Allocate PSUM - one per group of col_tiling_factor I tiles
     n_psum = div_ceil(I, cfg.i_tile_size * col_tiling_factor)
@@ -1623,7 +1723,8 @@ def _qkv_projection_I_column_tiled(
 
         w_block_slot = h_block.index % num_w_blocks
         qkv_w_sb_block = qkv_w_sb.select(dim=1, index=w_block_slot).slice(dim=1, start=0, end=h_block.size)
-        nisa.dma_copy(qkv_w_sb_block, qkv_w_block)
+        if _pref is None:
+            nisa.dma_copy(qkv_w_sb_block, qkv_w_block, name=dma_name(f"qkv_w_i{i_block_idx}_h{h_block.index}"))
 
         for h1_tile_idx in range(h_block.size):
             hidden_tile = hidden_block.select(dim=2, index=h1_tile_idx)
@@ -1644,6 +1745,9 @@ def _qkv_projection_I_column_tiled(
                         qkv_w_sb_tile,
                         tile_position=(0, col_tiling_dim * col_idx),
                         tile_size=(cfg.H0, col_tiling_dim),
+                        name=inst_name(
+                            f"qkv_col_matmul_i{i_block_idx}_h{h_block.index}_ht{h1_tile_idx}_g{group_idx}_c{col_idx}"
+                        ),
                     )
 
     # Evict: one copy per column tile (no reduction)
@@ -1658,13 +1762,29 @@ def _qkv_projection_I_column_tiled(
             out_slice = qkv_out_sb[0 : cfg.BxS, nl.ds(i_offset, i_size)]
 
             if has_preapplied_bias:
-                nisa.tensor_tensor(out_slice, out_slice, psum_slice, op=nl.add)
+                nisa.tensor_tensor(
+                    out_slice,
+                    out_slice,
+                    psum_slice,
+                    op=nl.add,
+                    name=inst_name(f"qkv_col_evict_add_i{i_block_idx}_g{group_idx}_c{col_idx}"),
+                )
             # Unlike with H-column-tiling, there is no reduction needed.
             else:
                 if col_idx % 2 == 0:
-                    nisa.tensor_copy(out_slice, psum_slice, engine=nisa.engine.vector)
+                    nisa.tensor_copy(
+                        out_slice,
+                        psum_slice,
+                        engine=nisa.engine.vector,
+                        name=inst_name(f"qkv_col_evict_copy_vec_i{i_block_idx}_g{group_idx}_c{col_idx}"),
+                    )
                 else:
-                    nisa.tensor_copy(out_slice, psum_slice, engine=nisa.engine.scalar)
+                    nisa.tensor_copy(
+                        out_slice,
+                        psum_slice,
+                        engine=nisa.engine.scalar,
+                        name=inst_name(f"qkv_col_evict_copy_sca_i{i_block_idx}_g{group_idx}_c{col_idx}"),
+                    )
 
     sbm.close_scope()
     return qkv_out_sb

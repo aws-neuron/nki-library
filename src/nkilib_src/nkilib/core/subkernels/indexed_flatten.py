@@ -14,14 +14,15 @@
 
 """Indexed flatten kernel for MoE blockwise matmul operations."""
 
-from typing import Optional
-
 import nki
 import nki.isa as nisa
 import nki.language as nl
 
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil
+
+# T // f_len must be a multiple of this for the DMAs to work
+_DMA_BLOCK_COUNT_MULTIPLE = 16
 
 
 @nki.jit
@@ -30,7 +31,7 @@ def indexed_flatten(
     f_len: int,
     output_len: int,
     row_offsets: nl.NkiTensor,
-    row_offsets_start: Optional[nl.NkiTensor] = None,
+    row_offsets_start: nl.NkiTensor | None = None,
     padding_val: int = -1,
 ) -> nl.NkiTensor:
     """
@@ -93,7 +94,10 @@ def indexed_flatten(
     kernel_assert(output_len % P_MAX == 0, f"output_len must be divisible by P_MAX ({P_MAX}), got {output_len}")
     kernel_assert(output_len % f_len == 0, f"output_len must be divisible by f_len, got {output_len=}, {f_len=}")
     kernel_assert(T % f_len == 0, f"T must be divisible by f_len, got {T=}, {f_len=}")
-    kernel_assert((T // f_len) % 16 == 0, f"(T // f_len) must be divisible by 16, got {T // f_len}")
+    kernel_assert(
+        (T // f_len) % _DMA_BLOCK_COUNT_MULTIPLE == 0,
+        f"(T // f_len) must be divisible by {_DMA_BLOCK_COUNT_MULTIPLE}, got {T // f_len}",
+    )
 
     # Handle row_offsets_start
     if row_offsets_start is None:
@@ -163,7 +167,6 @@ def indexed_flatten(
                 src=row_offsets_2d[0:1, E_offset : E_offset + E_per_shard],
             )
         else:
-            # Load row_offsets starting from row_offsets_start + E_offset using .ap() with scalar_offset
             nisa.dma_copy(
                 dst=row_offsets_local[0:1, 0:E_per_shard],
                 src=row_offsets_2d.ap(

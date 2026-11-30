@@ -14,7 +14,7 @@
 
 """MLP CTE normalization functions implementing RMS and Layer normalization with tile-based processing."""
 
-from typing import Callable, Optional
+from typing import Callable
 
 import nki.isa as nisa
 import nki.language as nl
@@ -59,6 +59,22 @@ def apply_rms_norm_to_source_tensor_tile(
 
         # Step 3: Apply normalization
         output = input * rms_factor
+
+    Args:
+        mlp_params (MLPParameters): MLP configuration parameters.
+        tile_info (MLPCTEBasicTileInfo): Tiling information for the computation.
+        constants (MLPCTEConstants): MLP CTE constants configuration.
+        indices (MlpBxsIndices): Batch, program and BxS tile indices of the current tile.
+        source_tile_sbuf_list (list[nl.NkiTensor]): Source tiles in SBUF, one per BxS subtile. Each has hidden_size elements in dim 1.
+        output_tile_sbuf_list (list[nl.NkiTensor]): Output tiles in SBUF, one per BxS subtile. Each has hidden_size elements in dim 1.
+        allocate (Callable): SBUF allocator used to create the temporary tensors of the normalization.
+
+    Returns:
+        None. The normalized result is written into output_tile_sbuf_list.
+
+    Notes:
+        Both lists must have one tensor per BxS subtile (kernel_assert).
+        Dim 1 of every tensor in both lists must equal mlp_params.hidden_size (kernel_assert).
     """
 
     # Alias these to cut down on the code size for tile information references
@@ -148,7 +164,7 @@ def apply_rms_norm_to_source_tensor_tile(
                 op=nl.rsqrt,
                 data=square_accum_result[0:p_sqa_size, 0:f_sqa_size],
                 bias=eps_vector[0:p_eps_size, 0:f_eps_size],
-                scale=float(1.0 / mlp_params.hidden_size),
+                scale=1.0 / mlp_params.hidden_size,
             )
 
             nisa.activation(
@@ -185,6 +201,22 @@ def apply_layer_norm_to_source_tensor_tile(
 
         # Step 3: Apply normalization
         output = (input - mean) * std_inv
+
+    Args:
+        mlp_params (MLPParameters): MLP configuration parameters.
+        tile_info (MLPCTEBasicTileInfo): Tiling information for the computation.
+        constants (MLPCTEConstants): MLP CTE constants configuration.
+        indices (MlpBxsIndices): Batch, program and BxS tile indices of the current tile.
+        source_tile_sbuf_list (list[nl.NkiTensor]): Source tiles in SBUF, one per BxS subtile. Each has hidden_size elements in dim 1.
+        output_tile_sbuf_list (list[nl.NkiTensor]): Output tiles in SBUF, one per BxS subtile. Each has hidden_size elements in dim 1.
+        allocate (Callable): SBUF allocator used to create the temporary tensors of the normalization.
+
+    Returns:
+        None. The normalized result is written into output_tile_sbuf_list.
+
+    Notes:
+        Both lists must have one tensor per BxS subtile (kernel_assert).
+        Dim 1 of every tensor in both lists must equal mlp_params.hidden_size (kernel_assert).
     """
 
     # Alias these to cut down on the code size for tile information references
@@ -306,30 +338,30 @@ def apply_normalization_if_necessary(
     # Apply normalization if necessary
     if mlpp_has_rms_normalization(mlp_params):
         apply_rms_norm_to_source_tensor_tile(
-            mlp_params,
-            tile_info,
-            constants,
-            indices,
-            source_tile_sbuf_list,
-            output_tile_sbuf_list,
-            allocate,
+            mlp_params=mlp_params,
+            tile_info=tile_info,
+            constants=constants,
+            indices=indices,
+            source_tile_sbuf_list=source_tile_sbuf_list,
+            output_tile_sbuf_list=output_tile_sbuf_list,
+            allocate=allocate,
         )
     elif mlpp_has_layer_normalization(mlp_params):
         apply_layer_norm_to_source_tensor_tile(
-            mlp_params,
-            tile_info,
-            constants,
-            indices,
-            source_tile_sbuf_list,
-            output_tile_sbuf_list,
-            allocate,
+            mlp_params=mlp_params,
+            tile_info=tile_info,
+            constants=constants,
+            indices=indices,
+            source_tile_sbuf_list=source_tile_sbuf_list,
+            output_tile_sbuf_list=output_tile_sbuf_list,
+            allocate=allocate,
         )
 
 
 def cleanup_heap_for_normalization(
     mlp_params: MLPParameters,
     tile_info: MLPCTEBasicTileInfo,
-    sbm: Optional[SbufManager],
+    sbm: SbufManager | None,
 ):
     if sbm != None:  # pragma: no branch - sbm always non-None from caller, sbm-None arc dead
         if mlpp_has_rms_normalization(mlp_params):

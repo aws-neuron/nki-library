@@ -17,8 +17,8 @@
 import ml_dtypes
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.dynamic_shapes import dynamic_elementwise_add
-from nkilib_src.nkilib.experimental.dynamic_shapes.dynamic_elementwise_add_torch import (
+from nkilib.experimental.dynamic_shapes import dynamic_elementwise_add
+from nkilib.experimental.dynamic_shapes.dynamic_elementwise_add_torch import (
     dynamic_elementwise_add_torch_ref,
 )
 
@@ -44,7 +44,6 @@ def generate_inputs(m_dim, h_dim):
 class TestDynamicElementwiseAdd:
     """Test class for dynamic elementwise add kernel."""
 
-    @pytest.mark.fast
     @pytest.mark.coverage_parametrize(
         m_dim=[128, 256, 1024],
         h_dim=[512, 1024, 2048],
@@ -59,7 +58,7 @@ class TestDynamicElementwiseAdd:
         h_dim,
         is_negative_test_case,
     ):
-        """Fast tests: shape sweep over M and H dimensions."""
+        """Shape sweep over M and H dimensions."""
 
         def input_generator(test_config):
             return generate_inputs(m_dim, h_dim)
@@ -82,7 +81,13 @@ class TestDynamicElementwiseAdd:
             is_negative_test=is_negative_test_case,
         )
 
-    @pytest.mark.fast
+    @pytest.mark.fast(
+        cases=[{"m_dim": 128, "platform_target": Platforms.TRN3_A0}, {"m_dim": 256, "platform_target": Platforms.TRN2}]
+    )
+    @pytest.mark.keep_fast(
+        reason="only fast row with H > 512 and M > 128: two H tiles per loop body, strided DMAs at a nonzero H offset",
+        cases=[{"m_dim": 256, "platform_target": Platforms.TRN2}],
+    )
     @pytest.mark.coverage_parametrize(
         m_dim=[128, 256],
         h_dim=[512, 1024],

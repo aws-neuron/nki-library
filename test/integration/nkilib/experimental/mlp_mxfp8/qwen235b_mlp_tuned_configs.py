@@ -16,9 +16,9 @@
 
 from dataclasses import dataclass
 
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import MatmulMxfp8KernelConfig
-from nkilib_src.nkilib.experimental.moe_mxfp8.bwd.config import MXFP8MOEBwdConfig, TransposeMode
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import LoopOrder, QuantScheme
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import MatmulMxfp8KernelConfig
+from nkilib.experimental.moe_mxfp8.bwd.config import MXFP8MOEBwdConfig, TransposeMode
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import LoopOrder, QuantScheme
 
 
 @dataclass(frozen=True)

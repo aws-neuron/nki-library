@@ -373,6 +373,10 @@ class MLPExpertParameters(NKIObject):
     is_all_expert_dynamic: bool = False
     all_to_all_v_strategy: MoEAllToAllVStrategy = MoEAllToAllVStrategy.DISABLED
     block_size: Optional[int] = None
+    # When True (DISABLED path only): affinities are packed into hidden_input as [quant | scale | aff]
+    # (no token_index), so the dynamic MoE reads hidden AND affinities in place from one buffer instead
+    # of a separate expert_affinities tensor. Requires a 2-byte (fp16/bf16) affinity dtype.
+    prequant_packed_affinity: bool = False
 
 
 #

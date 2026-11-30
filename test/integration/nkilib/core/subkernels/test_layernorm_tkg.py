@@ -17,8 +17,8 @@
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.subkernels.layernorm_tkg import layernorm_tkg
-from nkilib_src.nkilib.core.subkernels.layernorm_torch import (
+from nkilib.core.subkernels.layernorm_tkg import layernorm_tkg
+from nkilib.core.subkernels.layernorm_torch import (
     layernorm_tkg_torch_ref,
     layernorm_tkg_torch_ref_lnc1,
 )

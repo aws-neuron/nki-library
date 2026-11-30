@@ -17,9 +17,17 @@ from pathlib import Path
 
 import pytest
 
+from test.utils.hold_budget import REMOVED_LOCK_TIMEOUT_ENV_VAR
 from test.utils.relevant_test_selection.finder import RelevantTestFinder
 
 _REPO_ROOT = Path(__file__).parent.parent.parent
+
+
+@pytest.fixture(autouse=True)
+def _without_removed_lock_timeout_variable(monkeypatch):
+    """Run every unit test without the removed lock-timeout variable, which refuses every hardware request, whatever
+    the shell running the tests exports."""
+    monkeypatch.delenv(REMOVED_LOCK_TIMEOUT_ENV_VAR, raising=False)
 
 
 @pytest.fixture

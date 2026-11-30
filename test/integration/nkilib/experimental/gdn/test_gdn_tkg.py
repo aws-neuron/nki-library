@@ -16,7 +16,7 @@ import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.gdn.gdn_tkg import gdn_tkg
+from nkilib.experimental.gdn.gdn_tkg import gdn_tkg
 
 from test.utils.common_dataclasses import CompilerArgs
 from test.utils.pytest_parametrize import pytest_parametrize

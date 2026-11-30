@@ -16,28 +16,28 @@
 import ml_dtypes
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.neurotile.examples._03_tile_ops import (
+from nkilib.experimental.neurotile.examples._03_tile_ops import (
     _01_reshape_permute as reshape_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._03_tile_ops import (
+from nkilib.experimental.neurotile.examples._03_tile_ops import (
     _01_reshape_permute_torch as reshape_refs,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._03_tile_ops import (
+from nkilib.experimental.neurotile.examples._03_tile_ops import (
     _02_fold_pattern_override as fold_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._03_tile_ops import (
+from nkilib.experimental.neurotile.examples._03_tile_ops import (
     _02_fold_pattern_override_torch as fold_refs,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._03_tile_ops import (
+from nkilib.experimental.neurotile.examples._03_tile_ops import (
     _03_views as view_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._03_tile_ops import (
+from nkilib.experimental.neurotile.examples._03_tile_ops import (
     _03_views_torch as view_refs,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._03_tile_ops import (
+from nkilib.experimental.neurotile.examples._03_tile_ops import (
     _04_transpose as transpose_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._03_tile_ops import (
+from nkilib.experimental.neurotile.examples._03_tile_ops import (
     _04_transpose_torch as transpose_refs,
 )
 
@@ -309,11 +309,10 @@ def _gather_in(*dims, seed=42):
 class TestNeurotileTranspose:
     """Tutorials in _04_transpose.py -- every way to express a DMA transpose."""
 
-    @pytest.mark.fast
     @pytest.mark.parametrize(
         "m,n",
         [
-            (128, 64),  # direct: a single tile, F<=128
+            pytest.param(128, 64, marks=pytest.mark.fast),  # direct: a single tile, F<=128
             (256, 512),  # multi-tile: 2x4 tile grid
             (128, 400),  # remainder: trailing column tile is narrower (400=3*128+16)
         ],
@@ -460,7 +459,7 @@ class TestNeurotileTranspose:
         the single-DMA contract must reject it at trace time and point at the split."""
         import nki
         import nki.language as nl
-        from nkilib_src.nkilib.experimental import neurotile as nt
+        from nkilib.experimental import neurotile as nt
 
         @nki.jit
         def bad(src):  # src [128, 200] -> transposed F=200 (>128, not mult of 128)

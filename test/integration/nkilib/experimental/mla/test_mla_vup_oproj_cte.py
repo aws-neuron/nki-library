@@ -21,11 +21,11 @@ import ml_dtypes
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.mla.deepseek.mla_common_cte import MlaPrecision
-from nkilib_src.nkilib.experimental.mla.deepseek.mla_vup_oproj_cte import (
+from nkilib.experimental.mla.deepseek.mla_common_cte import MlaPrecision
+from nkilib.experimental.mla.deepseek.mla_vup_oproj_cte import (
     mla_vupmx_oproj_cte_kernel,
 )
-from nkilib_src.nkilib.experimental.mla.deepseek.mla_vup_oproj_cte_torch import (
+from nkilib.experimental.mla.deepseek.mla_vup_oproj_cte_torch import (
     mla_vupmx_oproj_cte_torch_ref,
 )
 

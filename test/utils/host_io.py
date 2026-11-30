@@ -19,17 +19,27 @@ host, abstracting over the transfer mechanism:
 - ``RemoteParamikoIO`` — tar-pipe over a paramiko channel.
 - ``ScpIO``            — tar-pipe over native ssh (direct subprocess pipes).
 - ``RemoteS3IO``       — via an S3 intermediary (boto3 + remote ``aws s3 cp``).
+
+An upload ships the whole local directory, or with an ``UploadSelection``
+exactly the selected files, each to its own destination in the remote directory.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import os
+import posixpath
 import shutil
+import stat
 import subprocess
+import tarfile
 import uuid
+import zlib
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterator
 
 from .exceptions import (
@@ -51,6 +61,10 @@ if TYPE_CHECKING:
     from .host_communication import HostCommunication, SshChannel
 
 _STREAM_BUFFER_SIZE = 65536
+
+# A tar archive is a sequence of 512-byte blocks, written in records of 20 blocks.
+_TAR_BLOCK_SIZE = tarfile.BLOCKSIZE
+_TAR_RECORD_SIZE = tarfile.RECORDSIZE
 
 # Budget for remote transfer commands (aws s3 cp / tar of multi-GB artifact
 # archives), which can far exceed the transport's default workload budget.
@@ -130,6 +144,162 @@ def is_archive(path: str) -> bool:
     return path.__contains__(".tar")
 
 
+def _confined_remote_path(path: str) -> str:
+    """``path`` normalized, once it is found to name a file inside the remote directory.
+
+    Raises:
+        ValueError: ``path`` is absolute, has a ``..`` component, or names the remote directory itself.
+    """
+    if posixpath.isabs(path):
+        raise ValueError(f"upload destination {path!r} is absolute; it must be relative to the remote directory")
+    if ".." in path.split("/"):
+        raise ValueError(f"upload destination {path!r} has a '..' component; it must stay inside the remote directory")
+    normalized = posixpath.normpath(path)
+    if normalized == ".":
+        raise ValueError(f"upload destination {path!r} names the remote directory itself, not a file in it")
+    return normalized
+
+
+@dataclass(frozen=True)
+class UploadEntry:
+    """One file of an ``UploadSelection``: the local file to send and where it goes in the remote directory.
+
+    ``source_path`` is any local file path; the file may lie outside the directory being uploaded.
+    ``remote_relative_path`` is a POSIX path relative to the remote directory, stored normalized
+    (``inputs/./x.bin`` becomes ``inputs/x.bin``).
+
+    Raises:
+        ValueError: ``source_path`` is empty, or ``remote_relative_path`` is absolute, has a ``..`` component or
+            names the remote directory itself.
+    """
+
+    source_path: str
+    remote_relative_path: str
+
+    def __post_init__(self) -> None:
+        if not self.source_path:
+            raise ValueError(f"upload entry for {self.remote_relative_path!r} has an empty source path")
+        object.__setattr__(self, "remote_relative_path", _confined_remote_path(self.remote_relative_path))
+
+
+@dataclass(frozen=True)
+class UploadSelection:
+    """Exactly the files an upload ships, each to its own destination in the remote directory.
+
+    An upload given a selection sends these files and nothing else, read from their source paths, so nothing is
+    copied or linked locally first and a source may lie outside the directory being uploaded. Every entry lands as
+    its own file: no two entries share a destination, and no destination is the parent directory of another.
+
+    Raises:
+        ValueError: ``entries`` is empty, two entries share a destination, or one entry's destination is a parent
+            directory of another's.
+    """
+
+    entries: tuple[UploadEntry, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "entries", tuple(self.entries))
+        if not self.entries:
+            raise ValueError("an upload selection needs at least one file")
+        sources: dict[str, str] = {}
+        for entry in self.entries:
+            destination = entry.remote_relative_path
+            if destination in sources:
+                raise ValueError(
+                    f"upload entries for {sources[destination]} and {entry.source_path} have the same destination "
+                    f"{destination!r}"
+                )
+            sources[destination] = entry.source_path
+        for destination in sources:
+            directory = posixpath.dirname(destination)
+            while directory:
+                if directory in sources:
+                    raise ValueError(
+                        f"upload destination {directory!r} is a file and also the directory holding {destination!r}"
+                    )
+                directory = posixpath.dirname(directory)
+
+
+def _selected_files(selection: UploadSelection, excluded_paths: list[str] | None) -> list[tuple[str, str]]:
+    """``(source, destination)`` for each entry of ``selection``, once every source is found to be a file.
+
+    Raises:
+        ValueError: ``excluded_paths`` is given, though it only filters a whole-directory upload, or a source is not
+            an existing regular file. Raised before anything is sent.
+    """
+    if excluded_paths:
+        raise ValueError(
+            f"excluded_paths {excluded_paths} filter a whole-directory upload; a selection is uploaded as given"
+        )
+    missing = [entry.source_path for entry in selection.entries if not os.path.isfile(entry.source_path)]
+    if missing:
+        raise ValueError(f"cannot upload selected files that do not exist: {', '.join(missing)}")
+    return [(entry.source_path, entry.remote_relative_path) for entry in selection.entries]
+
+
+def _total_size(files: Iterable[tuple[str, str]]) -> int:
+    """The total size in bytes of the sources of ``(source, destination)`` ``files``."""
+    return sum(os.path.getsize(source) for source, _ in files)
+
+
+def _tar_stream(files: Iterable[tuple[str, str]]) -> Iterator[bytes]:
+    """Yield an uncompressed tar archive holding each ``(source, destination)`` local file as ``destination``.
+
+    The archive is produced a bounded chunk at a time as it is consumed, so it streams into a pipe, a file or a
+    channel fed from an iterator without a local copy; ``TarFile`` only writes into a file object, which would need a
+    copy or a helper thread to feed an iterator. Each member is a regular file with its source's content, permission
+    bits and modification time, so a symbolic link contributes the file it points to.
+
+    Raises:
+        OSError: a source cannot be read, or ends before the size it had when its member started.
+    """
+    archive_size = 0
+    for source, destination in files:
+        with open(source, "rb") as content:
+            status = os.fstat(content.fileno())
+            member = tarfile.TarInfo(destination)
+            member.size = status.st_size
+            member.mode = stat.S_IMODE(status.st_mode)
+            member.mtime = int(status.st_mtime)
+            header = member.tobuf()
+            yield header
+            remaining = member.size
+            while remaining > 0:
+                chunk = content.read(min(remaining, _STREAM_BUFFER_SIZE))
+                if not chunk:
+                    raise OSError(f"{source} ended {remaining} bytes short of the {member.size} it had when archived")
+                yield chunk
+                remaining -= len(chunk)
+        # Member data fills whole blocks.
+        padding = -member.size % _TAR_BLOCK_SIZE
+        if padding:
+            yield bytes(padding)
+        archive_size += len(header) + member.size + padding
+    # Two empty blocks end the archive, which is then padded to a whole record.
+    end = 2 * _TAR_BLOCK_SIZE
+    yield bytes(end + -(archive_size + end) % _TAR_RECORD_SIZE)
+
+
+def _gzip_stream(chunks: Iterable[bytes]) -> Iterator[bytes]:
+    """Yield ``chunks`` compressed as one gzip stream, as ``tar -z`` reads it."""
+    compressor = zlib.compressobj(wbits=zlib.MAX_WBITS | 16)
+    for chunk in chunks:
+        if compressed := compressor.compress(chunk):
+            yield compressed
+    yield compressor.flush()
+
+
+def _write_archive_file(path: str, chunks: Iterable[bytes]) -> None:
+    """Write ``chunks`` into a new file at ``path``, removing what was written if that fails."""
+    try:
+        with open(path, "wb") as archive:
+            for chunk in chunks:
+                archive.write(chunk)
+    except BaseException:
+        __cleanup_local_paths__(path, ignore_exceptions=True)
+        raise
+
+
 def __cleanup_remote_paths__(
     client: "HostCommunication",
     *remote_path_list: str,
@@ -179,8 +349,20 @@ class HostDirectory(ABC):
         local_path: str,
         force_local_cleanup: bool = False,
         excluded_paths: list[str] | None = None,
+        *,
+        selection: UploadSelection | None = None,
     ) -> None:
-        """``excluded_paths`` are tar glob patterns; matching artifacts are not uploaded."""
+        """Upload into the remote directory, creating it if needed.
+
+        Without ``selection`` the whole ``local_path`` directory is uploaded, less the artifacts matching the tar
+        glob patterns in ``excluded_paths``. With ``selection`` exactly its files are uploaded, each from its source
+        to its destination; nothing is copied or linked locally first, and a transfer that needs a local archive
+        writes it next to ``local_path``.
+
+        Raises:
+            ValueError: a selection is given with ``excluded_paths``, or names a file that does not exist; nothing
+                has been sent.
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -213,12 +395,21 @@ class RemoteParamikoIO(HostDirectory):
             raise RemoteFileTransferException(f"Failed to open remote channel: {command}", e) from e
 
     def write(self, data: Iterator[bytes], path: str) -> None:
-        """Stream ``data`` (tar bytes) into a remote directory rooted at ``path``."""
+        """Stream ``data`` (tar bytes) into a remote directory rooted at ``path``.
+
+        If producing or sending ``data`` fails, the channel is closed before the error propagates.
+        """
         channel = self._open_exec_channel(f"mkdir -p -m 777 {path} && tar -xzf - -C {path}")
         try:
             for chunk in data:
                 channel.sendall(chunk)
             channel.shutdown_write()
+        except BaseException:
+            # Sending stopped early, so the remote extraction may still be waiting for input; it reports the exit
+            # status awaited below only once the channel closes.
+            with contextlib.suppress(Exception):
+                channel.close()
+            raise
         finally:
             exit_status = channel.recv_exit_status()
             channel.close()
@@ -250,7 +441,16 @@ class RemoteParamikoIO(HostDirectory):
         local_path: str,
         force_local_cleanup: bool = False,
         excluded_paths: list[str] | None = None,
+        *,
+        selection: UploadSelection | None = None,
     ) -> None:
+        if selection is not None:
+            files = _selected_files(selection, excluded_paths)
+            self._collector.record_metric(MetricName.FILE_TRANSFER_BYTES_UNCOMPRESSED, _total_size(files), "Bytes")
+            with self._collector.timer(MetricName.SFTP_UPLOAD_TIME):
+                self.write(_gzip_stream(_tar_stream(files)), self.target_path)
+            return
+
         # Record uncompressed upload bytes
         uncompressed_bytes = sum(
             os.path.getsize(os.path.join(root, f)) for root, _, files in os.walk(local_path) for f in files
@@ -276,7 +476,7 @@ class RemoteParamikoIO(HostDirectory):
         # the inputs were deleted after the first upload, the retry would ship an
         # archive missing them and neuron-explorer on the new host would fail with
         # "open inp-*.bin: no such file or directory". Local cleanup happens once,
-        # after inference succeeds (see Orchestrator._run_inference).
+        # after inference succeeds (see Orchestrator.execute).
 
     def download(
         self,
@@ -355,7 +555,13 @@ class ScpIO(HostDirectory):
         local_path: str,
         force_local_cleanup: bool = False,
         excluded_paths: list[str] | None = None,
+        *,
+        selection: UploadSelection | None = None,
     ) -> None:
+        if selection is not None:
+            self._upload_selection(selection, excluded_paths)
+            return
+
         uncompressed_bytes = sum(
             os.path.getsize(os.path.join(root, f)) for root, _, files in os.walk(local_path) for f in files
         )
@@ -372,13 +578,38 @@ class ScpIO(HostDirectory):
             )
             tar_stdout = tar_proc.stdout
             assert tar_stdout is not None, "stdout=PIPE was requested"
-            ssh_proc = subprocess.Popen(
-                self._ssh_cmd(f"mkdir -p -m 777 {self.target_path} && tar -xf - -C {self.target_path}"),
-                stdin=tar_stdout,
-            )
+            ssh_proc = subprocess.Popen(self._ssh_cmd(self._extract_command()), stdin=tar_stdout)
             tar_stdout.close()
             ssh_proc.wait()
             tar_proc.wait()
+        if ssh_proc.returncode != 0:
+            raise RemoteFileTransferException(
+                f"Upload to {self.target_path} failed (ssh exit {ssh_proc.returncode})",
+                Exception(f"exit code {ssh_proc.returncode}"),
+            )
+
+    def _extract_command(self) -> str:
+        """The remote command that extracts an uncompressed tar archive read from stdin into the remote directory."""
+        return f"mkdir -p -m 777 {self.target_path} && tar -xf - -C {self.target_path}"
+
+    def _upload_selection(self, selection: UploadSelection, excluded_paths: list[str] | None) -> None:
+        """Stream an archive of exactly the selected files into the remote extraction's stdin."""
+        files = _selected_files(selection, excluded_paths)
+        self._collector.record_metric(MetricName.FILE_TRANSFER_BYTES_UNCOMPRESSED, _total_size(files), "Bytes")
+        with self._collector.timer(MetricName.SFTP_UPLOAD_TIME):
+            ssh_proc = subprocess.Popen(self._ssh_cmd(self._extract_command()), stdin=subprocess.PIPE)
+            ssh_stdin = ssh_proc.stdin
+            assert ssh_stdin is not None, "stdin=PIPE was requested"
+            try:
+                for chunk in _tar_stream(files):
+                    ssh_stdin.write(chunk)
+            except BrokenPipeError:
+                # ssh stopped reading the archive; its exit status, checked below, tells why.
+                pass
+            finally:
+                with contextlib.suppress(BrokenPipeError):
+                    ssh_stdin.close()
+                ssh_proc.wait()
         if ssh_proc.returncode != 0:
             raise RemoteFileTransferException(
                 f"Upload to {self.target_path} failed (ssh exit {ssh_proc.returncode})",
@@ -465,7 +696,10 @@ class RemoteS3IO(HostDirectory):
         local_path: str,
         force_local_cleanup: bool = False,
         excluded_paths: list[str] | None = None,
+        *,
+        selection: UploadSelection | None = None,
     ) -> None:
+        files = None if selection is None else _selected_files(selection, excluded_paths)
         s3_config = self._s3_config
         s3_client, session = get_s3_client_and_session(s3_config.profile)
         assert os.path.exists(local_path), f"Local path {local_path} does not exist"
@@ -474,7 +708,13 @@ class RemoteS3IO(HostDirectory):
         archive_name = os.path.basename(s3_key)
 
         local_archive_location = None
-        if not is_archive(local_path):
+        if files is not None:
+            # Next to the local directory and unique per upload, like the archive of a whole directory below.
+            local_archive_location = to_unique_archive_name_in_parent(local_path)
+            with self._collector.timer(MetricName.S3_UPLOAD_LOCAL_ARCHIVE_TIME):
+                _write_archive_file(local_archive_location, _tar_stream(files))
+            local_path = local_archive_location
+        elif not is_archive(local_path):
             # Unique per upload: the members of a multi-node group upload the same directory
             # concurrently, and each deletes its archive when its own upload finishes.
             local_archive_location = to_unique_archive_name_in_parent(local_path)
@@ -491,7 +731,7 @@ class RemoteS3IO(HostDirectory):
             # deleting the inputs after the first upload would make the retry ship
             # an archive missing them, and neuron-explorer on the new host would
             # fail with "open inp-*.bin: no such file or directory". Local cleanup
-            # happens once, after inference succeeds (see Orchestrator._run_inference).
+            # happens once, after inference succeeds (see Orchestrator.execute).
 
         try:
             self.logger.info(f"Uploading {local_path} to s3://{s3_config.bucket}/{s3_key}...")

@@ -12,3 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+
+# core.moe.moe_cte imports bwmm_shard_on_block_v2 from this package, and
+# bwmm_shard_on_block_v2 imports core.moe.moe_cte.moe_cte_utils. Load the CTE
+# package first so that importing bwmm_shard_on_block_v2 directly does not
+# reach core.moe.moe_cte while bwmm_shard_on_block_v2 is half initialized.
+from ....core.moe import moe_cte  # noqa: F401

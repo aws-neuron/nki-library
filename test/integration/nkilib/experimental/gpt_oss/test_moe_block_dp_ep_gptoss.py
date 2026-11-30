@@ -38,10 +38,10 @@ import nki.language as nl
 import numpy as np
 import pytest
 from nki.collectives import ReplicaGroup
-from nkilib_src.nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.moe_block_dp_ep import (
+from nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.moe_block_dp_ep import (
     moe_block_dp_ep_kernel,
 )
-from nkilib_src.nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.moe_block_dp_ep_torch import (
+from nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.moe_block_dp_ep_torch import (
     moe_block_dp_ep_torch_ref,
 )
 

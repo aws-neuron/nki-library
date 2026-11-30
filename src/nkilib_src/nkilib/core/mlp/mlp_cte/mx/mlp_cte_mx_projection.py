@@ -14,16 +14,13 @@
 
 """MLP CTE MX projection operations for MX, STATIC_MX, and ROW_MX quantization types."""
 
-import math
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
 from ....utils.allocator import SbufManager
 from ....utils.common_types import GateUpDim
 from ....utils.kernel_assert import kernel_assert
-from ....utils.kernel_helpers import NUM_HW_PSUM_BANKS, PSUM_BANK_SIZE, get_nl_act_fn_from_type
+from ....utils.kernel_helpers import NUM_HW_PSUM_BANKS, PSUM_BANK_SIZE, div_ceil, get_nl_act_fn_from_type
 from ....utils.tiled_range import TiledRange, TiledRangeIterator
 from ...mlp_parameters import MLPParameters, mlpp_input_has_mx_block_scale
 from ..mlp_cte_constants import MlpBxsIndices, MLPCTEConstants
@@ -38,10 +35,10 @@ def perform_down_projection(
     source_tile_sbuf_list: list[nl.NkiTensor],
     weights_tensor_hbm: nl.NkiTensor,
     weights_sbuf_list: list[nl.NkiTensor],
-    bias_tensor_sbuf: Optional[nl.NkiTensor],
-    static_scales_sbuf: Optional[nl.NkiTensor],
-    source_dequant_scales_sbuf_list: Optional[list[nl.NkiTensor]],
-    weight_dequant_scales_sbuf_list: Optional[list[nl.NkiTensor]],
+    bias_tensor_sbuf: nl.NkiTensor | None,
+    static_scales_sbuf: nl.NkiTensor | None,
+    source_dequant_scales_sbuf_list: list[nl.NkiTensor] | None,
+    weight_dequant_scales_sbuf_list: list[nl.NkiTensor] | None,
     output_tile_sbuf_list: list[nl.NkiTensor],
     sbm: SbufManager,
 ):
@@ -51,18 +48,39 @@ def perform_down_projection(
     Uses MX block-format fp8 weights with per-block scales. Iterates over H tiles (outer)
     and I tiles (inner), accumulating partial products in PSUM with quad-row optimization.
     Applies dequantization scales after accumulation.
+
+    Args:
+        mlp_params (MLPParameters): MLP configuration parameters.
+        tile_info (MLPCTEMXTileInfo): Tiling information for the computation.
+        constants (MLPCTEConstants): MLP CTE constants configuration.
+        indices (MlpBxsIndices): Batch, program and BxS tile indices of the current tile.
+        source_tile_sbuf_list (list[nl.NkiTensor]): Intermediate tiles in SBUF, one per BxS subtile, used as the stationary operand of nc_matmul_mx.
+        weights_tensor_hbm (nl.NkiTensor): Down projection weights in HBM, laid out as fp8[128_I, I/512, H, 4].
+        weights_sbuf_list (list[nl.NkiTensor]): Weight buffers in SBUF. Buffers are reused in rotation, the count is constants.down_proj_weights_buffer_count.
+        bias_tensor_sbuf (nl.NkiTensor | None): Down projection bias. Must be None.
+        static_scales_sbuf (nl.NkiTensor | None): Static dequantization scales in SBUF. Column 0 multiplies the result for static MX quantization.
+        source_dequant_scales_sbuf_list (list[nl.NkiTensor] | None): Per-BxS-subtile scales used as stationary_scale for row or block MX quantization.
+        weight_dequant_scales_sbuf_list (list[nl.NkiTensor] | None): Buffers that receive down_w_scale for row or block MX quantization. Rotated with constants.down_proj_weights_scales_buffer_count.
+        output_tile_sbuf_list (list[nl.NkiTensor]): Destination tiles in SBUF, one per BxS subtile. Rows [0:bxs_subtile.size] of each hidden tile's columns are written.
+        sbm (SbufManager): SBUF manager. When truthy, the PSUM bank tensors are allocated at fixed bank addresses.
+
+    Returns:
+        None. The projection result is written into output_tile_sbuf_list.
+
+    Notes:
+        bias_tensor_sbuf must be None, since down projection bias is not supported with MX quantization (kernel_assert).
     """
     kernel_assert(bias_tensor_sbuf == None, "Down projection bias is not supported with MX quantization")
     bxs_dim_tile = tile_info.down_proj_bxs_dim_tile
     hidden_dim_tile = tile_info.down_proj_hidden_dim_tile
-    int_dim_tile = tile_info.intermediate_dim_tile
+    intermediate_dim_tile = tile_info.intermediate_dim_tile
     BXS_SUBTILE_SIZE = bxs_dim_tile.subtile_dim_info.tile_size
     H_TILE_SIZE = hidden_dim_tile.tile_size  # 1024
     I_SHARD_OFFSET = constants.get_intermediate_offset()
-    I_TILE_SIZE = int_dim_tile.tile_size  # 512
-    I_TILE_COUNT = int_dim_tile.tile_count  # I/512
-    I_SUBTILE_SIZE = int_dim_tile.subtile_dim_info.tile_size  # 4
-    I_SUBTILE_COUNT = int_dim_tile.subtile_dim_info.tile_count  # 128
+    I_TILE_SIZE = intermediate_dim_tile.tile_size  # 512
+    I_TILE_COUNT = intermediate_dim_tile.tile_count  # I/512
+    I_SUBTILE_SIZE = intermediate_dim_tile.subtile_dim_info.tile_size  # 4
+    I_SUBTILE_COUNT = intermediate_dim_tile.subtile_dim_info.tile_count  # 128
     FULL_I_TILE_COUNT = weights_tensor_hbm.shape[1]  # fp8[128_I, I/512, H, 4]
 
     tensor_bxs_size = constants.get_bxs_size(mlp_params)
@@ -70,7 +88,7 @@ def perform_down_projection(
     current_bxs_tile = bxs_tiles[indices.bxs_tile_idx]
 
     hidden_tiles = TiledRange(mlp_params.hidden_size, H_TILE_SIZE)
-    int_tiles = TiledRange(mlp_params.intermediate_size, I_TILE_SIZE)
+    intermediate_tiles = TiledRange(mlp_params.intermediate_size, I_TILE_SIZE)
 
     for hidden_tile in hidden_tiles:  # 1024 in H
         proj_results_psum_list = []
@@ -111,7 +129,7 @@ def perform_down_projection(
                     ],
                 )
             else:
-                for quadrant_idx in range(math.ceil(I_SUBTILE_COUNT / QUADRANT_SIZE)):
+                for quadrant_idx in range(div_ceil(I_SUBTILE_COUNT, QUADRANT_SIZE)):
                     nisa.dma_copy(
                         src=mlp_params.quant_params.down_w_scale[
                             nl.ds(quadrant_idx * PARTITIONS_PER_SLOT, PARTITIONS_PER_SLOT),
@@ -123,29 +141,29 @@ def perform_down_projection(
                         ],
                     )
 
-        for int_tile in int_tiles:  # 512 in I
+        for intermediate_tile in intermediate_tiles:  # 512 in I
             weights_buffer_idx = (
-                hidden_tile.index * len(int_tiles) + int_tile.index
+                hidden_tile.index * len(intermediate_tiles) + intermediate_tile.index
             ) % constants.down_proj_weights_buffer_count
 
             weights_sbuf_view = weights_sbuf_list[weights_buffer_idx].reshape(
                 (I_SUBTILE_COUNT, H_TILE_SIZE, I_SUBTILE_SIZE),
             )
-            int_subtiles = TiledRange(int_tile, I_SUBTILE_SIZE)
+            intermediate_subtiles = TiledRange(intermediate_tile, I_SUBTILE_SIZE)
 
             nisa.dma_copy(
                 src=weights_tensor_hbm.ap(
                     pattern=[
-                        [FULL_I_TILE_COUNT * mlp_params.hidden_size * I_SUBTILE_SIZE, len(int_subtiles)],
+                        [FULL_I_TILE_COUNT * mlp_params.hidden_size * I_SUBTILE_SIZE, len(intermediate_subtiles)],
                         [I_SUBTILE_SIZE, hidden_tile.size],
                         [1, I_SUBTILE_SIZE],
                     ],
                     offset=(I_SHARD_OFFSET * mlp_params.hidden_size // I_SUBTILE_COUNT)
-                    + (int_tile.index * mlp_params.hidden_size * I_SUBTILE_SIZE)
+                    + (intermediate_tile.index * mlp_params.hidden_size * I_SUBTILE_SIZE)
                     + (hidden_tile.index * H_TILE_SIZE * I_SUBTILE_SIZE),
                     dtype=constants.down_proj_quant_data_type,
                 ),
-                dst=weights_sbuf_view[: len(int_subtiles), : hidden_tile.size, :I_SUBTILE_SIZE],
+                dst=weights_sbuf_view[: len(intermediate_subtiles), : hidden_tile.size, :I_SUBTILE_SIZE],
             )
 
             for bxs_subtile in TiledRange(current_bxs_tile, BXS_SUBTILE_SIZE):  # 128 in BxS
@@ -153,33 +171,35 @@ def perform_down_projection(
 
                 if mlp_params.quant_params.is_quant_row_mx() or mlp_params.quant_params.is_quant_mx():
                     stationary_scale = source_dequant_scales_sbuf_list[bxs_subtile.index][
-                        : len(int_subtiles), int_tile.index, : bxs_subtile.size
+                        : len(intermediate_subtiles), intermediate_tile.index, : bxs_subtile.size
                     ]
                 else:
                     stationary_scale = constants.mx_stationary_neutral_scale_sbuf[
-                        : len(int_subtiles), : bxs_subtile.size
+                        : len(intermediate_subtiles), : bxs_subtile.size
                     ]
 
                 if mlp_params.quant_params.is_quant_mx():
                     moving_scale = weight_dequant_scales_sbuf_list[scale_buffer_idx][
-                        : len(int_subtiles), int_tile.index, : hidden_tile.size
+                        : len(intermediate_subtiles), intermediate_tile.index, : hidden_tile.size
                     ]
                 else:
-                    moving_scale = constants.mx_moving_neutral_scale_sbuf[: len(int_subtiles), : hidden_tile.size]
+                    moving_scale = constants.mx_moving_neutral_scale_sbuf[
+                        : len(intermediate_subtiles), : hidden_tile.size
+                    ]
 
                 nisa.nc_matmul_mx(
                     dst=proj_results_psum_list[psum_bank][: bxs_subtile.size, : hidden_tile.size],
                     stationary=source_tile_sbuf_list[bxs_subtile.index].ap(
                         pattern=[
-                            [I_TILE_COUNT * BXS_SUBTILE_SIZE, len(int_subtiles)],
+                            [I_TILE_COUNT * BXS_SUBTILE_SIZE, len(intermediate_subtiles)],
                             [1, bxs_subtile.size],
                         ],
-                        offset=(int_tile.index * BXS_SUBTILE_SIZE),
+                        offset=(intermediate_tile.index * BXS_SUBTILE_SIZE),
                         dtype=nl.float8_e4m3fn_x4,
                     ),
                     moving=weights_sbuf_list[weights_buffer_idx].ap(
                         pattern=[
-                            [H_TILE_SIZE, len(int_subtiles)],
+                            [H_TILE_SIZE, len(intermediate_subtiles)],
                             [1, hidden_tile.size],
                         ],
                         offset=0,
@@ -190,7 +210,7 @@ def perform_down_projection(
                 )
 
                 # Copy each completed portion to the output after it is done accumulating across the I dimension
-                if int_tile.index == I_TILE_COUNT - 1:
+                if intermediate_tile.index == I_TILE_COUNT - 1:
                     output_tile = output_tile_sbuf_list[bxs_subtile.index][
                         : bxs_subtile.size,
                         nl.ds(hidden_tile.start_offset, hidden_tile.size),
@@ -235,6 +255,20 @@ def sync_down_proj_results_across_int_dim(
 
     Each core computes a partial sum over its I-shard. This function uses send/receive to
     exchange and accumulate partial results between cores to produce the final output.
+
+    Args:
+        mlp_params (MLPParameters): MLP configuration parameters.
+        tile_info (MLPCTEMXTileInfo): Tiling information for the computation.
+        constants (MLPCTEConstants): MLP CTE constants configuration.
+        indices (MlpBxsIndices): Batch, program and BxS tile indices of the current tile.
+        output_tile_sbuf_list (list[nl.NkiTensor]): Down projection result tiles in SBUF, one per BxS subtile. The hidden_size // constants.total_programs columns owned by this core are updated in place.
+        sbm (SbufManager): SBUF manager used to heap-allocate the buffers that receive the other core's partial results.
+
+    Returns:
+        None. The accumulated sum is written into output_tile_sbuf_list.
+
+    Notes:
+        The partial results are exchanged with the other core, whose program id is 1 - indices.program_id.
     """
     bxs_dim_tile = tile_info.down_proj_bxs_dim_tile
     PIPE_ID_INT_SHARD_COLLECT_RESULTS = 1
@@ -298,8 +332,8 @@ def perform_gate_up_projection(
     source_tile_sbuf_list: list[nl.NkiTensor],
     weights_sbuf_list: list[nl.NkiTensor],
     static_scales_sbuf: nl.NkiTensor,
-    weight_scales_sbuf: Optional[nl.NkiTensor],
-    hidden_scales_sbuf_list: Optional[list[nl.NkiTensor]],
+    weight_scales_sbuf: nl.NkiTensor | None,
+    hidden_scales_sbuf_list: list[nl.NkiTensor] | None,
     proj_results_sbuf_list: list[nl.NkiTensor],
     sbm: SbufManager,
 ):
@@ -309,6 +343,23 @@ def perform_gate_up_projection(
     Uses nc_matmul_mx with MX block-format fp8 inputs. Iterates over I tiles (outer) and
     H tiles (inner), accumulating in PSUM. Evicts with dequantization and activation (gate)
     or elementwise multiply with gate result (up).
+
+    Args:
+        mlp_params (MLPParameters): MLP configuration parameters.
+        tile_info (MLPCTEMXTileInfo): Tiling information for the computation.
+        constants (MLPCTEConstants): MLP CTE constants configuration.
+        indices (MlpBxsIndices): Batch, program and BxS tile indices of the current tile.
+        gate_or_up (GateUpDim): Selects the gate or the up projection weights from mlp_params.
+        source_tile_sbuf_list (list[nl.NkiTensor]): Hidden tiles in SBUF, one per BxS subtile, used as the moving operand of nc_matmul_mx.
+        weights_sbuf_list (list[nl.NkiTensor]): Weight buffers in SBUF, used in rotation.
+        static_scales_sbuf (nl.NkiTensor): Static dequantization scales in SBUF, passed to the eviction of the projection result.
+        weight_scales_sbuf (nl.NkiTensor | None): Weight scales in SBUF. Used as stationary_scale for block MX quantization.
+        hidden_scales_sbuf_list (list[nl.NkiTensor] | None): Per-BxS-subtile hidden scales in SBUF. Used as moving_scale when the input has MX block scales. Also multiplied into the evicted result as per-row hidden scales when the input has no MX block scales.
+        proj_results_sbuf_list (list[nl.NkiTensor]): Destination tiles in SBUF for the evicted projection results.
+        sbm (SbufManager): SBUF manager. When truthy, the PSUM bank tensors are allocated at fixed bank addresses.
+
+    Returns:
+        None. The results are written into proj_results_sbuf_list.
     """
     bxs_dim_tile = tile_info.src_proj_bxs_dim_tile
     hidden_dim_tile = tile_info.src_proj_hidden_dim_tile
@@ -367,12 +418,11 @@ def perform_gate_up_projection(
                 ],
                 dge_mode=nisa.dge_mode.hwdge,
             )
+            _packed_buf_idx, _slot_idx = divmod(hidden_tile.index, SLOTS_PER_QUADRANT)
             for bxs_subtile in TiledRange(current_bxs_tile, BXS_SUBTILE_SIZE):  # 256 in BxS
                 if _has_mx_block_scale:
-                    _packed_buf_idx = hidden_tile.index // SLOTS_PER_QUADRANT
-                    _slot_part_off = (hidden_tile.index % SLOTS_PER_QUADRANT) * PARTITIONS_PER_SLOT
                     moving_scale = hidden_scales_sbuf_list[bxs_subtile.index][
-                        _slot_part_off:,
+                        _slot_idx * PARTITIONS_PER_SLOT :,
                         _packed_buf_idx,
                         : bxs_subtile.size,
                     ]
@@ -382,8 +432,8 @@ def perform_gate_up_projection(
                 for int_row_tile in TiledRange(int_tile, I_SUBTILE_COUNT):  # 128 in 512
                     stationary_scale = (
                         weight_scales_sbuf[
-                            PARTITIONS_PER_SLOT * (hidden_tile.index % SLOTS_PER_QUADRANT) : len(hidden_subtiles),
-                            hidden_tile.index // SLOTS_PER_QUADRANT,
+                            PARTITIONS_PER_SLOT * _slot_idx : len(hidden_subtiles),
+                            _packed_buf_idx,
                             nl.ds(int_row_tile.start_offset, int_row_tile.size),
                         ]
                         if mlp_params.quant_params.is_quant_mx()
@@ -406,29 +456,29 @@ def perform_gate_up_projection(
                 if hidden_tile.index == len(hidden_tiles) - 1:
                     if gate_or_up == GateUpDim.GATE or (gate_or_up == GateUpDim.UP and mlp_params.skip_gate_proj):
                         _evict_gate_res_tile(
-                            mlp_params,
-                            tile_info,
-                            constants,
-                            psum_list[psum_bank_idx],
-                            proj_results_sbuf_list,
-                            static_scales_sbuf,
-                            weight_scales_sbuf,
-                            hidden_scales_sbuf_list,
-                            bxs_subtile,
-                            int_tile,
+                            mlp_params=mlp_params,
+                            tile_info=tile_info,
+                            constants=constants,
+                            psum_bank=psum_list[psum_bank_idx],
+                            proj_results_sbuf_list=proj_results_sbuf_list,
+                            static_scales_sbuf=static_scales_sbuf,
+                            weight_scales_sbuf=weight_scales_sbuf,
+                            hidden_scales_sbuf_list=hidden_scales_sbuf_list,
+                            src_proj_bxs_subtile=bxs_subtile,
+                            int_tile=int_tile,
                         )
                     else:
                         _evict_up_res_tile(
-                            mlp_params,
-                            tile_info,
-                            constants,
-                            psum_list[psum_bank_idx],
-                            proj_results_sbuf_list,
-                            static_scales_sbuf,
-                            weight_scales_sbuf,
-                            hidden_scales_sbuf_list,
-                            bxs_subtile,
-                            int_tile,
+                            mlp_params=mlp_params,
+                            tile_info=tile_info,
+                            constants=constants,
+                            psum_bank=psum_list[psum_bank_idx],
+                            proj_results_sbuf_list=proj_results_sbuf_list,
+                            static_scales_sbuf=static_scales_sbuf,
+                            weight_scales_sbuf=weight_scales_sbuf,
+                            hidden_scales_sbuf_list=hidden_scales_sbuf_list,
+                            src_proj_bxs_subtile=bxs_subtile,
+                            int_tile=int_tile,
                         )
 
 
@@ -438,9 +488,9 @@ def _evict_gate_res_tile(
     constants: MLPCTEConstants,
     psum_bank: nl.NkiTensor,
     proj_results_sbuf_list: list[nl.NkiTensor],
-    static_scales_sbuf: Optional[nl.NkiTensor],
-    weight_scales_sbuf: Optional[nl.NkiTensor],
-    hidden_scales_sbuf_list: Optional[list[nl.NkiTensor]],
+    static_scales_sbuf: nl.NkiTensor | None,
+    weight_scales_sbuf: nl.NkiTensor | None,
+    hidden_scales_sbuf_list: list[nl.NkiTensor] | None,
     src_proj_bxs_subtile: TiledRangeIterator,
     int_tile: TiledRangeIterator,
 ):
@@ -448,28 +498,31 @@ def _evict_gate_res_tile(
     Evict gate projection PSUM result to SBUF with MX dequantization and activation.
 
     Reshapes the PSUM data from matmul layout into the intermediate tensor layout
-    (I_subtiles, I_tiles, BxS, INT_SUBTILE_SIZE), applying dequant scales and activation.
+    (I_subtiles, I_tiles, BxS, INTERMEDIATE_SUBTILE_SIZE), applying dequant scales and activation.
     Handles MX, STATIC_MX, and ROW_MX quantization modes.
     """
     int_dim_tile = tile_info.intermediate_dim_tile
     SRC_PROJ_BXS_SUBTILE_SIZE = tile_info.src_proj_bxs_dim_tile.subtile_dim_info.tile_size  # 256
     DOWN_PROJ_BXS_SUBTILE_SIZE = tile_info.down_proj_bxs_dim_tile.subtile_dim_info.tile_size  # 128
-    INT_SUBTILE_SIZE = int_dim_tile.subtile_dim_info.tile_size  # 4
+    INTERMEDIATE_SUBTILE_SIZE = int_dim_tile.subtile_dim_info.tile_size  # 4
+    DOWN_PROJ_BXS_SUBTILES_PER_SRC = SRC_PROJ_BXS_SUBTILE_SIZE // DOWN_PROJ_BXS_SUBTILE_SIZE  # 2
     bias_vector = constants.bxs_dim_subtile_zero_bias_vector_sbuf
 
-    int_subtiles = TiledRange(int_tile.size, INT_SUBTILE_SIZE)
+    int_subtiles = TiledRange(int_tile.size, INTERMEDIATE_SUBTILE_SIZE)
     for down_proj_bxs_subtile in TiledRange(src_proj_bxs_subtile, DOWN_PROJ_BXS_SUBTILE_SIZE):  # 128 in 256
         psum_access = psum_bank.ap(
             pattern=[
-                [SRC_PROJ_BXS_SUBTILE_SIZE * INT_SUBTILE_SIZE, len(int_subtiles)],
+                [SRC_PROJ_BXS_SUBTILE_SIZE * INTERMEDIATE_SUBTILE_SIZE, len(int_subtiles)],
                 [1, down_proj_bxs_subtile.size],
-                [SRC_PROJ_BXS_SUBTILE_SIZE, INT_SUBTILE_SIZE],
+                [SRC_PROJ_BXS_SUBTILE_SIZE, INTERMEDIATE_SUBTILE_SIZE],
             ],
             offset=down_proj_bxs_subtile.index * DOWN_PROJ_BXS_SUBTILE_SIZE,
         )
-        down_proj_bxs_subtile_index = 2 * src_proj_bxs_subtile.index + down_proj_bxs_subtile.index
+        down_proj_bxs_subtile_index = (
+            DOWN_PROJ_BXS_SUBTILES_PER_SRC * src_proj_bxs_subtile.index + down_proj_bxs_subtile.index
+        )
         dst_tile = proj_results_sbuf_list[down_proj_bxs_subtile_index][
-            : len(int_subtiles), int_tile.index, : down_proj_bxs_subtile.size, :INT_SUBTILE_SIZE
+            : len(int_subtiles), int_tile.index, : down_proj_bxs_subtile.size, :INTERMEDIATE_SUBTILE_SIZE
         ]
 
         if mlp_params.quant_params.is_quant_mx():
@@ -490,7 +543,7 @@ def _evict_gate_res_tile(
                         [
                             [SRC_PROJ_BXS_SUBTILE_SIZE, len(int_subtiles)],
                             [1, down_proj_bxs_subtile.size],
-                            [0, INT_SUBTILE_SIZE],
+                            [0, INTERMEDIATE_SUBTILE_SIZE],
                         ],
                         offset=down_proj_bxs_subtile.index * DOWN_PROJ_BXS_SUBTILE_SIZE,
                     ),
@@ -522,7 +575,7 @@ def _evict_gate_res_tile(
                     [
                         [SRC_PROJ_BXS_SUBTILE_SIZE, len(int_subtiles)],
                         [1, down_proj_bxs_subtile.size],
-                        [0, INT_SUBTILE_SIZE],
+                        [0, INTERMEDIATE_SUBTILE_SIZE],
                     ],
                     offset=down_proj_bxs_subtile.index * DOWN_PROJ_BXS_SUBTILE_SIZE,
                 ),
@@ -534,11 +587,11 @@ def _evict_gate_res_tile(
                 data1=dst_tile,
                 data2=weight_scales_sbuf.ap(
                     [
-                        [int_dim_tile.tile_count * INT_SUBTILE_SIZE, len(int_subtiles)],
+                        [int_dim_tile.tile_count * INTERMEDIATE_SUBTILE_SIZE, len(int_subtiles)],
                         [0, down_proj_bxs_subtile.size],
-                        [1, INT_SUBTILE_SIZE],
+                        [1, INTERMEDIATE_SUBTILE_SIZE],
                     ],
-                    offset=int_tile.index * INT_SUBTILE_SIZE,
+                    offset=int_tile.index * INTERMEDIATE_SUBTILE_SIZE,
                 ),
             )
             # apply activation fn
@@ -556,9 +609,9 @@ def _evict_up_res_tile(
     constants: MLPCTEConstants,
     psum_bank: nl.NkiTensor,
     proj_results_sbuf_list: list[nl.NkiTensor],
-    static_scales_sbuf: Optional[nl.NkiTensor],
-    weight_scales_sbuf: Optional[nl.NkiTensor],
-    hidden_scales_sbuf_list: Optional[list[nl.NkiTensor]],
+    static_scales_sbuf: nl.NkiTensor | None,
+    weight_scales_sbuf: nl.NkiTensor | None,
+    hidden_scales_sbuf_list: list[nl.NkiTensor] | None,
     src_proj_bxs_subtile: TiledRangeIterator,
     int_tile: TiledRangeIterator,
 ):
@@ -573,6 +626,7 @@ def _evict_up_res_tile(
     SRC_PROJ_BXS_SUBTILE_SIZE = tile_info.src_proj_bxs_dim_tile.subtile_dim_info.tile_size  # 256
     DOWN_PROJ_BXS_SUBTILE_SIZE = tile_info.down_proj_bxs_dim_tile.subtile_dim_info.tile_size  # 128
     INT_SUBTILE_SIZE = int_dim_tile.subtile_dim_info.tile_size  # 4
+    DOWN_PROJ_BXS_SUBTILES_PER_SRC = SRC_PROJ_BXS_SUBTILE_SIZE // DOWN_PROJ_BXS_SUBTILE_SIZE  # 2
     bias_vector = constants.bxs_dim_subtile_zero_bias_vector_sbuf
 
     int_subtiles = TiledRange(int_tile.size, INT_SUBTILE_SIZE)
@@ -585,13 +639,14 @@ def _evict_up_res_tile(
             ],
             offset=down_proj_bxs_subtile.index * DOWN_PROJ_BXS_SUBTILE_SIZE,
         )
-        down_proj_bxs_subtile_index = 2 * src_proj_bxs_subtile.index + down_proj_bxs_subtile.index
+        down_proj_bxs_subtile_index = (
+            DOWN_PROJ_BXS_SUBTILES_PER_SRC * src_proj_bxs_subtile.index + down_proj_bxs_subtile.index
+        )
 
         dst_tile = proj_results_sbuf_list[down_proj_bxs_subtile_index][
             : len(int_subtiles), int_tile.index, : down_proj_bxs_subtile.size, :INT_SUBTILE_SIZE
         ]
 
-        # perform elementwise multiply
         nisa.tensor_tensor(
             dst=dst_tile,
             op=nl.multiply,

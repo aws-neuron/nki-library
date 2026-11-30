@@ -27,17 +27,4 @@ Nodeids are relative to the ``test/`` rootdir (they begin ``integration/...``), 
 
 SIMULATION_XFAIL_REASON: str = "simulator numerical mismatch"
 
-SIMULATION_XFAIL_NODEIDS: frozenset[str] = frozenset(
-    {
-        "integration/nkilib/core/moe/moe_cte/test_moe_bwmm_mx_cte.py::TestMoeBwmmMxShardBlockKernel::test_moe_bwmm_mx_shard_block_prequant_hidden[trn3_a0-vnc-2_hid-512_tok-1024_inter-384_exp-16_blk-256_k-4_act-3_eas_mode-1_dt-bfloat16_wdt-float4_e2m1fn_x4_sk-1_bi-1_dyn-1_gcu-7.0_gcl-None_ucu-7.0_ucl--7.0_pack-1_paff-1_adt-bfloat16_ep-1_eprk-0]",
-        "integration/nkilib/core/moe/moe_cte/test_moe_bwmm_mx_cte.py::TestMoeBwmmMxShardBlockKernel::test_moe_bwmm_mx_shard_block_prequant_hidden[trn3_a0-vnc-2_hid-512_tok-1024_inter-384_exp-16_blk-256_k-4_act-3_eas_mode-1_dt-bfloat16_wdt-float4_e2m1fn_x4_sk-3_bi-1_dyn-1_gcu-7.0_gcl-None_ucu-7.0_ucl--7.0_pack-1_paff-1_adt-bfloat16_ep-1_eprk-0]",
-        "integration/nkilib/core/moe/moe_cte/test_moe_bwmm_mx_cte.py::TestMoeBwmmMxShardBlockKernel::test_moe_bwmm_mx_shard_block_prequant_hidden[trn3_a0-vnc-2_hid-512_tok-1024_inter-384_exp-16_blk-256_k-4_act-3_eas_mode-1_dt-bfloat16_wdt-float4_e2m1fn_x4_sk-3_bi-1_dyn-1_gcu-7.0_gcl-None_ucu-7.0_ucl--7.0_pack-1_paff-1_adt-float32_ep-1_eprk-0]",
-        "integration/nkilib/core/moe/moe_cte/test_moe_bwmm_mx_cte.py::TestMoeBwmmMxShardBlockKernel::test_moe_bwmm_mx_shard_block_prequant_hidden[trn3_a0-vnc-2_hid-512_tok-300_inter-384_exp-16_blk-256_k-4_act-3_eas_mode-1_dt-bfloat16_wdt-float4_e2m1fn_x4_sk-3_bi-1_dyn-1_gcu-7.0_gcl-None_ucu-7.0_ucl--7.0_pack-1_paff-1_adt-bfloat16_ep-1_eprk-0]",
-        "integration/nkilib/core/moe/moe_cte/test_moe_cte_unified.py::TestMoeCTEUnified::test_moe_cte_unified[trn3_a0-MoECTEImplementation.shard_on_block_mx-3072-1024-8-256-4-384-bfloat16-1-False-False-None-ActFnType.SiLU-ExpertAffinityScaleMode.POST_SCALE-None-None-None-None-False-float8_e4m3fn_x4-True-False-False-8-QuantizationType.STATIC_MX]",
-        "integration/nkilib/core/moe/moe_cte/test_moe_cte_unified.py::TestMoeCTEUnified::test_moe_cte_unified[trn3_a0-MoECTEImplementation.shard_on_block_mx-3072-1024-8-256-4-384-bfloat16-1-False-False-None-ActFnType.Swish-ExpertAffinityScaleMode.POST_SCALE-7.0-None-7.0--7.0-False-float4_e2m1fn_x4-False-False-True-1-QuantizationType.MX]",
-        "integration/nkilib/core/moe_block/test_moe_block_tkg.py::TestMoEBlockTkgKernel::test_moe_block_static_mx[trn3_a0-static_mx_10]",
-        "integration/nkilib/experimental/matmul_mxfp8/test_matmul_mxfp8_generic_kernel.py::TestMatmulMxfp8GenericKernel::test_matmul_mxfp8_base_grid[trn3_a0-conf1]",
-        "integration/nkilib/experimental/matmul_mxfp8/test_quantize_matmul_pipeline.py::TestQuantizeMatmulPipeline::test_lhs_prequantized_rhs_bf16[trn3_a0-False-unpacked-1024-3072-3072]",
-        "integration/nkilib/experimental/matmul_mxfp8/test_quantize_matmul_pipeline.py::TestQuantizeMatmulPipeline::test_lhs_prequantized_rhs_bf16[trn3_a0-True-unpacked-1024-3072-3072]",
-    }
-)
+SIMULATION_XFAIL_NODEIDS: frozenset[str] = frozenset()

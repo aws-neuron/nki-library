@@ -28,10 +28,10 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from nkilib_src.nkilib.core.utils.allocator import SbufManager, create_auto_alloc_manager, sizeinbytes
-from nkilib_src.nkilib.core.utils.kernel_helpers import div_ceil
-from nkilib_src.nkilib.core.utils.logging import Logger
-from nkilib_src.nkilib.models.gemma4.attention.attention_tkg import (
+from nkilib.core.utils.allocator import SbufManager, create_auto_alloc_manager, sizeinbytes
+from nkilib.core.utils.kernel_helpers import div_ceil
+from nkilib.core.utils.logging import Logger
+from nkilib.models.gemma4.attention.attention_tkg import (
     AttnTKGConfig,
     TileConstants,
     _compute_tile_params,
@@ -41,12 +41,12 @@ from nkilib_src.nkilib.models.gemma4.attention.attention_tkg import (
     resize_cache_block_len_for_attention_tkg_kernel,
     uses_flash_attention,
 )
-from nkilib_src.nkilib.models.gemma4.attention.attention_tkg_torch import attention_tkg_torch_ref
-from nkilib_src.nkilib.models.gemma4.attention.attention_tkg_utils import (
+from nkilib.models.gemma4.attention.attention_tkg_torch import attention_tkg_torch_ref
+from nkilib.models.gemma4.attention.attention_tkg_utils import (
     is_qk_swapped,
     uses_batch_tiling,
 )
-from nkilib_src.nkilib.models.gemma4.attention.gen_mask_tkg_torch import build_full_attention_mask
+from nkilib.models.gemma4.attention.gen_mask_tkg_torch import build_full_attention_mask
 from typing_extensions import override
 
 from test.integration.nkilib.core.attention.test_attention_tkg_utils import (

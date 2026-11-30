@@ -38,7 +38,14 @@ from .moe_tkg_utils import (
     gather_expert_affinities,
     reshape_scale_for_mlp,
 )
-from .projection_utils import input_norm_load, transpose_store
+from .projection_utils import input_norm_load, transpose_store, transpose_store_sbuf_copy
+
+# Up to _SBUF_COPY_STORE_MAX_T tokens per core, with at least _SBUF_COPY_STORE_MIN_H_TILES 128-row H tiles per core,
+# the HBM [T, H] output is stored with one SBUF rearrange copy per token and one access-pattern DMA. The PE transpose
+# path costs one transpose and one PSUM -> SBUF copy (about 1 us) per H tile whatever T is. The DMA writes T * 128
+# contiguous runs of one element per H tile, so it slows down as T grows and as the H tiles per core get fewer.
+_SBUF_COPY_STORE_MAX_T = 8
+_SBUF_COPY_STORE_MIN_H_TILES = 8
 
 
 def _selective_expert_moe_tkg(
@@ -96,7 +103,6 @@ def _selective_expert_moe_tkg(
         output[T, H] = transpose(output_temp[H0, H1_shard, T])
     """
 
-    # Check if input is already in SBUF
     hidden_in_sbuf = params.hidden_tensor.buffer == nl.sbuf
 
     # TODO: Calibrate weight tile calculations and remove auto allocation workaround
@@ -139,7 +145,6 @@ def _selective_expert_moe_tkg(
 
     # Load input in shape of [128(H0), T, H//128(H1)]
     if hidden_in_sbuf:
-        # Input is already in SBUF
         input_sb = params.hidden_tensor
     else:
         # TODO: only load for local tokens
@@ -149,7 +154,7 @@ def _selective_expert_moe_tkg(
             buffer=nl.sbuf,
             name="input_sb",
         )
-        input_norm_load(params.hidden_tensor, input_sb, params, dims, sbm=sbm)
+        input_norm_load(input=params.hidden_tensor, output=input_sb, params=params, dims=dims, sbm=sbm)
 
     # Allocate SBUF location to accumulate output
     output_temp = sbm.alloc_stack(
@@ -207,8 +212,9 @@ def _selective_expert_moe_tkg(
             src=expert_affinities[0 : dims.T, 0 : dims.E],
         )
 
-    # Gather expert affinities using utility function
-    gathered_affinities_sb = gather_expert_affinities(expert_affinities_sb, expert_idx, dims, sbm)
+    gathered_affinities_sb = gather_expert_affinities(
+        expert_affinities_sb=expert_affinities_sb, expert_idx=expert_idx, dims=dims, sbm=sbm
+    )
     params.use_tkg_gate_up_proj_column_tiling = False
     params.use_tkg_down_proj_column_tiling = False
 
@@ -240,14 +246,20 @@ def _selective_expert_moe_tkg(
             buffer=nl.sbuf,
             name=f"expert_affinity_sb",
         )
-        broadcast_token_affinity(expert_affinity_sb, gathered_affinities_sb, global_token_idx, dims, sbm)
+        broadcast_token_affinity(
+            dst=expert_affinity_sb,
+            gathered_affinities_sb=gathered_affinities_sb,
+            token_index=global_token_idx,
+            dims=dims,
+            sbm=sbm,
+        )
 
         sbm.open_scope(interleave_degree=memory_safe_degree)
         for expert_k_idx in range(dims.K):
             sbm.set_name_prefix(f"T{global_token_idx}_K{expert_k_idx}_")
             # Gate Up projection
 
-            # Change back to scalar_offset=expert_idx[global_token_idx, expert_k_idx], after NKI-333 is fixed
+            # Change back to scalar_offset=expert_idx[global_token_idx, expert_k_idx] once the compiler issue is fixed
             expert_id_scalar_offset = expert_idx.ap(
                 pattern=[[dims.K, 1], [1, 1]], offset=global_token_idx * dims.K + expert_k_idx
             )
@@ -396,8 +408,17 @@ def _selective_expert_moe_tkg(
                     dst=output[:, dims.shard_id, h1_idx, T_offset : T_offset + T_per_shard],
                     src=output_temp[:, h1_idx, :T_per_shard],
                 )
+    elif T_per_shard <= _SBUF_COPY_STORE_MAX_T and dims.H1_shard >= _SBUF_COPY_STORE_MIN_H_TILES:
+        transpose_store_sbuf_copy(output_temp, output, dims, params.output_dtype, sbm, T_offset)
     else:
-        transpose_store(output_temp, output, dims, params.output_dtype, sbm, T_offset)
+        transpose_store(
+            output_temp=output_temp,
+            output=output,
+            dims=dims,
+            output_dtype=params.output_dtype,
+            sbm=sbm,
+            T_offset=T_offset,
+        )
 
     sbm.close_scope()
     return output

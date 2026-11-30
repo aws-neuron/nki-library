@@ -18,7 +18,6 @@ from dataclasses import dataclass
 
 import nki.isa as nisa
 import nki.language as nl
-import numpy as np
 
 from ..utils.common_types import DtypeMode
 from ..utils.kernel_assert import kernel_assert
@@ -33,8 +32,8 @@ class RMSNormQuantConstants(nl.NKIObject):
 
     Args:
         num_hw_psum_banks (int): Number of hardware PSUM banks
-        compute_data_type (np.dtype): Data type for matmuls and compute
-        quant_data_type (np.dtype): Data type for quantized output
+        compute_data_type (nl.DType): Data type for matmuls and compute
+        quant_data_type (nl.DType): Data type for quantized output
         quant_data_type_range (float): Maximum representable value in quant dtype (240.0 for ``nl.float8_e4m3``, 448.0 for ``nl.float8_e4m3fn``)
         dequant_scale_size (int): Number of output elements for dequant scale
         min_dequant_scale_value (float): Minimum dequant scale for numerical stability
@@ -49,8 +48,8 @@ class RMSNormQuantConstants(nl.NKIObject):
     """
 
     num_hw_psum_banks: int
-    compute_data_type: np.dtype
-    quant_data_type: np.dtype
+    compute_data_type: nl.DType
+    quant_data_type: nl.DType
     quant_data_type_range: float
     dequant_scale_size: int
     min_dequant_scale_value: float
@@ -99,7 +98,10 @@ def build_rms_norm_quant_constants(
     # We do the math here for illustrative purposes plus the kernel_assert as a sanity check.
     float32_bytes = 4
     quant_type_bytes = 1  # float8_e4m3 is 1 byte
-    kernel_assert(float32_bytes % quant_type_bytes == 0, "float32_bytes must be divisible by quant_type_bytes")
+    kernel_assert(
+        float32_bytes % quant_type_bytes == 0,
+        f"float32_bytes must be divisible by quant_type_bytes ({float32_bytes=}, {quant_type_bytes=})",
+    )
     dequant_scale_size = float32_bytes // quant_type_bytes
     # Used for numerical stability for quantizing
     min_dequant_scale_value = 1e-6

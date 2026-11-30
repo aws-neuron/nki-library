@@ -152,8 +152,6 @@ def _invalid_desnake_col_runs(k: int, k_cols: int, k_pad: int) -> Tuple[Tuple[in
     FLOAT32_MIN (a legal full-partition free-dim write) before the descending sort.
 
     All arguments are compile-time constants, so this resolves fully at trace time.
-    Computed in a module-level helper (NOT inline in the @nki.jit body, where the
-    parser frontend rejects the list-building expression as an "unsupported expression").
     """
     runs = []
     in_run = False
@@ -195,8 +193,6 @@ def _valid_desnake_col_runs(k: int, k_cols: int, k_pad: int) -> Tuple[Tuple[int,
     where cv column j holds position j, so positions [0, k) occupy cv columns [0, k).
 
     All arguments are compile-time constants, so this resolves fully at trace time.
-    Computed in a module-level helper (NOT inline in the @nki.jit body, where the
-    parser frontend rejects the list-building expression as an "unsupported expression").
     """
     runs = []
     dst_col = 0
@@ -1217,9 +1213,7 @@ def gpsimd_topk(inp: nl.NkiTensor, config: GpsimdTopkConfig) -> Tuple[nl.NkiTens
             # full-partition free-dim sub-range write (partition-sub-range memsets are
             # rejected by the backend, so the masking is done in cv's free dim, not by
             # partition). For k_cols == 1 this collapses to the single tail run [k, k_pad).
-            # _pad_runs is a compile-time tuple of (col_start, col_len); the parser
-            # frontend rejects tuple-unpacking in a for-target ("expecting simple
-            # variable"), so iterate by index and read the two fields explicitly.
+            # _pad_runs is a compile-time tuple of (col_start, col_len).
             # Lift real -inf sort keys off the match_replace8 marker value (see
             # _clamp_sort_keys). Runs BEFORE the padding memset below so the padding
             # sentinel stays strictly below the real--inf floor.
@@ -1310,9 +1304,7 @@ def gpsimd_topk(inp: nl.NkiTensor, config: GpsimdTopkConfig) -> Tuple[nl.NkiTens
                 dge_mode=desnake_dge,
             )
             _valid_runs = _valid_desnake_col_runs(k, k_cols, k_pad)
-            # _valid_runs is a compile-time tuple of (src_col, dst_col, length); the parser
-            # frontend rejects tuple-unpacking in a for-target, so iterate by index and
-            # read the three fields explicitly.
+            # _valid_runs is a compile-time tuple of (src_col, dst_col, length).
             for _run_idx in range(len(_valid_runs)):
                 _src_col = _valid_runs[_run_idx][0]
                 _dst_col = _valid_runs[_run_idx][1]
@@ -1337,8 +1329,7 @@ def gpsimd_topk(inp: nl.NkiTensor, config: GpsimdTopkConfig) -> Tuple[nl.NkiTens
         # then v = p*n_cols + c. Bit-ops require integer dtype, so they run on uint32;
         # the recombine is done in float32 (exact since v <= vocab < 2^24) and cast back
         # to the uint32 index dtype on the store. Applied to only the k results per row.
-        # log2(PARTS_PER_GROUP) as a plain literal: an int method (e.g. .bit_length())
-        # inside @nki.jit is rejected by the parser frontend.
+        # log2(PARTS_PER_GROUP) is passed as a literal below.
         s_u32 = nl.ndarray((PMAX, n_pass * 8), dtype=nl.uint32, buffer=nl.sbuf)
         c_u32 = nl.ndarray((PMAX, n_pass * 8), dtype=nl.uint32, buffer=nl.sbuf)
         p_u32 = nl.ndarray((PMAX, n_pass * 8), dtype=nl.uint32, buffer=nl.sbuf)

@@ -28,6 +28,7 @@ from test.utils.relevant_test_selection.finder import (
     _TEST_PREFIX,
     RelevantTestFinder,
     _is_under,
+    _library_module_suffix,
 )
 
 # Repo root (package root = four levels up from test/unit/relevant_test_selection/)
@@ -64,7 +65,7 @@ def _new_finder_with_cached_index(cached_deps):
     return finder
 
 
-def _make_reexport_repo(root: Path, kernel: str = "widget") -> dict[str, str]:
+def _make_reexport_repo(root: Path, kernel: str = "widget", import_root: str = "nkilib") -> dict[str, str]:
     """Build a minimal synthetic repo exercising the package re-export pattern.
 
     Layout (mirrors how real kernels are wired, without depending on any of
@@ -73,7 +74,7 @@ def _make_reexport_repo(root: Path, kernel: str = "widget") -> dict[str, str]:
 
         src/.../core/<kernel>/__init__.py   ->  from .<kernel> import <kernel>
         src/.../core/<kernel>/<kernel>.py   ->  the implementation
-        test/.../core/<kernel>/test_<kernel>.py  ->  from ...<kernel> import <kernel>
+        test/.../core/<kernel>/test_<kernel>.py  ->  from <import_root>.core.<kernel> import <kernel>
 
     Returns the repo-relative paths of the three files.
     """
@@ -89,8 +90,7 @@ def _make_reexport_repo(root: Path, kernel: str = "widget") -> dict[str, str]:
     init_py.write_text(f"from .{kernel} import {kernel}\n", encoding="utf-8")
     impl_py.write_text(f"def {kernel}():\n    return None\n", encoding="utf-8")
     test_py.write_text(
-        f"from nkilib_src.nkilib.core.{kernel} import {kernel}\n\n"
-        f"def test_{kernel}():\n    assert {kernel}() is None\n",
+        f"from {import_root}.core.{kernel} import {kernel}\n\ndef test_{kernel}():\n    assert {kernel}() is None\n",
         encoding="utf-8",
     )
 
@@ -193,13 +193,14 @@ class TestReverseImportIndex:
 
 
 class TestResolveAbsoluteImport:
-    """Tests resolution of absolute imports like 'nkilib_src.nkilib.core.x.y'."""
+    """Tests resolution of absolute imports like 'nkilib.core.x.y' and 'nkilib_src.nkilib.core.x.y'."""
 
     def setup_method(self):
         self.finder = RelevantTestFinder(repo_root=REPO_ROOT)
 
-    def test_resolves_existing_module(self):
-        result = self.finder._resolve_absolute_import("nkilib_src.nkilib.core.mlp.mlp_parameters")
+    @pytest.mark.parametrize("root", ["nkilib", "nkilib_src.nkilib"])
+    def test_resolves_existing_module(self, root):
+        result = self.finder._resolve_absolute_import(f"{root}.core.mlp.mlp_parameters")
         assert result is not None
         assert result.name == "mlp_parameters.py"
 
@@ -212,9 +213,25 @@ class TestResolveAbsoluteImport:
         result = self.finder._resolve_absolute_import("nkilib_src.nkilib.core.nonexistent_module")
         assert result is None
 
-    def test_returns_none_for_prefix_only(self):
-        result = self.finder._resolve_absolute_import("nkilib_src.nkilib.")
+    @pytest.mark.parametrize("prefix", ["nkilib.", "nkilib_src.nkilib."])
+    def test_returns_none_for_prefix_only(self, prefix):
+        result = self.finder._resolve_absolute_import(prefix)
         assert result is None
+
+
+@pytest.mark.parametrize(
+    ("module", "suffix"),
+    [
+        ("nkilib.core.x", "core.x"),
+        ("nkilib_src.nkilib.core.x", "core.x"),
+        ("nkilib_testing.common_dataclasses", None),
+        ("nkilib", None),
+        ("test.integration.nkilib.core.x", None),
+    ],
+)
+def test_library_module_suffix(module, suffix):
+    """Both names of the kernel library map to the same path below its root; other modules map to None."""
+    assert _library_module_suffix(module) == suffix
 
 
 class TestTransitiveDependents:
@@ -378,7 +395,7 @@ class TestGetRelevantTestDirsEndToEnd:
         assert "experimental/transformer" in rel_dirs
 
     def test_experimental_moe_bwd_change(self):
-        """MoE backward changes also select the MLP tests that reuse its helpers."""
+        """MoE backward changes also select the MLP tests that reuse its helpers and the chunked a2av MoE tests."""
         result = self._run_with_files(
             [
                 "src/nkilib_src/nkilib/experimental/moe/bwd/bwmm_bwd_dropless.py",
@@ -386,17 +403,24 @@ class TestGetRelevantTestDirsEndToEnd:
         )
         assert result is not None
         rel_dirs = _rel_test_dirs(result)
-        assert rel_dirs == ["experimental/mlp_mxfp8", "experimental/moe", "experimental/moe_mxfp8"]
+        assert rel_dirs == [
+            "experimental/collectives",
+            "experimental/mlp_mxfp8",
+            "experimental/moe",
+            "experimental/moe_mxfp8",
+        ]
 
-    def test_impl_file_edit_scopes_to_its_test(self, tmp_path):
+    @pytest.mark.parametrize("import_root", ["nkilib", "nkilib_src.nkilib"])
+    def test_impl_file_edit_scopes_to_its_test(self, tmp_path, import_root):
         """Editing a kernel's implementation file must scope to that kernel's
         test, NOT fall back to a full run. The synthetic kernel's test imports
-        the package (``from nkilib_src.nkilib.core.widget import ...``), which
-        __init__.py re-exports from widget.py. Regression guard for the dropped
-        __init__.py -> widget.py edge that previously returned None here.
+        the package (``from nkilib.core.widget import ...``, or the same under
+        ``nkilib_src.nkilib``), which __init__.py re-exports from widget.py.
+        Regression guard for the dropped __init__.py -> widget.py edge that
+        previously returned None here.
 
         Uses a synthetic repo so the test does not depend on any real kernel."""
-        files = _make_reexport_repo(tmp_path)
+        files = _make_reexport_repo(tmp_path, import_root=import_root)
         finder = RelevantTestFinder(repo_root=tmp_path)
         with patch.object(finder, "_get_changed_files", return_value=[files["impl"]]):
             result = finder.get_relevant_test_dirs("mocked")

@@ -22,6 +22,7 @@ import nki.language as nl
 
 from ...utils.allocator import sizeinbytes
 from ...utils.common_types import ActFnType, ExpertAffinityScaleMode, MoEAllToAllVStrategy, MoELNCShardingStrategy
+from ...utils.dma_names import inst_name
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
 from .mlp_parameters import MLPParameters
@@ -205,6 +206,9 @@ class AllExpertMXDynamismConfig(nl.NKIObject):
     is_all_expert_dynamic: bool = False
     all_to_all_v_strategy: MoEAllToAllVStrategy = MoEAllToAllVStrategy.DISABLED
     block_size: int = None
+    # DISABLED-path in-place fusion: hidden_input is [T, quant | scale | aff] (no token_index) so
+    # hidden AND affinities are read in place from one buffer. See MLPExpertParameters.
+    prequant_packed_affinity: bool = False
 
     def __post_init__(self):
         """Derive dynamic algorithm constants from block_size."""
@@ -283,7 +287,7 @@ def alloc_dummy_scale_tile(_pmax=128, free_dim=512):
     n_u32 = free_dim // _q_width
     n_part = _pmax
     u32_buf = nl.ndarray((n_part, n_u32), dtype=nl.uint32, buffer=nl.sbuf)
-    nisa.memset(dst=u32_buf, value=_DUMMY_SCALE_U32)
+    nisa.memset(dst=u32_buf, value=_DUMMY_SCALE_U32, name=inst_name("dummy_scale_tile_memset"))
     return u32_buf.view(nl.uint8)
 
 
@@ -322,8 +326,14 @@ def init_all_expert_mx_configs(
     E_L = gate_up_weights.shape[0]
     I = gate_up_weights.shape[-1]
     H = down_weights.shape[-1]
+    prequant_packed_affinity = mlp_params.expert_params.prequant_packed_affinity
+    # DISABLED path normally sets H_concat=H; when affinities are packed into hidden_input (or when
+    # A2A-v packs the concat buffer), H_concat is the packed row width.
     H_concat = (
-        H if mlp_params.expert_params.all_to_all_v_strategy == MoEAllToAllVStrategy.DISABLED else hidden_input.shape[-1]
+        H
+        if mlp_params.expert_params.all_to_all_v_strategy == MoEAllToAllVStrategy.DISABLED
+        and not prequant_packed_affinity
+        else hidden_input.shape[-1]
     )
 
     # Set block_size to T if not in all-expert dynamic mode
@@ -335,12 +345,15 @@ def init_all_expert_mx_configs(
     is_static_quant = mlp_params.quant_params.is_quant_static_mx()
     is_row_quant = mlp_params.quant_params.is_quant_row_mx()
 
-    # When using all_to_all_v, affinity dtype is hardcoded to bf16
-    expert_affinities_dtype = (
-        mlp_params.expert_params.expert_affinities.dtype
-        if mlp_params.expert_params.all_to_all_v_strategy == MoEAllToAllVStrategy.DISABLED
-        else nl.bfloat16
-    )
+    # When using all_to_all_v, affinity dtype is hardcoded to bf16. The packed-affinity DISABLED path
+    # reads affinities in place at a bf16-unit column offset (1 unit/expert), so it requires a 2-byte
+    # affinity; expert_affinities is None there, so fix the reinterpret dtype to fp16.
+    if prequant_packed_affinity:
+        expert_affinities_dtype = nl.float16
+    elif mlp_params.expert_params.all_to_all_v_strategy == MoEAllToAllVStrategy.DISABLED:
+        expert_affinities_dtype = mlp_params.expert_params.expert_affinities.dtype
+    else:
+        expert_affinities_dtype = nl.bfloat16
 
     input_tensors = AllExpertMXInputTensors(
         hidden_input=hidden_input,
@@ -385,6 +398,7 @@ def init_all_expert_mx_configs(
         is_all_expert_dynamic=mlp_params.expert_params.is_all_expert_dynamic,
         all_to_all_v_strategy=mlp_params.expert_params.all_to_all_v_strategy,
         block_size=effective_block_size,
+        prequant_packed_affinity=prequant_packed_affinity,
     )
     dynamism_cfg.derive_from_dims(dims)
 

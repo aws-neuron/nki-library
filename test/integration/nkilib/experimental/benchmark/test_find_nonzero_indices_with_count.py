@@ -15,11 +15,11 @@
 """Integration tests for find_nonzero_indices_with_count kernel."""
 
 import numpy as np
-from nkilib_src.nkilib.experimental.benchmark.find_nonzero_indices_with_count import (
+from nkilib.experimental.benchmark.find_nonzero_indices_with_count import (
     PADDING_VALUE,
     find_nonzero_indices_with_count,
 )
-from nkilib_src.nkilib.experimental.benchmark.find_nonzero_indices_with_count_torch import (
+from nkilib.experimental.benchmark.find_nonzero_indices_with_count_torch import (
     find_nonzero_indices_with_count_torch_ref,
 )
 
