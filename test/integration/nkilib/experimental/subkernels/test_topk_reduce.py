@@ -18,8 +18,8 @@ from typing import final
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.subkernels.topk_reduce import topk_reduce
-from nkilib_src.nkilib.experimental.subkernels.topk_reduce_torch import topk_reduce_torch_ref
+from nkilib.experimental.subkernels.topk_reduce import topk_reduce
+from nkilib.experimental.subkernels.topk_reduce_torch import topk_reduce_torch_ref
 
 from test.utils.common_dataclasses import CompilerArgs, InferenceArgs, Platforms
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
@@ -77,28 +77,28 @@ TOPK_REDUCE_PARAM_NAMES = "lnc_degree, src_ranks, T, K, H, variable_rows"
 TOPK_REDUCE_PARAMS = [
     # Exactly K rows per token (every routed expert on a distinct rank).
     # 8r, lnc1
-    (1, 8, 4, 4, 2880, False),
+    pytest.param(1, 8, 4, 4, 2880, False, marks=pytest.mark.fast),
     # 8r, 32 - 1K global tokens
-    (2, 8, 4, 4, 2880, False),
-    (2, 8, 4, 8, 4096, False),
+    pytest.param(2, 8, 4, 4, 2880, False, marks=pytest.mark.fast),
+    pytest.param(2, 8, 4, 8, 4096, False, marks=pytest.mark.fast),
     (2, 8, 128, 4, 2880, False),
-    (2, 8, 128, 8, 4096, False),
+    pytest.param(2, 8, 128, 8, 4096, False, marks=pytest.mark.fast),
     # 128r, 512 - 16K global tokens
     (2, 128, 4, 4, 2880, False),
-    (2, 128, 4, 8, 4096, False),
+    pytest.param(2, 128, 4, 8, 4096, False, marks=pytest.mark.fast),
     (2, 128, 128, 4, 2880, False),
-    (2, 128, 128, 8, 4096, False),
+    pytest.param(2, 128, 128, 8, 4096, False, marks=pytest.mark.fast),
     # Fewer than K rows per token (multiple routed experts share a rank and get
     # pre-reduced on that rank before landing in the scattered buffer).
     (1, 8, 4, 4, 2880, True),
     (2, 8, 4, 4, 2880, True),
-    (2, 8, 4, 8, 4096, True),
+    pytest.param(2, 8, 4, 8, 4096, True, marks=pytest.mark.fast),
     (2, 8, 128, 4, 2880, True),
-    (2, 8, 128, 8, 4096, True),
+    pytest.param(2, 8, 128, 8, 4096, True, marks=pytest.mark.fast),
     (2, 128, 4, 4, 2880, True),
-    (2, 128, 4, 8, 4096, True),
+    pytest.param(2, 128, 4, 8, 4096, True, marks=pytest.mark.fast),
     (2, 128, 128, 4, 2880, True),
-    (2, 128, 128, 8, 4096, True),
+    pytest.param(2, 128, 128, 8, 4096, True, marks=pytest.mark.fast),
 ]
 # fmt: on
 
@@ -109,7 +109,6 @@ TOPK_REDUCE_PARAMS = [
 class TestTopkReduceKernel:
     """Test class for topk_reduce subkernel."""
 
-    @pytest.mark.fast
     @pytest.mark.parametrize(TOPK_REDUCE_PARAM_NAMES, TOPK_REDUCE_PARAMS)
     def test_topk_reduce(
         self,

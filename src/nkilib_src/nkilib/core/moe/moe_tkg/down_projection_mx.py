@@ -27,9 +27,6 @@ These sub-kernels can be used by any algorithm that requires LNC-sharded down pr
 including all-expert, selective-load, or custom MoE implementations.
 """
 
-from typing import Optional
-
-import nki
 import nki.isa as nisa
 import nki.language as nl
 
@@ -43,6 +40,7 @@ from .all_expert_mx_utils import SUPPORTED_MOE_SHARDING_STRATEGIES
 
 # Shared MX constants
 from .projection_mx_constants import (
+    _Q_HEIGHT,
     NUM_QUADRANTS_IN_SBUF,
     SBUF_QUADRANT_SIZE,
     SCALE_P_ELEM_PER_QUADRANT,
@@ -52,18 +50,18 @@ from .projection_mx_constants import (
 def load_broadcast_down_weight_scale_bias(
     weight: nl.NkiTensor,
     scale: nl.NkiTensor,
-    bias: Optional[nl.NkiTensor],
+    bias: nl.NkiTensor | None,
     expert_idx: int,
     H: int,
     tile_I: int,
     n_I512_tiles: int,
     tile_offset: int,
     tile_T: int,
-    activation_compute_dtype=nl.bfloat16,
+    activation_compute_dtype: nl.DType = nl.bfloat16,
     use_PE_bias_broadcast: bool = True,
     sharding_strategy: MoELNCShardingStrategy = MoELNCShardingStrategy.SHARD_I,
     skip_scale_load: bool = False,
-) -> tuple[nl.NkiTensor, nl.NkiTensor, Optional[nl.NkiTensor]]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor | None]:
     """
     Load down projection weight, scale, and bias (optional) for one expert using static DMA.
 
@@ -107,7 +105,7 @@ def load_broadcast_down_weight_scale_bias(
     weight_sb = nl.ndarray(weight_sb_shape, dtype=base_weight.dtype, buffer=nl.sbuf)
     scale_dtype = nl.uint8 if skip_scale_load else scale.dtype
     scale_sb = nl.ndarray(weight_sb_shape, dtype=scale_dtype, buffer=nl.sbuf)
-    bias_sb: Optional[nl.NkiTensor] = None
+    bias_sb: nl.NkiTensor | None = None
 
     actual_prg_offset = tile_offset
     I_p_in_hbm = base_weight.shape[1]
@@ -138,7 +136,7 @@ def load_broadcast_down_weight_scale_bias(
         I_p_scale_in_hbm = scale.shape[1]
         n_quadrants_needed = div_ceil(I_p_scale_in_hbm, SCALE_P_ELEM_PER_QUADRANT)
 
-        if I_p_scale_in_hbm < tile_I // 8:
+        if I_p_scale_in_hbm < tile_I // _Q_HEIGHT:
             for quadrant_idx in nl.affine_range(NUM_QUADRANTS_IN_SBUF):
                 nisa.memset(
                     dst=scale_sb[nl.ds(SBUF_QUADRANT_SIZE * quadrant_idx, SCALE_P_ELEM_PER_QUADRANT), :, :], value=0.0
@@ -203,7 +201,7 @@ def load_broadcast_down_weight_scale_bias(
         # Broadcast bias using PE
         if use_PE_bias_broadcast:
             is_bias_16bit = activation_compute_dtype in (nl.bfloat16, nl.float16)
-            psum_fmax = nl.tile_size.psum_fmax * 2 if is_bias_16bit else nl.tile_size.psum_fmax
+            psum_fmax = nl.tile_size.psum_bank_fmax * 2 if is_bias_16bit else nl.tile_size.psum_bank_fmax
             psum_dtype = activation_compute_dtype if is_bias_16bit else nl.float32
             H_tile_size_local = min(H_size_local, psum_fmax)
             ones_mask = nl.ndarray((1, tile_T), dtype=bias_sb.dtype, buffer=nl.sbuf)
@@ -237,20 +235,20 @@ def down_projection_mx(
     act_scale_sb: nl.NkiTensor,
     weight_sb: nl.NkiTensor,
     weight_scale_sb: nl.NkiTensor,
-    bias_sb: Optional[nl.NkiTensor],
+    bias_sb: nl.NkiTensor | None,
     expert_affinities_masked_sb: nl.NkiTensor,
     expert_idx: int,
     out_sb: nl.NkiTensor,
-    out_hbm: Optional[nl.NkiTensor] = None,
-    token_position_to_id_T: Optional[nl.NkiTensor] = None,
+    out_hbm: nl.NkiTensor | None = None,
+    token_position_to_id_T: nl.NkiTensor | None = None,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.POST_SCALE,
-    activation_compute_dtype=nl.bfloat16,
+    activation_compute_dtype: nl.DType = nl.bfloat16,
     is_first_expert: bool = False,
     is_last_expert: bool = False,
     sharding_strategy: MoELNCShardingStrategy = MoELNCShardingStrategy.SHARD_I,
     T_offset: int = 0,
-    down_dequant_scale: Optional[nl.NkiTensor] = None,
-    down_input_dequant_scale: Optional[nl.NkiTensor] = None,
+    down_dequant_scale: nl.NkiTensor | None = None,
+    down_input_dequant_scale: nl.NkiTensor | None = None,
     output_t_offset: int = 0,
     is_software_quant: bool = False,
     T_physical: int = None,
@@ -339,9 +337,9 @@ def down_projection_mx(
     # Algorithm + tiling strategy
     pmax = nl.tile_size.pmax
     TILE_T = min(T, pmax)  # T will be partition dim in output
-    TILE_H = min(H, nl.tile_size.psum_fmax * 2)  # use 2 * fmax with bf16 PSUM
-    n_T128_tiles = div_ceil(T, pmax)
-    n_H1024_tiles = H // TILE_H
+    TILE_H = min(H, nl.tile_size.psum_bank_fmax * 2)  # use 2 * fmax with bf16 PSUM
+    n_T_tiles = div_ceil(T, pmax)
+    n_H_tiles = H // TILE_H
     need_down_dequant = down_dequant_scale != None
     is_blockwise = token_position_to_id_T != None
 
@@ -349,7 +347,7 @@ def down_projection_mx(
     # FIXME[perf]: skip TensorCopy and use strided AP in below TensorScalar when affinities are already fp32
     is_3D_affinities = len(expert_affinities_masked_sb.shape) == 3
     affinity_expert_idx = 0 if is_blockwise else expert_idx
-    expert_affinities_masked_fp32_sb = nl.ndarray((TILE_T, n_T128_tiles), dtype=nl.float32, buffer=nl.sbuf)
+    expert_affinities_masked_fp32_sb = nl.ndarray((TILE_T, n_T_tiles), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_copy(
         dst=expert_affinities_masked_fp32_sb[...],
         src=expert_affinities_masked_sb[:, :, affinity_expert_idx]
@@ -375,15 +373,15 @@ def down_projection_mx(
     # SBUF scheduling (>64KB per partition). Uses dma_compute per tile.
     # When out_sb is small, SBUF accumulation is cheaper (no HBM round-trips).
     _HBM_ACCUM_THRESHOLD_BYTES = 64 * 1024
-    out_sb_per_partition_bytes = n_T128_tiles * H * 2  # bf16 = 2 bytes
+    out_sb_per_partition_bytes = n_T_tiles * H * 2  # bf16 = 2 bytes
     use_hbm_accumulation = (out_sb_per_partition_bytes > _HBM_ACCUM_THRESHOLD_BYTES) and not is_blockwise
 
     # Unified loop: always for_h{for_t}. Accumulation strategy selected by heuristic above.
-    for tile_h in nl.sequential_range(n_H1024_tiles):
+    for tile_h in nl.sequential_range(n_H_tiles):
         tile_H_offset = TILE_H * tile_h
         weight_H_slice = nl.ds(tile_H_offset, TILE_H)
 
-        for tile_t in nl.sequential_range(n_T128_tiles):
+        for tile_t in nl.sequential_range(n_T_tiles):
             tile_T_offset = TILE_T * tile_t
             tile_T_actual = min(TILE_T, T - tile_T_offset)
             tile_T_slice = nl.ds(tile_T_offset, tile_T_actual)
@@ -454,7 +452,7 @@ def down_projection_mx(
 
     # Deferred spill for SBUF accumulation path (after all H-tiles complete)
     if not use_hbm_accumulation:
-        for tile_t in nl.sequential_range(n_T128_tiles):
+        for tile_t in nl.sequential_range(n_T_tiles):
             tile_T_offset = TILE_T * tile_t
             tile_T_actual = min(TILE_T, T - tile_T_offset)
             tile_T_out_actual = min(tile_T_actual, T_out - tile_T_offset)
@@ -472,7 +470,7 @@ def down_projection_mx(
                     pattern=[[H, tile_T_actual], [1, H]],
                     offset=0,
                     vector_offset=token_position_to_id_T.ap(
-                        pattern=[[n_T128_tiles, tile_T_actual], [1, 1]], offset=tile_t
+                        pattern=[[n_T_tiles, tile_T_actual], [1, 1]], offset=tile_t
                     ),
                     indirect_dim=0,
                 )
@@ -480,7 +478,7 @@ def down_projection_mx(
                     sharding_strategy == MoELNCShardingStrategy.SHARD_I
                     or sharding_strategy == MoELNCShardingStrategy.SHARD_T
                     or sharding_strategy == MoELNCShardingStrategy.SHARD_E,
-                    "Blockwise down_projection_mx must use shard_on_I, shard_on_T, or shard_on_E",
+                    f"Blockwise down_projection_mx must use shard_on_I, shard_on_T, or shard_on_E ({sharding_strategy=})",
                 )
 
                 if n_prgs == 1:
@@ -511,7 +509,7 @@ def down_projection_mx(
                 if sharding_strategy == MoELNCShardingStrategy.SHARD_E:
                     out_idx_other = nl.ndarray((tile_T_actual, 1), dtype=token_position_to_id_T.dtype, buffer=nl.sbuf)
                     nisa.sendrecv(
-                        src=token_position_to_id_T.ap(pattern=[[n_T128_tiles, tile_T_actual], [1, 1]], offset=tile_t),
+                        src=token_position_to_id_T.ap(pattern=[[n_T_tiles, tile_T_actual], [1, 1]], offset=tile_t),
                         dst=out_idx_other,
                         send_to_rank=1 - nl.program_id(0),
                         recv_from_rank=1 - nl.program_id(0),
@@ -569,7 +567,7 @@ def down_projection_mx(
                 elif sharding_strategy == MoELNCShardingStrategy.SHARD_T:
                     out_idx_other = nl.ndarray((tile_T_actual, 1), dtype=token_position_to_id_T.dtype, buffer=nl.sbuf)
                     nisa.sendrecv(
-                        src=token_position_to_id_T.ap(pattern=[[n_T128_tiles, tile_T_actual], [1, 1]], offset=tile_t),
+                        src=token_position_to_id_T.ap(pattern=[[n_T_tiles, tile_T_actual], [1, 1]], offset=tile_t),
                         dst=out_idx_other,
                         send_to_rank=1 - nl.program_id(0),
                         recv_from_rank=1 - nl.program_id(0),
@@ -655,7 +653,7 @@ def _lnc_reduce_and_write(
     TILE_T: int,
     H_local: int,
     prg_id: int,
-    activation_compute_dtype: nki.dtype,
+    activation_compute_dtype: nl.DType,
     accumulate: bool,
 ):
     """LNC2 cross-NC reduction + HBM write with pre-sliced source tensors.
@@ -706,8 +704,8 @@ def _apply_down_dequant(
     expert_out_tile_sb: nl.NkiTensor,
     out_psum: nl.NkiTensor,
     down_dequant_scale: nl.NkiTensor,
-    down_input_dequant_scale: Optional[nl.NkiTensor],
-    bias_sb: Optional[nl.NkiTensor],
+    down_input_dequant_scale: nl.NkiTensor | None,
+    bias_sb: nl.NkiTensor | None,
     tile_T_actual: int,
     tile_T_offset: int,
     tile_H_offset: int,
@@ -749,16 +747,16 @@ def _apply_down_dequant(
             )
     else:
         # ROW_MX: per-column weight dequant, then per-token input dequant
-        n_H128_in_tile = TILE_H // pmax
+        n_H_subtiles_in_tile = TILE_H // pmax
         dequant_scale_view = down_dequant_scale.slice(dim=0, start=0, end=tile_T_actual)
-        for i_h128 in nl.affine_range(n_H128_in_tile):
-            h_col = tile_H_offset // pmax + i_h128
-            h_slice = nl.ds(i_h128 * pmax, pmax)
+        for i_h_subtile in nl.affine_range(n_H_subtiles_in_tile):
+            h_col = tile_H_offset // pmax + i_h_subtile
+            h_slice = nl.ds(i_h_subtile * pmax, pmax)
             interleave_copy(
                 dst=expert_out_tile_sb[:tile_T_actual, h_slice],
                 src=out_psum[:tile_T_actual, h_slice],
                 scale=dequant_scale_view.slice(dim=1, start=h_col, end=h_col + 1),
-                index=i_h128,
+                index=i_h_subtile,
             )
         if down_input_dequant_scale != None:
             token_scale_sb = nl.ndarray((TILE_T, 1), dtype=nl.float32, buffer=nl.sbuf)
@@ -797,10 +795,10 @@ def _down_proj_tile_compute(
     act_scale_sb: nl.NkiTensor,
     weight_sb: nl.NkiTensor,
     weight_scale_sb: nl.NkiTensor,
-    bias_sb: Optional[nl.NkiTensor],
+    bias_sb: nl.NkiTensor | None,
     expert_affinities_masked_fp32_sb: nl.NkiTensor,
-    down_dequant_scale: Optional[nl.NkiTensor],
-    down_input_dequant_scale: Optional[nl.NkiTensor],
+    down_dequant_scale: nl.NkiTensor | None,
+    down_input_dequant_scale: nl.NkiTensor | None,
     t_tile_idx: int,
     tile_T_offset: int,
     tile_T_actual: int,
@@ -812,10 +810,10 @@ def _down_proj_tile_compute(
     n_I512_tiles: int,
     pmax: int,
     need_down_dequant: bool,
-    activation_compute_dtype: nki.dtype,
+    activation_compute_dtype: nl.DType,
     is_software_quant: bool = False,
     perform_accumulation: bool = False,
-    accumulation_result_tile: Optional[nl.NkiTensor] = None,
+    accumulation_result_tile: nl.NkiTensor | None = None,
     overwrite_accum_result: bool = False,
 ) -> nl.NkiTensor:
     """Compute one (T-tile, H-tile) of the down projection for a single expert.

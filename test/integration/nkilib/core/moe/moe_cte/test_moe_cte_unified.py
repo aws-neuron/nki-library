@@ -18,12 +18,12 @@ from typing import final
 
 import nki.language as nl
 import pytest
-from nkilib_src.nkilib.core.moe.moe_cte import (
+from nkilib.core.moe.moe_cte import (
     MoECTEImplementation,
     moe_cte,
 )
-from nkilib_src.nkilib.core.moe.moe_cte.moe_cte_torch import moe_cte_torch_ref
-from nkilib_src.nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, QuantizationType
+from nkilib.core.moe.moe_cte.moe_cte_torch import moe_cte_torch_ref
+from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, QuantizationType
 
 from test.integration.nkilib.core.moe.moe_cte.test_moe_cte_common import (
     _shard_on_block_mx_output_validator,
@@ -54,6 +54,9 @@ NON_MX_TEST_CASES = [
     # SHARD_ON_BLOCK tests (skip=3: skip_token=True, skip_weight=True)
     pytest.param(MoECTEImplementation.shard_on_block,               3072,   1024,   8,      512,        4,     384,          nl.bfloat16, 3,    True,  False,    None,            ActFnType.Swish, ExpertAffinityScaleMode.POST_SCALE, 7,             None,          8,           -9,          False,                         None,                   False, True,  False, 1, QuantizationType.NONE, marks=pytest.mark.fast),
     pytest.param(MoECTEImplementation.shard_on_block,               3072,   1024,   8,      512,        4,     384,          nl.bfloat16, 3,    True,  False,    None,            ActFnType.Swish, ExpertAffinityScaleMode.POST_SCALE, 7,             None,          8,           -9,          False,                         None,                   False, False, False, 1, QuantizationType.NONE, marks=pytest.mark.fast),
+    # SHARD_ON_BLOCK with FP8 per-channel weight scales
+    (MoECTEImplementation.shard_on_block,               512,    256,    2,      256,        2,     128,          nl.bfloat16, 0,    False, False,    nl.float8_e4m3,  ActFnType.SiLU,  ExpertAffinityScaleMode.POST_SCALE, None,          None,          None,        None,        False,                         None,                   False, False, False, 1, QuantizationType.ROW),
+    (MoECTEImplementation.shard_on_block,               3072,   1024,   8,      256,        4,     384,          nl.bfloat16, 3,    True,  False,    nl.float8_e4m3,  ActFnType.Swish, ExpertAffinityScaleMode.POST_SCALE, 7,             None,          8,           -9,          False,                         None,                   False, False, False, 1, QuantizationType.ROW),
     # Dropping kernel tests
     pytest.param(MoECTEImplementation.shard_on_i_dropping,          1536,   8192,   2,      4096,       2,     6144,         nl.bfloat16, 0,    False, True,     None,            ActFnType.SiLU,  ExpertAffinityScaleMode.POST_SCALE, None,          None,          None,        None,        True,                          None,                   False, False, False, 1, QuantizationType.NONE, marks=pytest.mark.fast),
 ]

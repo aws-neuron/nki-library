@@ -58,8 +58,7 @@ class DeterminismChecker:
 
     def check(self) -> None:
         """
-        Run determinism check by comparing outputs locally from multiple inference runs.
-        Downloads all output files and performs byte-by-byte comparison.
+        Compare downloaded outputs byte-for-byte across inference runs.
 
         Validates configuration and times the check.
 
@@ -81,6 +80,11 @@ class DeterminismChecker:
         with self.collector.timer(MetricName.DETERMINISM_CHECK_TIME):
             # Compare outputs sequentially
             reference_outputs = self._load_outputs_for_run(0)
+            if not reference_outputs:
+                raise ValidationException(
+                    f"Determinism check FAILED: no reference outputs found in {self.artifact_path}. "
+                    "Expected output files for every execution."
+                )
             for run_idx in range(1, self.num_runs):
                 run_outputs = self._load_outputs_for_run(run_idx)
 

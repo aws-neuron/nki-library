@@ -42,8 +42,8 @@ import pytest
 import torch
 import torch.distributed as dist
 from nki.collectives import ReplicaGroup
-from nkilib_src.nkilib.experimental.collectives.distributed_adapter import get_pg
-from nkilib_src.nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.moe_block_dp_ep import (
+from nkilib.experimental.collectives.distributed_adapter import get_pg
+from nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.moe_block_dp_ep import (
     moe_block_dp_ep_kernel,
 )
 
@@ -189,7 +189,6 @@ def moe_block_dp_ep_golden_torch_ref(
 @pytest_test_metadata(name="GPT-OSS MXFP4 MoE DP-EP vs golden - collectives")
 @pytest_marks(["collectives"])
 @pytest.mark.high_rank
-@pytest.mark.skip_simulation
 class TestMoeBlockDpEpGolden:
     """EP8 MXFP4 MoE + collectives validated directly against the HF golden (LNC=1)."""
 

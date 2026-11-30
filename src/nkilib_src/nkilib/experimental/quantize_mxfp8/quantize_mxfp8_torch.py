@@ -57,6 +57,7 @@ def quantize_block_mxfp8_torch_ref(
     quant_scheme: str = None,
     use_fast_dma_transpose: bool = False,
     src_orientation=None,
+    logical_layout: bool = False,
 ) -> dict[str, np.ndarray]:
     """Golden reference for quantize_block_mxfp8_kernel.
 
@@ -66,13 +67,15 @@ def quantize_block_mxfp8_torch_ref(
 
     use_fast_dma_transpose only selects which loader the kernel uses; every loader produces
     the same layout, so the golden ignores it. src_orientation K_BY_F means src_tensor is
-    [K, F]; the output is that of its [F, K] transpose.
+    [K, F]; the output is that of its [F, K] transpose, unless logical_layout, which returns
+    the same values rearranged into the logical layout of src_tensor's orientation.
 
     Returns:
         dict with "quantized_data_hbm" (FP8 ndarray) and "quantized_scales_hbm" ([K // 32, F] float8_e8m0fnu ndarray).
     """
     assert quant_scheme is not None, "quant_scheme is required"  # noqa: S101
-    if src_orientation == TensorOrientation.K_BY_F:
+    is_k_by_f = src_orientation == TensorOrientation.K_BY_F
+    if is_k_by_f:
         src_tensor = np.ascontiguousarray(src_tensor.T)
     F, K = src_tensor.shape
     non_x4_dtype = _get_non_x4_dtype(return_fp8_dtype)
@@ -82,12 +85,43 @@ def quantize_block_mxfp8_torch_ref(
     interleaved = interleave_tensor(src_tensor.T, quant_scheme)  # (K, F) -> (K//4, F*4)
     golden_data_x4, golden_scales = _quantize_mx_alt_emax(interleaved, x4_dtype)
     golden_data = golden_data_x4.view(non_x4_dtype).reshape(K // INTERLEAVE_FACTOR, F * INTERLEAVE_FACTOR)
+    if logical_layout:
+        assert quant_scheme == QUANT_SCHEME_1X32, "logical_layout requires 1x32"  # noqa: S101
+        golden_data, golden_scales = _swizzled_1x32_to_logical(golden_data, golden_scales, is_k_by_f)
 
     return {
         "quantized_data_hbm": golden_data,
         # View the uint8 exponents as float8_e8m0fnu so the binary representation is preserved.
         "quantized_scales_hbm": golden_scales.view(nl.float8_e8m0fnu),
     }
+
+
+def _swizzled_1x32_to_logical(data: np.ndarray, scales: np.ndarray, is_k_by_f: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Rearrange swizzled 1x32 data [K // 4, F * 4] and dense scales [K // 32, F] into the logical layout.
+
+    F-by-K: data [F, K], scales [F, K // 32]. K-by-F: data [K, F], scales [K // 32, F] (dense, unchanged).
+    Swizzled data[r, 4 f + c] is logical (K = 4 r + c, f), so both are pure rearrangements.
+    """
+    K_packed, F_packed = data.shape
+    K, F = K_packed * INTERLEAVE_FACTOR, F_packed // INTERLEAVE_FACTOR
+    by_row_f_c = data.reshape(K_packed, F, INTERLEAVE_FACTOR)
+    if is_k_by_f:
+        return np.ascontiguousarray(by_row_f_c.transpose(0, 2, 1).reshape(K, F)), scales
+    return np.ascontiguousarray(by_row_f_c.transpose(1, 0, 2).reshape(F, K)), np.ascontiguousarray(scales.T)
+
+
+def _logical_to_swizzled_1x32(data: np.ndarray, scales: np.ndarray, is_k_by_f: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Inverse of _swizzled_1x32_to_logical."""
+    if is_k_by_f:
+        K, F = data.shape
+        swizzled = data.reshape(K // INTERLEAVE_FACTOR, INTERLEAVE_FACTOR, F).transpose(0, 2, 1)
+        return np.ascontiguousarray(swizzled.reshape(K // INTERLEAVE_FACTOR, F * INTERLEAVE_FACTOR)), scales
+    F, K = data.shape
+    swizzled = data.reshape(F, K // INTERLEAVE_FACTOR, INTERLEAVE_FACTOR).transpose(1, 0, 2)
+    return (
+        np.ascontiguousarray(swizzled.reshape(K // INTERLEAVE_FACTOR, F * INTERLEAVE_FACTOR)),
+        np.ascontiguousarray(scales.T),
+    )
 
 
 """Private helpers for quantization reference implementation."""

@@ -33,8 +33,10 @@ import nki.isa as nisa
 import nki.language as nl
 
 from ..utils.allocator import SbufManager
+from ..utils.dma_names import dma_name, inst_name
+from ..utils.engine_pin import engine_pin_ref, ref_dge_mode, ref_engine
 from ..utils.kernel_assert import kernel_assert
-from ..utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
+from ..utils.kernel_helpers import div_ceil, get_verified_program_sharding_info, scratch_hbm
 from ..utils.logging import get_logger
 from ..utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 from .attention_tkg_utils import (
@@ -196,7 +198,11 @@ def gen_mask_tkg(
     sbm.open_scope(name="gen_mask_tkg")
 
     # Initialize mask to zeros
-    nisa.memset(mask_out, value=0)
+    nisa.memset(
+        mask_out,
+        value=0,
+        name=inst_name(f"{sbm.get_name_prefix()}gm_maskout_memset_sp{s_prior_offset}_bo{batch_offset}"),
+    )
 
     if transposed_out:
         # QK-swap layout: mask_out is [P_MAX (=s_active_bqh row), n_bsq_tiles, s_prior]. s_prior on the
@@ -301,7 +307,11 @@ def _gen_mask_sprior_partition_layout(
         buffer=nl.sbuf,
         name=f"{sbm.get_name_prefix()}tmp_iota_{s_prior_offset}_{batch_offset}",
     )
-    nisa.memset(tmp_iota, value=0)
+    nisa.memset(
+        tmp_iota,
+        value=0,
+        name=inst_name(f"{sbm.get_name_prefix()}gm_tmp_iota_memset_sp{s_prior_offset}_bo{batch_offset}"),
+    )
 
     # Step 1: Generate index tensor based on cache layout
     _generate_iota_tensor(
@@ -313,12 +323,20 @@ def _gen_mask_sprior_partition_layout(
         block_len=block_len,
         strided_mm1=strided_mm1,
         n_sprior_tile_total=n_sprior_tile_total,
+        name_prefix=f"{sbm.get_name_prefix()}sp{s_prior_offset}_bo{batch_offset}_",
     )
 
     # For dynamic FA tiling, add the runtime s_prior_offset to the iota.
     # dynamic_s_prior_offset is (P_MAX, 1) float32 SBUF tensor, pre-broadcast on partition dim.
     if dynamic_s_prior_offset is not None:
-        nisa.activation(dst=tmp_iota, op=nl.copy, data=tmp_iota, bias=dynamic_s_prior_offset, scale=1.0)
+        nisa.activation(
+            dst=tmp_iota,
+            op=nl.copy,
+            data=tmp_iota,
+            bias=dynamic_s_prior_offset,
+            scale=1.0,
+            name=inst_name(f"{sbm.get_name_prefix()}gm_iota_dyn_offset_sp{s_prior_offset}_bo{batch_offset}"),
+        )
 
     # Context-parallel global sequence offset. When a CP rank holds a disjoint
     # global slice [cp_seq_offset, cp_seq_offset + s_prior) of the prior context
@@ -327,7 +345,14 @@ def _gen_mask_sprior_partition_layout(
     # ranks past the active context. (P_MAX, 1) bias, same mechanism as
     # dynamic_s_prior_offset. None for the non-CP path (no-op).
     if cp_seq_offset is not None:
-        nisa.activation(dst=tmp_iota, op=nl.copy, data=tmp_iota, bias=cp_seq_offset, scale=1.0)
+        nisa.activation(
+            dst=tmp_iota,
+            op=nl.copy,
+            data=tmp_iota,
+            bias=cp_seq_offset,
+            scale=1.0,
+            name=inst_name(f"{sbm.get_name_prefix()}gm_iota_cp_offset_sp{s_prior_offset}_bo{batch_offset}"),
+        )
 
     # Step 2: Create prior masks by per-batch comparison
     # Trace-time routing: SWA path when start_pos is provided, standard path otherwise
@@ -482,10 +507,17 @@ def _gen_mask_s_active_bqh_partition_layout(
                 pattern=[[1, f_within_count], [block_len, P_MAX]],
                 offset=fold_base,
                 channel_multiplier=0,
+                name=inst_name(f"{sbm.get_name_prefix()}gm_swap_iotafree_fold{fold_idx}_sp{s_prior_offset}"),
             )
     else:
         # Flat KV: contiguous s_prior on the free axis (band 0 = first band_s_prior positions).
-        nisa.iota(dst=iota_free, pattern=[[1, s_prior_this_tile]], offset=iota_base, channel_multiplier=0)
+        nisa.iota(
+            dst=iota_free,
+            pattern=[[1, s_prior_this_tile]],
+            offset=iota_base,
+            channel_multiplier=0,
+            name=inst_name(f"{sbm.get_name_prefix()}gm_swap_iotafree_flat_sp{s_prior_offset}"),
+        )
 
     # Step 2: place each batch's base position (cache_len) on the partition axis. Build a
     # [1, s_active_bqh] row where partition-row order is (batch, q_head, s_active) then PE-transpose onto partition.
@@ -504,6 +536,8 @@ def _gen_mask_s_active_bqh_partition_layout(
     nisa.tensor_copy(
         dst=pos_row.reshape_dim(1, [bs, s_active_qh * band_factor]),
         src=base_pos.broadcast(2, s_active_qh * band_factor),
+        engine=ref_engine(nisa.engine.vector),
+        name=inst_name(f"{sbm.get_name_prefix()}gm_swap_pos_row_copy_sp{s_prior_offset}"),
     )
 
     # Banding: subtract band(p)*band_s_prior from each row's cache_len, so band b's iota (which carries
@@ -532,8 +566,15 @@ def _gen_mask_s_active_bqh_partition_layout(
             pattern=[[0, bs], [band_shift, band_factor], [0, s_active_qh]],
             offset=0,
             channel_multiplier=0,
+            name=inst_name(f"{sbm.get_name_prefix()}gm_swap_band_off_iota_sp{s_prior_offset}"),
         )
-        nisa.tensor_tensor(pos_row, pos_row, band_off_row, op=nl.subtract)
+        nisa.tensor_tensor(
+            pos_row,
+            pos_row,
+            band_off_row,
+            op=nl.subtract,
+            name=inst_name(f"{sbm.get_name_prefix()}gm_swap_pos_row_band_sub_sp{s_prior_offset}"),
+        )
 
     # pos_partition matches iota_free's dtype so the tensor_tensor(less) operands agree
     pos_partition = sbm.alloc_stack(
@@ -544,8 +585,17 @@ def _gen_mask_s_active_bqh_partition_layout(
     )
     for grp in range(n_bsq_tiles):
         tp_psum = nl.ndarray((P_MAX, 1), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_transpose(tp_psum, pos_row[:1, grp * P_MAX : (grp + 1) * P_MAX])
-        nisa.tensor_copy(pos_partition[:, grp : grp + 1], tp_psum)
+        nisa.nc_transpose(
+            tp_psum,
+            pos_row[:1, grp * P_MAX : (grp + 1) * P_MAX],
+            name=inst_name(f"{sbm.get_name_prefix()}gm_swap_pos_transpose_g{grp}_sp{s_prior_offset}"),
+        )
+        nisa.tensor_copy(
+            pos_partition[:, grp : grp + 1],
+            tp_psum,
+            engine=ref_engine(nisa.engine.vector),
+            name=inst_name(f"{sbm.get_name_prefix()}gm_swap_pos_partition_copy_g{grp}_sp{s_prior_offset}"),
+        )
 
     if start_pos is None:
         # Step 3 (standard causal): mask[p, grp, sp] = iota_free[p, sp] < pos_partition[p, grp] (bcast on free).
@@ -555,6 +605,7 @@ def _gen_mask_s_active_bqh_partition_layout(
                 iota_free,
                 pos_partition[:, grp : grp + 1].broadcast(1, s_prior_this_tile),
                 op=nl.less,
+                name=inst_name(f"{sbm.get_name_prefix()}gm_swap_causal_mask_g{grp}_sp{s_prior_offset}"),
             )
     else:
         # Step 3 (SWA): per-query banded mask, transposed counterpart of _create_batch_masks_swa. The window
@@ -578,7 +629,11 @@ def _gen_mask_s_active_bqh_partition_layout(
         # [1, bs, 1, s_active] -> broadcast to [1, bs, band_factor*q_head, s_active] filling the banded row
         # order (q, band, q_head, sub). band_factor==1 collapses to the un-banded [bs, q_head, s_active].
         start_src = start_pos[:1].reshape_dim(1, [bs, s_active]).expand_dim(2).broadcast(2, band_factor * q_head)
-        nisa.tensor_copy(dst=start_row.reshape_dim(1, [bs, band_factor * q_head, s_active]), src=start_src)
+        nisa.tensor_copy(
+            dst=start_row.reshape_dim(1, [bs, band_factor * q_head, s_active]),
+            src=start_src,
+            name=inst_name(f"{sbm.get_name_prefix()}gm_swap_start_row_copy_sp{s_prior_offset}"),
+        )
         if band_factor > 1:
             # Same per-band token shift folded into pos_row: window start of band b compares against band-0
             # iota, so subtract band*band_shift. Row order (q, band, sub) -> band-step band_shift, sub-step 0.
@@ -593,8 +648,15 @@ def _gen_mask_s_active_bqh_partition_layout(
                 pattern=[[0, bs], [band_shift, band_factor], [0, s_active_qh]],
                 offset=0,
                 channel_multiplier=0,
+                name=inst_name(f"{sbm.get_name_prefix()}gm_swap_start_off_iota_sp{s_prior_offset}"),
             )
-            nisa.tensor_tensor(start_row, start_row, start_off_row, op=nl.subtract)
+            nisa.tensor_tensor(
+                start_row,
+                start_row,
+                start_off_row,
+                op=nl.subtract,
+                name=inst_name(f"{sbm.get_name_prefix()}gm_swap_start_row_band_sub_sp{s_prior_offset}"),
+            )
         start_partition = sbm.alloc_stack(
             (P_MAX, n_bsq_tiles),
             dtype=pos_ids.dtype,
@@ -603,8 +665,16 @@ def _gen_mask_s_active_bqh_partition_layout(
         )
         for grp in range(n_bsq_tiles):
             tp_psum = nl.ndarray((P_MAX, 1), dtype=nl.float32, buffer=nl.psum)
-            nisa.nc_transpose(tp_psum, start_row[:1, grp * P_MAX : (grp + 1) * P_MAX])
-            nisa.tensor_copy(start_partition[:, grp : grp + 1], tp_psum)
+            nisa.nc_transpose(
+                tp_psum,
+                start_row[:1, grp * P_MAX : (grp + 1) * P_MAX],
+                name=inst_name(f"{sbm.get_name_prefix()}gm_swap_start_transpose_g{grp}_sp{s_prior_offset}"),
+            )
+            nisa.tensor_copy(
+                start_partition[:, grp : grp + 1],
+                tp_psum,
+                name=inst_name(f"{sbm.get_name_prefix()}gm_swap_start_partition_copy_g{grp}_sp{s_prior_offset}"),
+            )
 
         # Scratch buffers (float32 for tensor_scalar/tensor_tensor arithmetic; final op casts to mask dtype).
         # Unlike the default layout the swap layout carries the full s_prior on the free axis.
@@ -627,26 +697,45 @@ def _gen_mask_s_active_bqh_partition_layout(
                 cw = min(chunk_w, s_prior_this_tile - c0)
                 iota_c = iota_free[:, c0 : c0 + cw]
                 ge, lt, normal = buf_ge[:, :cw], buf_lt[:, :cw], buf_normal[:, :cw]
+                swa_base = f"{sbm.get_name_prefix()}gm_swap_swa_g{grp}_c{c0}_sp{s_prior_offset}"
                 # ge = (iota >= start)
                 nisa.tensor_scalar(
-                    dst=ge, data=iota_c, op0=nl.greater_equal, operand0=start_partition[:, grp : grp + 1]
+                    dst=ge,
+                    data=iota_c,
+                    op0=nl.greater_equal,
+                    operand0=start_partition[:, grp : grp + 1],
+                    name=inst_name(f"{swa_base}_ge"),
                 )
                 # lt = (iota < end), end = pos_partition (cache_len)
-                nisa.tensor_scalar(dst=lt, data=iota_c, op0=nl.less, operand0=pos_partition[:, grp : grp + 1])
+                nisa.tensor_scalar(
+                    dst=lt,
+                    data=iota_c,
+                    op0=nl.less,
+                    operand0=pos_partition[:, grp : grp + 1],
+                    name=inst_name(f"{swa_base}_lt"),
+                )
                 # normal = ge AND lt
-                nisa.tensor_tensor(normal, ge, lt, op=nl.multiply)
+                nisa.tensor_tensor(normal, ge, lt, op=nl.multiply, name=inst_name(f"{swa_base}_normal"))
                 # wrap = ge OR lt  (reuse ge)
-                nisa.tensor_tensor(ge, ge, lt, op=nl.maximum)
+                nisa.tensor_tensor(ge, ge, lt, op=nl.maximum, name=inst_name(f"{swa_base}_wrap"))
                 # diff = wrap - normal  (reuse ge)
-                nisa.tensor_tensor(ge, ge, normal, op=nl.subtract)
+                nisa.tensor_tensor(ge, ge, normal, op=nl.subtract, name=inst_name(f"{swa_base}_diff"))
                 # is_wrap = (start > end); reuse buf_lt's first column now that the lt mask is consumed.
                 nisa.tensor_tensor(
-                    buf_lt[:, 0:1], start_partition[:, grp : grp + 1], pos_partition[:, grp : grp + 1], op=nl.greater
+                    buf_lt[:, 0:1],
+                    start_partition[:, grp : grp + 1],
+                    pos_partition[:, grp : grp + 1],
+                    op=nl.greater,
+                    name=inst_name(f"{swa_base}_is_wrap"),
                 )
                 # scaled_diff = diff * is_wrap  (reuse ge)
-                nisa.tensor_scalar(dst=ge, data=ge, op0=nl.multiply, operand0=buf_lt[:, 0:1])
+                nisa.tensor_scalar(
+                    dst=ge, data=ge, op0=nl.multiply, operand0=buf_lt[:, 0:1], name=inst_name(f"{swa_base}_scaled_diff")
+                )
                 # final = normal + scaled_diff
-                nisa.tensor_tensor(mask_out[:, grp, c0 : c0 + cw], normal, ge, op=nl.add)
+                nisa.tensor_tensor(
+                    mask_out[:, grp, c0 : c0 + cw], normal, ge, op=nl.add, name=inst_name(f"{swa_base}_final")
+                )
 
     # Step 4: active mask placement (only when this tile reaches the active region).
     tile_end = s_prior_offset + s_prior_this_tile
@@ -682,6 +771,7 @@ def _generate_iota_tensor(
     block_len: int,
     strided_mm1: bool,
     n_sprior_tile_total: int = 0,
+    name_prefix: str = "",
 ) -> None:
     """
     Generate index tensor based on cache layout.
@@ -727,6 +817,7 @@ def _generate_iota_tensor(
                 pattern=[[1, block_len]],
                 offset=fold_base,
                 channel_multiplier=block_len,
+                name=inst_name(f"{name_prefix}gm_iota_block_fold{fold_idx}"),
             )
     else:
         # Flat KV cache: for FA-tiled strided layout, channel_multiplier uses
@@ -744,6 +835,7 @@ def _generate_iota_tensor(
             pattern=iota_pattern,
             offset=iota_base,
             channel_multiplier=iota_multiplier,
+            name=inst_name(f"{name_prefix}gm_iota_flat"),
         )
 
 
@@ -790,6 +882,7 @@ def _create_batch_masks(
             data=iota[...],
             op0=nl.less,
             operand0=pos_ids[:, nl.ds(batch_idx * s_active, 1)],
+            name=inst_name(f"{sbm.get_name_prefix()}gm_curmask_ts_b{batch_idx}_sp{s_prior_offset}_bo{batch_offset}"),
         )
 
         # Copy the [P_MAX, n_sprior_tile] mask for this batch to mask_out, broadcasting the
@@ -798,10 +891,13 @@ def _create_batch_masks(
         cur_mask_bcast = cur_mask.expand_dim(2).broadcast(2, q_head).expand_dim(3).broadcast(3, s_active)
 
         # Alternate between scalar and vector engines for better performance
+        copy_name = inst_name(
+            f"{sbm.get_name_prefix()}gm_curmask_copy_b{batch_idx}_sp{s_prior_offset}_bo{batch_offset}"
+        )
         if batch_idx % 2 == 0:
-            nisa.tensor_copy(mask_out_pat, cur_mask_bcast, engine=nisa.scalar_engine)
+            nisa.tensor_copy(mask_out_pat, cur_mask_bcast, engine=nisa.scalar_engine, name=copy_name)
         else:
-            nisa.tensor_copy(mask_out_pat, cur_mask_bcast, engine=nisa.vector_engine)
+            nisa.tensor_copy(mask_out_pat, cur_mask_bcast, engine=nisa.vector_engine, name=copy_name)
 
 
 def _create_batch_masks_swa(
@@ -883,6 +979,7 @@ def _create_batch_masks_swa(
 
         for sa_idx in range(s_active):
             col_idx = batch_idx * s_active + sa_idx
+            swa_base = f"{sbm.get_name_prefix()}gm_swa_b{batch_idx}_sa{sa_idx}_sp{s_prior_offset}_bo{batch_offset}"
 
             # Step 1: ge = (iota >= start)
             nisa.tensor_scalar(
@@ -890,6 +987,7 @@ def _create_batch_masks_swa(
                 data=iota[...],
                 op0=nl.greater_equal,
                 operand0=start_pos[:, nl.ds(col_idx, 1)],
+                name=inst_name(f"{swa_base}_ge"),
             )
 
             # Step 2: lt = (iota < end), end = pos_ids[b, 0] (base position)
@@ -898,16 +996,21 @@ def _create_batch_masks_swa(
                 data=iota[...],
                 op0=nl.less,
                 operand0=pos_ids[:, nl.ds(base_col_idx, 1)],
+                name=inst_name(f"{swa_base}_lt"),
             )
 
             # Step 3: normal = ge AND lt (multiply for binary)
-            nisa.tensor_tensor(buf_scratch[...], buf_ge[...], buf_lt[...], op=nl.multiply)
+            nisa.tensor_tensor(
+                buf_scratch[...], buf_ge[...], buf_lt[...], op=nl.multiply, name=inst_name(f"{swa_base}_normal")
+            )
 
             # Step 4: wrap = ge OR lt (max for binary)
-            nisa.tensor_tensor(buf_ge[...], buf_ge[...], buf_lt[...], op=nl.maximum)
+            nisa.tensor_tensor(buf_ge[...], buf_ge[...], buf_lt[...], op=nl.maximum, name=inst_name(f"{swa_base}_wrap"))
 
             # Step 5: diff = wrap - normal
-            nisa.tensor_tensor(buf_ge[...], buf_ge[...], buf_scratch[...], op=nl.subtract)
+            nisa.tensor_tensor(
+                buf_ge[...], buf_ge[...], buf_scratch[...], op=nl.subtract, name=inst_name(f"{swa_base}_diff")
+            )
 
             # Step 6: is_wrap = (start > end), end = pos_ids[b, 0]
             nisa.tensor_tensor(
@@ -915,18 +1018,32 @@ def _create_batch_masks_swa(
                 start_pos[:, nl.ds(col_idx, 1)],
                 pos_ids[:, nl.ds(base_col_idx, 1)],
                 op=nl.greater,
+                name=inst_name(f"{swa_base}_is_wrap"),
             )
 
             # Step 7: scaled_diff = diff * is_wrap
-            nisa.tensor_scalar(
-                dst=buf_ge[...],
-                data=buf_ge[...],
-                op0=nl.multiply,
-                operand0=buf_lt[:, nl.ds(0, 1)],
-            )
+            if engine_pin_ref():
+                # Same fp32 multiply as the tensor_scalar below, issued on the Scalar engine as a scale.
+                nisa.activation(
+                    dst=buf_ge[...],
+                    op=nl.copy,
+                    data=buf_ge[...],
+                    scale=buf_lt[:, nl.ds(0, 1)],
+                    name=inst_name(f"{swa_base}_scaled_diff"),
+                )
+            else:
+                nisa.tensor_scalar(
+                    dst=buf_ge[...],
+                    data=buf_ge[...],
+                    op0=nl.multiply,
+                    operand0=buf_lt[:, nl.ds(0, 1)],
+                    name=inst_name(f"{swa_base}_scaled_diff"),
+                )
 
             # Step 8: final = normal + scaled_diff
-            nisa.tensor_tensor(buf_ge[...], buf_scratch[...], buf_ge[...], op=nl.add)
+            nisa.tensor_tensor(
+                buf_ge[...], buf_scratch[...], buf_ge[...], op=nl.add, name=inst_name(f"{swa_base}_final")
+            )
 
             # Step 9: Copy result to mask_out for each q_head
             for qh_idx in range(q_head):
@@ -935,10 +1052,11 @@ def _create_batch_masks_swa(
                     .select(2, qh_idx)  # [P_MAX, n_sprior_tile, s_active]
                     .select(2, sa_idx)  # [P_MAX, n_sprior_tile]
                 )
+                copy_name = inst_name(f"{swa_base}_copy_qh{qh_idx}")
                 if (batch_idx + qh_idx + sa_idx) % 2 == 0:
-                    nisa.tensor_copy(out_view, buf_ge[...], engine=nisa.scalar_engine)
+                    nisa.tensor_copy(out_view, buf_ge[...], engine=nisa.scalar_engine, name=copy_name)
                 else:
-                    nisa.tensor_copy(out_view, buf_ge[...], engine=nisa.vector_engine)
+                    nisa.tensor_copy(out_view, buf_ge[...], engine=nisa.vector_engine, name=copy_name)
 
 
 def _load_active_mask(
@@ -1140,6 +1258,7 @@ def _load_active_mask_block_kv(
         nisa.dma_copy(
             mask_out[p : p + 1, f : f + 1, :, :, :],
             active_mask_view,
+            dge_mode=ref_dge_mode(nisa.dge_mode.none),
             name=f"{name_prefix}active_mask_block_kv_{k_idx}_bo{batch_start}_sp{s_prior_offset}",
         )
 
@@ -1223,12 +1342,23 @@ def _load_active_mask_block_kv_swap(
         nisa.dma_copy(
             act_row.reshape_dim(1, [bs, q_head, s_active]),
             active_mask.select(0, k).slice(0, batch_start, batch_start + bs).expand_dim(0),
+            dge_mode=ref_dge_mode(nisa.dge_mode.none),
+            name=dma_name(f"{sbm.get_name_prefix()}active_mask_block_kv_swap_{k}_bo{batch_start}_sp{s_prior_offset}"),
         )
         # Transpose each 128-wide bqh tile onto the partition axis at free_col.
         for grp in range(n_bsq_tiles):
             tp_psum = nl.ndarray((P_MAX, 1), dtype=nl.bfloat16, buffer=nl.psum)
-            nisa.nc_transpose(tp_psum, act_row[:1, grp * P_MAX : (grp + 1) * P_MAX])
-            nisa.tensor_copy(mask_out[:, grp, free_col : free_col + 1], tp_psum)
+            nisa.nc_transpose(
+                tp_psum,
+                act_row[:1, grp * P_MAX : (grp + 1) * P_MAX],
+                name=inst_name(f"{sbm.get_name_prefix()}gm_swap_act_transpose_k{k}_g{grp}_sp{s_prior_offset}"),
+            )
+            nisa.tensor_copy(
+                mask_out[:, grp, free_col : free_col + 1],
+                tp_psum,
+                engine=ref_engine(nisa.engine.vector),
+                name=inst_name(f"{sbm.get_name_prefix()}gm_swap_act_copy_k{k}_g{grp}_sp{s_prior_offset}"),
+            )
 
 
 # ============================================================================
@@ -1613,7 +1743,7 @@ def _gen_mask_tkg_hbm_sprior_partition_layout(
     mask_out_result = nl.ndarray(
         (n_sprior_tile_total, P_MAX, bs, q_head, s_active),
         dtype=out_dtype,
-        buffer=nl.shared_hbm,
+        buffer=scratch_hbm(),
         name=f"{name_prefix}mask_out_result",
     )
 
@@ -1621,16 +1751,28 @@ def _gen_mask_tkg_hbm_sprior_partition_layout(
     pos_ids_sbuf = sbm.alloc_stack(
         (P_MAX, bs * s_active), dtype=compute_dtype, buffer=nl.sbuf, name=f"{name_prefix}pos_ids_sbuf"
     )
-    nisa.dma_copy(dst=pos_ids_sbuf[0:1, :], src=pos_ids_hbm)
-    stream_shuffle_broadcast(src=pos_ids_sbuf[0:1, :], dst=pos_ids_sbuf)
+    nisa.dma_copy(
+        dst=pos_ids_sbuf[0:1, :],
+        src=pos_ids_hbm,
+        dge_mode=ref_dge_mode(nisa.dge_mode.none),
+        name=dma_name(f"{name_prefix}pos_ids_load"),
+    )
+    stream_shuffle_broadcast(src=pos_ids_sbuf[0:1, :], dst=pos_ids_sbuf, name_tag=f"{name_prefix}pos_ids_bcast")
 
     start_pos_sbuf = None
     if start_pos_hbm is not None:
         start_pos_sbuf = sbm.alloc_stack(
             (P_MAX, bs * s_active), dtype=compute_dtype, buffer=nl.sbuf, name=f"{name_prefix}start_pos_sbuf"
         )
-        nisa.dma_copy(dst=start_pos_sbuf[0:1, :], src=start_pos_hbm)
-        stream_shuffle_broadcast(src=start_pos_sbuf[0:1, :], dst=start_pos_sbuf)
+        nisa.dma_copy(
+            dst=start_pos_sbuf[0:1, :],
+            src=start_pos_hbm,
+            dge_mode=ref_dge_mode(nisa.dge_mode.none),
+            name=dma_name(f"{name_prefix}start_pos_load"),
+        )
+        stream_shuffle_broadcast(
+            src=start_pos_sbuf[0:1, :], dst=start_pos_sbuf, name_tag=f"{name_prefix}start_pos_bcast"
+        )
 
     # Context-parallel global sequence offset. The inner kernel applies it as a
     # (P_MAX, 1) bias broadcast on the partition dim onto the shard-local iota
@@ -1641,7 +1783,9 @@ def _gen_mask_tkg_hbm_sprior_partition_layout(
         cp_seq_offset_sbuf = sbm.alloc_stack(
             (P_MAX, 1), dtype=compute_dtype, buffer=nl.sbuf, name=f"{name_prefix}cp_seq_offset_sbuf"
         )
-        nisa.memset(cp_seq_offset_sbuf, value=float(cp_seq_offset))
+        nisa.memset(
+            cp_seq_offset_sbuf, value=float(cp_seq_offset), name=inst_name(f"{name_prefix}gm_cp_seq_offset_memset")
+        )
 
     # Tile loop
     hbm_shard_base = nc_id * n_sprior_tile_per_shard if sprior_sharded else 0
@@ -1746,6 +1890,7 @@ def _gen_mask_tkg_hbm_sprior_partition_layout(
                 nisa.dma_copy(
                     dst=dst_view,
                     src=mask_out_sbuf[:, :, overlap_local : overlap_local + overlap_bs, :, :],
+                    name=dma_name(f"{name_prefix}mask_out_store_sp{hbm_sp_offset}_bo{overlap_start}"),
                 )
 
             sbm.close_scope()
@@ -1860,12 +2005,17 @@ def _gen_mask_tkg_hbm_s_active_bqh_partition_layout(
         mask_out_result = nl.ndarray(
             (n_bsq_tiles_total, P_MAX, s_prior),
             dtype=out_dtype,
-            buffer=nl.shared_hbm,
+            buffer=scratch_hbm(),
             name="mask_out_result",
         )
 
         pos_ids_sbuf = sbm.alloc_stack((1, bs * s_active), dtype=compute_dtype, buffer=nl.sbuf, name="pos_ids_sbuf")
-        nisa.dma_copy(dst=pos_ids_sbuf, src=pos_ids_hbm)
+        nisa.dma_copy(
+            dst=pos_ids_sbuf,
+            src=pos_ids_hbm,
+            dge_mode=ref_dge_mode(nisa.dge_mode.none),
+            name=dma_name(f"mask_swap_pos_ids_load_sp{s_prior}"),
+        )
         pos_ids_shard = pos_ids_sbuf[:, nc_batch_start * s_active : (nc_batch_start + bs_per_nc) * s_active]
 
         start_pos_shard = None
@@ -1873,7 +2023,7 @@ def _gen_mask_tkg_hbm_s_active_bqh_partition_layout(
             start_pos_sbuf = sbm.alloc_stack(
                 (1, bs * s_active), dtype=compute_dtype, buffer=nl.sbuf, name="start_pos_sbuf"
             )
-            nisa.dma_copy(dst=start_pos_sbuf, src=start_pos_hbm)
+            nisa.dma_copy(dst=start_pos_sbuf, src=start_pos_hbm, name=dma_name(f"mask_swap_start_pos_load_sp{s_prior}"))
             start_pos_shard = start_pos_sbuf[:, nc_batch_start * s_active : (nc_batch_start + bs_per_nc) * s_active]
 
         for sp_idx in range(n_sprior_tiles):
@@ -1914,7 +2064,12 @@ def _gen_mask_tkg_hbm_s_active_bqh_partition_layout(
                 .slice(dim=2, start=hbm_sp_offset, end=hbm_sp_offset + cur_sprior)
                 .permute([1, 0, 2])
             )
-            nisa.dma_copy(dst=dst_view, src=mask_out_sbuf)
+            nisa.dma_copy(
+                dst=dst_view,
+                src=mask_out_sbuf,
+                dge_mode=ref_dge_mode(nisa.dge_mode.none),
+                name=dma_name(f"mask_swap_store_sp{hbm_sp_offset}"),
+            )
 
             sbm.close_scope()
 
@@ -1958,14 +2113,14 @@ def _gen_mask_tkg_hbm_s_active_bqh_partition_layout(
         mask_out_result = nl.ndarray(
             (bs_n_prgs, P_MAX, banded_sprior),
             dtype=out_dtype,
-            buffer=nl.shared_hbm,
+            buffer=scratch_hbm(),
             name="mask_out_result_banded",
         )
         # This shard's partition slice in the output (nc_id if batch-sharded, else 0).
         shard_prg_idx = nc_id if batch_sharded else 0
 
         pos_ids_sbuf = sbm.alloc_stack((1, bs * s_active), dtype=compute_dtype, buffer=nl.sbuf, name="pos_ids_sbuf")
-        nisa.dma_copy(dst=pos_ids_sbuf, src=pos_ids_hbm)
+        nisa.dma_copy(dst=pos_ids_sbuf, src=pos_ids_hbm, name=dma_name(f"mask_swap_banded_pos_ids_load_sp{s_prior}"))
         pos_ids_shard = pos_ids_sbuf[:, nc_batch_start * s_active : (nc_batch_start + bs_per_nc) * s_active]
 
         start_pos_shard = None
@@ -1973,7 +2128,9 @@ def _gen_mask_tkg_hbm_s_active_bqh_partition_layout(
             start_pos_sbuf = sbm.alloc_stack(
                 (1, bs * s_active), dtype=compute_dtype, buffer=nl.sbuf, name="start_pos_sbuf"
             )
-            nisa.dma_copy(dst=start_pos_sbuf, src=start_pos_hbm)
+            nisa.dma_copy(
+                dst=start_pos_sbuf, src=start_pos_hbm, name=dma_name(f"mask_swap_banded_start_pos_load_sp{s_prior}")
+            )
             start_pos_shard = start_pos_sbuf[:, nc_batch_start * s_active : (nc_batch_start + bs_per_nc) * s_active]
 
         # Banded free offset: FA tiles are concatenated band-wise. Band b of FA tile t occupies
@@ -2020,7 +2177,11 @@ def _gen_mask_tkg_hbm_s_active_bqh_partition_layout(
             dst_view = mask_out_result[
                 shard_prg_idx : shard_prg_idx + 1, :, hbm_free_offset : hbm_free_offset + band_s_prior
             ].reshape((P_MAX, band_s_prior))
-            nisa.dma_copy(dst=dst_view, src=mask_out_sbuf.reshape((P_MAX, band_s_prior)))
+            nisa.dma_copy(
+                dst=dst_view,
+                src=mask_out_sbuf.reshape((P_MAX, band_s_prior)),
+                name=dma_name(f"mask_swap_banded_store_sp{s_prior}_f{hbm_free_offset}"),
+            )
 
             banded_free_written += band_s_prior
             sbm.close_scope()

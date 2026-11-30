@@ -14,8 +14,6 @@
 
 """MLP kernel entry point: dispatches to the context-encoding (CTE) or token-generation (TKG) implementation, with optional FP8/MXFP quantization and fused normalization."""
 
-from typing import Optional
-
 import nki
 import nki.language as nl
 
@@ -43,6 +41,9 @@ from .mlp_parameters import (
 from .mlp_tkg.mlp_tkg import mlp_tkg
 from .mlp_tkg.mlp_tkg_mx import mlp_tkg_mx
 
+# Upper bound (200 KiB) of the SBUF region [0, bound) given to the SbufManager created when the caller passes none.
+_SBUF_UPPER_BOUND_BYTES = 200 * 1024
+
 #
 # **********************
 # MLP Kernel ISA
@@ -56,23 +57,23 @@ def mlp(
     gate_proj_weights_tensor: nl.NkiTensor,
     up_proj_weights_tensor: nl.NkiTensor,
     down_proj_weights_tensor: nl.NkiTensor,
-    normalization_weights_tensor: Optional[nl.NkiTensor] = None,
-    gate_proj_bias_tensor: Optional[nl.NkiTensor] = None,
-    up_proj_bias_tensor: Optional[nl.NkiTensor] = None,
-    down_proj_bias_tensor: Optional[nl.NkiTensor] = None,
-    normalization_bias_tensor: Optional[nl.NkiTensor] = None,
-    fused_add_tensor: Optional[nl.NkiTensor] = None,
+    normalization_weights_tensor: nl.NkiTensor | None = None,
+    gate_proj_bias_tensor: nl.NkiTensor | None = None,
+    up_proj_bias_tensor: nl.NkiTensor | None = None,
+    down_proj_bias_tensor: nl.NkiTensor | None = None,
+    normalization_bias_tensor: nl.NkiTensor | None = None,
+    fused_add_tensor: nl.NkiTensor | None = None,
     store_fused_add_result: bool = False,
     activation_fn: ActFnType = ActFnType.SiLU,
     normalization_type: NormType = NormType.NO_NORM,
     quantization_type: QuantizationType = QuantizationType.NONE,
-    gate_w_scale: Optional[nl.NkiTensor] = None,
-    up_w_scale: Optional[nl.NkiTensor] = None,
-    down_w_scale: Optional[nl.NkiTensor] = None,
-    gate_up_in_scale: Optional[nl.NkiTensor] = None,
-    down_in_scale: Optional[nl.NkiTensor] = None,
+    gate_w_scale: nl.NkiTensor | None = None,
+    up_w_scale: nl.NkiTensor | None = None,
+    down_w_scale: nl.NkiTensor | None = None,
+    gate_up_in_scale: nl.NkiTensor | None = None,
+    down_in_scale: nl.NkiTensor | None = None,
     quant_clipping_bound: float = 0.0,
-    output_dtype=None,
+    output_dtype: nl.DType | None = None,
     store_output_in_sbuf: bool = False,
     eps: float = 1e-6,
     skip_gate_proj: bool = False,
@@ -80,19 +81,27 @@ def mlp(
     use_tkg_down_proj_column_tiling: bool = True,
     use_tkg_down_proj_optimized_layout: bool = False,
     use_contiguous_x4_gate_up: bool = False,  # TODO: Remove once all callers migrate to gate_up_w_layout
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
     force_cte_mode: bool = False,
     mode: ComputationMode = ComputationMode.AUTO,
-    sbm: Optional[BufferManager] = None,
-    mx_dummy_scale_hbm: Optional[nl.NkiTensor] = None,
+    sbm: BufferManager | None = None,
+    mx_dummy_scale_hbm: nl.NkiTensor | None = None,
     transposed_in: bool = False,
     transposed_out: bool = False,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
     gate_up_w_layout: MLPGateUpWeightLayout = MLPGateUpWeightLayout.CONTIGUOUS,
     use_folded_mx_scales: bool = False,
+    lora_gate_A: nl.NkiTensor | None = None,
+    lora_gate_B: nl.NkiTensor | None = None,
+    lora_up_A: nl.NkiTensor | None = None,
+    lora_up_B: nl.NkiTensor | None = None,
+    lora_down_A: nl.NkiTensor | None = None,
+    lora_down_B: nl.NkiTensor | None = None,
+    adapter_ids: nl.NkiTensor | None = None,
+    lora_shared_adapter: bool = False,
 ) -> list[nl.NkiTensor]:
     """
     MLP (Multi-Layer Perceptron) Kernel implementation.
@@ -103,6 +112,9 @@ def mlp(
 
     Supported input data types: bfloat16, float16, float32.
     Supported quantization: FP8 (tensor-wise/row-wise), MXFP4, MXFP8.
+
+    With mode=AUTO, routes to the TKG implementation when B * S <= 96 tokens and force_cte_mode is False,
+    and to the CTE implementation otherwise. mode=DECODE always selects TKG, and mode=PREFILL always selects CTE.
 
     Computation flow:
         if fused_add is applied:
@@ -120,6 +132,19 @@ def mlp(
         down_proj_out = hidden_states @ down_proj_weights_tensor
         output = down_proj_out
 
+        # Optional LoRA, two low-rank matmuls per projection (never the merged A@B), with
+        # x = the normalized hidden, h = Multiply(act_gate_proj, up_proj_out) and adapter a:
+        #     gate_proj_out += x @ lora_gate_A[a] @ lora_gate_B[a]   (before the activation)
+        #     up_proj_out   += x @ lora_up_A[a]   @ lora_up_B[a]
+        #     down_proj_out += h @ lora_down_A[a] @ lora_down_B[a]
+        # a = adapter_ids[token] for each token (adapter_ids[0] for all tokens with lora_shared_adapter).
+
+    Dimensions:
+        B: Batch size
+        S: Sequence length
+        H: Hidden dimension size
+        I: Intermediate dimension size of the gate and up projections
+
     Args:
         hidden_tensor (nl.NkiTensor): Input hidden states tensor with shape [B, S, H], SBUF layout,
             or transposed HBM layout [H0, n_prgs, H1_shard, BxS] when transposed_in=True.
@@ -130,9 +155,11 @@ def mlp(
         gate_proj_bias_tensor (nl.NkiTensor, optional): Bias tensor for gate projection with shape [1, I].
         up_proj_bias_tensor (nl.NkiTensor, optional): Bias tensor for up projection with shape [1, I].
         down_proj_bias_tensor (nl.NkiTensor, optional): Bias tensor for down projection with shape [1, H].
-        normalization_bias_tensor (nl.NkiTensor, optional): Bias tensor for normalization with shape [1, H].
-            Only applicable for layer normalization.
+        normalization_bias_tensor (nl.NkiTensor, optional): Bias tensor for normalization with shape [1, H],
+            applied as ``norm(hidden) * gamma + beta``. Supported for layer normalization, and for RMS
+            normalization on the CTE path (an RMS bias is not supported in TKG mode).
         fused_add_tensor (nl.NkiTensor, optional): tensor to fuse for the residual connection..
+            Shape [B, S, H] in HBM.
         store_fused_add_result (bool): If True, stores the fused_add output to HBM, and
             the kernel returns both the fused_add output and the MLP output.
             (default: False)
@@ -179,6 +206,9 @@ def mlp(
             [I, lnc, H // (128 * lnc), 128]. This layout provides unit-stride weight loading,
             reducing the matrix multiplication initiation interval. Only applied when
             `use_tkg_down_proj_column_tiling` is False. (default: False)
+        use_contiguous_x4_gate_up (bool): If True, the TKG quad FP8 (STATIC/ROW) paths use the contiguous x4
+            gate/up weight packing and the contiguous-x4 variant of the fused RMS normalization.
+            Superseded by gate_up_w_layout. (default: False)
         gate_clamp_upper_limit (float): upper bound value to clamp on gate projection results, does not perform clamping if the value is set to None
         gate_clamp_lower_limit (float): lower bound value to clamp on gate projection results, does not perform clamping if the value is set to None
         up_clamp_upper_limit (float): upper bound value to clamp on up projection results, does not perform clamping if the value is set to None
@@ -190,6 +220,8 @@ def mlp(
             - PREFILL: use prefill computation mode, does not support fused quantization, but support quantized input.
             - DECDOE: use decode computation mode, not performant for large T, supported fused normalization and quantization.
         sbm (BufferManager): Optional BufferManager for HBM tensor allocation with consistent naming.
+        mx_dummy_scale_hbm (nl.NkiTensor, optional): Placeholder tensor stored on the quantization
+            parameters and not read by the MLP kernels (default: None).
         transposed_in (bool): When True, input is in transposed HBM layout [H0, n_prgs, H1_shard, BxS]
             instead of [B, S, H]. Enables contiguous per-NC DMA loads. Only supported in TKG mode
             with NONE, STATIC, or ROW quantization. Not compatible with fused add or SBUF input.
@@ -219,6 +251,20 @@ def mlp(
             - down:    uint8 [128, I/512, H]. The 16 scale rows of each I/512 tile are scattered to partitions
               q*32 : q*32+4 (q in 0..3); the remaining partitions are zero.
             Producers must emit all three scales folded. (default: False)
+        lora_gate_A (nl.NkiTensor, optional): LoRA gate down-projection weights, shape [num_slots, H, rank].
+            Slot 0 is the reserved zero-base (no-adapter) placeholder; real adapters occupy slots 1+.
+        lora_gate_B (nl.NkiTensor, optional): LoRA gate up-projection weights, shape [num_slots, rank, I].
+        lora_up_A (nl.NkiTensor, optional): LoRA up down-projection weights, shape [num_slots, H, rank].
+        lora_up_B (nl.NkiTensor, optional): LoRA up up-projection weights, shape [num_slots, rank, I].
+        lora_down_A (nl.NkiTensor, optional): LoRA down down-projection weights, shape [num_slots, I, rank].
+        lora_down_B (nl.NkiTensor, optional): LoRA down up-projection weights, shape [num_slots, rank, H].
+            When any lora_* is provided, each projection adds the adapter delta X @ A[a] @ B[a]
+            (two low-rank matmuls, never the merged A@B). Requires quantization_type=NONE.
+        adapter_ids (nl.NkiTensor, optional): Adapter slot id per token, shape [tokens, 1] int32; id 0
+            selects the zero-base slot (pure base output). Each token uses its own id.
+        lora_shared_adapter (bool): The caller guarantees that every token uses adapter_ids[0], for
+            example a prefill of one request. The CTE path then loads only that adapter, which is
+            faster; with mixed ids the result is wrong. Default False: each token uses its own adapter.
 
     Returns:
         list:
@@ -249,7 +295,6 @@ def mlp(
         - Standard matrix multiplication layouts
     """
 
-    # If output_dtype is not provided, use the same dtype as the hidden tensor
     if output_dtype == None:
         output_dtype = hidden_tensor.dtype
 
@@ -295,16 +340,24 @@ def mlp(
         dtype_mode=dtype_mode,
         gate_up_w_layout=gate_up_w_layout,
         use_folded_mx_scales=use_folded_mx_scales,
+        lora_gate_A=lora_gate_A,
+        lora_gate_B=lora_gate_B,
+        lora_up_A=lora_up_A,
+        lora_up_B=lora_up_B,
+        lora_down_A=lora_down_A,
+        lora_down_B=lora_down_B,
+        adapter_ids=adapter_ids,
+        lora_shared_adapter=lora_shared_adapter,
     )
 
-    # Validate MLP arguments
     validate_mlp_arguments(mlp_params)
 
-    # Create local sbm if not provided
+    # mlp_tkg / mlp_cte apply LoRA from mlp_params.lora_params, since its inputs (the normalized hidden
+    # and the SiLU(gate)*up intermediate) only exist inside those kernels.
+
     if sbm is None:
-        sbm = SbufManager(0, 200 * 1024, get_logger("mlp"))
+        sbm = SbufManager(0, _SBUF_UPPER_BOUND_BYTES, get_logger("mlp"))
         sbm.set_name_prefix("mlp_")
-    # Allocate output tensor in shared HBM memory
     output_tensors = []
     out = None
     if not store_output_in_sbuf and not transposed_out:
@@ -317,7 +370,7 @@ def mlp(
     elif transposed_out:
         # Allocate shared transposed output: [H0, n_prgs, H1_shard, T]
         _, n_prgs, _ = get_verified_program_sharding_info("mlp", (0, 1))
-        H0 = 128
+        H0 = nl.tile_size.pmax
         H1_shard = mlp_params.hidden_size // (H0 * n_prgs)
         T = mlp_params.batch_size * mlp_params.sequence_len
         out = sbm.alloc(
@@ -343,11 +396,13 @@ def mlp(
     if is_mlp_tkg(mlp_params):
         if mlp_params.quant_params.is_dtype_mx():
             # mlp_tkg_mx does not use sbm
-            return mlp_tkg_mx(mlp_params, out, fused_add_out)
+            return mlp_tkg_mx(params=mlp_params, output_tensor_hbm=out, output_stored_add_tensor_hbm=fused_add_out)
         else:
-            return mlp_tkg(mlp_params, out, fused_add_out, sbm=sbm)
+            return mlp_tkg(
+                params=mlp_params, output_tensor_hbm=out, output_stored_add_tensor_hbm=fused_add_out, sbm=sbm
+            )
     else:
         # mlp_cte doesn't accept a passed-in SBM
-        mlp_cte(mlp_params, out, fused_add_out)
+        mlp_cte(mlp_params=mlp_params, output_tensor_hbm=out, output_stored_add_tensor_hbm=fused_add_out)
         # Return all output tensors (mlp output and optionally fused add)
         return output_tensors

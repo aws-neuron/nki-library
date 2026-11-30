@@ -23,9 +23,9 @@ from typing import cast
 
 import nki.language as nl
 import pytest
-from nkilib_src.nkilib.core.moe.moe_tkg.mlp_parameters import MLPParameters
-from nkilib_src.nkilib.core.moe.moe_tkg.projection_utils import convert_params_to_views
-from nkilib_src.nkilib.core.utils.common_types import QuantizationType
+from nkilib.core.moe.moe_tkg.mlp_parameters import MLPParameters
+from nkilib.core.moe.moe_tkg.projection_utils import convert_params_to_views
+from nkilib.core.utils.common_types import QuantizationType
 
 
 class _Stub:

@@ -54,14 +54,27 @@ def clear_active_sbm():
     _state.sbm = None
 
 
+def set_in_dynamic_block_loop(value: bool) -> bool:
+    """Mark whether the code being traced is a dynamic block-loop body; return the previous mark.
+
+    Thread-local like the active SbufManager, so each simulated LNC core keeps its own mark.
+    """
+    previous = getattr(_state, "in_dynamic_block_loop", False)
+    _state.in_dynamic_block_loop = value
+    return previous
+
+
+def in_dynamic_block_loop() -> bool:
+    """Whether the code being traced runs inside a dynamic (hardware) block loop."""
+    return getattr(_state, "in_dynamic_block_loop", False)
+
+
 def with_active_sbm(func):
     """Cleanup-only RAII for the thread-local active SbufManager.
 
-    The parser frontend ignores decorators, so this wrapper executes only on the
-    real-execution (tracer) path. SBM setup stays in the kernel body so the parser
-    path still has its manager; this wrapper releases the SBM on exit -- even if the
-    body raises -- but only if this call created it. Computing ownership at entry
-    keeps nested sub-kernels (which inherit a parent's SBM) from clearing it.
+    SBM setup stays in the kernel body; this wrapper releases the SBM on exit,
+    even if the body raises, but only if this call created it. Computing ownership
+    at entry keeps nested sub-kernels (which inherit a parent's SBM) from clearing it.
     """
 
     @functools.wraps(func)

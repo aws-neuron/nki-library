@@ -16,40 +16,40 @@
 import ml_dtypes
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.neurotile.examples._01_iteration import (
+from nkilib.experimental.neurotile.examples._01_iteration import (
     _01_tiles as tiles_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._01_iteration import (
+from nkilib.experimental.neurotile.examples._01_iteration import (
     _01_tiles_torch as tiles_refs,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._01_iteration import (
+from nkilib.experimental.neurotile.examples._01_iteration import (
     _02_blocks as blocks_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._01_iteration import (
+from nkilib.experimental.neurotile.examples._01_iteration import (
     _02_blocks_torch as blocks_refs,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._01_iteration import (
+from nkilib.experimental.neurotile.examples._01_iteration import (
     _03_streaming as streaming_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._01_iteration import (
+from nkilib.experimental.neurotile.examples._01_iteration import (
     _03_streaming_torch as streaming_refs,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._01_iteration import (
+from nkilib.experimental.neurotile.examples._01_iteration import (
     _04_pipeline as pipeline_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._01_iteration import (
+from nkilib.experimental.neurotile.examples._01_iteration import (
     _04_pipeline_torch as pipeline_refs,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._01_iteration import (
+from nkilib.experimental.neurotile.examples._01_iteration import (
     _05_access_patterns as access_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._01_iteration import (
+from nkilib.experimental.neurotile.examples._01_iteration import (
     _05_access_patterns_torch as access_refs,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._01_iteration import (
+from nkilib.experimental.neurotile.examples._01_iteration import (
     _06_sliced_sources as sliced_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._01_iteration import (
+from nkilib.experimental.neurotile.examples._01_iteration import (
     _06_sliced_sources_torch as sliced_refs,
 )
 

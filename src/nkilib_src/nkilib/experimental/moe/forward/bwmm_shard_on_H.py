@@ -31,12 +31,12 @@ from ....core.moe.moe_cte.moe_cte_utils import (
     SkipMode,
     calculate_expert_affinities,
     compute_intermediate_states,
-    div_ceil,
     load_block_expert,
     load_token_indices,
 )
 from ....core.utils.common_types import ExpertAffinityScaleMode
 from ....core.utils.kernel_assert import kernel_assert
+from ....core.utils.kernel_helpers import div_ceil
 
 # Numerical precision controls:
 # - activation_dtype: dtype used inside compute_intermediate_states for SiLU(gate)*up.

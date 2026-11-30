@@ -381,6 +381,103 @@ def _validate_and_calculate_shapes(
     }
 
 
+def _build_operand_descriptors(
+    lhs,
+    rhs,
+    lhs_scales,
+    rhs_scales,
+    lhs_is_swizzled,
+    rhs_is_swizzled,
+    load_with_PE_swizzle,
+    lhs_orientation,
+    rhs_orientation,
+    fast_dma_transpose,
+    quant_scheme,
+    disable_dma_transpose,
+):
+    """Build matmul_mxfp8's operand TensorDescriptors from its raw arguments.
+
+    Returns (lhs_td, rhs_td, resolved QuantScheme). Shared with the host-side tiling
+    resolver (matmul_mxfp8_tuning), so both derive operand layout identically; the
+    operands only need .shape and .dtype.
+    """
+
+    # Resolve quant_scheme string to enum
+    _quant_scheme_map = {"wrapX": QuantScheme.WRAPX, "1x32": QuantScheme._1x32}
+    kernel_assert(
+        quant_scheme in _quant_scheme_map, f"Invalid quant_scheme '{quant_scheme}', must be 'wrapX' or '1x32'."
+    )
+    resolved_quant_scheme = _quant_scheme_map[quant_scheme]
+
+    # NOTE: the K-by-F F-dimension requirement (F % 512 for non-swizzled BF16) is enforced
+    # centrally in _validate_shapes() so every kernel using the generic API gets it.
+    lhs_td = TensorDescriptor(
+        data=lhs,
+        scales=lhs_scales,
+        is_swizzled=lhs_is_swizzled,
+        is_col_parallel_sharded=False,
+        swizzle_mode=(
+            # 1x32 always uses the PE-swizzle 1x32 loader (dispatch keys on quant_scheme), so
+            # PE for either orientation -- keeps F-by-K off the DGT vector-offset setup path.
+            SwizzleMode.PE
+            if ((load_with_PE_swizzle or resolved_quant_scheme == QuantScheme._1x32) and not lhs_is_swizzled)
+            else (SwizzleMode.DGT_FAST if (fast_dma_transpose and not lhs_is_swizzled) else SwizzleMode.DGT)
+        ),
+        orientation=lhs_orientation,
+        quant_scheme=resolved_quant_scheme,
+        disable_dma_transpose=disable_dma_transpose,
+    )
+    rhs_td = TensorDescriptor(
+        data=rhs,
+        scales=rhs_scales,
+        is_swizzled=rhs_is_swizzled,
+        is_col_parallel_sharded=False,
+        swizzle_mode=(
+            SwizzleMode.PE
+            if ((load_with_PE_swizzle or resolved_quant_scheme == QuantScheme._1x32) and not rhs_is_swizzled)
+            else (SwizzleMode.DGT_FAST if (fast_dma_transpose and not rhs_is_swizzled) else SwizzleMode.DGT)
+        ),
+        orientation=rhs_orientation,
+        quant_scheme=resolved_quant_scheme,
+        disable_dma_transpose=disable_dma_transpose,
+    )
+    # A logical-layout operand (see TensorDescriptor.is_prequant_logical_layout) may declare K_BY_F.
+    kernel_assert(
+        lhs_orientation != TensorOrientation.K_BY_F or not lhs_is_swizzled or lhs_td.is_prequant_logical_layout,
+        "K_BY_F orientation is not supported for pre-swizzled inputs.",
+    )
+    kernel_assert(
+        rhs_orientation != TensorOrientation.K_BY_F or not rhs_is_swizzled or rhs_td.is_prequant_logical_layout,
+        "K_BY_F orientation is not supported for pre-swizzled inputs.",
+    )
+    return lhs_td, rhs_td, resolved_quant_scheme
+
+
+def _resolve_operand_lnc2(lhs_td, rhs_td, run_with_lnc2, lnc_2_shard_rhs):
+    """Resolve the LNC2 mode for a matmul from its operand descriptors (full dims)."""
+    return _resolve_lnc2_sharding(
+        lhs_td.logical_shape[1],
+        rhs_td.logical_shape[1],
+        LncShardingMode.from_bools(run_with_lnc2, lnc_2_shard_rhs),
+        lhs_is_prequant=lhs_td.is_quantized,
+        rhs_is_prequant=rhs_td.is_quantized,
+    )
+
+
+def _descriptor_cache_key_flags(lhs_td, rhs_td):
+    """The per-operand load facts the autotune cache key is built from, as
+    auto_generate_default keyword arguments."""
+    return dict(
+        lhs_is_swizzled=lhs_td.is_swizzled,
+        rhs_is_swizzled=rhs_td.is_swizzled,
+        lhs_load_with_PE_swizzle=lhs_td.uses_pe_swizzle,
+        rhs_load_with_PE_swizzle=rhs_td.uses_pe_swizzle,
+        # K-by-F unswizzled BF16 operands key separately from their F-by-K counterparts.
+        lhs_k_by_f=lhs_td.uses_pe_swizzle and lhs_td.orientation == TensorOrientation.K_BY_F,
+        rhs_k_by_f=rhs_td.uses_pe_swizzle and rhs_td.orientation == TensorOrientation.K_BY_F,
+    )
+
+
 @with_active_sbm
 def matmul_mxfp8(
     lhs,
@@ -442,8 +539,15 @@ def matmul_mxfp8(
         run_with_lnc2 (bool): Enable LNC2 parallelization across 2 cores, default True
         lnc_2_shard_rhs (bool): When run_with_lnc2=True, shard on N dimension (RHS) if True,
             or shard on M dimension (LHS) if False. Default True.
-        lhs_scales: Optional pre-computed scales for LHS, dense [K // 32, M] on HBM
-        rhs_scales: Optional pre-computed scales for RHS, dense [K // 32, N] on HBM
+        lhs_scales: Optional pre-computed scales for LHS, dense [K // 32, M] on HBM for swizzled
+            [K/4, M*4] data. Data in the logical layout, as quantize_block_mxfp8_kernel(
+            logical_layout=True) returns it, is recognized by its scale shape: [M, K] data with
+            [M, K // 32] scales (F-by-K) or [K, M] data with [K // 32, M] scales (K-by-F). It is
+            converted to the matmul layout on load, which costs PE and copy time a swizzled
+            operand does not.
+        rhs_scales: Optional pre-computed scales for RHS, as lhs_scales: dense [K // 32, N], or in
+            the logical layout [N, K // 32] with [N, K] data (F-by-K) or [K // 32, N] with [K, N]
+            data (K-by-F).
         use_scale_packing (bool): Pack scales in SBUF up to 4 tiles per scaling group, for in-kernel
             quantized and pre-quantized operands alike. Does not affect the HBM layout. Default False
         spill_reload (bool): If True, each quantized block will be written to HBM
@@ -469,6 +573,7 @@ def matmul_mxfp8(
             None or 0 uses PE; 1 uses strided copy. Other formats ignore it.
         psum_copy_in_ratio: Fraction of eligible FP32 accumulator copies into PSUM.
             None disables copy-in unless an explicit cached ratio is selected.
+
 
     Returns:
         nl.NkiTensor: Result of matrix multiplication [M, N] in HBM with specified output_dtype
@@ -555,21 +660,20 @@ def matmul_mxfp8(
     sbm = get_active_sbm()
     sbm.open_scope(name="MXFP8 Matmul")
 
-    kernel_assert(
-        lhs_orientation != TensorOrientation.K_BY_F or not lhs_is_swizzled,
-        "K_BY_F orientation is not supported for pre-swizzled inputs.",
+    lhs_td, rhs_td, resolved_quant_scheme = _build_operand_descriptors(
+        lhs,
+        rhs,
+        lhs_scales,
+        rhs_scales,
+        lhs_is_swizzled,
+        rhs_is_swizzled,
+        load_with_PE_swizzle,
+        lhs_orientation,
+        rhs_orientation,
+        fast_dma_transpose,
+        quant_scheme,
+        disable_dma_transpose,
     )
-    kernel_assert(
-        rhs_orientation != TensorOrientation.K_BY_F or not rhs_is_swizzled,
-        "K_BY_F orientation is not supported for pre-swizzled inputs.",
-    )
-
-    # Resolve quant_scheme string to enum
-    _quant_scheme_map = {"wrapX": QuantScheme.WRAPX, "1x32": QuantScheme._1x32}
-    kernel_assert(
-        quant_scheme in _quant_scheme_map, f"Invalid quant_scheme '{quant_scheme}', must be 'wrapX' or '1x32'."
-    )
-    resolved_quant_scheme = _quant_scheme_map[quant_scheme]
 
     # Validate float8_dtype at the boundary rather than letting an unknown string
     # silently fall back to e5m2 inside get_fp8_dtype_x4.
@@ -593,47 +697,8 @@ def matmul_mxfp8(
     block_loop_order = LoopOrder.MNK
     tile_loop_order = LoopOrder(tile_loop_order)
 
-    # NOTE: the K-by-F F-dimension requirement (F % 512 for non-swizzled BF16) is enforced
-    # centrally in _validate_shapes() so every kernel using the generic API gets it.
-    lhs_td = TensorDescriptor(
-        data=lhs,
-        scales=lhs_scales,
-        is_swizzled=lhs_is_swizzled,
-        is_col_parallel_sharded=False,
-        swizzle_mode=(
-            # 1x32 always uses the PE-swizzle 1x32 loader (dispatch keys on quant_scheme), so
-            # PE for either orientation -- keeps F-by-K off the DGT vector-offset setup path.
-            SwizzleMode.PE
-            if ((load_with_PE_swizzle or resolved_quant_scheme == QuantScheme._1x32) and not lhs_is_swizzled)
-            else (SwizzleMode.DGT_FAST if (fast_dma_transpose and not lhs_is_swizzled) else SwizzleMode.DGT)
-        ),
-        orientation=lhs_orientation,
-        quant_scheme=resolved_quant_scheme,
-        disable_dma_transpose=disable_dma_transpose,
-    )
-    rhs_td = TensorDescriptor(
-        data=rhs,
-        scales=rhs_scales,
-        is_swizzled=rhs_is_swizzled,
-        is_col_parallel_sharded=False,
-        swizzle_mode=(
-            SwizzleMode.PE
-            if ((load_with_PE_swizzle or resolved_quant_scheme == QuantScheme._1x32) and not rhs_is_swizzled)
-            else (SwizzleMode.DGT_FAST if (fast_dma_transpose and not rhs_is_swizzled) else SwizzleMode.DGT)
-        ),
-        orientation=rhs_orientation,
-        quant_scheme=resolved_quant_scheme,
-        disable_dma_transpose=disable_dma_transpose,
-    )
-
     # Encode the raw ABI bools into a mode once, then resolve the shard axis.
-    lnc_mode = _resolve_lnc2_sharding(
-        lhs_td.logical_shape[1],
-        rhs_td.logical_shape[1],
-        LncShardingMode.from_bools(run_with_lnc2, lnc_2_shard_rhs),
-        lhs_is_prequant=lhs_td.is_quantized,
-        rhs_is_prequant=rhs_td.is_quantized,
-    )
+    lnc_mode = _resolve_operand_lnc2(lhs_td, rhs_td, run_with_lnc2, lnc_2_shard_rhs)
     lnc_mode.shard_operands(lhs_td, rhs_td)
     # Resolved bools drive the downstream LNC2 asserts and per-core offset logic.
     run_with_lnc2 = lnc_mode.run_with_lnc2
@@ -675,14 +740,8 @@ def matmul_mxfp8(
         output_precision,
         psum_copy_in_ratio=psum_copy_in_ratio,
         fast_dma_transpose=fast_dma_transpose,
-        lhs_is_swizzled=lhs_td.is_swizzled,
-        rhs_is_swizzled=rhs_td.is_swizzled,
-        lhs_load_with_PE_swizzle=lhs_td.uses_pe_swizzle,
-        rhs_load_with_PE_swizzle=rhs_td.uses_pe_swizzle,
         disable_dma_transpose=disable_dma_transpose,
-        # K-by-F unswizzled BF16 operands key separately from their F-by-K counterparts.
-        lhs_k_by_f=lhs_td.uses_pe_swizzle and lhs_td.orientation == TensorOrientation.K_BY_F,
-        rhs_k_by_f=rhs_td.uses_pe_swizzle and rhs_td.orientation == TensorOrientation.K_BY_F,
+        **_descriptor_cache_key_flags(lhs_td, rhs_td),
     )
     # Fold in a tuned spill_reload so the HBM spill buffers below get allocated.
     spill_reload = spill_reload or config.spill_reload
@@ -780,7 +839,14 @@ def matmul_mxfp8(
 
     bd = config.bd
 
-    if spill_reload and not lhs_td.is_quantized:
+    # Operands converted on load spill with spill_reload: BF16 (quantized) and logical-layout MXFP8
+    # (rearranged into the swizzled layout once, then reloaded). Without spill_reload a logical-layout
+    # operand is converted again for every block; that also made a 64-layer Qwen3-32B training step
+    # hang in the following kernel (root cause unknown).
+    spill_lhs = spill_reload and (not lhs_td.is_quantized or lhs_td.is_prequant_logical_layout)
+    spill_rhs = spill_reload and (not rhs_td.is_quantized or rhs_td.is_prequant_logical_layout)
+
+    if spill_lhs:
         lhs_qdata_hbm = nl.ndarray(
             (config.BLOCKS_IN_K * BLOCK_K_SIZE, BLOCKS_IN_M_sharded * bd.BLOCK_M_LOGICAL),
             dtype=fp8_x4_dtype,
@@ -801,7 +867,7 @@ def matmul_mxfp8(
             is_x4=True,
         )
 
-    if spill_reload and not rhs_td.is_quantized:
+    if spill_rhs:
         rhs_qdata_hbm = nl.ndarray(
             (config.BLOCKS_IN_K * BLOCK_K_SIZE, BLOCKS_IN_N_sharded * bd.BLOCK_N_LOGICAL),
             dtype=fp8_x4_dtype,

@@ -21,7 +21,7 @@ import ml_dtypes
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.kimi_k3.mla_decode import (
+from nkilib.experimental.kimi_k3.mla_decode import (
     kimi_k3_mla_decode,
     kimi_k3_mla_decode_torch_ref,
 )
@@ -41,7 +41,16 @@ _RTOL = 2**-8
 _ATOL = 2**-8
 
 _CASES = [
-    pytest.param(1, 2, 128, marks=pytest.mark.fast, id="component-b1-nh2-s128"),
+    pytest.param(
+        1,
+        2,
+        128,
+        marks=[
+            pytest.mark.fast,
+            pytest.mark.keep_fast(reason="only fast row whose current token shares a score chunk with prior tokens"),
+        ],
+        id="component-b1-nh2-s128",
+    ),
     pytest.param(2, 3, 1024, marks=pytest.mark.fast, id="production-heads-b2-s1024"),
 ]
 _MAX_DENSE_PRIOR = 17152
@@ -140,7 +149,6 @@ class TestKimiK3MlaDecode:
             gate_mode="random",
         )
 
-    @pytest.mark.fast
     @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
     @pytest.mark.parametrize("gate_mode", ["zeros", "ones"])
     def test_gate_boundary(

@@ -22,12 +22,12 @@ from typing import final
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils.common_types import ExpertAffinityScaleMode
-from nkilib_src.nkilib.experimental.moe.forward.bwmm_shard_on_H import (
+from nkilib.core.utils.common_types import ExpertAffinityScaleMode
+from nkilib.experimental.moe.forward.bwmm_shard_on_H import (
     SkipMode,
     blockwise_mm_baseline_shard_hidden,
 )
-from nkilib_src.nkilib.experimental.moe.forward.bwmm_shard_on_H_torch import (
+from nkilib.experimental.moe.forward.bwmm_shard_on_H_torch import (
     blockwise_mm_baseline_shard_hidden_torch_ref,
 )
 

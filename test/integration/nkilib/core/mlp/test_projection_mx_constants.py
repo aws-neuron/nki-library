@@ -20,7 +20,7 @@ through a kernel invocation.
 """
 
 import pytest
-from nkilib_src.nkilib.core.mlp.mlp_tkg.projection_mx_constants import (
+from nkilib.core.mlp.mlp_tkg.projection_mx_constants import (
     ProjConfig,
     pad_to_valid_qmx_partitions,
 )

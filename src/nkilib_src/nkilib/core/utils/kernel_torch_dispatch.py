@@ -27,16 +27,14 @@ Usage:
 import importlib
 import logging
 import os
-from typing import Callable, Optional
+from typing import Callable
 
 _logger = logging.getLogger(__name__)
 
 _USE_TORCH_REF = os.environ.get("NKILIB_USE_TORCH_REF", "").lower() in ("1", "true", "yes", "on")
 
 
-def dispatch(
-    kernel_func: Callable, torch_ref_module: Optional[str] = None, torch_ref_name: Optional[str] = None
-) -> Callable:
+def dispatch(kernel_func: Callable, torch_ref_module: str | None = None, torch_ref_name: str | None = None) -> Callable:
     """Return kernel_func normally, or its torch_ref if NKILIB_USE_TORCH_REF=1.
 
     Discovery order:

@@ -14,9 +14,9 @@
 
 import nki.language as nl
 import pytest
-from nkilib_src.nkilib.core.attention.attention_cte import (
-    _EXP_TILE_SZ,
-    _K_TILE_SZ,
+from nkilib.core.attention.attention_cte import (
+    _EXP_TILE_SIZE,
+    _K_TILE_SIZE,
     AttnConfig,
     AttnTileParams,
     SectionParams,
@@ -72,7 +72,7 @@ def test_flash_section_length_is_aligned_to_k_tiles():
     tile_params = _compute_tile_parameters(_attention_config(), is_seqlen_sharded=False)
 
     assert tile_params.section_len == 2560
-    assert tile_params.section_len % _K_TILE_SZ == 0
+    assert tile_params.section_len % _K_TILE_SIZE == 0
     assert tile_params.num_k_tiles_per_section == 5
 
 
@@ -101,7 +101,7 @@ def test_flash_section_alignment_is_preserved_for_prefix_and_cp(
     tile_params = _compute_tile_parameters(config, is_seqlen_sharded=False)
 
     assert tile_params.section_len == 2560
-    assert tile_params.section_len % _K_TILE_SZ == 0
+    assert tile_params.section_len % _K_TILE_SIZE == 0
 
 
 @pytest.mark.fast
@@ -110,7 +110,7 @@ def test_exp_selection_rejects_slots_past_section_allocation():
     tile_params = AttnTileParams(
         seqlen_k_active_updated=4096,
         is_causal=False,
-        exp_inst_elems=_EXP_TILE_SZ,
+        exp_inst_elems=_EXP_TILE_SIZE,
         num_exp_insts_per_large_tile=4,
         num_k_tiles_per_section=6,
     )

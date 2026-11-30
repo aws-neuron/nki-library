@@ -23,11 +23,12 @@ MXFP4/MXFP8-quantized MoE operations. Key functionality includes:
 """
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 import nki.isa as nisa
 import nki.language as nl
 
+from ...utils.allocator import SbufManager
 from ...utils.common_types import ActFnType, ExpertAffinityScaleMode
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import (
@@ -35,25 +36,26 @@ from ...utils.kernel_helpers import (
     PSUM_BANK_SIZE,
     _psum_alloc,
     _sbm_alloc,
+    div_ceil,
     get_program_sharding_info,
     reduce,
 )
-from .moe_cte_utils import SkipMode, div_ceil
+from .moe_cte_utils import SkipMode
 
 # --- HARDWARE CONSTANTS ---
 
 # SBUF partition dimension maximum (128 partitions)
-_pmax = 128
+_P_MAX = nl.tile_size.pmax
 
 # PSUM free dimension maximum (512 elements in fp32)
-_psum_fmax = 512
+_psum_fmax = nl.tile_size.psum_bank_fmax
 
 # PSUM bank dimension maximum
-_psum_bmax = 8
+_PSUM_BMAX = 8
 
 # TRN3 MXFP4/8 quantization block dimensions
-_q_height = 8  # Partitions per quantization block
-_q_width = 4  # Free dimension elements per quantization block
+_Q_HEIGHT = 8  # Partitions per quantization block
+_Q_WIDTH = 4  # Free dimension elements per quantization block
 
 # SBUF quadrant size (32 partitions per quadrant)
 SBUF_QUADRANT_SIZE = 32
@@ -205,7 +207,7 @@ class SharedBuffers(nl.NKIObject):
     cond: nl.NkiTensor = None
     index: nl.NkiTensor = None
     down_scale_sb: nl.NkiTensor = None
-    # fp8 pre-quantized path: gathered [_pmax, B//_pmax, H_load] concat rows
+    # fp8 pre-quantized path: gathered [_P_MAX, B//_P_MAX, H_load] concat rows
     # ([hidden_quant | hidden_scale]) awaiting transpose into hidden_qtz_sb / hidden_scale_sb.
     block_hidden_concat: nl.NkiTensor = None
     broadcast_stationary: nl.NkiTensor = None
@@ -245,7 +247,7 @@ class ProjConfig(nl.NKIObject):
         n_I512_tile (int): Number of 512-element tiles in I dimension.
         n_I512_tile_lnc_sharded (int): I512 tiles per shard.
         I_lnc_sharded (int): I dimension size per shard.
-        BxS_tile_sz (int): Tile size for BxS dimension processing.
+        BxS_tile_size (int): Tile size for BxS dimension processing.
     """
 
     # Tensor shapes / dims
@@ -278,27 +280,27 @@ class ProjConfig(nl.NKIObject):
 
     def _check_shapes_H_sharded(self):
         """Validate H-sharding configuration constraints."""
-        kernel_assert(self.H % _pmax == 0, f"H={self.H} must be divisible by num partitions ({_pmax})")
+        kernel_assert(self.H % _P_MAX == 0, f"H={self.H} must be divisible by num partitions ({_P_MAX})")
         kernel_assert(self.H1 % self.n_prgs == 0, f"H1={self.H1} must be divisible by num shards ({self.n_prgs})")
         kernel_assert(
-            self.H1_sharded % _q_width == 0,
-            f"H1_sharded={self.H1_sharded} must be divisible by quantization width ({_q_width})",
+            self.H1_sharded % _Q_WIDTH == 0,
+            f"H1_sharded={self.H1_sharded} must be divisible by quantization width ({_Q_WIDTH})",
         )
         kernel_assert(
-            self.r_I512_tile % (_q_width * _q_height) == 0,
+            self.r_I512_tile % (_Q_WIDTH * _Q_HEIGHT) == 0,
             f"I512 tile remainder ({self.r_I512_tile}) must be divisible by "
-            f"quantization block size ({_q_width * _q_height})",
+            f"quantization block size ({_Q_WIDTH * _Q_HEIGHT})",
         )
 
         if self.out_p_offset != 0:
-            kernel_assert(0 <= self.out_p_offset < _pmax, f"out_p_offset={self.out_p_offset} must be in [0, {_pmax})")
+            kernel_assert(0 <= self.out_p_offset < _P_MAX, f"out_p_offset={self.out_p_offset} must be in [0, {_P_MAX})")
             kernel_assert(
                 self.out_p_offset % SBUF_QUADRANT_SIZE == 0,
                 f"out_p_offset={self.out_p_offset} must align to SBUF quadrant ({SBUF_QUADRANT_SIZE})",
             )
             kernel_assert(
-                self.out_p_offset + self.BxS <= _pmax,
-                f"out_p_offset + BxS = {self.out_p_offset + self.BxS} exceeds partition limit ({_pmax})",
+                self.out_p_offset + self.BxS <= _P_MAX,
+                f"out_p_offset + BxS = {self.out_p_offset + self.BxS} exceeds partition limit ({_P_MAX})",
             )
 
     def __post_init__(self):
@@ -317,27 +319,27 @@ class ProjConfig(nl.NKIObject):
         In I-sharding mode, the intermediate dimension is split across cores.
         Each core processes I/n_prgs elements of the intermediate dimension.
         """
-        self.H0 = _pmax
-        self.H1 = self.H // _pmax
+        self.H0 = _P_MAX
+        self.H1 = self.H // _P_MAX
         self.I_lnc_sharded = self.I // self.n_prgs
 
         # H dimension tiling: 512 = 128 partitions * 4 (q_width)
-        self.n_H512_tile = self.H1 // _q_width
+        self.n_H512_tile = self.H1 // _Q_WIDTH
 
         # I dimension tiling
-        I512_tiling_info = divmod(self.I, _pmax * _q_width)
+        I512_tiling_info = divmod(self.I, _P_MAX * _Q_WIDTH)
         self.n_I512_tile = I512_tiling_info[0]
         n_I512_tile_lnc_sharded, n_I512_tile_lnc_sharded_r = divmod(self.n_I512_tile, self.n_prgs)
         self.n_I512_tile_lnc_sharded = n_I512_tile_lnc_sharded
-        kernel_assert(n_I512_tile_lnc_sharded_r == 0, "I need to be multiple of 1024")
+        kernel_assert(n_I512_tile_lnc_sharded_r == 0, f"I need to be multiple of 1024 ({n_I512_tile_lnc_sharded_r=})")
         self.r_I512_tile = I512_tiling_info[1]
-        kernel_assert(self.r_I512_tile == 0, "I need to be multiple of 1024")
+        kernel_assert(self.r_I512_tile == 0, f"I need to be multiple of 1024 ({self.r_I512_tile=})")
         self.n_total_I512_tile = self.n_I512_tile + (self.r_I512_tile > 0)
         n_total_I512_tile_lnc_sharded, _ = divmod(self.n_total_I512_tile, self.n_prgs)
         self.n_total_I512_tile_lnc_sharded = n_total_I512_tile_lnc_sharded
 
         # BxS tile size: limited by PSUM capacity (bf16 output = 2x fp32 elements)
-        self.BxS_tile_sz = min(self.BxS, _psum_fmax * 2 // _q_width)
+        self.BxS_tile_sz = min(self.BxS, _psum_fmax * 2 // _Q_WIDTH)
 
         if self.force_lnc1:
             self.n_prgs = 1
@@ -350,24 +352,24 @@ class ProjConfig(nl.NKIObject):
         In H-sharding mode, the hidden dimension is split across cores.
         Each core processes H/n_prgs elements of the hidden dimension.
         """
-        self.H0 = _pmax
-        self.H1 = self.H // _pmax
+        self.H0 = _P_MAX
+        self.H1 = self.H // _P_MAX
         self.H1_sharded = self.H1 // self.n_prgs
         self.H_sharded = self.H // self.n_prgs
 
         # Sharded H dimension tiling
-        self.n_H512_tile_sharded = self.H1_sharded // _q_width
+        self.n_H512_tile_sharded = self.H1_sharded // _Q_WIDTH
         self.n_H512_tile = self.n_H512_tile_sharded * self.n_prgs
 
         # I dimension tiling
-        I512_tiling_info = divmod(self.I, _pmax * _q_width)
+        I512_tiling_info = divmod(self.I, _P_MAX * _Q_WIDTH)
         self.n_I512_tile = I512_tiling_info[0]
         self.r_I512_tile = I512_tiling_info[1]
         self.n_total_I512_tile = self.n_I512_tile + (self.r_I512_tile > 0)
-        self.n_par_r_I512_tile = self.r_I512_tile // _q_width
+        self.n_par_r_I512_tile = self.r_I512_tile // _Q_WIDTH
 
         # BxS tile size
-        self.BxS_tile_sz = min(self.BxS, _psum_fmax * 2 // _q_width)
+        self.BxS_tile_sz = min(self.BxS, _psum_fmax * 2 // _Q_WIDTH)
 
         self.H_tile_size = 2 * _psum_fmax if self.H_sharded % (2 * _psum_fmax) == 0 else _psum_fmax
         self.n_H_tile_sharded = self.H_sharded // self.H_tile_size
@@ -419,15 +421,15 @@ class BWMMMXDimensionSizes(nl.NKIObject):
         self.num_shards = num_shards
         self.shard_id = shard_id
         self.MODULO_FACTOR = self.B // self.TILESIZE
-        self.n_B128_tiles = div_ceil(self.B, _pmax)
+        self.n_B128_tiles = div_ceil(self.B, _P_MAX)
         self.n_B128_tiles_sharded = div_ceil(self.n_B128_tiles, self.num_shards)
         self.hidden_sbuf_expected_shape = (
-            SBUF_QUADRANT_SIZE * _q_width,
+            SBUF_QUADRANT_SIZE * _Q_WIDTH,
             self.B // SBUF_QUADRANT_SIZE,
             div_ceil(self.H, 512),
-            16 * 8,
+            _P_MAX,
         )
-        self.p_I = _pmax if self.I > 512 else self.I // _q_width
+        self.p_I = _P_MAX if self.I > 512 else self.I // _Q_WIDTH
         self.I_lnc_sharded = self.I // num_shards
 
 
@@ -468,14 +470,14 @@ class BWMMMXConfigs(nl.NKIObject):
     linear_bias: bool
     activation_function: ActFnType
     fuse_gate_and_up_load: bool
-    gate_clamp_upper_limit: Optional[float]
-    gate_clamp_lower_limit: Optional[float]
-    up_clamp_upper_limit: Optional[float]
-    up_clamp_lower_limit: Optional[float]
+    gate_clamp_upper_limit: float | None
+    gate_clamp_lower_limit: float | None
+    up_clamp_upper_limit: float | None
+    up_clamp_lower_limit: float | None
     qtz_dtype: Any
     # When True, gate_up_proj_scale and down_proj_scale are passed in PACKED HBM layout:
-    #   gate_up_proj_scale: uint8[E, _pmax=128, n_packed_gup, 2, I]
-    #   down_proj_scale:    uint8[E, _pmax=128, n_packed_down, H]
+    #   gate_up_proj_scale: uint8[E, _P_MAX=128, n_packed_gup, 2, I]
+    #   down_proj_scale:    uint8[E, _P_MAX=128, n_packed_down, H]
     # The kernel dispatches to packed code paths in the projection sub-kernels.
     # The flag is supplied by the caller; the kernel does not infer it from shape.
     use_packed_scales: bool = False
@@ -496,7 +498,7 @@ class BWMMMXConfigs(nl.NKIObject):
     # resident across blocks. The tiled compute reads I-tile slices from it directly
     # instead of streaming each tile. Cross-block prefetch OOB-skips on same-expert →
     # 100% gup DMAs avoided. Activated only under STATIC_MX with skip_weight enabled
-    # and dims.I > _I_TILE_SZ.
+    # and dims.I > _I_TILE_SIZE.
     gup_full_persistent: bool = False
     # When True, hidden states arrive PRE-QUANTIZED (fp8 + uint8 MX scales) in a concatenated
     # [T, H_concat] tensor. The kernel gathers + PE-transposes both regions (no on-device
@@ -522,7 +524,7 @@ def load_fp8_hidden_states_mx(
     skip_dma: SkipMode,
     token_indices_on_p: nl.NkiTensor,
     block_hidden_concat: nl.NkiTensor,
-    dma_priority=None,
+    dma_priority: int | None = None,
 ):
     """Prefetch (gather only) PRE-QUANTIZED fp8 hidden states for one block.
 
@@ -537,8 +539,8 @@ def load_fp8_hidden_states_mx(
         inps (InputTensors): inps.hidden_states is the concat HBM tensor [T, H_concat].
         dims (BWMMMXDimensionSizes): Dimension configuration (H, B).
         skip_dma (SkipMode): Padding tokens are skipped via oob_mode.skip.
-        token_indices_on_p (nl.NkiTensor): [_pmax, B//_pmax] int32 token ids on partitions for this block.
-        block_hidden_concat (nl.NkiTensor): Dest [_pmax, B//_pmax, H_load] gathered concat rows.
+        token_indices_on_p (nl.NkiTensor): [_P_MAX, B//_P_MAX] int32 token ids on partitions for this block.
+        block_hidden_concat (nl.NkiTensor): Dest [_P_MAX, B//_P_MAX, H_load] gathered concat rows.
         dma_priority (int): Optional DMA QoS priority (0-3, lower is higher) for the gather DMAs.
 
     Returns:
@@ -546,8 +548,8 @@ def load_fp8_hidden_states_mx(
     """
     B = dims.B
     H_concat = inps.hidden_states.shape[-1]
-    n_B_tiles = div_ceil(B, _pmax)
-    blk_T = min(B, _pmax)
+    n_B_tiles = div_ceil(B, _P_MAX)
+    blk_T = min(B, _P_MAX)
     # Gather the FULL concat row. H_concat = H + scale_region [+ affin_region when the producer fused
     # expert affinities into the row]. Loading the whole row pulls the (optional) affinity tail with
     # hidden+scale in one indirect DMA. Affinities region is extracted later.
@@ -576,11 +578,11 @@ def load_fp8_hidden_states_mx(
 
 def transpose_fp8_hidden_states(
     dims: BWMMMXDimensionSizes,
-    prj_cfg,
+    prj_cfg: ProjConfig,
     block_hidden_concat: nl.NkiTensor,
     hidden_qtz_sb: nl.NkiTensor,
     hidden_scale_sb: nl.NkiTensor,
-    sbm=None,
+    sbm: SbufManager | None = None,
 ):
     """PE-transpose prefetched fp8 hidden + uint8 MX scales into the matmul-ready layout.
 
@@ -593,15 +595,26 @@ def transpose_fp8_hidden_states(
 
     PE transpose cannot take fp8x4/uint8 directly: the fp8 region rides through an fp32 view (4_H
     packed inside one fp32) and the uint8 scales through an fp8_e5m2 view
+
+    Args:
+        dims (BWMMMXDimensionSizes): Dimension sizes. Uses H and B.
+        prj_cfg (ProjConfig): Projection configuration. Uses n_H512_tile.
+        block_hidden_concat (nl.NkiTensor): Gathered fp8 hidden states with the packed uint8 scales appended after the first H elements of each row. Its last dim is H_load.
+        hidden_qtz_sb (nl.NkiTensor): Destination for the transposed quantized hidden states, indexed as [128_H, n_H512_tile, B].
+        hidden_scale_sb (nl.NkiTensor): Destination for the transposed packed scales, indexed as [128_H, n_packed, B].
+        sbm (SbufManager | None): Optional manager passed to the PSUM buffer allocations.
+
+    Returns:
+        None. Results are written into hidden_qtz_sb and hidden_scale_sb.
     """
     H = dims.H
     B = dims.B
     n_H512_tile = prj_cfg.n_H512_tile
     n_packed = div_ceil(n_H512_tile, _SCALES_PER_PACK)  # packed scale blocks (4 H512 tiles each)
-    tile_H = _pmax  # 128 H-partitions per H512 tile
+    tile_H = _P_MAX  # 128 H-partitions per H512 tile
     H_load = block_hidden_concat.shape[-1]
-    n_B_tiles = div_ceil(B, _pmax)
-    blk_T = min(B, _pmax)
+    n_B_tiles = div_ceil(B, _P_MAX)
+    blk_T = min(B, _P_MAX)
 
     # Per-partition (per-token-row) free size of block_hidden_concat, in fp8 bytes and fp32 elements.
     row_stride_fp8 = n_B_tiles * H_load
@@ -697,7 +710,7 @@ def load_hidden_states_mx(
     block_hidden_states: nl.NkiTensor = None,
     block_hidden_states_T: nl.NkiTensor = None,
     use_dma_transpose: bool = False,
-    sbm=None,
+    sbm: SbufManager | None = None,
 ):
     """
     Load hidden states from HBM to SBUF with optional DMA transpose.
@@ -762,30 +775,30 @@ def load_hidden_states_mx(
         N = B_div_32  # N = (B * 4) // 128 = B // 32
 
         # Single dma_transpose with vector_offset gather: write all N B/32-tiles at once.
-        # _pmax*N rows are gathered from hidden_states via token_4_H_indices_on_p[:_pmax, :N];
+        # _P_MAX*N rows are gathered from hidden_states via token_4_H_indices_on_p[:_P_MAX, :N];
         # the transpose places those rows on the free axis of block_hidden_states_T while the
         # original 128-element free axis becomes the partition axis.
         #
         # 4D reshape with dummy dim=1 satisfies the HW constraint that one of the
         # non-partition transpose dimensions must be padding (size 1).
-        # src (_pmax*N, 1, H_div_512, 128) --axes=(3,1,2,0)--> dst (128, 1, H_div_512, _pmax*N)
+        # src (_P_MAX*N, 1, H_div_512, 128) --axes=(3,1,2,0)--> dst (128, 1, H_div_512, _P_MAX*N)
         nisa.dma_transpose(
-            src=hidden_states.reshape((dims.T * _q_width, 1, H_div_512, _pmax)).ap(
+            src=hidden_states.reshape((dims.T * _Q_WIDTH, 1, H_div_512, _P_MAX)).ap(
                 pattern=[
-                    [H_div_512 * _pmax, _pmax * N],  # dim0: _pmax*N rows gathered via vector_offset
+                    [H_div_512 * _P_MAX, _P_MAX * N],  # dim0: _P_MAX*N rows gathered via vector_offset
                     [1, 1],  # dim1: dummy padding dimension
-                    [_pmax, H_div_512],  # dim2: H_div_512 tiles
-                    [1, _pmax],  # dim3: 128 free elements per tile
+                    [_P_MAX, H_div_512],  # dim2: H_div_512 tiles
+                    [1, _P_MAX],  # dim3: 128 free elements per tile
                 ],
                 offset=0,
-                vector_offset=token_4_H_indices_on_p[:_pmax, :N].view(nl.uint32),
+                vector_offset=token_4_H_indices_on_p[:_P_MAX, :N].view(nl.uint32),
             ),
-            dst=block_hidden_states_T.reshape((_pmax, 1, H_div_512, N * _pmax)).ap(
+            dst=block_hidden_states_T.reshape((_P_MAX, 1, H_div_512, N * _P_MAX)).ap(
                 pattern=[
-                    [H_div_512 * N * _pmax, _pmax],  # dim0: _pmax partitions
+                    [H_div_512 * N * _P_MAX, _P_MAX],  # dim0: _P_MAX partitions
                     [1, 1],  # dim1: dummy padding dimension
-                    [N * _pmax, H_div_512],  # dim2: H_div_512 tiles
-                    [1, N * _pmax],  # dim3: N*128 free elements (all N tiles)
+                    [N * _P_MAX, H_div_512],  # dim2: H_div_512 tiles
+                    [1, N * _P_MAX],  # dim3: N*128 free elements (all N tiles)
                 ],
             ),
             axes=(3, 1, 2, 0),
@@ -797,32 +810,32 @@ def load_hidden_states_mx(
         kernel_assert(token_4_H_indices_on_p != None, "token_4_H_indices_on_p required for PE mode")
         kernel_assert(block_hidden_states != None, "block_hidden_states required for PE mode")
 
-        hidden_states_view = inps.hidden_states.reshape((dims.T * _q_width, H_div_512, _pmax))
+        hidden_states_view = inps.hidden_states.reshape((dims.T * _Q_WIDTH, H_div_512, _P_MAX))
 
         for b_tile_idx in range(B_div_32):
             nisa.dma_copy(
                 src=hidden_states_view.ap(
                     pattern=[
-                        [H_div_512 * _pmax, SBUF_QUADRANT_SIZE * _q_width],
+                        [H_div_512 * _P_MAX, SBUF_QUADRANT_SIZE * _Q_WIDTH],
                         [1, 1],
-                        [_pmax, H_div_512],
-                        [1, 16 * 8],
+                        [_P_MAX, H_div_512],
+                        [1, _P_MAX],
                     ],
                     offset=0,
                     vector_offset=token_4_H_indices_on_p.ap(
-                        [[B_div_32, _pmax], [1, 1]],
+                        [[B_div_32, _P_MAX], [1, 1]],
                         offset=b_tile_idx,
                     ),
                     indirect_dim=0,
                 ),
                 dst=block_hidden_states.ap(
                     pattern=[
-                        [B_div_32 * H_div_512 * _pmax, SBUF_QUADRANT_SIZE * _q_width],
-                        [H_div_512 * _pmax, 1],
-                        [_pmax, H_div_512],
-                        [1, 16 * 8],
+                        [B_div_32 * H_div_512 * _P_MAX, SBUF_QUADRANT_SIZE * _Q_WIDTH],
+                        [H_div_512 * _P_MAX, 1],
+                        [_P_MAX, H_div_512],
+                        [1, _P_MAX],
                     ],
-                    offset=b_tile_idx * H_div_512 * _pmax,
+                    offset=b_tile_idx * H_div_512 * _P_MAX,
                 ),
                 oob_mode=nisa.oob_mode.skip if skip_dma.skip_token else nisa.oob_mode.error,
             )
@@ -831,11 +844,11 @@ def load_hidden_states_mx(
 def compute_hidden_index_vector(
     inps: InputTensors,
     buffers: SharedBuffers,
-    block_idx,
+    block_idx: nl.NkiTensor | int,
     dims: BWMMMXDimensionSizes,
     skip_dma: SkipMode,
     is_block_idx_dynamic: bool = False,
-    sbm=None,
+    sbm: SbufManager | None = None,
 ):
     """
     Compute token-to-hidden-state index mapping for indirect DGE loading.
@@ -885,7 +898,9 @@ def compute_hidden_index_vector(
     # Load token indices for current block using appropriate DGE mode
     if is_block_idx_dynamic:
         total_size = reduce(op='mul', input=token_position_to_id.shape, initial_value=1)
-        kernel_assert(total_size % dims.B == 0, "token_position_to_id shape must be divisible by B")
+        kernel_assert(
+            total_size % dims.B == 0, f"token_position_to_id shape must be divisible by B ({total_size=}, {dims.B=})"
+        )
         token_indices = _sbm_alloc(
             sbm, (1, dims.B), dtype=nl.int32, name=f"hiv_token_indices_dyn{block_idx}", align=SBUF_QUADRANT_SIZE
         )
@@ -917,29 +932,29 @@ def compute_hidden_index_vector(
     # Compute 4H-folded indices: token_indices * 4 + [0,1,2,3]
     # This broadcasts token_indices across the 4 H-fold dimension
     all_token_4_H_indices = _sbm_alloc(
-        sbm, (1, num_tokens, _q_width), dtype=nl.float32, name=f"hiv_all_token_4H_{block_idx}", align=SBUF_QUADRANT_SIZE
+        sbm, (1, num_tokens, _Q_WIDTH), dtype=nl.float32, name=f"hiv_all_token_4H_{block_idx}", align=SBUF_QUADRANT_SIZE
     )
 
     nisa.scalar_tensor_tensor(
         dst=all_token_4_H_indices,
         data=token_indices.ap(
-            pattern=[[num_tokens, 1], [1, num_tokens], [0, _q_width]],  # step=0 broadcasts across q_width dim
+            pattern=[[num_tokens, 1], [1, num_tokens], [0, _Q_WIDTH]],  # step=0 broadcasts across q_width dim
             offset=0,
         ),
         op0=nl.multiply,
-        operand0=float(_q_width),
+        operand0=float(_Q_WIDTH),
         op1=nl.add,
         operand1=arange_4H.ap(
-            pattern=[[_q_width, 1], [0, num_tokens], [1, _q_width]],  # step=0 broadcasts across num_tokens dim
+            pattern=[[_Q_WIDTH, 1], [0, num_tokens], [1, _Q_WIDTH]],  # step=0 broadcasts across num_tokens dim
             offset=0,
         ),
     )
 
-    all_token_4_H_indices = all_token_4_H_indices.reshape((1, num_tokens * _q_width))
+    all_token_4_H_indices = all_token_4_H_indices.reshape((1, num_tokens * _Q_WIDTH))
 
     # Transpose indices to partition dimension for vector DGE (128 indices per tile)
     for tile_idx in range(num_token_tiles):
-        token_4_H_indices = all_token_4_H_indices[:, tile_idx * _pmax : tile_idx * _pmax + _pmax]
+        token_4_H_indices = all_token_4_H_indices[:, tile_idx * _P_MAX : tile_idx * _P_MAX + _P_MAX]
 
         token_4_H_indices_psum = _psum_alloc(
             (token_4_H_indices.shape[1], token_4_H_indices.shape[0]),
@@ -992,9 +1007,9 @@ def quantize_block_hidden_state_T(buffers: SharedBuffers, prj_cfg: ProjConfig, d
     """
     num_b_tiles = dims.B // SBUF_QUADRANT_SIZE
     nisa.quantize_mx(
-        src=buffers.block_hidden_states_T[:_pmax, : prj_cfg.n_H512_tile, :num_b_tiles, :_pmax],
-        dst=buffers.hidden_qtz_sb[:_pmax, : prj_cfg.n_H512_tile, :num_b_tiles, :SBUF_QUADRANT_SIZE],
-        dst_scale=buffers.hidden_scale_sb[:_pmax, : prj_cfg.n_H512_tile, :num_b_tiles, :SBUF_QUADRANT_SIZE],
+        src=buffers.block_hidden_states_T[:_P_MAX, : prj_cfg.n_H512_tile, :num_b_tiles, :_P_MAX],
+        dst=buffers.hidden_qtz_sb[:_P_MAX, : prj_cfg.n_H512_tile, :num_b_tiles, :SBUF_QUADRANT_SIZE],
+        dst_scale=buffers.hidden_scale_sb[:_P_MAX, : prj_cfg.n_H512_tile, :num_b_tiles, :SBUF_QUADRANT_SIZE],
     )
 
 
@@ -1007,20 +1022,29 @@ def quantize_block_hidden_state_T_static_mx(
     """STATIC_MX variant: software-quant block_hidden_states_T (bf16) → hidden_qtz_sb (fp8_x4).
 
     Caller passes the per-block reciprocal (= 1 / gate_up_in_scale[block_expert]) gathered
-    from the [_pmax, E, 3] gup table. The matmul-side moving_scale reuses buffers.hidden_scale_sb,
+    from the [_P_MAX, E, 3] gup table. The matmul-side moving_scale reuses buffers.hidden_scale_sb,
     which the kernel pre-fills with 0x7F7F7F7F (uint8 = all 127) at top of kernel for STATIC_MX.
 
     Mirrors MoE TKG selective_expert_mx_impl.py STATIC_MX pattern:
       1. tensor_scalar to scale bf16 hidden, writing into a separately-allocated fp8 buffer
          (saturation cast handles the ±448 clip).
       2. tensor_copy via uint32 view to land bytes in hidden_qtz_sb (fp8_x4).
+
+    Args:
+        buffers (SharedBuffers): Shared SBUF buffers. Reads block_hidden_states_T and writes hidden_qtz_sb.
+        prj_cfg (ProjConfig): Projection configuration. Uses n_H512_tile.
+        dims (BWMMMXDimensionSizes): Dimension sizes. Uses B.
+        in_quant_recip (nl.NkiTensor): Per-block reciprocal of the gate/up input scale, used as the multiplier operand.
+
+    Returns:
+        None. The quantized result is written into a float8_e4m3fn view of buffers.hidden_qtz_sb.
     """
     num_b_tiles = dims.B // SBUF_QUADRANT_SIZE
 
     hidden_qtz_fp8 = buffers.hidden_qtz_sb.view(nl.float8_e4m3fn)
     nisa.tensor_scalar(
         dst=hidden_qtz_fp8,
-        data=buffers.block_hidden_states_T[:_pmax, : prj_cfg.n_H512_tile, :num_b_tiles, :_pmax],
+        data=buffers.block_hidden_states_T[:_P_MAX, : prj_cfg.n_H512_tile, :num_b_tiles, :_P_MAX],
         op0=nl.multiply,
         operand0=in_quant_recip,
     )
@@ -1030,7 +1054,7 @@ def sbuf_layout_adapter(
     src: nl.NkiTensor,
     dst: nl.NkiTensor,
     dims: BWMMMXDimensionSizes,
-    sbm=None,
+    sbm: SbufManager | None = None,
 ):
     """
     Transpose tensor layout in SBUF for MXFP4 quantization alignment.
@@ -1080,24 +1104,24 @@ def sbuf_layout_adapter(
     H_div_512 = dims.H // 512
 
     # Multi-buffering: 8 transposes fit in one PSUM bank (8 * 128 * 128 * 2 bytes = 256KB)
-    transposes_per_bank = min(_psum_bmax, B_div_32)
+    transposes_per_bank = min(_PSUM_BMAX, B_div_32)
     num_banks = B_div_32 // transposes_per_bank
 
     # Reshape dst for efficient bank-based access
-    dst = dst.reshape((_pmax, H_div_512, num_banks, transposes_per_bank * SBUF_QUADRANT_SIZE * _q_width))
+    dst = dst.reshape((_P_MAX, H_div_512, num_banks, transposes_per_bank * SBUF_QUADRANT_SIZE * _Q_WIDTH))
 
     # Double-buffer: 2 pre-allocated PSUM banks, alternate across H tiles
     # While one bank copies out (DVE), the next fills with transposes (TE)
 
     if sbm != None:
         psum_bufs = [
-            _psum_alloc((_pmax, transposes_per_bank * _pmax), src_sbuf.dtype, sbm, 0 * PSUM_BANK_SIZE),
-            _psum_alloc((_pmax, transposes_per_bank * _pmax), src_sbuf.dtype, sbm, 1 * PSUM_BANK_SIZE),
+            _psum_alloc((_P_MAX, transposes_per_bank * _P_MAX), src_sbuf.dtype, sbm, 0 * PSUM_BANK_SIZE),
+            _psum_alloc((_P_MAX, transposes_per_bank * _P_MAX), src_sbuf.dtype, sbm, 1 * PSUM_BANK_SIZE),
         ]
     else:
         psum_bufs = [
-            _psum_alloc((_pmax, transposes_per_bank * _pmax), src_sbuf.dtype, None),
-            _psum_alloc((_pmax, transposes_per_bank * _pmax), src_sbuf.dtype, None),
+            _psum_alloc((_P_MAX, transposes_per_bank * _P_MAX), src_sbuf.dtype, None),
+            _psum_alloc((_P_MAX, transposes_per_bank * _P_MAX), src_sbuf.dtype, None),
         ]
 
     for h_tile_idx in nl.affine_range(H_div_512):
@@ -1107,22 +1131,22 @@ def sbuf_layout_adapter(
             for tp_idx in range(transposes_per_bank):
                 b_tile_idx = bank_idx * transposes_per_bank + tp_idx
                 nisa.nc_transpose(
-                    dst=psum_buffer[:_pmax, tp_idx * _pmax : (tp_idx + 1) * _pmax],
-                    data=src_sbuf[0:_pmax, b_tile_idx, h_tile_idx, 0:_pmax],
+                    dst=psum_buffer[:_P_MAX, tp_idx * _P_MAX : (tp_idx + 1) * _P_MAX],
+                    data=src_sbuf[0:_P_MAX, b_tile_idx, h_tile_idx, 0:_P_MAX],
                 )
 
             nisa.tensor_copy(
-                dst[0:_pmax, h_tile_idx, bank_idx, 0 : transposes_per_bank * _pmax],
-                psum_buffer[:_pmax, : transposes_per_bank * _pmax],
+                dst[0:_P_MAX, h_tile_idx, bank_idx, 0 : transposes_per_bank * _P_MAX],
+                psum_buffer[:_P_MAX, : transposes_per_bank * _P_MAX],
             )
 
     # Restore original shape
-    dst = dst.reshape((_pmax, H_div_512, B_div_32, SBUF_QUADRANT_SIZE * _q_width))
+    dst = dst.reshape((_P_MAX, H_div_512, B_div_32, SBUF_QUADRANT_SIZE * _Q_WIDTH))
 
 
 def load_and_quantize_hidden_states(
     inps: InputTensors,
-    block_idx,
+    block_idx: nl.NkiTensor,
     buffers: SharedBuffers,
     dims: BWMMMXDimensionSizes,
     kernel_cfg: BWMMMXConfigs,
@@ -1130,8 +1154,8 @@ def load_and_quantize_hidden_states(
     is_block_idx_dynamic: bool = False,
     use_dma_transpose: bool = False,
     use_fp32_transpose: bool = False,
-    sbm=None,
-    in_quant_recip: Optional[nl.NkiTensor] = None,
+    sbm: SbufManager | None = None,
+    in_quant_recip: nl.NkiTensor | None = None,
 ):
     """
     Load, transpose, and quantize hidden states for current block.
@@ -1172,12 +1196,20 @@ def load_and_quantize_hidden_states(
         quantize_block_hidden_state_T(buffers, prj_cfg, dims)
     """
     # Both DMA and PE paths consume buffers.token_4_H_indices_on_p via vector_offset.
-    compute_hidden_index_vector(inps, buffers, block_idx, dims, kernel_cfg.skip_dma, is_block_idx_dynamic, sbm=sbm)
+    compute_hidden_index_vector(
+        inps=inps,
+        buffers=buffers,
+        block_idx=block_idx,
+        dims=dims,
+        skip_dma=kernel_cfg.skip_dma,
+        is_block_idx_dynamic=is_block_idx_dynamic,
+        sbm=sbm,
+    )
     if use_dma_transpose:
         load_hidden_states_mx(
-            inps,
-            dims,
-            kernel_cfg.skip_dma,
+            inps=inps,
+            dims=dims,
+            skip_dma=kernel_cfg.skip_dma,
             token_4_H_indices_on_p=buffers.token_4_H_indices_on_p,
             block_hidden_states_T=buffers.block_hidden_states_T,
             use_dma_transpose=True,
@@ -1185,27 +1217,29 @@ def load_and_quantize_hidden_states(
         )
     else:
         load_hidden_states_mx(
-            inps,
-            dims,
-            kernel_cfg.skip_dma,
+            inps=inps,
+            dims=dims,
+            skip_dma=kernel_cfg.skip_dma,
             token_4_H_indices_on_p=buffers.token_4_H_indices_on_p,
             block_hidden_states=buffers.block_hidden_states,
             use_dma_transpose=False,
             sbm=sbm,
         )
-        sbuf_layout_adapter(buffers.block_hidden_states, buffers.block_hidden_states_T, dims, sbm=sbm)
+        sbuf_layout_adapter(src=buffers.block_hidden_states, dst=buffers.block_hidden_states_T, dims=dims, sbm=sbm)
 
-    buffers.hidden_qtz_sb.reshape((_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32))
+    buffers.hidden_qtz_sb.reshape((_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE))
     if not kernel_cfg.is_static_quant:
-        buffers.hidden_scale_sb.reshape((_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32))
+        buffers.hidden_scale_sb.reshape((_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE))
 
     # Quantize block_hidden_states_T → hidden_qtz_sb. STATIC_MX uses software tensor_scalar
     # (saturation cast handles the fp8 clip); MX uses HW quantize_mx.
     if kernel_cfg.is_static_quant:
         kernel_assert(in_quant_recip is not None, "STATIC_MX path requires caller-supplied in_quant_recip")
-        quantize_block_hidden_state_T_static_mx(buffers, prj_cfg, dims, in_quant_recip)
+        quantize_block_hidden_state_T_static_mx(
+            buffers=buffers, prj_cfg=prj_cfg, dims=dims, in_quant_recip=in_quant_recip
+        )
     else:
-        quantize_block_hidden_state_T(buffers, prj_cfg, dims)
+        quantize_block_hidden_state_T(buffers=buffers, prj_cfg=prj_cfg, dims=dims)
 
 
 def _generate_expert_index_vector(
@@ -1215,7 +1249,7 @@ def _generate_expert_index_vector(
     n_quadrants_needed: int,
     n_remaining_partition: int = 0,
     name_prefix: str = "eiv",
-    sbm=None,
+    sbm: SbufManager | None = None,
     dst_int32: nl.NkiTensor = None,
 ) -> nl.NkiTensor:
     """
@@ -1250,12 +1284,12 @@ def _generate_expert_index_vector(
     nisa.iota(dst=arange_f, pattern=[[1, n_quadrants * 4]])
 
     padded_index = _sbm_alloc(
-        sbm, (1, _pmax), dtype=nl.float32, name=f"{name_prefix}_padded_index", align=SBUF_QUADRANT_SIZE
+        sbm, (1, _P_MAX), dtype=nl.float32, name=f"{name_prefix}_padded_index", align=SBUF_QUADRANT_SIZE
     )
     nisa.memset(dst=padded_index, value=-1.0)
 
     nisa.scalar_tensor_tensor(
-        dst=padded_index.ap([[_pmax, 1], [SBUF_QUADRANT_SIZE, n_quadrants], [1, 4]]),
+        dst=padded_index.ap([[_P_MAX, 1], [SBUF_QUADRANT_SIZE, n_quadrants], [1, 4]]),
         data=expert_index.ap([[1, 1], [0, n_quadrants * 4]]),
         op0=nl.multiply,
         operand0=float(scale_factor),
@@ -1266,9 +1300,9 @@ def _generate_expert_index_vector(
     if n_remaining_partition > 0:
         offset = (n_quadrants - 1) * SBUF_QUADRANT_SIZE + n_remaining_partition
         extra = 4 - n_remaining_partition
-        nisa.memset(dst=padded_index.ap([[_pmax, 1], [1, extra]], offset=offset), value=-1.0)
+        nisa.memset(dst=padded_index.ap([[_P_MAX, 1], [1, extra]], offset=offset), value=-1.0)
 
-    padded_index_psum = _psum_alloc((_pmax, 1), nl.float32, sbm)
+    padded_index_psum = _psum_alloc((_P_MAX, 1), nl.float32, sbm)
     nisa.nc_transpose(dst=padded_index_psum, data=padded_index)
     nisa.tensor_copy(dst=dst_idx_vector, src=padded_index_psum)
 
@@ -1287,8 +1321,17 @@ def _generate_expert_index_vector(
     return token_indices_on_p
 
 
-def apply_clamp(tensor, upper_limit, lower_limit):
-    """Apply optional upper and/or lower clamping to a tensor in-place. No-op if both limits are None."""
+def apply_clamp(tensor: nl.NkiTensor, upper_limit: float | None, lower_limit: float | None):
+    """Apply optional upper and/or lower clamping to a tensor in-place. No-op if both limits are None.
+
+    Args:
+        tensor (nl.NkiTensor): Tensor to clamp. It is both the source and destination.
+        upper_limit (float | None): Values above this limit are replaced by it. Skipped if None.
+        lower_limit (float | None): Values below this limit are replaced by it. Skipped if None.
+
+    Returns:
+        None. The clamp is applied in-place to tensor.
+    """
     if upper_limit != None and lower_limit != None:
         nisa.tensor_scalar(tensor, tensor, op0=nl.minimum, operand0=upper_limit, op1=nl.maximum, operand1=lower_limit)
     elif upper_limit != None:

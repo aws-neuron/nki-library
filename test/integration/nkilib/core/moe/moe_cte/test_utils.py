@@ -27,13 +27,13 @@ from typing import Optional
 
 import nki.language as nl
 import numpy as np
-from nkilib_src.nkilib.core.moe.moe_cte.moe_cte_utils import SkipMode
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.moe.moe_cte.moe_cte_utils import SkipMode
+from nkilib.core.utils.common_types import (
     ActFnType,
     ExpertAffinityScaleMode,
     QuantizationType,
 )
-from nkilib_src.nkilib.core.utils.kernel_assert import kernel_assert
+from nkilib.core.utils.kernel_assert import kernel_assert
 
 from test.integration.nkilib.core.moe.moe_cte.test_moe_cte_common import (
     generate_token_position_to_id_and_experts,

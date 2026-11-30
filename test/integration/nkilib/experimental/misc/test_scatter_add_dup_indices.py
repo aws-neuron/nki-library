@@ -24,8 +24,8 @@ indices sampled with replacement.
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.misc.scatter_add import scatter_add
-from nkilib_src.nkilib.experimental.misc.scatter_add_torch import scatter_add_torch_ref
+from nkilib.experimental.misc.scatter_add import scatter_add
+from nkilib.experimental.misc.scatter_add_torch import scatter_add_torch_ref
 
 from test.utils.common_dataclasses import CompilerArgs, Platforms
 from test.utils.pytest_parametrize import pytest_parametrize
@@ -50,13 +50,15 @@ def _output_tensors(kernel_input):
     return {"output": kernel_input["input.must_alias_input"]}
 
 
+_FAST = pytest.mark.fast
+
 PARAM_NAMES = "bs_slen, dim_size, src_rows, dtype"
 TEST_PARAMS = [
-    (16, 512, 64, nl.float32),  # all dups inside one <128-row tile
-    (16, 512, 64, nl.bfloat16),
+    pytest.param(16, 512, 64, nl.float32, marks=_FAST),  # all dups inside one <128-row tile
+    pytest.param(16, 512, 64, nl.bfloat16, marks=_FAST),
     (10, 256, 200, nl.float32),  # dups crossing the 128-row tile boundary
     (64, 1024, 512, nl.float32),
-    (128, 4096, 384, nl.float32),  # d_per_shard=2048 -> 4 PSUM column chunks, 3 full k tiles
+    pytest.param(128, 4096, 384, nl.float32, marks=_FAST),  # d_per_shard=2048 -> 4 PSUM column chunks, 3 full k tiles
     (4, 2048, 256, nl.bfloat16),  # extreme duplication: 256 src rows -> 4 destination rows
 ]
 
@@ -64,7 +66,6 @@ TEST_PARAMS = [
 @pytest_test_metadata(name="ScatterAddDupIndices")
 @pytest_marks(["scatter_add"])
 class TestScatterAddDupIndices:
-    @pytest.mark.fast
     @pytest_parametrize(PARAM_NAMES, TEST_PARAMS)
     def test_scatter_add_dup_indices(
         self,

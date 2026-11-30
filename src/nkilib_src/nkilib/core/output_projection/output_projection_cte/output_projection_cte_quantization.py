@@ -14,8 +14,6 @@
 
 """Quantized projection operations for output projection CTE kernel with FP8 and MX quantization."""
 
-from typing import List, Optional, Tuple
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -49,7 +47,7 @@ def perform_static_quantized_projection(
     attention_hbm: nl.NkiTensor,
     weight_hbm: nl.NkiTensor,
     output_hbm: nl.NkiTensor,
-    bias_hbm: Optional[nl.NkiTensor],
+    bias_hbm: nl.NkiTensor | None,
     input_scale_hbm: nl.NkiTensor,
     weight_scale_hbm: nl.NkiTensor,
     prg_id: int,
@@ -141,8 +139,8 @@ def perform_static_quantized_projection(
 def _process_quantized_batch_tile(
     attention_view: nl.NkiTensor,
     output_view: nl.NkiTensor,
-    w_sbuf_list: List[nl.NkiTensor],
-    bias_sbuf: Optional[nl.NkiTensor],
+    w_sbuf_list: list[nl.NkiTensor],
+    bias_sbuf: nl.NkiTensor | None,
     input_scale_sbuf: nl.NkiTensor,
     weight_scale_sbuf: nl.NkiTensor,
     s_block_idx: int,
@@ -172,14 +170,12 @@ def _process_quantized_batch_tile(
     curr_h_block_size = cfg.h_tile.get_tile_bound(h_block_idx)
     s_start = s_block_idx * cfg.s_tile.tile_size
 
-    # Step 1: Load attention tensors
     attention_sb = load_input_tensor_quantized(
         attention_view=attention_view,
         cfg=cfg,
         quant_config=quant_config,
     )
 
-    # Step 2: Quantize attention tensors
     quant_attention_sb = _quantize_attention_tensors(
         attention_sb=attention_sb,
         input_scale_sbuf=input_scale_sbuf,
@@ -202,7 +198,6 @@ def _process_quantized_batch_tile(
         quant_config=quant_config,
     )
 
-    # Step 4: Write results to output
     _write_results_to_output(
         result_sb=result_sb,
         output_view=output_view,
@@ -214,12 +209,12 @@ def _process_quantized_batch_tile(
 
 
 def _quantize_attention_tensors(
-    attention_sb: List[nl.NkiTensor],
+    attention_sb: list[nl.NkiTensor],
     input_scale_sbuf: nl.NkiTensor,
     curr_s_tile_size: int,
     cfg: TilingConfig,
     quant_config: QuantizationConfig,
-) -> List[nl.NkiTensor]:
+) -> list[nl.NkiTensor]:
     """
     Quantize loaded attention tensors to FP8.
 
@@ -273,17 +268,17 @@ def _quantize_attention_tensors(
 
 
 def _compute_matmul_dequantize(
-    quant_attention_sb: List[nl.NkiTensor],
-    w_sbuf_list: List[nl.NkiTensor],
-    bias_sbuf: Optional[nl.NkiTensor],
+    quant_attention_sb: list[nl.NkiTensor],
+    w_sbuf_list: list[nl.NkiTensor],
+    bias_sbuf: nl.NkiTensor | None,
     weight_scale_sbuf: nl.NkiTensor,
     s_block_idx: int,
     h_block_idx: int,
     curr_h_block_size: int,
-    attention_dtype,
+    attention_dtype: nl.DType,
     cfg: TilingConfig,
     quant_config: QuantizationConfig,
-) -> List[nl.NkiTensor]:
+) -> list[nl.NkiTensor]:
     """
     Compute matmul across heads and dequantize results.
 
@@ -386,7 +381,7 @@ def _compute_matmul_dequantize(
 
 
 def _write_results_to_output(
-    result_sb: List[nl.NkiTensor],
+    result_sb: list[nl.NkiTensor],
     output_view: nl.NkiTensor,
     s_start: int,
     s_block_idx: int,
@@ -466,7 +461,7 @@ def perform_row_quantized_projection(
     attention_hbm: nl.NkiTensor,
     weight_hbm: nl.NkiTensor,
     output_hbm: nl.NkiTensor,
-    bias_hbm: Optional[nl.NkiTensor],
+    bias_hbm: nl.NkiTensor | None,
     weight_scale_hbm: nl.NkiTensor,
     prg_id: int,
     cfg: TilingConfig,
@@ -508,10 +503,10 @@ def perform_row_quantized_projection(
         w_sbuf_list = load_quantized_weights(weight_view=weight_view, cfg=cfg, quant_config=quant_config)
 
         weight_row_scale_sbuf = load_row_weight_dequant_scales(
-            weight_scale_hbm,
-            h_start,
-            curr_h_block_size,
-            cfg.h_tile.tile_size,
+            weight_scale_hbm=weight_scale_hbm,
+            h_start=h_start,
+            curr_h_block_size=curr_h_block_size,
+            h_tile_size=cfg.h_tile.tile_size,
         )
 
         bias_sbuf = None
@@ -550,8 +545,8 @@ def perform_row_quantized_projection(
 def _process_row_quantized_batch_tile(
     attention_view: nl.NkiTensor,
     output_view: nl.NkiTensor,
-    w_sbuf_list: List[nl.NkiTensor],
-    bias_sbuf: Optional[nl.NkiTensor],
+    w_sbuf_list: list[nl.NkiTensor],
+    bias_sbuf: nl.NkiTensor | None,
     weight_row_scale_sbuf: nl.NkiTensor,
     s_block_idx: int,
     h_block_idx: int,
@@ -594,10 +589,10 @@ def _process_row_quantized_batch_tile(
 
     # Pre-allocate transposed buffers per original head
     # Double row: FP8 (nc_transpose path), non-double-row: bf16 (dma_transpose path)
-    xpose_dtype = quant_config.quant_data_type if quant_config.use_double_row else nl.bfloat16
+    transpose_dtype = quant_config.quant_data_type if quant_config.use_double_row else nl.bfloat16
     transposed_heads = []
     for head_idx in range(n_orig):
-        transposed_heads.append(nl.ndarray((d_orig, cfg.s_tile.tile_size), dtype=xpose_dtype, buffer=nl.sbuf))
+        transposed_heads.append(nl.ndarray((d_orig, cfg.s_tile.tile_size), dtype=transpose_dtype, buffer=nl.sbuf))
 
     for s_sub_idx in range(cfg.s_tile.subtile_dim_info.tile_count):
         curr_s_sub = cfg.s_tile.get_local_subtile_bound(s_block_idx, s_sub_idx)
@@ -652,7 +647,7 @@ def _process_row_quantized_batch_tile(
         if n_orig == cfg.n_size // 2:
             # D was split: n_orig heads, each [D_orig, S] -> split into [D, 2, S]
             for head_idx in range(n_orig):
-                packed_sb = nl.ndarray((cfg.d_size, 2, cfg.s_tile.tile_size), dtype=xpose_dtype, buffer=nl.sbuf)
+                packed_sb = nl.ndarray((cfg.d_size, 2, cfg.s_tile.tile_size), dtype=transpose_dtype, buffer=nl.sbuf)
                 nisa.dma_copy(
                     dst=packed_sb[: cfg.d_size, 0:1, : cfg.s_tile.tile_size],
                     src=transposed_heads[head_idx][: cfg.d_size, : cfg.s_tile.tile_size],
@@ -665,7 +660,7 @@ def _process_row_quantized_batch_tile(
         else:
             # N is even, pair heads: [D, S] + [D, S] -> [D, 2, S]
             for pair_idx in range(n_orig // 2):
-                packed_sb = nl.ndarray((cfg.d_size, 2, cfg.s_tile.tile_size), dtype=xpose_dtype, buffer=nl.sbuf)
+                packed_sb = nl.ndarray((cfg.d_size, 2, cfg.s_tile.tile_size), dtype=transpose_dtype, buffer=nl.sbuf)
                 nisa.dma_copy(
                     dst=packed_sb[: cfg.d_size, 0:1, : cfg.s_tile.tile_size],
                     src=transposed_heads[pair_idx * 2][: cfg.d_size, : cfg.s_tile.tile_size],
@@ -708,7 +703,7 @@ def _process_row_quantized_batch_tile(
 
 def _perform_input_row_quantization(
     input_sbuf: nl.NkiTensor,
-    quant_dtype,
+    quant_dtype: nl.DType,
 ) -> tuple:
     """Row-quantize input per token: absmax over free dim, scale, quantize.
 
@@ -763,18 +758,18 @@ def _perform_input_row_quantization(
 
 
 def _compute_row_matmul_dequantize(
-    quant_attention_sb: List[nl.NkiTensor],
-    w_sbuf_list: List[nl.NkiTensor],
-    bias_sbuf: Optional[nl.NkiTensor],
+    quant_attention_sb: list[nl.NkiTensor],
+    w_sbuf_list: list[nl.NkiTensor],
+    bias_sbuf: nl.NkiTensor | None,
     weight_row_scale_sbuf: nl.NkiTensor,
-    input_dequant_scale_sb: List[nl.NkiTensor],
+    input_dequant_scale_sb: list[list[nl.NkiTensor]],
     s_block_idx: int,
     h_block_idx: int,
     curr_h_block_size: int,
-    attention_dtype,
+    attention_dtype: nl.DType,
     cfg: TilingConfig,
     quant_config: QuantizationConfig,
-) -> List[nl.NkiTensor]:
+) -> list[nl.NkiTensor]:
     """Compute matmul across heads and apply two-step ROW dequant.
 
     After matmul accumulation:
@@ -907,9 +902,9 @@ def perform_mx_quantized_projection(
     attention_hbm: nl.NkiTensor,
     weight_hbm: nl.NkiTensor,
     output_hbm: nl.NkiTensor,
-    bias_hbm: Optional[nl.NkiTensor],
+    bias_hbm: nl.NkiTensor | None,
     weight_scale_hbm: nl.NkiTensor,
-    input_scale_hbm: Optional[nl.NkiTensor],
+    input_scale_hbm: nl.NkiTensor | None,
     prg_id: int,
     cfg: TilingConfig,
     quant_config: QuantizationConfig,
@@ -975,7 +970,9 @@ def perform_mx_quantized_projection(
         h_start = cfg.h_sharded_size * prg_id + h_block_idx * cfg.h_tile.tile_size
         weight_view = weight_hbm.slice(dim=1, start=h_start, end=h_start + curr_h_block_size)
 
-        w_sbuf_list = load_mx_quantized_weights(weight_view, quant_config.quant_data_type, cfg, quant_config)
+        w_sbuf_list = load_mx_quantized_weights(
+            weight_view=weight_view, weight_dtype=quant_config.quant_data_type, cfg=cfg, quant_config=quant_config
+        )
         if quant_config.compact_weight_scales:
             # block-128: load compact [D//128, H//128] and expand to
             # the dense MX hardware layout per d_tile.
@@ -1036,14 +1033,14 @@ def perform_mx_quantized_projection(
 def _process_mx_quantized_batch_tile(
     attention_view: nl.NkiTensor,
     output_view: nl.NkiTensor,
-    w_sbuf_list: List[nl.NkiTensor],
-    w_scale_sbuf_list: List[nl.NkiTensor],
-    bias_sbuf: Optional[nl.NkiTensor],
+    w_sbuf_list: list[nl.NkiTensor],
+    w_scale_sbuf_list: list[nl.NkiTensor],
+    bias_sbuf: nl.NkiTensor | None,
     s_block_idx: int,
     h_block_idx: int,
     cfg: TilingConfig,
     quant_config: QuantizationConfig,
-    input_scale_view: Optional[nl.NkiTensor] = None,
+    input_scale_view: nl.NkiTensor | None = None,
 ) -> None:
     """Process a single batch tile with MX quantization and matmul.
 
@@ -1077,10 +1074,14 @@ def _process_mx_quantized_batch_tile(
     # Step 1 & 2: Load and quantize attention (branched based on input format)
     if quant_config.input_quantized:
         # Pre-quantized path: load quantized input and scales directly
-        quant_attn_list, attn_scale_list, _ = load_mx_prequantized_input(attention_view, input_scale_view, cfg)
+        quant_attn_list, attn_scale_list, _ = load_mx_prequantized_input(
+            attention_view=attention_view, input_scale_view=input_scale_view, cfg=cfg
+        )
     else:
         # Online quantization path: load, transpose, then quantize
-        attn_sbuf_list, padded_s_tile_size = load_mx_input_interleaved(attention_view, cfg, quant_config)
+        attn_sbuf_list, padded_s_tile_size = load_mx_input_interleaved(
+            attention_view=attention_view, cfg=cfg, quant_config=quant_config
+        )
         quant_attn_list, attn_scale_list = _quantize_mx_attention_tensors(
             attn_sbuf_list=attn_sbuf_list,
             padded_s_tile_size=padded_s_tile_size,
@@ -1113,10 +1114,10 @@ def _process_mx_quantized_batch_tile(
 
 
 def _quantize_mx_attention_tensors(
-    attn_sbuf_list: List[nl.NkiTensor],
+    attn_sbuf_list: list[nl.NkiTensor],
     padded_s_tile_size: int,
     cfg: TilingConfig,
-) -> Tuple[List[nl.NkiTensor], List[nl.NkiTensor]]:
+) -> tuple[list[nl.NkiTensor], list[nl.NkiTensor]]:
     """Quantize attention tensors using nisa.quantize_mx.
 
     Args:
@@ -1151,17 +1152,17 @@ def _quantize_mx_attention_tensors(
 
 
 def _compute_mx_matmul(
-    quant_attn_list: List[nl.NkiTensor],
-    attn_scale_list: List[nl.NkiTensor],
-    w_sbuf_list: List[nl.NkiTensor],
-    w_scale_sbuf_list: List[nl.NkiTensor],
-    bias_sbuf: Optional[nl.NkiTensor],
+    quant_attn_list: list[nl.NkiTensor],
+    attn_scale_list: list[nl.NkiTensor],
+    w_sbuf_list: list[nl.NkiTensor],
+    w_scale_sbuf_list: list[nl.NkiTensor],
+    bias_sbuf: nl.NkiTensor | None,
     s_block_idx: int,
     h_block_idx: int,
     curr_h_block_size: int,
-    attention_dtype,
+    attention_dtype: nl.DType,
     cfg: TilingConfig,
-) -> List[nl.NkiTensor]:
+) -> list[nl.NkiTensor]:
     """Compute MX matmul across d_tiles and apply optional bias.
 
     Args:
@@ -1250,7 +1251,7 @@ def perform_static_mx_quantized_projection(
     attention_hbm: nl.NkiTensor,
     weight_hbm: nl.NkiTensor,
     output_hbm: nl.NkiTensor,
-    bias_hbm: Optional[nl.NkiTensor],
+    bias_hbm: nl.NkiTensor | None,
     input_scale_hbm: nl.NkiTensor,
     weight_scale_hbm: nl.NkiTensor,
     prg_id: int,
@@ -1307,7 +1308,9 @@ def perform_static_mx_quantized_projection(
 
         # Load pre-quantized weights as FP8
         weight_view = weight_hbm.slice(dim=1, start=h_start, end=h_start + curr_h_block_size)
-        w_sbuf_list = load_mx_quantized_weights(weight_view, nl.float8_e4m3fn, cfg, quant_config)
+        w_sbuf_list = load_mx_quantized_weights(
+            weight_view=weight_view, weight_dtype=nl.float8_e4m3fn, cfg=cfg, quant_config=quant_config
+        )
 
         bias_sbuf = None
         if bias_hbm != None:
@@ -1347,10 +1350,10 @@ def perform_static_mx_quantized_projection(
 def _process_static_mx_batch_tile(
     attention_view: nl.NkiTensor,
     output_view: nl.NkiTensor,
-    w_sbuf_list: List[nl.NkiTensor],
+    w_sbuf_list: list[nl.NkiTensor],
     w_scale_sbuf: nl.NkiTensor,
     attn_scale_sbuf: nl.NkiTensor,
-    bias_sbuf: Optional[nl.NkiTensor],
+    bias_sbuf: nl.NkiTensor | None,
     input_scale_sbuf: nl.NkiTensor,
     weight_scale_sbuf: nl.NkiTensor,
     zero_bias_sbuf: nl.NkiTensor,
@@ -1381,7 +1384,9 @@ def _process_static_mx_batch_tile(
     s_start = s_block_idx * cfg.s_tile.tile_size
 
     # Step 1: Load attention tensors using interleaved loader [D, _q_width, S] -> [D, S, _q_width]
-    attn_sbuf_list, padded_s_tile_size = load_mx_input_interleaved(attention_view, cfg, quant_config)
+    attn_sbuf_list, padded_s_tile_size = load_mx_input_interleaved(
+        attention_view=attention_view, cfg=cfg, quant_config=quant_config
+    )
 
     # Step 2: Quantize to FP8 and pack to x4 format
     quant_attn_list = _quantize_static_mx_attention(
@@ -1421,13 +1426,13 @@ def _process_static_mx_batch_tile(
 
 
 def _quantize_static_mx_attention(
-    attn_sbuf_list: List[nl.NkiTensor],
+    attn_sbuf_list: list[nl.NkiTensor],
     input_scale_sbuf: nl.NkiTensor,
     zero_bias_sbuf: nl.NkiTensor,
     padded_s_tile_size: int,
     cfg: TilingConfig,
     quant_config: QuantizationConfig,
-) -> List[nl.NkiTensor]:
+) -> list[nl.NkiTensor]:
     """
     Quantize attention to FP8 and pack to x4 format for static MX.
 
@@ -1493,11 +1498,11 @@ def _quantize_static_mx_attention(
 
 
 def _compute_static_mx_matmul(
-    quant_attn_list: List[nl.NkiTensor],
+    quant_attn_list: list[nl.NkiTensor],
     attn_scale_sbuf: nl.NkiTensor,
-    w_sbuf_list: List[nl.NkiTensor],
+    w_sbuf_list: list[nl.NkiTensor],
     w_scale_sbuf: nl.NkiTensor,
-    bias_sbuf: Optional[nl.NkiTensor],
+    bias_sbuf: nl.NkiTensor | None,
     weight_scale_sbuf: nl.NkiTensor,
     zero_bias_sbuf: nl.NkiTensor,
     s_block_idx: int,
@@ -1505,7 +1510,7 @@ def _compute_static_mx_matmul(
     curr_h_block_size: int,
     padded_s_tile_size: int,
     cfg: TilingConfig,
-) -> List[nl.NkiTensor]:
+) -> list[nl.NkiTensor]:
     """
     Compute MX matmul and dequantize with static scales.
 
@@ -1601,7 +1606,7 @@ def perform_row_mx_quantized_projection(
     attention_hbm: nl.NkiTensor,
     weight_hbm: nl.NkiTensor,
     output_hbm: nl.NkiTensor,
-    bias_hbm: Optional[nl.NkiTensor],
+    bias_hbm: nl.NkiTensor | None,
     input_scale_hbm: nl.NkiTensor,
     weight_scale_hbm: nl.NkiTensor,
     prg_id: int,
@@ -1641,14 +1646,16 @@ def perform_row_mx_quantized_projection(
 
         # Load FP8 weights (same loader as STATIC_MX)
         weight_view = weight_hbm.slice(dim=1, start=h_start, end=h_start + curr_h_block_size)
-        w_sbuf_list = load_mx_quantized_weights(weight_view, nl.float8_e4m3fn, cfg, quant_config)
+        w_sbuf_list = load_mx_quantized_weights(
+            weight_view=weight_view, weight_dtype=nl.float8_e4m3fn, cfg=cfg, quant_config=quant_config
+        )
 
         # Load per-row weight dequant scales for this h_block
         weight_row_scale_sbuf = load_row_weight_dequant_scales(
-            weight_scale_hbm,
-            h_start,
-            curr_h_block_size,
-            cfg.h_tile.tile_size,
+            weight_scale_hbm=weight_scale_hbm,
+            h_start=h_start,
+            curr_h_block_size=curr_h_block_size,
+            h_tile_size=cfg.h_tile.tile_size,
         )
 
         bias_sbuf = None
@@ -1685,9 +1692,9 @@ def perform_row_mx_quantized_projection(
 def _process_row_mx_batch_tile(
     attention_view: nl.NkiTensor,
     output_view: nl.NkiTensor,
-    w_sbuf_list: List[nl.NkiTensor],
+    w_sbuf_list: list[nl.NkiTensor],
     w_scale_sbuf: nl.NkiTensor,
-    bias_sbuf: Optional[nl.NkiTensor],
+    bias_sbuf: nl.NkiTensor | None,
     weight_row_scale_sbuf: nl.NkiTensor,
     s_block_idx: int,
     h_block_idx: int,
@@ -1715,7 +1722,9 @@ def _process_row_mx_batch_tile(
     s_start = s_block_idx * cfg.s_tile.tile_size
 
     # Step 1: Load and transpose attention for MX quantization
-    attn_sbuf_list, padded_s_tile_size = load_mx_input_interleaved(attention_view, cfg, quant_config)
+    attn_sbuf_list, padded_s_tile_size = load_mx_input_interleaved(
+        attention_view=attention_view, cfg=cfg, quant_config=quant_config
+    )
 
     # Step 2: Quantize attention using quantize_mx (real MX scales)
     quant_attn_list, attn_scale_list = _quantize_mx_attention_tensors(
@@ -1751,18 +1760,18 @@ def _process_row_mx_batch_tile(
 
 
 def _compute_row_mx_matmul(
-    quant_attn_list: List[nl.NkiTensor],
-    attn_scale_list: List[nl.NkiTensor],
-    w_sbuf_list: List[nl.NkiTensor],
+    quant_attn_list: list[nl.NkiTensor],
+    attn_scale_list: list[nl.NkiTensor],
+    w_sbuf_list: list[nl.NkiTensor],
     w_scale_sbuf: nl.NkiTensor,
-    bias_sbuf: Optional[nl.NkiTensor],
+    bias_sbuf: nl.NkiTensor | None,
     weight_row_scale_sbuf: nl.NkiTensor,
     s_block_idx: int,
     h_block_idx: int,
     curr_h_block_size: int,
     padded_s_tile_size: int,
     cfg: TilingConfig,
-) -> List[nl.NkiTensor]:
+) -> list[nl.NkiTensor]:
     """Compute MX matmul with FP8 x4 weights and per-row weight dequant.
 
     Matmul uses nc_matmul_mx with real attention MX scales and constant 127
@@ -1841,7 +1850,6 @@ def _compute_row_mx_matmul(
                 op=nl.multiply,
             )
 
-            # Add bias if present
             if bias_sbuf != None:
                 nisa.tensor_tensor(
                     dst=dst_tile,

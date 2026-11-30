@@ -23,15 +23,15 @@ import neuron_dtypes as dt
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.utils.common_types import (
     ActFnType,
     ComputationMode,
     MLPGateUpWeightLayout,
     NormType,
     QuantizationType,
 )
-from nkilib_src.nkilib.experimental.deepseekv32_mlp import mlp_deepseek_mx
-from nkilib_src.nkilib.experimental.deepseekv32_mlp.mlp_deepseek_mx_torch import (
+from nkilib.experimental.deepseekv32_mlp import mlp_deepseek_mx
+from nkilib.experimental.deepseekv32_mlp.mlp_deepseek_mx_torch import (
     mlp_deepseek_mx_torch_ref,
 )
 

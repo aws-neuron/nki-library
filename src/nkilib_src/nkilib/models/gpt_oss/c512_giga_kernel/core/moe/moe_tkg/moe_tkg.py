@@ -83,9 +83,13 @@ def moe_tkg(
     block_size: int = None,
     input_dequant_scale: Optional[nl.NkiTensor] = None,
     all_to_all_v_strategy: MoEAllToAllVStrategy = MoEAllToAllVStrategy.DISABLED,
+    prequant_packed_affinity: bool = False,
+    expert_affinities_col_offset: int = 0,
+    expert_affinities_packed_expert_major: int = 0,
     output_layout: MoEBlockIOLayout = MoEBlockIOLayout.B_S_H,
     output: Optional[nl.NkiTensor] = None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
+    routed_token_counter: Optional[nl.NkiTensor] = None,
 ) -> nl.NkiTensor:
     """
     Mixture of Experts (MoE) MLP token generation kernel.
@@ -245,6 +249,8 @@ def moe_tkg(
             io_dtype=expert_affinities.dtype,
             mask_unselected_experts=mask_unselected_experts,
             output_in_sbuf=not is_all_expert_dynamic,
+            affinity_col_offset=expert_affinities_col_offset,
+            affinity_packed_expert_major=expert_affinities_packed_expert_major,
         )
     else:
         masked_expert_affinities = expert_affinities
@@ -258,6 +264,7 @@ def moe_tkg(
         is_all_expert_dynamic=is_all_expert_dynamic,
         all_to_all_v_strategy=all_to_all_v_strategy,
         block_size=block_size,
+        prequant_packed_affinity=prequant_packed_affinity,
     )
 
     # Default output_dtype to hidden_input.dtype when hidden_input is not quantized, and bf16 when hidden_input is quantized.
@@ -353,7 +360,7 @@ def moe_tkg(
     # Dispatch to expert MLP implementation
     if is_all_expert:
         if is_mx_kernel:
-            _all_expert_moe_tkg_mx(mlp_params, output, output_t_offset=0)
+            _all_expert_moe_tkg_mx(mlp_params, output, output_t_offset=0, routed_token_counter=routed_token_counter)
         else:
             _all_expert_moe_tkg(mlp_params, output)
     else:

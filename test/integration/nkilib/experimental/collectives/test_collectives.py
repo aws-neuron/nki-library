@@ -20,14 +20,14 @@ from typing import final
 import numpy as np
 import pytest
 from nki.collectives import ReplicaGroup
-from nkilib_src.nkilib.experimental.collectives.batch_shard import (
+from nkilib.experimental.collectives.batch_shard import (
     AttnQBatchShardLayout,
     attn_q_batch_shard,
 )
-from nkilib_src.nkilib.experimental.collectives.batch_shard_torch import (
+from nkilib.experimental.collectives.batch_shard_torch import (
     attn_q_batch_shard_torch_ref,
 )
-from nkilib_src.nkilib.experimental.collectives.collectives import (
+from nkilib.experimental.collectives.collectives import (
     all_gather_hbm_kernel,
     all_reduce_hbm_kernel,
     all_to_all_hbm_kernel,
@@ -35,7 +35,7 @@ from nkilib_src.nkilib.experimental.collectives.collectives import (
     rank_id_kernel,
     reduce_scatter_hbm_kernel,
 )
-from nkilib_src.nkilib.experimental.collectives.collectives_torch import (
+from nkilib.experimental.collectives.collectives_torch import (
     all_gather_hbm_torch_ref,
     all_reduce_hbm_torch_ref,
     all_to_all_hbm_torch_ref,
@@ -66,10 +66,9 @@ _RANKS_LNC_ABBREVS = {"collective_ranks": "ranks", "logical_nc_config": "lnc"}
 @pytest_test_metadata(name="Collectives")
 @pytest_marks(["collectives"])
 @final
-@pytest.mark.skip_simulation
 @pytest.mark.high_rank
 class TestCollectives:
-    """Test collective operations on multi-chip hardware."""
+    """Test fixed-size collective operations and rank IDs."""
 
     @pytest.mark.fast
     @pytest_parametrize(RANKS_LNC_PARAM_NAMES, RANKS_LNC_2RANK, abbrevs=_RANKS_LNC_ABBREVS)
@@ -162,14 +161,14 @@ class TestCollectives:
     def test_all_to_all(
         self, test_manager: Orchestrator, platform_target: Platforms, collective_ranks: int, logical_nc_config: int
     ):
-        """Test all_to_all (same input all ranks)."""
+        """Test all_to_all with per-rank inputs, so each chunk shows which rank sent it."""
         np.random.seed(42)
         H, W = 128 * collective_ranks, 512
-        x_in = np.random.randn(H, W).astype(np.float32)
+        x_global = np.random.randn(collective_ranks, H, W).astype(np.float32)
         replica_group = ReplicaGroup([list(range(collective_ranks))])
 
         def create_inputs(rank_id: int):
-            return {"input": x_in, "replica_group": replica_group}
+            return {"input": x_global[rank_id], "replica_group": replica_group}
 
         CollectiveUnitTestFramework(
             test_manager=test_manager,
@@ -240,7 +239,13 @@ class TestCollectives:
             atol=1e-3,
         )
 
-    @pytest.mark.fast
+    # One case per layout covers the branches: the other two input-rank and layout pairings add none.
+    @pytest.mark.fast(
+        cases=[
+            {"use_input_rank": False, "layout": AttnQBatchShardLayout.NBSd},
+            {"use_input_rank": True, "layout": AttnQBatchShardLayout.dBnS},
+        ]
+    )
     @pytest.mark.parametrize("layout", [AttnQBatchShardLayout.NBSd, AttnQBatchShardLayout.dBnS], ids=["NBSd", "dBnS"])
     @pytest.mark.parametrize("use_input_rank", [False, True], ids=["ncc_rank", "input_rank"])
     @pytest.mark.parametrize(

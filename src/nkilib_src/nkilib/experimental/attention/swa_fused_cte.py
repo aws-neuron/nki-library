@@ -72,7 +72,7 @@ def _h_tile_size(H, ht):
 
 
 def _log2_int(n):
-    """log2 of a power-of-2 int, in pure Python (parser-safe; avoids method calls on traced args)."""
+    """log2 of a power-of-2 int, in pure Python."""
     s = 0
     while n > 1:
         n //= 2

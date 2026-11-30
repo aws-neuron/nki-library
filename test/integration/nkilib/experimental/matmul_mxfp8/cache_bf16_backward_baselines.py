@@ -59,53 +59,16 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.abspath(os.path.join(SCRIPT_DIR, "../../../../..")))
+from test.utils.profiler_tables import read_profile_summary  # noqa: E402
+
 DEFAULT_CACHE = os.path.join(SCRIPT_DIR, "bf16_backward_baseline_cache.json")
 DEFAULT_MODEL_CONFIG = os.path.join(SCRIPT_DIR, "qwen3_235B-A22B.json")
 WORK_DIR = os.path.join(SCRIPT_DIR, "bf16_backward_baseline_work")
-
-# Opcodes that are setup/teardown -- everything else is considered work.
-# Copied from test/utils/metrics_collector.py MetricsCollector._SETUP_OPCODES
-_SETUP_OPCODES = {
-    "NOP",
-    "SET_ORDERING_MODE",
-    "EVENT_SEMAPHORE",
-    "EVENT_SEMAPHORE_RANGE_CLEAR",
-    "NOTIFY",
-    "COMPARE_BRANCH",
-    "DRAIN",
-    "WRITE",
-    "TENSOR_LOAD",
-}
-
-
-def _compute_active_inference_time(profiler_data: dict) -> float:
-    """Compute active inference time excluding setup/teardown opcodes, including DMA.
-
-    Copied from test/utils/metrics_collector.py MetricsCollector._compute_active_inference_time
-    """
-    min_ts, max_ts = float("inf"), 0
-
-    for inst in profiler_data.get("instruction", []):
-        if inst.get("opcode") not in _SETUP_OPCODES:
-            ts = inst.get("timestamp", 0)
-            dur = inst.get("duration", 0)
-            min_ts = min(min_ts, ts)
-            max_ts = max(max_ts, ts + dur)
-
-    for dma in profiler_data.get("dma", []):
-        if dma.get("semaphore_id") == "-1":
-            continue
-        ts = dma.get("timestamp", 0)
-        dur = dma.get("duration", 0)
-        min_ts = min(min_ts, ts)
-        max_ts = max(max_ts, ts + dur)
-
-    if min_ts == float("inf"):
-        return -1.0
-    return (max_ts - min_ts) * 1e-9  # ns -> seconds
 
 
 def load_json(path):
@@ -231,7 +194,7 @@ def _profile_neff(key, neff_path):
     os.makedirs(profile_dir, exist_ok=True)
 
     ntff_path = os.path.join(profile_dir, "profile.ntff")
-    detailed_json_path = os.path.join(profile_dir, "ntff_detailed.json")
+    parquet_dir = tempfile.mkdtemp(prefix="profiler_db_", dir=profile_dir)
     env = {**os.environ, "NEURON_RT_VISIBLE_CORES": "0", "NEURON_RT_NUM_CORES": "1"}
 
     # Capture
@@ -251,30 +214,8 @@ def _profile_neff(key, neff_path):
             break
         time.sleep(1)
 
-    # Summary JSON
+    # One Parquet export supplies summary metrics and active inference time.
     r = subprocess.run(
-        ["neuron-explorer", "view", "-n", neff_path, "-s", ntff_path, "--output-format=summary-json"],
-        capture_output=True,
-        text=True,
-        timeout=300,
-        env=env,
-    )
-    if r.returncode != 0 or not r.stdout.strip():
-        print(f"  Summary view failed: {r.stderr[:200]}")
-        return None
-
-    try:
-        summary = next(iter(json.loads(r.stdout).values()), {})
-    except Exception as e:
-        print(f"  Summary parse failed: {e}")
-        return None
-
-    infer_sec = summary.get("total_time", -1)
-    mbu_raw = summary.get("mbu_estimated_percent", -1)
-    mfu_raw = summary.get("mfu_estimated_percent", -1)
-
-    # Detailed JSON (for active inference time)
-    subprocess.run(
         [
             "neuron-explorer",
             "view",
@@ -282,21 +223,31 @@ def _profile_neff(key, neff_path):
             neff_path,
             "-s",
             ntff_path,
-            "--output-format=json",
-            f"--output-file={detailed_json_path}",
+            "--output-format=parquet",
+            f"--output-file={parquet_dir}",
+            "--ingest-only",
         ],
         capture_output=True,
+        text=True,
         timeout=300,
         env=env,
     )
+    if r.returncode != 0:
+        print(f"  Parquet view failed: {r.stderr[:200]}")
+        return None
 
-    active_infer_sec = -1.0
-    if os.path.exists(detailed_json_path):
-        try:
-            with open(detailed_json_path, "r") as f:
-                active_infer_sec = _compute_active_inference_time(json.load(f))
-        except Exception as e:
-            print(f"  Active inference time parse failed: {e}")
+    try:
+        summary = read_profile_summary(parquet_dir)
+    except Exception as e:
+        print(f"  Summary parse failed: {e}")
+        return None
+
+    infer_sec = summary.get("total_time", -1)
+    mbu_raw = summary.get("mbu_estimated_percent", -1)
+    mfu_raw = summary.get("mfu_estimated_percent", -1)
+    active_infer_sec = summary.get("total_exec_time")
+    if active_infer_sec is None or active_infer_sec <= 0:
+        active_infer_sec = -1.0
 
     return {
         "inference_time": float(infer_sec) if infer_sec and infer_sec > 0 else -1.0,

@@ -17,8 +17,8 @@ import neuron_dtypes as dt
 import nki.language as nl
 import numpy as np
 import torch
-from nkilib_src.nkilib.core.subkernels.norm_torch_dispatch import norm_name2func_torch as _norm_name2func_torch_src
-from nkilib_src.nkilib.core.utils.common_types import ActFnType, DtypeMode, NormType
+from nkilib.core.subkernels.norm_torch_dispatch import norm_name2func_torch as _norm_name2func_torch_src
+from nkilib.core.utils.common_types import ActFnType, DtypeMode, NormType
 from scipy.special import erf, expit
 
 from test.utils.common_dataclasses import Platforms

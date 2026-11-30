@@ -14,22 +14,23 @@
 
 """Utility functions for max reduction operations including folded loading and reduction helpers."""
 
-import math
-from typing import List, Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
+from ..._deprecation import deprecated
 from ..utils.kernel_assert import kernel_assert
+from ..utils.kernel_helpers import div_ceil
+from ..utils.kernel_helpers import reduce as _reduce
 
 
-def reduce(op: str = 'mul', input_list: Optional[List] = None, initial_value=None):
+@deprecated(since="2.34", use_instead="nkilib.core.utils.kernel_helpers.reduce")
+def reduce(op: str = 'mul', input_list: list[int] | tuple[int, ...] | None = None, initial_value: int | None = None):
     """
     Apply reduction operation over a list of values.
 
     Args:
         op (str): Operation to apply ('mul', 'add', 'max', 'min')
-        input_list (Optional[List]): List of values to reduce
+        input_list (list[int] | tuple[int, ...] | None): Values to reduce
         initial_value: Starting value for reduction
 
     Returns:
@@ -39,20 +40,7 @@ def reduce(op: str = 'mul', input_list: Optional[List] = None, initial_value=Non
         - Supports multiplication, addition, max, and min operations
         - Requires both input_list and initial_value to be set
     """
-    supported_ops = ['mul', 'add', 'max', 'min']
-    kernel_assert(initial_value != None, "initial_value must be set")
-    kernel_assert(input_list != None, "input_list must be set")
-    kernel_assert(op in supported_ops, f"only ops in {supported_ops} are supported, got {op}")
-    for element in input_list:
-        if op == 'mul':
-            initial_value = initial_value * element
-        elif op == 'add':
-            initial_value = initial_value + element
-        elif op == 'min':
-            initial_value = min(initial_value, element)
-        elif op == 'max':  # pragma: no branch - op validated in supported_ops; only 'max' can reach here
-            initial_value = max(initial_value, element)
-    return initial_value
+    return _reduce(op=op, input=input_list, initial_value=initial_value)
 
 
 def predicated_folded_load(
@@ -61,10 +49,10 @@ def predicated_folded_load(
     program_id: int = 0,
     n_programs: int = 1,
     fill_value: float = -9948.0,
-    data_sb: Optional[nl.NkiTensor] = None,
-    batch_start: Optional[int] = None,
-    batch_end: Optional[int] = None,
-) -> Optional[nl.NkiTensor]:
+    data_sb: nl.NkiTensor | None = None,
+    batch_start: int | None = None,
+    batch_end: int | None = None,
+) -> nl.NkiTensor | None:
     """
     Reshape and load HBM tensor with folding along free dimension into SBUF.
 
@@ -93,13 +81,13 @@ def predicated_folded_load(
         - Uses predicated load for non-divisible case
         - Validates that b_local * fold_factor <= partition dimension limit
     """
-    kernel_assert(len(data_hbm.shape) == 2, "Expected input tensor to have shape [B, N]")
+    kernel_assert(len(data_hbm.shape) == 2, f"Expected input tensor to have shape [B, N] ({len(data_hbm.shape)=})")
     batch_size, n = data_hbm.shape
 
     batch_start = batch_start if batch_start != None else 0
     batch_end = batch_end if batch_end != None else batch_size
     batch_size_in_range = batch_end - batch_start
-    batch_size_sharded = (batch_size_in_range + n_programs - 1) // n_programs
+    batch_size_sharded = div_ceil(batch_size_in_range, n_programs)
     batch_line_offset = batch_start + program_id * batch_size_sharded
 
     P_MAX = nl.tile_size.pmax
@@ -108,7 +96,7 @@ def predicated_folded_load(
         f"fold_factor x max local batch size ({batch_size_sharded}) exceeds tile limit {P_MAX}",
     )
 
-    n_folded = math.ceil(n / fold_factor)
+    n_folded = div_ceil(n, fold_factor)
 
     return_out = False
     if data_sb == None:
@@ -166,10 +154,10 @@ def unfolded_store(
     fold_factor: int,
     program_id: int = 0,
     n_programs: int = 1,
-    batch_start: Optional[int] = None,
-    batch_end: Optional[int] = None,
-    dst_batch_start: Optional[int] = None,
-    dst_batch_end: Optional[int] = None,
+    batch_start: int | None = None,
+    batch_end: int | None = None,
+    dst_batch_start: int | None = None,
+    dst_batch_end: int | None = None,
 ) -> None:
     """
     Store local SBUF tensor back to HBM, reversing predicated_folded_load.
@@ -191,7 +179,7 @@ def unfolded_store(
         dst_batch_end (Optional[int]): End offset along batch dim of data_hbm to write to.
             Defaults to batch_end (same range as load).
     """
-    kernel_assert(len(data_hbm.shape) == 2, "Expected HBM tensor shape [B, N]")
+    kernel_assert(len(data_hbm.shape) == 2, f"Expected HBM tensor shape [B, N] ({len(data_hbm.shape)=})")
     batch_size, n = data_hbm.shape
     n_folded = sbuf.shape[1]
 
@@ -199,7 +187,7 @@ def unfolded_store(
     batch_start = batch_start if batch_start != None else 0
     batch_end = batch_end if batch_end != None else batch_size
     batch_size_in_range = batch_end - batch_start
-    batch_size_sharded = (batch_size_in_range + n_programs - 1) // n_programs
+    batch_size_sharded = div_ceil(batch_size_in_range, n_programs)
 
     # HBM destination: where to write in data_hbm
     dst_batch_start = dst_batch_start if dst_batch_start != None else batch_start

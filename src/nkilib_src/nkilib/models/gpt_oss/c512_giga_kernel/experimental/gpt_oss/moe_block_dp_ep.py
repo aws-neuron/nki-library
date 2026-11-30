@@ -54,6 +54,7 @@ from ...core.utils.common_types import (
     ExpertAffinityScaleMode,
     RouterActFnType,
 )
+from ...core.utils.dma_names import dma_name
 
 
 @nki.jit
@@ -108,9 +109,9 @@ def moe_block_dp_ep_kernel(
 
     # ── Dispatch: AllGather[EP] the SP token shards -> full [T, H] on every rank.
     # (name= required on collective src/dst: NCC_IBIR440 DRAM allocation failure.)
-    ag_src = nl.ndarray((T_shard, H), dtype=dtype, buffer=nl.private_hbm, name="ag_src")
-    ag_dst = nl.ndarray((T, H), dtype=dtype, buffer=nl.private_hbm, name="ag_dst")
-    nisa.dma_copy(dst=ag_src, src=inp_shard)
+    ag_src = nl.ndarray((T_shard, H), dtype=dtype, buffer=nl.shared_hbm, name="ag_src")
+    ag_dst = nl.ndarray((T, H), dtype=dtype, buffer=nl.shared_hbm, name="ag_dst")
+    nisa.dma_copy(dst=ag_src, src=inp_shard, name=dma_name("moe_ep_allgather_src_store"))
     ncc.all_gather(dsts=[ag_dst], srcs=[ag_src], replica_group=replica_group, collective_dim=0)
 
     # moe_block_tkg wants [B, S, H]; feed the gathered tokens as B=1, S=T.
@@ -146,10 +147,10 @@ def moe_block_dp_ep_kernel(
 
     # ── Combine: ReduceScatter[EP] sums per-expert partials across ranks and
     # re-shards over tokens -> [T // num_ranks, H] on each rank (SP layout).
-    rs_src = nl.ndarray((T, H), dtype=expert_out.dtype, buffer=nl.private_hbm, name="rs_src")
-    rs_dst = nl.ndarray((T_shard, H), dtype=expert_out.dtype, buffer=nl.private_hbm, name="rs_dst")
+    rs_src = nl.ndarray((T, H), dtype=expert_out.dtype, buffer=nl.shared_hbm, name="rs_src")
+    rs_dst = nl.ndarray((T_shard, H), dtype=expert_out.dtype, buffer=nl.shared_hbm, name="rs_dst")
     out = nl.ndarray((T_shard, H), dtype=expert_out.dtype, buffer=nl.shared_hbm)
-    nisa.dma_copy(dst=rs_src, src=expert_out)
+    nisa.dma_copy(dst=rs_src, src=expert_out, name=dma_name("moe_ep_reduce_scatter_src_store"))
     ncc.reduce_scatter(dsts=[rs_dst], srcs=[rs_src], op=nl.add, replica_group=replica_group, collective_dim=0)
-    nisa.dma_copy(dst=out, src=rs_dst)
+    nisa.dma_copy(dst=out, src=rs_dst, name=dma_name("moe_ep_reduce_scatter_result_load"))
     return out

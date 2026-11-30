@@ -25,13 +25,13 @@ from typing import Any, NotRequired, TypedDict
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_generic_kernel
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import (
+from nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_generic_kernel
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import (
     MatmulMxfp8KernelConfig,
     _generate_autotune_candidates,
 )
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import matmul_mxfp8_torch_ref
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import TensorOrientation
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import matmul_mxfp8_torch_ref
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import TensorOrientation
 
 from test.integration.nkilib.experimental.matmul_mxfp8 import config_helper, constants
 from test.integration.nkilib.experimental.matmul_mxfp8.test_matmul_mxfp8_generic_kernel import (

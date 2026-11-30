@@ -16,17 +16,19 @@ from dataclasses import dataclass, fields
 from functools import cache
 
 import nki.language as nl
+import nkilib.core.attention.attention_tkg_utils as _tkg_utils_module
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.core.attention.attention_tkg import INACTIVE_BLOCK_IDX
-from nkilib_src.nkilib.core.attention.attention_tkg_utils import (
+from nkilib.core.attention.attention_tkg import INACTIVE_BLOCK_IDX
+from nkilib.core.attention.attention_tkg_utils import (
     AttnTKGConfig,
     get_total_n_prgs,
     is_batch_sharded,
+    is_qk_swapped,
     uses_batch_tiling,
 )
-from nkilib_src.nkilib.core.utils.kernel_helpers import div_ceil
+from nkilib.core.utils.kernel_helpers import div_ceil
 
 
 @dataclass
@@ -329,3 +331,75 @@ def test_get_total_n_prgs_unsharded_returns_one():
     # lnc=2 but neither batch- nor s_prior-sharded returns 1.
     assert not is_batch_sharded(1, 1, 1, 128, _P_MAX)
     assert get_total_n_prgs(1, 1, 1, 128, lnc=2, p_max=_P_MAX) == 1
+
+
+@pytest.mark.fast
+def test_is_qk_swapped_no_swap_env_disabled():
+    """_ATTN_TKG_NO_SWAP forces the non-swap path even when every other condition passes."""
+    original = _tkg_utils_module._ATTN_TKG_NO_SWAP
+    _tkg_utils_module._ATTN_TKG_NO_SWAP = True
+    try:
+        result = is_qk_swapped(
+            bs=16,
+            q_head=8,
+            d_head=128,
+            s_active=1,
+            curr_sprior=4096,
+            lnc=1,
+            p_max=_P_MAX,
+            is_block_kv=True,
+            is_2byte_kv=True,
+            fp8_packed=False,
+            fuse_rope=False,
+            kv_heads=1,
+        )
+        assert result is False
+    finally:
+        _tkg_utils_module._ATTN_TKG_NO_SWAP = original
+
+
+@pytest.mark.fast
+def test_is_qk_swapped_s_active_qh_exceeds_p_max():
+    """s_active * q_head_per_kv > p_max (Q tiling) is rejected.
+
+    s_active_qh = 256 > p_max; every earlier guard passes.
+    """
+    result = is_qk_swapped(
+        bs=16,
+        q_head=256,
+        d_head=64,
+        s_active=1,
+        curr_sprior=4096,
+        lnc=1,
+        p_max=_P_MAX,
+        is_block_kv=True,
+        is_2byte_kv=True,
+        fp8_packed=False,
+        fuse_rope=False,
+        kv_heads=1,
+    )
+    assert result is False
+
+
+@pytest.mark.fast
+def test_is_qk_swapped_last_fa_tile_misaligned():
+    """A last FA tile that is not a multiple of the evict unit is rejected.
+
+    d_head=64 gives evict_unit = 2 * p_max = 256, and the single FA tile of
+    3456 leaves a remainder of 128. Every earlier guard passes.
+    """
+    result = is_qk_swapped(
+        bs=16,
+        q_head=8,
+        d_head=64,
+        s_active=1,
+        curr_sprior=3456,
+        lnc=1,
+        p_max=_P_MAX,
+        is_block_kv=True,
+        is_2byte_kv=True,
+        fp8_packed=False,
+        fuse_rope=False,
+        kv_heads=1,
+    )
+    assert result is False

@@ -184,6 +184,21 @@ def _has_fast_in_pytest_params(tree: ast.Module) -> bool:
     return False
 
 
+def _has_fast_mark_constant(tree: ast.Module) -> bool:
+    """
+    Check if a module-level name holds pytest.mark.fast, for marks that tests apply through the name.
+
+    Handles:
+    - FAST_AUTO_ALLOC_ONLY = pytest.mark.fast(cases=[...])
+    - FAST_MARKS = [pytest.mark.fast, ...]
+    """
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            if _marks_value_contains_fast(node.value):
+                return True
+    return False
+
+
 def _extract_fast_marker_info(file_info: ParsedFileInfo) -> dict:
     """
     Extract information about @fast markers in a test file.
@@ -193,6 +208,7 @@ def _extract_fast_marker_info(file_info: ParsedFileInfo) -> dict:
     - has_fast_method: True if any test_* method has @fast decorator
     - has_fast_in_metadata: True if any @pytest_marks has 'fast'
     - has_fast_param: True if any pytest.param() has marks=pytest.mark.fast
+    - has_fast_constant: True if a module-level name holds pytest.mark.fast
     - test_class_names: Set of test class names found
     - test_method_names: Set of test method names found
     """
@@ -201,6 +217,7 @@ def _extract_fast_marker_info(file_info: ParsedFileInfo) -> dict:
         "has_fast_method": False,
         "has_fast_in_metadata": False,
         "has_fast_param": False,
+        "has_fast_constant": False,
         "test_class_names": set(),
         "test_method_names": set(),
     }
@@ -233,9 +250,11 @@ def _extract_fast_marker_info(file_info: ParsedFileInfo) -> dict:
         if _has_fast_marker(test_func.decorator_list):
             result["has_fast_method"] = True
 
-    # Check for pytest.param(..., marks=pytest.mark.fast) anywhere in the file
+    # Check for pytest.param(..., marks=pytest.mark.fast) anywhere in the file,
+    # and for a fast mark kept in a module-level name
     if file_info.tree is not None:
         result["has_fast_param"] = _has_fast_in_pytest_params(file_info.tree)
+        result["has_fast_constant"] = _has_fast_mark_constant(file_info.tree)
 
     return result
 
@@ -250,6 +269,8 @@ def test_all_integration_test_files_have_fast_marker():
     - Method-level annotation: @pytest.mark.fast on a test_* method
     - Class-level annotation: @pytest.mark.fast on a Test* class
     - Metadata annotation: 'fast' in @pytest_marks decorator
+    - Parametrize entries: pytest.param(..., marks=pytest.mark.fast)
+    - A module-level name holding pytest.mark.fast that the tests apply
 
     The test will report ALL missing files rather than failing on the first one,
     allowing developers to fix all issues in a single pass.
@@ -279,7 +300,11 @@ def test_all_integration_test_files_have_fast_marker():
         info = _extract_fast_marker_info(file_info)
 
         has_fast = (
-            info["has_fast_class"] or info["has_fast_method"] or info["has_fast_in_metadata"] or info["has_fast_param"]
+            info["has_fast_class"]
+            or info["has_fast_method"]
+            or info["has_fast_in_metadata"]
+            or info["has_fast_param"]
+            or info["has_fast_constant"]
         )
 
         if not has_fast:
@@ -299,3 +324,14 @@ def test_all_integration_test_files_have_fast_marker():
 
     # Report success
     print(f"\n✓ All {len(test_files)} test files in integration/nkilib/core have @pytest.mark.fast annotations")
+
+
+def test_a_module_level_fast_mark_counts():
+    """A fast mark kept in a module-level name, as fast(cases=...) constants are, counts as the file's fast test."""
+    for source in [
+        'import pytest\n\nAUTO_ONLY = pytest.mark.fast(cases=[{"use_auto_alloc": True}])\n',
+        "import pytest\n\nMARKS: list = [pytest.mark.fast, pytest.mark.slow]\n",
+    ]:
+        assert _has_fast_mark_constant(ast.parse(source)), source
+    assert not _has_fast_mark_constant(ast.parse("import pytest\n\nSLOW = pytest.mark.slow\n"))
+    assert not _has_fast_mark_constant(ast.parse("import pytest\n\n\ndef helper():\n    fast = pytest.mark.fast\n"))

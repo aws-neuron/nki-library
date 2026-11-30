@@ -20,11 +20,11 @@ import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.subkernels.permute_routed_tokens import (
+from nkilib.experimental.subkernels.permute_routed_tokens import (
     _SUPPORTED_HIDDEN_DTYPES,
     permute_routed_tokens,
 )
-from nkilib_src.nkilib.experimental.subkernels.permute_routed_tokens_torch import permute_routed_tokens_torch_ref
+from nkilib.experimental.subkernels.permute_routed_tokens_torch import permute_routed_tokens_torch_ref
 
 from test.utils.common_dataclasses import CompilerArgs, InferenceArgs, Platforms
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
@@ -141,24 +141,30 @@ PERMUTE_ROUTED_TOKENS_BF16_E5M2_PARAMS = [
     (2, 16, 1024, 2, 8,  nl.bfloat16),
     (2, 8,  1024, 4, 16, nl.bfloat16),
     (2, 16, 1024, 4, 32, nl.bfloat16),
-    (2, 32, 1024, 4, 16, nl.bfloat16),
-    (2, 1,  5120, 8, 256, nl.bfloat16),
+    pytest.param(2, 32, 1024, 4, 16, nl.bfloat16, marks=[
+        pytest.mark.fast,
+        pytest.mark.keep_fast(
+            reason="only fast row at T*K = pmax: 128-partition tiles and a Tensor Engine transpose "
+            "at its 128-wide limit"
+        ),
+    ]),
+    pytest.param(2, 1,  5120, 8, 256, nl.bfloat16, marks=pytest.mark.fast),
     # fp8 non-FN hidden states (supported on Trn2 and Trn3)
-    (2, 8,  1024, 1, 16, nl.float8_e4m3),
+    pytest.param(2, 8,  1024, 1, 16, nl.float8_e4m3, marks=pytest.mark.fast),
     (2, 32, 1024, 1, 16, nl.float8_e4m3),
-    (2, 8,  1024, 1, 16, nl.float8_e5m2),
+    pytest.param(2, 8,  1024, 1, 16, nl.float8_e5m2, marks=pytest.mark.fast),
     (2, 32, 1024, 1, 16, nl.float8_e5m2),
 ]
 
 PERMUTE_ROUTED_TOKENS_E4M3FN_PARAMS = [
     # fp8 e4m3fn hidden states (Trn3 only)
-    (2, 16, 1024, 1, 8,  nl.float8_e4m3fn),
+    pytest.param(2, 16, 1024, 1, 8,  nl.float8_e4m3fn, marks=pytest.mark.fast),
     (2, 8,  1024, 2, 16, nl.float8_e4m3fn),
     (2, 16, 1024, 2, 8,  nl.float8_e4m3fn),
     (2, 8,  1024, 4, 16, nl.float8_e4m3fn),
     (2, 16, 1024, 4, 32, nl.float8_e4m3fn),
     (2, 32, 1024, 4, 16, nl.float8_e4m3fn),
-    (2, 1,  5120, 8, 256, nl.float8_e4m3fn),
+    pytest.param(2, 1,  5120, 8, 256, nl.float8_e4m3fn, marks=pytest.mark.fast),
 ]
 # fmt: on
 
@@ -171,7 +177,6 @@ PERMUTE_ROUTED_TOKENS_E4M3FN_PARAMS = [
 class TestPermuteRoutedTokensKernel:
     """Test class for permute_routed_tokens subkernel (bf16 and fp8_e5m2)."""
 
-    @pytest.mark.fast
     @pytest.mark.parametrize(PERMUTE_ROUTED_TOKENS_PARAM_NAMES, PERMUTE_ROUTED_TOKENS_BF16_E5M2_PARAMS)
     def test_permute_routed_tokens(
         self,
@@ -193,7 +198,6 @@ class TestPermuteRoutedTokensKernel:
 class TestPermuteRoutedTokensFP8E4M3Kernel:
     """Test class for permute_routed_tokens subkernel (fp8_e4m3fn, Trn3+ only)."""
 
-    @pytest.mark.fast
     @pytest.mark.parametrize(PERMUTE_ROUTED_TOKENS_PARAM_NAMES, PERMUTE_ROUTED_TOKENS_E4M3FN_PARAMS)
     def test_permute_routed_tokens_fp8_e4m3fn(
         self,

@@ -20,6 +20,7 @@ import nki.isa as nisa
 import nki.language as nl
 
 from ..utils.allocator import SbufManager
+from ..utils.dma_names import dma_name, inst_name
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import get_verified_program_sharding_info
 from ..utils.logging import get_logger
@@ -212,10 +213,15 @@ def _layernorm_tkg_shard_on_bxs(
                 send_to_rank=1 - shard_id,
                 recv_from_rank=1 - shard_id,
                 pipe_id=0,
+                name=inst_name(f"{sbm.get_name_prefix()}layernorm_bxs_sendrecv"),
             )
     else:
         output_hbm_view_sharded = output_view.slice(dim=1, start=shard_id * shard_size, end=(shard_id + 1) * shard_size)
-        nisa.dma_copy(dst=output_hbm_view_sharded, src=output_view_sharded)
+        nisa.dma_copy(
+            dst=output_hbm_view_sharded,
+            src=output_view_sharded,
+            name=dma_name(f"{sbm.get_name_prefix()}layernorm_bxs_out_store"),
+        )
         if use_heap_memory:
             sbm.pop_heap()  # dealloc output_sb
 
@@ -293,7 +299,11 @@ def _layernorm_tkg_shard_on_h(
         output_view = output_sb_view
     else:
         output_hbm_view_sharded = output_view.slice(dim=2, start=shard_id * shard_H1, end=(shard_id + 1) * shard_H1)
-        nisa.dma_copy(dst=output_hbm_view_sharded, src=output_sb_view)
+        nisa.dma_copy(
+            dst=output_hbm_view_sharded,
+            src=output_sb_view,
+            name=dma_name(f"{sbm.get_name_prefix()}layernorm_h_out_store"),
+        )
 
 
 def _process_layernorm_tile(
@@ -360,6 +370,7 @@ def _process_layernorm_tile(
         op=nl.square,
         data=input_sb_view,
         bias=zero_bias_view,
+        name=inst_name(f"{sbm.get_name_prefix()}ln_square_b{bxs_tile.index}"),
     )
 
     # Pack sum(x) and sum(x^2) into [H0, BxS*2] for a single sendrecv
@@ -373,11 +384,23 @@ def _process_layernorm_tile(
 
     # Reduce squares along H1 dimension
     reduced_input_squared_view = packed_reduced_sum_tensor.slice(dim=1, start=0, end=BxS)
-    nisa.tensor_reduce(dst=reduced_input_squared_view, op=nl.add, data=input_squared_sb[...], axis=2)
+    nisa.tensor_reduce(
+        dst=reduced_input_squared_view,
+        op=nl.add,
+        data=input_squared_sb[...],
+        axis=2,
+        name=inst_name(f"{sbm.get_name_prefix()}ln_sq_reduce_b{bxs_tile.index}"),
+    )
 
     # Step 2: Compute mean(x)
     reduced_input_view = packed_reduced_sum_tensor.slice(dim=1, start=BxS, end=BxS * 2)
-    nisa.tensor_reduce(dst=reduced_input_view, op=nl.add, data=input_sb_view, axis=2)
+    nisa.tensor_reduce(
+        dst=reduced_input_view,
+        op=nl.add,
+        data=input_sb_view,
+        axis=2,
+        name=inst_name(f"{sbm.get_name_prefix()}ln_x_reduce_b{bxs_tile.index}"),
+    )
 
     if shard_on_h:
         _, _, shard_id = get_verified_program_sharding_info("layernorm_tkg", (0, 1))
@@ -395,6 +418,7 @@ def _process_layernorm_tile(
             send_to_rank=1 - shard_id,
             recv_from_rank=1 - shard_id,
             pipe_id=0,
+            name=inst_name(f"{sbm.get_name_prefix()}ln_partial_sendrecv_b{bxs_tile.index}"),
         )
 
         # Unpack and combine: full = local + remote
@@ -403,6 +427,7 @@ def _process_layernorm_tile(
             packed_reduced_sum_tensor,
             packed_remote,
             nl.add,
+            name=inst_name(f"{sbm.get_name_prefix()}ln_partial_add_b{bxs_tile.index}"),
         )
 
     if sbm.is_auto_alloc():
@@ -423,6 +448,7 @@ def _process_layernorm_tile(
         dst=input_squared_mean,
         stationary=matmul_reduction_const_view,
         moving=reduced_input_squared_view,
+        name=inst_name(f"{sbm.get_name_prefix()}ln_sq_mean_matmul_b{bxs_tile.index}"),
     )
 
     # Complete mean(x) via matmul with 1/H constant
@@ -430,6 +456,7 @@ def _process_layernorm_tile(
         dst=input_mean,
         stationary=matmul_reduction_const_view,
         moving=reduced_input_view,
+        name=inst_name(f"{sbm.get_name_prefix()}ln_mean_matmul_b{bxs_tile.index}"),
     )
 
     # Step 3: Center input by subtracting mean = X - E[x]
@@ -439,6 +466,7 @@ def _process_layernorm_tile(
         input_sb_view,
         input_mean_broadcast,
         nl.subtract,
+        name=inst_name(f"{sbm.get_name_prefix()}ln_center_sub_b{bxs_tile.index}"),
     )
 
     # Step 4: Compute variance = E[X^2] - E[X]^2
@@ -448,18 +476,26 @@ def _process_layernorm_tile(
         op=nl.square,
         data=input_mean[...],
         bias=zero_bias_view,
+        name=inst_name(f"{sbm.get_name_prefix()}ln_mean_square_b{bxs_tile.index}"),
     )
     nisa.tensor_tensor(
         reduced_input_view,
         input_squared_mean[...],
         reduced_input_squared_view,
         nl.subtract,
+        name=inst_name(f"{sbm.get_name_prefix()}ln_var_sub_b{bxs_tile.index}"),
     )
     var_view = reduced_input_view
 
     # Step 5: Compute 1/sqrt(var + eps)
     rsqrt_view = reduced_input_squared_view
-    nisa.activation(dst=rsqrt_view, op=nl.rsqrt, data=var_view, bias=eps_view)
+    nisa.activation(
+        dst=rsqrt_view,
+        op=nl.rsqrt,
+        data=var_view,
+        bias=eps_view,
+        name=inst_name(f"{sbm.get_name_prefix()}ln_rsqrt_b{bxs_tile.index}"),
+    )
 
     # Step 6: Apply gamma scaling
     nisa.tensor_tensor(
@@ -467,6 +503,7 @@ def _process_layernorm_tile(
         output_sb_view,
         gamma_sb_view,
         nl.multiply,
+        name=inst_name(f"{sbm.get_name_prefix()}ln_gamma_mul_b{bxs_tile.index}"),
     )
 
     # Step 7: Normalize centered input
@@ -476,6 +513,7 @@ def _process_layernorm_tile(
         output_sb_view,
         rsqrt_broadcast,
         nl.multiply,
+        name=inst_name(f"{sbm.get_name_prefix()}ln_norm_mul_b{bxs_tile.index}"),
     )
 
     # Step 8: Apply beta bias if present
@@ -485,6 +523,7 @@ def _process_layernorm_tile(
             output_sb_view,
             beta_sb_view,
             nl.add,
+            name=inst_name(f"{sbm.get_name_prefix()}ln_beta_add_b{bxs_tile.index}"),
         )
 
     if use_heap_memory:
@@ -587,17 +626,21 @@ def _layernorm_tkg_impl(
 
     # Allocate shared constants
     zero_bias = alloc_tensor(shape=(H0, 1), dtype=inter_dtype, buffer=nl.sbuf, name="layernorm_zero_bias")
-    nisa.memset(zero_bias, value=0.0)
+    nisa.memset(zero_bias, value=0.0, name=inst_name(f"{sbm.get_name_prefix()}ln_zero_bias_memset"))
     num_allocated_tensor += 1
 
     eps_sb = alloc_tensor(shape=(H0, 1), dtype=inter_dtype, buffer=nl.sbuf, name="layernorm_eps")
-    nisa.memset(eps_sb, value=eps)
+    nisa.memset(eps_sb, value=eps, name=inst_name(f"{sbm.get_name_prefix()}ln_eps_memset"))
     num_allocated_tensor += 1
 
     matmul_reduction_const = alloc_tensor(
         shape=(H0, H0), dtype=inter_dtype, buffer=nl.sbuf, name="layernorm_mm_reduced_const"
     )
-    nisa.memset(dst=matmul_reduction_const, value=(1.0 / hidden_actual))
+    nisa.memset(
+        dst=matmul_reduction_const,
+        value=(1.0 / hidden_actual),
+        name=inst_name(f"{sbm.get_name_prefix()}ln_mm_const_memset"),
+    )
     num_allocated_tensor += 1
 
     for bxs_tile in TiledRange(BxS, BxS_FULL_TILE_SIZE):

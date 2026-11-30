@@ -38,6 +38,7 @@ inter-core collective operations, as each core produces part of the output tenso
 """
 
 import os as _os
+import re
 from dataclasses import dataclass
 from typing import Any, List, Optional, Union
 
@@ -49,6 +50,8 @@ from nki.language import affine_range, static_range
 
 from ..utils.allocator import BufferManager, align_to, create_auto_alloc_manager, sizeinbytes
 from ..utils.common_types import DtypeMode, QuantizationType
+from ..utils.dma_names import dma_name, get_dma_name_scope, get_schedule_handle, inst_name
+from ..utils.engine_pin import ref_dge_mode
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil, get_max_positive_value_for_dtype, get_program_sharding_info
 from ..utils.stream_shuffle_broadcast import stream_shuffle_broadcast
@@ -59,6 +62,39 @@ from .output_projection_utils import calculate_head_packing
 P_MAX = 128
 F_MAX = 512
 NUM_PSUM_BANKS = 8
+
+
+# Merge the per-head W_out weight loads into one DMA per h_block (ported from c128). The baseline
+# allocates one SBUF tensor per head and issues one DMA each (n_size DMAs per h_block); with this
+# enabled the heads share a single [D, N, max_h_block] buffer so a single permuted DMA covers all of
+# them. Purely an instruction-count reduction: descriptor count and per-descriptor run are unchanged
+# (the run is bounded by h_block_size because H is the contiguous dim of the [N, D, H] weight).
+# Requires max_h_block_size * dtype to be a multiple of cfg.align so each head sub-view stays
+# aligned. Non-double-row path only. Renames the DMAs wout_w_h<off>_n<i> -> wout_w_h<off>_all.
+# Read at CALL time, not import time: a module-level constant silently stays False if the kernel
+# env is applied after this module is imported.
+def _wout_merge_heads() -> bool:
+    return _os.environ.get("VLLM_NEURON_MEGA_WOUT_MERGE_HEADS") == "1"
+
+
+def _use_bias_psum_init(cfg) -> bool:
+    """Whether bias is added in the column-tiled output PSUM (ported from c128, which adds it first).
+
+    A one-row ones x bias matmul accumulates the bias into each PSUM tile after the W_out matmuls,
+    so the eviction is a plain copy (alternating Scalar/Vector) instead of a
+    Vector tensor_tensor add against a [B*S, H] broadcast bias, and the broadcast-bias DMA goes away.
+    Opt-in via VLLM_NEURON_MEGA_WOUT_BIAS_PSUM_INIT=1; read at call time.
+    """
+    bxs_size = cfg.b_size * cfg.s_size
+    return (
+        _os.environ.get("VLLM_NEURON_MEGA_WOUT_BIAS_PSUM_INIT") == "1"
+        and cfg.has_bias
+        and cfg.quantization_type == QuantizationType.NONE
+        and not cfg.transpose_out
+        and not cfg.use_double_row
+        and bxs_size <= 32
+    )
+
 
 # Conservative limit assuming 2 bytes per scalar and LNC=2, ~20MB SBUF per core for projection weights
 MAX_VALIDATED_N_TIMES_H_SIZE = 163840
@@ -265,8 +301,9 @@ def output_projection_tkg(
     """
     if not cfg.transpose_out and cfg.has_bias:
         BxS_block_size = min(P_MAX, bxs_size)
-        bias_sb = _prepare_bias(bias=bias, cfg=cfg, sbm=sbm)
-        bias_sb_1d_allocated = True
+        bias_psum_init = _use_bias_psum_init(cfg)
+        bias_sb = _prepare_bias(bias=bias, cfg=cfg, sbm=sbm, for_psum_init=bias_psum_init)
+        bias_sb_1d_allocated = not bias_psum_init
     else:
         bias_sb = None
         bias_sb_1d_allocated = False
@@ -818,12 +855,18 @@ def _prepare_quant_scales(
         input_scale_sb = sbm.alloc_stack(
             weight_scale.shape, dtype=weight_scale.dtype, buffer=nl.sbuf, align=cfg.align, name="input_scale_sb"
         )
-        nisa.dma_copy(dst=input_scale_sb, src=input_scale)
+        nisa.dma_copy(dst=input_scale_sb, src=input_scale, name=dma_name("wout_input_scale_load"))
         combined_scale_sb = sbm.alloc_stack(
             weight_scale.shape, dtype=weight_scale.dtype, buffer=nl.sbuf, align=cfg.align, name="combined_scale_sb"
         )
-        nisa.dma_copy(dst=combined_scale_sb, src=weight_scale)
-        nisa.activation(dst=combined_scale_sb, op=nl.copy, data=combined_scale_sb, scale=input_scale_sb)
+        nisa.dma_copy(dst=combined_scale_sb, src=weight_scale, name=dma_name("wout_combined_scale_load"))
+        nisa.activation(
+            dst=combined_scale_sb,
+            op=nl.copy,
+            data=combined_scale_sb,
+            scale=input_scale_sb,
+            name=inst_name("wout_combined_scale"),
+        )
         return StaticQuantConfig(combined_scale_sb=combined_scale_sb), input_scale_sb
     elif quantization_type == QuantizationType.ROW:
         return RowQuantConfig(weight_scale_hbm=weight_scale), None
@@ -835,26 +878,41 @@ def _prepare_bias(
     bias: nl.NkiTensor,
     cfg: OutputProjectionTkgConfig,
     sbm: BufferManager,
+    for_psum_init: bool = False,
 ) -> nl.NkiTensor:
     """Prepare bias for non-transposed path: slice by prg_id, DMA, broadcast.
 
     Allocates bias_sb on stack and bias_sb_1d on heap. The caller MUST call
     sbm.pop_heap() after _shuffle_attn to free bias_sb_1d.
     See the SBUF memory layout comment in output_projection_tkg for details.
+    With for_psum_init, loads one unbroadcast [1, h_sharded] row instead and allocates no heap buffer.
 
-    Returns bias_sb [BxS_block_size, h_sharded] in SBUF.
+    Returns bias_sb [BxS_block_size, h_sharded] (or [1, h_sharded]) in SBUF.
     """
+    if for_psum_init:
+        bias_shard = bias.reshape_dim(1, (cfg.num_prgs, cfg.h_sharded)).select(dim=1, index=cfg.prg_id)
+        bias_sb = sbm.alloc_stack((1, cfg.h_sharded), dtype=bias.dtype, buffer=nl.sbuf, align=cfg.align)
+        nisa.dma_copy(
+            dst=bias_sb,
+            src=bias_shard,
+            dge_mode=ref_dge_mode(nisa.dge_mode.none),
+            name=dma_name("wout_bias_psum_init_load"),
+        )
+        return bias_sb
     bxs_size = cfg.b_size * cfg.s_size
     BxS_block_size = min(P_MAX, bxs_size)
     bias_sb = sbm.alloc_stack((BxS_block_size, cfg.h_sharded), dtype=bias.dtype, buffer=nl.sbuf, align=cfg.align)
 
-    # DMA based broacast is usually faster, especially for high batch.
-    use_stream_shuffle_bias_broadcast = False
+    # DMA based broacast is usually faster, especially for high batch. The DMA broadcast is a GpSimd
+    # software-DGE transfer that queues behind the K/V-cache gather/scatter DGE work in the attention
+    # tail (~2 us exposed per layer at BxS=32); the on-chip shuffle path avoids that dependency.
+    use_stream_shuffle_bias_broadcast = _os.environ.get("VLLM_NEURON_MEGA_WOUT_BIAS_SHUFFLE") == "1"
     if use_stream_shuffle_bias_broadcast:
         bias_sb_1d = sbm.alloc_heap((1, cfg.h_sharded), dtype=bias.dtype, buffer=nl.sbuf, align=cfg.align)
         nisa.dma_copy(
             src=bias.reshape_dim(1, (cfg.num_prgs, cfg.h_sharded)).select(dim=1, index=cfg.prg_id),
             dst=bias_sb_1d,
+            name=dma_name("wout_bias_1d_load"),
         )
         stream_shuffle_broadcast(bias_sb_1d, bias_sb)
     else:
@@ -867,7 +925,7 @@ def _prepare_bias(
             .expand_dim(0)
             .broadcast(dim=0, size=BxS_block_size)
         )
-        nisa.dma_copy(bias_sb, bias_src)
+        nisa.dma_copy(bias_sb, bias_src, name=dma_name("wout_bias_broadcast_load"))
     return bias_sb
 
 
@@ -888,6 +946,7 @@ def _prepare_bias_transposed(
         src=bias.reshape_dim(1, (cfg.h_0_size, cfg.h_1_size, cfg.h_2_size))
         .select(dim=1, index=cfg.prg_id)
         .squeeze_dim(0),
+        name=dma_name("wout_bias_transposed_load"),
     )
     return bias_sb
 
@@ -923,6 +982,7 @@ def _prepare_weight_scales(
             nisa.dma_copy(
                 src=weight_scale_shard.slice(dim=1, start=cur_offset, end=cur_offset + cur_size),
                 dst=scale_tensor,
+                name=dma_name(f"wout_wscale_hblk{h_block_idx}"),
             )
             weight_scale_blocks.append(scale_tensor)
         return None, weight_scale_blocks
@@ -958,6 +1018,7 @@ def _prepare_weight_scales_transposed(
             src=weight_scale_hbm.select(dim=0, index=0)
             .reshape_dim(0, (cfg.h_0_size, cfg.h_1_size, cfg.h_2_size))
             .select(dim=0, index=cfg.prg_id),
+            name=dma_name("wout_wscale_transposed_load"),
         )
         return weight_scale_sb
     else:
@@ -1023,7 +1084,7 @@ def _load_attn_to_sbuf(
         dtype=attention.dtype,
         buffer=nl.sbuf,
     )
-    nisa.dma_copy(dst=attn_sb[...], src=attention[...])
+    nisa.dma_copy(dst=attn_sb[...], src=attention[...], name=dma_name("wout_attn_load"))
     return attn_sb
 
 
@@ -1055,8 +1116,14 @@ def _quantize_attn(
         buffer=nl.sbuf,
         align=cfg.align,
     )
-    nisa.reciprocal(dst=input_scale_sb, data=input_scale_sb)
-    nisa.activation(dst=attn_sb, op=nl.copy, data=attn_sb, scale=input_scale_sb[: cfg.d_original_size, :])
+    nisa.reciprocal(dst=input_scale_sb, data=input_scale_sb, name=inst_name("wout_input_scale_recip"))
+    nisa.activation(
+        dst=attn_sb,
+        op=nl.copy,
+        data=attn_sb,
+        scale=input_scale_sb[: cfg.d_original_size, :],
+        name=inst_name("wout_attn_scale"),
+    )
     max_pos_val = get_max_positive_value_for_dtype(cfg.quant_dtype)
     nisa.tensor_scalar(
         dst=attn_quantized,
@@ -1065,6 +1132,7 @@ def _quantize_attn(
         operand0=max_pos_val,
         op1=nl.maximum,
         operand1=-max_pos_val,
+        name=inst_name("wout_attn_clamp"),
     )
     return attn_quantized
 
@@ -1112,7 +1180,7 @@ def _shuffle_attn(
             dst_view = dst_view.slice(dim=1, start=n_group_offset, end=n_group_offset + bxs_size)
 
         engine = nisa.vector_engine if n_orig % 2 == 0 else nisa.scalar_engine
-        nisa.tensor_copy(dst=dst_view, src=src_view, engine=engine)
+        nisa.tensor_copy(dst=dst_view, src=src_view, engine=engine, name=inst_name(f"wout_attn_shuffle_n{n_orig}"))
 
     return attn_shuffled
 
@@ -1262,13 +1330,72 @@ def _load_weight_h_block(
     # exposed GpSimd item). They have no dependency on the gathers, so pinning them to an idle
     # sequencer keeps GpSimd free. engine= requires dge_mode=hwdge (ISA assert).
     _eng = _os.environ.get("VLLM_NEURON_MEGA_WOUT_DMA_ENGINE", "")
+    # VLLM_NEURON_MEGA_WOUT_DMA_ENGINE_OVERRIDE="<scope>h<offset>=<engine>[,...]", e.g. "L0_h0=scalar":
+    # retarget ONE h_block of ONE layer. WOUT_DMA_ENGINE is global, and on c512 the layer 1-35 W_out
+    # loads carry no dge_type in the DMA-order JSON, so changing the global knob would move all 280 of
+    # them too. The key uses the active dma_name scope, i.e. the same "L<i>_" prefix the names carry.
+    _eng_ovr = _os.environ.get("VLLM_NEURON_MEGA_WOUT_DMA_ENGINE_OVERRIDE", "")
+    if _eng_ovr:
+        _key = f"{get_dma_name_scope()}h{h_block_offset}"
+        for _item in re.split(r"[,+]", _eng_ovr):
+            _k, _, _v = _item.strip().partition("=")
+            if _k == _key:
+                _eng = _v
     _eng_kw = {"engine": getattr(nisa.engine, _eng), "dge_mode": nisa.dge_mode.hwdge} if _eng else {}
-    if not cfg.use_double_row:
-        for head_idx in affine_range(cfg.n_size):
+    # VLLM_NEURON_MEGA_WOUT_DEP=1: make this block's W_out loads wait for an earlier load in the same
+    # layer -- the first block for the attention input (norm_hidden_load), later blocks for the first
+    # K-cache load -- so they serialize behind those instead of competing with them.
+    #
+    # Why depends_on and not the DMA-order JSON: a JSON `chain_after` edge between two DMAs issued by
+    # the same sequencer is dropped before the NEFF (measured: 0 edges into U-L0_wout_w_h0_n0 in
+    # Flow.parquet, trigger issued 161 ns after norm_hidden's with no wait) -- in-order issue looks
+    # like it already satisfies it, but the transfers run on different queues. depends_on is a
+    # trace-level dependency that the nki docs state lowers to a hardware semaphore wait.
+    _dep = None
+    if _os.environ.get("VLLM_NEURON_MEGA_WOUT_DEP"):
+        _role = "norm_hidden_load" if h_block_offset == 0 else "k_prior_load"
+        _dep = get_schedule_handle(_role)
+        if _os.environ.get("VLLM_NEURON_MEGA_WOUT_DEP_DEBUG"):
+            print(
+                f"[WOUT_DEP] h_block={h_block_offset} role={_role} handle={'None' if _dep is None else 'found'} "
+                f"double_row={cfg.use_double_row} scope={get_dma_name_scope()!r}",
+                flush=True,
+            )
+    if _wout_merge_heads() and not cfg.use_double_row:
+        # One DMA for ALL heads instead of n_size per-head DMAs (ported from c128). The HBM view is
+        # [N, D, h_block]; permute to [D, N, h_block] so it matches the merged [D, N, max_h_block]
+        # SBUF buffer (D stays the partition dim). Descriptor count and per-descriptor run
+        # (h_block elements, source row stride h_sharded) are unchanged -- this only collapses n_size
+        # DMA instructions into one. w_sbuf_slot is that single merged tensor here, not a list.
+        weight_load = nisa.dma_copy(
+            src=w_h_sliced.permute((1, 0, 2)),
+            dst=w_sbuf_slot[:, :, :h_block_size],
+            **_eng_kw,
+            name=dma_name(f"wout_w_h{h_block_offset}_all"),
+        )
+        if _dep is not None:
+            weight_load.depends_on(_dep)
+    elif not cfg.use_double_row:
+        first_head = 0
+        if _dep is not None:
+            # Peeled out of affine_range so the dependency has a single instruction to attach to
+            # (same as c128's weight_load_dependency). The remaining heads issue after it in order on
+            # the same sequencer. Head 0 keeps its name, so the emitted name set is identical either
+            # way and one DMA-order JSON binds both.
+            weight_load = nisa.dma_copy(
+                src=w_h_sliced.select(dim=0, index=0),
+                dst=w_sbuf_slot[0][:, :h_block_size],
+                **_eng_kw,
+                name=dma_name(f"wout_w_h{h_block_offset}_n0"),
+            )
+            weight_load.depends_on(_dep)
+            first_head = 1
+        for head_idx in affine_range(first_head, cfg.n_size):
             nisa.dma_copy(
                 src=w_h_sliced.select(dim=0, index=head_idx),
                 dst=w_sbuf_slot[head_idx][:, :h_block_size],
                 **_eng_kw,
+                name=dma_name(f"wout_w_h{h_block_offset}_n{head_idx}"),
             )
     else:
         for head_idx in affine_range(0, cfg.n_size, 2):
@@ -1276,10 +1403,12 @@ def _load_weight_h_block(
             nisa.dma_copy(
                 src=w_h_sliced.select(dim=0, index=head_idx),
                 dst=w_sbuf_slot[pair_idx][:, 0, :h_block_size],
+                name=dma_name(f"wout_w_h{h_block_offset}_n{head_idx}"),
             )
             nisa.dma_copy(
                 src=w_h_sliced.select(dim=0, index=head_idx + 1),
                 dst=w_sbuf_slot[pair_idx][:, 1, :h_block_size],
+                name=dma_name(f"wout_w_h{h_block_offset}_n{head_idx + 1}"),
             )
 
 
@@ -1345,10 +1474,27 @@ def _output_projection_tkg_impl(
 
     all_weights_preloaded = num_w_h_blocks == num_h_blocks_per_prg
 
+    bias_psum_init = _use_bias_psum_init(cfg)
+    bias_broadcast_ones = None
+    if bias_psum_init:
+        bias_broadcast_ones = sbm.alloc_stack((1, bxs_size), dtype=bias_sb.dtype, buffer=nl.sbuf, align=cfg.align)
+        nisa.memset(dst=bias_broadcast_ones, value=1.0, name=inst_name("wout_bias_psum_init_ones"))
+
     # Allocate circular buffer slots at max_h_block_size (remainder block fits in same slot)
     w_sbuf_blocks = []
     for _h_block_idx in affine_range(num_w_h_blocks):
         w_heads = []
+        if _wout_merge_heads() and not cfg.use_double_row:
+            # One buffer for all heads so the whole h_block loads in a single DMA.
+            w_sbuf_blocks.append(
+                sbm.alloc_stack(
+                    (cfg.d_size, cfg.n_size, max_h_block_size),
+                    dtype=w_shard_hbm.dtype,
+                    buffer=nl.sbuf,
+                    align=cfg.align,
+                )
+            )
+            continue
         if not cfg.use_double_row:
             for head_idx in affine_range(cfg.n_size):
                 w_tensor = sbm.alloc_stack(
@@ -1425,7 +1571,6 @@ def _output_projection_tkg_impl(
                     if sbm.is_auto_alloc()
                     else (0, (global_psum_idx % NUM_PSUM_BANKS) * (F_MAX * sizeinbytes(nl.float32))),
                 )
-
                 global_psum_idx = 0 if global_psum_idx + 1 >= NUM_PSUM_BANKS else global_psum_idx + 1
 
                 if not cfg.use_double_row:
@@ -1436,13 +1581,23 @@ def _output_projection_tkg_impl(
                         for col_idx in range(n_col_tiles):
                             f_offset = h_block_f_tile_group.start_offset + col_idx * F_MAX
                             f_size = min(F_MAX, h_block_f_tile_group.size - col_idx * F_MAX)
-                            moving = w_sbuf_blocks[w_slot][head_idx][:, nl.ds(f_offset, f_size)]
+                            if _wout_merge_heads():
+                                moving = w_sbuf_blocks[w_slot][:, head_idx, nl.ds(f_offset, f_size)]
+                            else:
+                                moving = w_sbuf_blocks[w_slot][head_idx][:, nl.ds(f_offset, f_size)]
                             nisa.nc_matmul(
                                 res_psum[nl.ds(col_tiling_dim * col_idx, bxs_block.size), 0:f_size],
                                 stationary,
                                 moving,
                                 tile_position=(0, col_tiling_dim * col_idx),
                                 tile_size=(cfg.d_size, col_tiling_dim),
+                                # The bias matmul below sets its flag, and the compiler requires every
+                                # matmul of an accumulation group to set it (NCC_ILMM003): head 0 opens.
+                                **({"accumulate": head_idx != 0} if bias_psum_init else {}),
+                                name=inst_name(
+                                    f"wout_matmul_bxs{bxs_block.index}_h{h_block_idx}"
+                                    f"_f{h_block_f_tile_group.index}_n{head_idx}_c{col_idx}"
+                                ),
                             )
                 else:
                     for head_idx in affine_range(cfg.n_size // 2):
@@ -1454,8 +1609,38 @@ def _output_projection_tkg_impl(
                             f_size = min(F_MAX, h_block_f_tile_group.size - col_idx * F_MAX)
                             moving = w_sbuf_blocks[w_slot][head_idx][:, :, nl.ds(f_offset, f_size)]
                             nisa.nc_matmul(
-                                res_psum[:, 0:f_size], stationary, moving, perf_mode=matmul_perf_mode.double_row
+                                res_psum[:, 0:f_size],
+                                stationary,
+                                moving,
+                                perf_mode=matmul_perf_mode.double_row,
+                                name=inst_name(
+                                    f"wout_matmul_bxs{bxs_block.index}_h{h_block_idx}"
+                                    f"_f{h_block_f_tile_group.index}_n{head_idx}_c{col_idx}"
+                                ),
                             )
+
+                if bias_psum_init:
+                    # Add the bias as the LAST matmul of each column tile's accumulation group, so the fp32
+                    # sum order matches the original Vector add (sum over heads, then + bias). Opening the
+                    # group with the bias instead reorders the fp32 sum; on the replay pack that alone flips
+                    # one token (max_abs=768, rank 20) whichever engine evicts.
+                    for col_idx in range(n_col_tiles):
+                        f_offset = h_block_f_tile_group.start_offset + col_idx * F_MAX
+                        f_size = min(F_MAX, h_block_f_tile_group.size - col_idx * F_MAX)
+                        h_offset = cur_h_block_offset + f_offset
+                        nisa.nc_matmul(
+                            dst=res_psum[nl.ds(col_tiling_dim * col_idx, bxs_block.size), 0:f_size],
+                            stationary=bias_broadcast_ones,
+                            moving=bias_sb[:, nl.ds(h_offset, f_size)],
+                            tile_position=(0, col_tiling_dim * col_idx),
+                            tile_size=(1, col_tiling_dim),
+                            is_stationary_onezero=True,
+                            accumulate=True,
+                            name=inst_name(
+                                f"wout_bias_psum_init_bxs{bxs_block.index}_h{h_block_idx}"
+                                f"_f{h_block_f_tile_group.index}_c{col_idx}"
+                            ),
+                        )
 
                 # Evict each column tile independently — no reduction needed
                 for col_idx in range(n_col_tiles):
@@ -1465,6 +1650,7 @@ def _output_projection_tkg_impl(
                     out_sb_slice = out_sb[:, nl.ds(h_offset, f_size)]
                     res_psum_slice = res_psum[nl.ds(col_tiling_dim * col_idx, bxs_block.size), 0:f_size]
 
+                    evict_suffix = f"bxs{bxs_block.index}_h{h_block_idx}_f{h_block_f_tile_group.index}_c{col_idx}"
                     if cfg.quantization_type == QuantizationType.ROW:
                         nisa.tensor_tensor(
                             dst=out_sb_slice,
@@ -1473,6 +1659,7 @@ def _output_projection_tkg_impl(
                                 : bxs_block.size, nl.ds(h_block_f_tile_group.start_offset + f_offset_local, f_size)
                             ],
                             op=nl.multiply,
+                            name=inst_name(f"wout_rowdequant_{evict_suffix}"),
                         )
                     elif cfg.quantization_type == QuantizationType.STATIC:
                         nisa.activation(
@@ -1480,21 +1667,35 @@ def _output_projection_tkg_impl(
                             data=res_psum_slice,
                             op=nl.copy,
                             scale=weight_scale_sb[: bxs_block.size, :],
+                            name=inst_name(f"wout_staticdequant_{evict_suffix}"),
                         )
 
                     res_slice = out_sb_slice if cfg.is_quantized else res_psum_slice
-                    if cfg.has_bias:
+                    if cfg.has_bias and not bias_psum_init:
                         nisa.tensor_tensor(
                             dst=out_sb_slice,
                             data1=res_slice,
                             data2=bias_sb[: bxs_block.size, nl.ds(h_offset, f_size)],
                             op=nl.add,
+                            name=inst_name(f"wout_bias_add_{evict_suffix}"),
                         )
                     elif not cfg.is_quantized:
-                        if col_idx % 2 == 0:
-                            nisa.tensor_copy(dst=out_sb_slice, src=res_psum_slice, engine=nisa.scalar_engine)
+                        # VLLM_NEURON_MEGA_WOUT_EVICT_VECTOR=1 evicts every column tile on Vector (diagnostic:
+                        # Scalar and Vector PSUM->bf16 copies may round differently).
+                        if col_idx % 2 == 0 and _os.environ.get("VLLM_NEURON_MEGA_WOUT_EVICT_VECTOR") != "1":
+                            nisa.tensor_copy(
+                                dst=out_sb_slice,
+                                src=res_psum_slice,
+                                engine=nisa.scalar_engine,
+                                name=inst_name(f"wout_evict_{evict_suffix}"),
+                            )
                         else:
-                            nisa.tensor_copy(dst=out_sb_slice, src=res_psum_slice, engine=nisa.vector_engine)
+                            nisa.tensor_copy(
+                                dst=out_sb_slice,
+                                src=res_psum_slice,
+                                engine=nisa.vector_engine,
+                                name=inst_name(f"wout_evict_{evict_suffix}"),
+                            )
 
         if out_hbm_view != None:
             nisa.dma_copy(
@@ -1502,6 +1703,7 @@ def _output_projection_tkg_impl(
                     dim=0, start=bxs_block.start_offset, end=bxs_block.start_offset + bxs_block.size
                 ),
                 src=out_sb,
+                name=dma_name(f"wout_out_store_bxs{bxs_block.index}"),
             )
             sbm.increment_section()
         else:
@@ -1635,7 +1837,7 @@ def _load_weight_h2_block(
     )
     # dst: w_sbuf_slot (d_size, n_size, h_1_size * max_h_2_block_size) -> reshape -> slice h_2 block
     dst_view = w_sbuf_slot.reshape_dim(2, (cfg.h_1_size, max_h_2_block_size)).slice(dim=3, start=0, end=h_2_block_size)
-    nisa.dma_copy(dst=dst_view, src=src_view)
+    nisa.dma_copy(dst=dst_view, src=src_view, name=dma_name(f"wout_w_h2_{h_2_block_offset}"))
 
 
 def _output_projection_tkg_transpose_out_impl(
@@ -1807,6 +2009,9 @@ def _output_projection_tkg_transpose_out_impl(
                                 dst=res_psum[:, nl.ds(psum_f_offset, curr_bxs_size)],
                                 stationary=stationary,
                                 moving=moving,
+                                name=inst_name(
+                                    f"wout_matmul_h2{h2_block_idx}_p{psum_tile_idx}_bs{bs_group_idx}_n{head_idx}"
+                                ),
                             )
                 else:
                     for head_idx in affine_range(cfg.n_size // 2):
@@ -1824,6 +2029,9 @@ def _output_projection_tkg_transpose_out_impl(
                                 stationary=stationary,
                                 moving=moving,
                                 perf_mode=matmul_perf_mode.double_row,
+                                name=inst_name(
+                                    f"wout_matmul_h2{h2_block_idx}_p{psum_tile_idx}_bs{bs_group_idx}_n{head_idx}"
+                                ),
                             )
 
             # The number of h_2 matmul result groups (each of size B×S) packed per PSUM bank
@@ -1851,6 +2059,7 @@ def _output_projection_tkg_transpose_out_impl(
             )
 
             # Apply dequant
+            evict_suffix = f"h2{h2_block_idx}_p{psum_tile_idx}"
             if cfg.quantization_type == QuantizationType.ROW:
                 weight_scale_view = (
                     weight_scale_sb.slice(
@@ -1859,13 +2068,20 @@ def _output_projection_tkg_transpose_out_impl(
                     .expand_dim(2)
                     .broadcast(dim=2, size=bxs_tile_size)
                 )
-                nisa.tensor_tensor(dst=out_sb_view, data1=psum_view, data2=weight_scale_view, op=nl.multiply)
+                nisa.tensor_tensor(
+                    dst=out_sb_view,
+                    data1=psum_view,
+                    data2=weight_scale_view,
+                    op=nl.multiply,
+                    name=inst_name(f"wout_rowdequant_{evict_suffix}"),
+                )
             elif cfg.quantization_type == QuantizationType.STATIC:
                 nisa.activation(
                     dst=out_sb_view,
                     op=nl.copy,
                     data=psum_view,
                     scale=weight_scale_sb[: cfg.h_1_size, :],
+                    name=inst_name(f"wout_staticdequant_{evict_suffix}"),
                 )
 
             # Apply bias
@@ -1876,9 +2092,15 @@ def _output_projection_tkg_transpose_out_impl(
                     .expand_dim(2)
                     .broadcast(dim=2, size=bxs_tile_size)
                 )
-                nisa.tensor_tensor(dst=out_sb_view, data1=res_slice, data2=bias_view, op=nl.add)
+                nisa.tensor_tensor(
+                    dst=out_sb_view,
+                    data1=res_slice,
+                    data2=bias_view,
+                    op=nl.add,
+                    name=inst_name(f"wout_bias_add_{evict_suffix}"),
+                )
             else:
-                nisa.tensor_copy(dst=out_sb_view, src=res_slice)
+                nisa.tensor_copy(dst=out_sb_view, src=res_slice, name=inst_name(f"wout_evict_{evict_suffix}"))
 
         # Store this h_2 block to HBM incrementally
         if not cfg.out_in_sb:
@@ -1888,6 +2110,7 @@ def _output_projection_tkg_transpose_out_impl(
                     out_hbm_view.slice(dim=1, start=cur_h_2_block_offset, end=cur_h_2_block_offset + cur_h_2_block_size)
                 ),
                 src=block_out_reshaped,
+                name=dma_name(f"wout_out_store_h2blk{h2_block_idx}"),
             )
             sbm.increment_section()
 

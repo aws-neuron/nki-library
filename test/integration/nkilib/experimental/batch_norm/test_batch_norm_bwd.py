@@ -21,8 +21,8 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.experimental.batch_norm.batch_norm_bwd import _build_memory_config, batch_norm_bwd
-from nkilib_src.nkilib.experimental.batch_norm.batch_norm_bwd_torch import batch_norm_bwd_torch_ref
+from nkilib.experimental.batch_norm.batch_norm_bwd import _build_memory_config, batch_norm_bwd
+from nkilib.experimental.batch_norm.batch_norm_bwd_torch import batch_norm_bwd_torch_ref
 from typing_extensions import override
 
 from test.integration.nkilib.utils.tensor_generators import gaussian_tensor_generator

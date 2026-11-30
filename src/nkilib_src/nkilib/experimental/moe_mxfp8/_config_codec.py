@@ -49,7 +49,11 @@ def decode_config(index, schemas, records):
     """Construct a fresh record, including all nested configs and descriptors."""
     name, values = records[index]
     fixed, varying = schemas[name]
-    kernel_assert(len(values) == len(varying), "Cached record does not match its field schema")
+    kernel_assert(
+        len(values) == len(varying),
+        f"Cached record does not match its field schema: record {index} ({name}) has {len(values)} values, "
+        f"its schema {len(varying)} varying fields",
+    )
     kwargs = {field: _decode_value(value, schemas, records) for field, value in fixed.items()}
     for field, value in zip(varying, values):
         kwargs[field] = _decode_value(value, schemas, records)

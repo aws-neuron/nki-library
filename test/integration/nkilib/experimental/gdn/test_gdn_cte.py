@@ -23,9 +23,9 @@ import neuron_dtypes as dt
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.gdn.gdn_cte import gdn_cte
-from nkilib_src.nkilib.experimental.gdn.gdn_cte_torch import gdn_cte_torch_ref
-from nkilib_src.nkilib.experimental.gdn.gdn_cte_utils import (
+from nkilib.experimental.gdn.gdn_cte import gdn_cte
+from nkilib.experimental.gdn.gdn_cte_torch import gdn_cte_torch_ref
+from nkilib.experimental.gdn.gdn_cte_utils import (
     ALGORITHM_NEUMANN,
     ALGORITHM_SCHUR,
     CHUNK,
@@ -168,7 +168,7 @@ class TestGdnCte:
     # Small shapes, both FEWER CHUNKS THAN THE DEFAULT GROUP SIZE of 8, so each runs as one
     # short group: 128 is a single chunk (the ungrouped path) and 640 is five.
     test_cases_basic = [
-        (1, 1, 1, 128, ALGORITHM_SCHUR, nl.bfloat16),
+        pytest.param(1, 1, 1, 128, ALGORITHM_SCHUR, nl.bfloat16, marks=pytest.mark.fast),
         (1, 1, 1, 640, ALGORITHM_SCHUR, nl.bfloat16),
     ]
 
@@ -251,7 +251,6 @@ class TestGdnCte:
             atol=atol,
         )
 
-    @pytest.mark.fast
     @pytest_parametrize(gdn_cte_params, test_cases_basic, abbrevs=_ABBREVS)
     def test_gdn_cte_basic(
         self,
@@ -295,7 +294,6 @@ class TestGdnCte:
     ):
         self._run_test(test_manager, platform_target, batch, n_k_heads, n_v_heads, seqlen, algorithm, dtype)
 
-    @pytest.mark.fast
     @pytest_parametrize(
         "batch, n_v_heads, logical_nc_config",
         [
@@ -369,7 +367,7 @@ class TestGdnCte:
     )
     def test_group_layout(self, n_chunks, group_size, expected):
         """The requested group size must be HONORED, with the remainder in one last group."""
-        from nkilib_src.nkilib.experimental.gdn.gdn_cte_utils import group_layout
+        from nkilib.experimental.gdn.gdn_cte_utils import group_layout
 
         layout = group_layout(n_chunks, group_size)
         assert layout == expected, f"group_layout({n_chunks}, {group_size}) = {layout}, expected {expected}"
@@ -388,7 +386,7 @@ class TestGdnCte:
         simulator; the kernel_assert fires before any compute.
         """
         import nki
-        from nkilib_src.nkilib.experimental.gdn.gdn_cte_schur import MAX_GROUP_SIZE
+        from nkilib.experimental.gdn.gdn_cte_schur import MAX_GROUP_SIZE
 
         inputs = _generate_inputs(1, 1, 1, 256, ALGORITHM_SCHUR, nl.bfloat16, with_state=False)
         with pytest.raises(AssertionError, match="group_size must be in"):
@@ -431,11 +429,10 @@ class TestGdnCte:
                 algorithm=ALGORITHM_SCHUR,
             )
 
-    @pytest.mark.fast
     @pytest_parametrize(
         "n_k_heads, n_v_heads, logical_nc_config",
         [
-            (1, 4, 1),  # one core, four heads: the unsharded baseline
+            pytest.param(1, 4, 1, marks=pytest.mark.fast),  # one core, four heads: the unsharded baseline
             (1, 4, 2),  # even split, 2 heads each
             (2, 4, 2),  # even split under GQA: each core owns whole value heads
             (1, 3, 2),  # ODD count: core 0 takes 2, core 1 takes 1
@@ -480,7 +477,7 @@ class TestGdnCte:
         message about a memset partition dimension, far from the caller's mistake.
         """
         import nki
-        from nkilib_src.nkilib.experimental.gdn.gdn_cte_schur import MAX_HEAD_DIM
+        from nkilib.experimental.gdn.gdn_cte_schur import MAX_HEAD_DIM
 
         inputs = _generate_inputs(
             1,

@@ -19,8 +19,8 @@ from typing import final
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.conv.depthwise_conv1d import depthwise_conv1d_implicit_gemm
-from nkilib_src.nkilib.experimental.conv.depthwise_conv1d_torch import depthwise_conv1d_implicit_gemm_torch_ref
+from nkilib.experimental.conv.depthwise_conv1d import depthwise_conv1d_implicit_gemm
+from nkilib.experimental.conv.depthwise_conv1d_torch import depthwise_conv1d_implicit_gemm_torch_ref
 
 from test.utils.common_dataclasses import CompilerArgs, Platforms
 from test.utils.pytest_parametrize import pytest_parametrize
@@ -59,11 +59,21 @@ FAST_TEST_CASES = [
     # With padding
     (1, 256, 512, 64, (1, 1), ((0, 0), (10, 10)), nl.bfloat16),
     # With stride
-    (1, 256, 512, 64, (1, 2), ((0, 0), (0, 0)), nl.bfloat16),
+    pytest.param(1, 256, 512, 64, (1, 2), ((0, 0), (0, 0)), nl.bfloat16, marks=pytest.mark.fast(cases=[{"platform_target": Platforms.TRN3_A0}])),
     # With stride and padding
-    (1, 256, 512, 64, (1, 2), ((0, 0), (5, 5)), nl.bfloat16),
+    pytest.param(1, 256, 512, 64, (1, 2), ((0, 0), (5, 5)), nl.bfloat16, marks=pytest.mark.fast),
     # FS-ASR config
-    (1, 512, 5000, 8, (1, 1), ((0, 0), (0, 0)), nl.bfloat16),
+    pytest.param(1, 512, 5000, 8, (1, 1), ((0, 0), (0, 0)), nl.bfloat16, marks=[
+        pytest.mark.fast,
+        pytest.mark.keep_fast(reason="only fast row with Q > F_MAX (10 Q tiles, 385-wide tail) and two channel tiles"),
+    ]),
+    # Asymmetric W padding with stride
+    pytest.param(1, 16, 512, 7, (1, 2), ((0, 0), (5, 1)), nl.bfloat16, marks=[
+        pytest.mark.fast,
+        pytest.mark.keep_fast(reason="only fast row with asymmetric W padding; padding is index arithmetic, not a branch"),
+    ]),
+    # Asymmetric W padding, left only
+    (1, 256, 512, 64, (1, 1), ((0, 0), (10, 0)), nl.bfloat16),
 ]
 
 ALL_TEST_CASES = [
@@ -174,7 +184,6 @@ class TestDepthwiseConv1d:
             rtol=1e-2,
         )
 
-    @pytest.mark.fast
     @pytest_parametrize(PARAMS, FAST_TEST_CASES, abbrevs=_ABBREVS)
     def test_depthwise_conv1d_fast(
         self,
@@ -188,7 +197,7 @@ class TestDepthwiseConv1d:
         padding,
         dtype,
     ):
-        """Fast test covering all conv1d scenarios."""
+        """Test covering all conv1d scenarios."""
         self._run_test(test_manager, platform_target, batch, channels, width, kernel_size, stride, padding, dtype)
 
     @pytest_parametrize(PARAMS, ALL_TEST_CASES, abbrevs=_ABBREVS)

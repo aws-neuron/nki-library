@@ -14,14 +14,13 @@
 
 """Utility functions for MLP TKG kernel including input loading, normalization, and output transpose."""
 
-import nki
 import nki.isa as nisa
 import nki.language as nl
 
 from ...subkernels.layernorm_tkg import layernorm_tkg
 from ...subkernels.norm_tkg_utils import _CONTIGUOUS_LOAD_H_THRESHOLD, contiguous_load_transpose
 from ...subkernels.rmsnorm_tkg import rmsnorm_tkg, rmsnorm_tkg_th
-from ...utils.allocator import SbufManager
+from ...utils.allocator import SbufManager, sizeinbytes
 from ...utils.common_types import HiddenLayout, NormType
 from ...utils.interleave_copy import interleave_copy
 from ...utils.kernel_assert import kernel_assert
@@ -37,6 +36,10 @@ from .mlp_tkg_constants import MLPTKGConstantsDimensionSizes
 _DGE_MODE_UNKNOWN = 0  # Compiler decides best DMA mode internally
 _DGE_MODE_NONE = 3  # Use STATIC DMA mode
 _DGE_MODE_SWDGE = 1  # Use SWDGE mode (required inside dynamic while loops)
+# Tokens per group in the [4_T * 4_H] partition layout used by _layout_adapter_hbm.
+_TOKENS_PER_GROUP = 4
+# Inner H extent (16_H * 8_H) of each 512-wide H tile in the _layout_adapter_hbm layout.
+_H_INNER_SIZE = 16 * 8
 
 
 def convert_params_to_views(params: MLPParameters):
@@ -194,52 +197,61 @@ def _layout_adapter_hbm(src: nl.NkiTensor, n_prgs: int, prg_id: int):
     kernel_assert(len(src.shape) == 2, f"expect input to be of the shape [T, H], got {src.shape}")
     T, H = src.shape
     kernel_assert(H % 512 == 0, f"Expect H to be a multiple of 512, got {H}")
-    H_div_512 = H // 512 // n_prgs
-    T_div_4 = div_ceil(T, 4)
+    n_H_tiles_per_program = H // 512 // n_prgs
+    n_T_groups = div_ceil(T, _TOKENS_PER_GROUP)
 
     # [16_H * 8_H(P), H/512, T/4, 4_T * 4_H]
-    result = nl.ndarray((_pmax, H_div_512, T_div_4, 4 * _q_width), dtype=src.dtype, buffer=nl.sbuf)
+    result = nl.ndarray(
+        (_pmax, n_H_tiles_per_program, n_T_groups, _TOKENS_PER_GROUP * _q_width), dtype=src.dtype, buffer=nl.sbuf
+    )
     # [T, 4_H, H/512, 16_H * 8_H]
-    src = src.reshape((T, _q_width, H_div_512 * n_prgs, 16 * 8))
+    src = src.reshape((T, _q_width, n_H_tiles_per_program * n_prgs, _H_INNER_SIZE))
     # [4_T * 4_H (P), T/4, H/512, 16_H * 8_H]
-    src_sbuf = nl.ndarray((4 * _q_width, T_div_4, H_div_512, 16 * 8), dtype=src.dtype, buffer=nl.sbuf)
+    src_sbuf = nl.ndarray(
+        (_TOKENS_PER_GROUP * _q_width, n_T_groups, n_H_tiles_per_program, _H_INNER_SIZE),
+        dtype=src.dtype,
+        buffer=nl.sbuf,
+    )
     nisa.memset(dst=src_sbuf, value=0.0)
 
     """
     Load [4_T * 4_H (P), T/4, H/512, 16_H * 8_H]@SBUF
     from [T, 4_H, H/512, 16_H, 8_H]@HBM.
     """
-    for T_div_4_idx in range(T_div_4):
-        for H_4_idx in range(4):
-            for token_grp_idx in range(4):
-                actual_token_idx = token_grp_idx + T_div_4_idx * 4
+    for T_group_idx in range(n_T_groups):
+        for H_quarter_idx in range(_q_width):
+            for token_group_idx in range(_TOKENS_PER_GROUP):
+                actual_token_idx = token_group_idx + T_group_idx * _TOKENS_PER_GROUP
                 if actual_token_idx < T:
                     nisa.dma_copy(
                         dst=src_sbuf[
-                            token_grp_idx * 4 + H_4_idx : token_grp_idx * 4 + H_4_idx + 1,
-                            T_div_4_idx : T_div_4_idx + 1,
-                            0:H_div_512,
-                            0 : 16 * 8,
+                            token_group_idx * _q_width + H_quarter_idx : token_group_idx * _q_width + H_quarter_idx + 1,
+                            T_group_idx : T_group_idx + 1,
+                            0:n_H_tiles_per_program,
+                            0:_H_INNER_SIZE,
                         ],
                         src=src[
                             actual_token_idx : actual_token_idx + 1,
-                            H_4_idx : H_4_idx + 1,
-                            prg_id * H_div_512 : (prg_id + 1) * H_div_512,
-                            0 : 16 * 8,
+                            H_quarter_idx : H_quarter_idx + 1,
+                            prg_id * n_H_tiles_per_program : (prg_id + 1) * n_H_tiles_per_program,
+                            0:_H_INNER_SIZE,
                         ],
                     )
 
-    for T_div_4_idx in range(T_div_4):
-        for H_div_512_idx in range(H_div_512):
+    for T_group_idx in range(n_T_groups):
+        for H_tile_idx in range(n_H_tiles_per_program):
             # transpose [4_T * 4_H, 16_H*8_H] -> [16_H*8_H, 4_T * 4_H]
-            tile_transposed = nl.ndarray((_pmax, 4 * _q_width), buffer=nl.psum, dtype=src_sbuf.dtype)
+            tile_transposed = nl.ndarray((_pmax, _TOKENS_PER_GROUP * _q_width), buffer=nl.psum, dtype=src_sbuf.dtype)
             nisa.nc_transpose(
-                dst=tile_transposed, data=src_sbuf[0 : (4 * _q_width), T_div_4_idx, H_div_512_idx, 0:_pmax]
+                dst=tile_transposed,
+                data=src_sbuf[0 : (_TOKENS_PER_GROUP * _q_width), T_group_idx, H_tile_idx, 0:_pmax],
             )
-            nisa.tensor_copy(dst=result[0:_pmax, H_div_512_idx, T_div_4_idx, 0 : (4 * _q_width)], src=tile_transposed)
+            nisa.tensor_copy(
+                dst=result[0:_pmax, H_tile_idx, T_group_idx, 0 : (_TOKENS_PER_GROUP * _q_width)], src=tile_transposed
+            )
 
-    T_padded = T_div_4 * 4
-    return result.reshape((_pmax, H_div_512, T_padded, _q_width))
+    T_padded = n_T_groups * _TOKENS_PER_GROUP
+    return result.reshape((_pmax, n_H_tiles_per_program, T_padded, _q_width))
 
 
 def _layout_adapter_sb(src: nl.NkiTensor, n_prgs: int, prg_id: int):
@@ -247,12 +259,12 @@ def _layout_adapter_sb(src: nl.NkiTensor, n_prgs: int, prg_id: int):
     SBUF version of the layout adapter.
 
     Args:
-        src (nl.NkiTensor): [_pmax, T, _q_width, n_H512_tiles], Input tensor in SBUF.
+        src (nl.NkiTensor): [_pmax, T, _q_width, n_H_tiles], Input tensor in SBUF.
         n_prgs (int): Number of programs.
         prg_id (int): Program ID.
 
     Returns:
-        shfl_sb (nl.NkiTensor): [_pmax, n_H512_tile_sharded, ceil_div(T, 4) * 4, _q_width], Shuffled tensor in SBUF.
+        shuffled_sb (nl.NkiTensor): [_pmax, n_H_tiles_sharded, ceil_div(T, 4) * 4, _q_width], Shuffled tensor in SBUF.
     """
     _q_width = _Q_WIDTH
     _pmax = nl.tile_size.pmax
@@ -263,35 +275,35 @@ def _layout_adapter_sb(src: nl.NkiTensor, n_prgs: int, prg_id: int):
         P == _pmax and H_div_P % _q_width == 0,
         f'Expect input SBUF shape to be ({_pmax}, T, <multiple-of-{_q_width}>), got {src.shape}',
     )
-    n_H512_tiles = H_div_P // _q_width
+    n_H_tiles = H_div_P // _q_width
 
-    src = src.reshape((P, T, _q_width, n_H512_tiles))
+    src = src.reshape((P, T, _q_width, n_H_tiles))
 
     """
-    Shuffle input SBUF layout from [H_128, T, H_4 * n_H512_tiles] to [H_128, n_H512_tiles, T, H_4],
-    shard on n_H512_tiles between NCs, and pad T to a multiple of 4 for quantization AP restrictions.
+    Shuffle input SBUF layout from [H_128, T, H_4 * n_H_tiles] to [H_128, n_H_tiles, T, H_4],
+    shard on n_H_tiles between NCs, and pad T to a multiple of 4 for quantization AP restrictions.
     """
 
-    n_H512_tile_sharded = n_H512_tiles // n_prgs
+    n_H_tiles_sharded = n_H_tiles // n_prgs
     T_padded = div_ceil(T, 4) * 4
 
-    shfl_sb = nl.ndarray((P, n_H512_tile_sharded, T_padded, _q_width), dtype=src.dtype, buffer=nl.sbuf)
-    nisa.memset(dst=shfl_sb, value=0.0)
+    shuffled_sb = nl.ndarray((P, n_H_tiles_sharded, T_padded, _q_width), dtype=src.dtype, buffer=nl.sbuf)
+    nisa.memset(dst=shuffled_sb, value=0.0)
 
     src_view = (
-        src.slice(dim=3, start=prg_id * n_H512_tile_sharded, end=(prg_id + 1) * n_H512_tile_sharded).permute(
+        src.slice(dim=3, start=prg_id * n_H_tiles_sharded, end=(prg_id + 1) * n_H_tiles_sharded).permute(
             dims=[0, 3, 1, 2]
-        )  # [P, n_H512_tiles_sharded, T, _q_width]
+        )  # [P, n_H_tiles_sharded, T, _q_width]
     )
 
-    dst_view = shfl_sb.slice(dim=2, start=0, end=T)
+    dst_view = shuffled_sb.slice(dim=2, start=0, end=T)
 
     nisa.tensor_copy(
         dst=dst_view,
         src=src_view,
     )
 
-    return shfl_sb
+    return shuffled_sb
 
 
 def input_fused_add(
@@ -455,7 +467,7 @@ def input_norm_load(
                 # Contiguous load [T, H] + norm in [T, H] layout + transpose to [H0, H1_shard, T]
                 kernel_assert(
                     dims.hidden_layout == HiddenLayout.H0_H1_T,
-                    "For using (T, H) layout rmsnorm, the hidden layout should be set to (H0, H1, T)",
+                    f"For using (T, H) layout rmsnorm, the hidden layout should be set to (H0, H1, T) ({dims.hidden_layout=})",
                 )
                 hidden_flat = input.flatten_dims(start_dim=0, end_dim=1) if len(input.shape) == 3 else input
                 rmsnorm_tkg_th(
@@ -546,7 +558,7 @@ def input_norm_load(
                 # [T, H_per_shard] -> [H0, T, H1_shard]
                 prev_prefix = sbm.get_name_prefix()
                 sbm.set_name_prefix(f"{prev_prefix}nonorm_t{T_offset}_")
-                contiguous_load_transpose(input_view, output, 1, sbm)
+                contiguous_load_transpose(input_hbm=input_view, input_sb=output, num_H_shards=1, sbm=sbm)
                 sbm.set_name_prefix(prev_prefix)
             else:
                 input_view = input
@@ -600,8 +612,7 @@ def _load_transposed_tile(
         use_dge (bool): If True, force SWDGE mode for all DMA operations.
     """
     src_dim = 0 if src_tensor.ndim == 1 else 1
-    num_full_tiles = total_size // tile_size
-    res_elements = total_size % tile_size
+    num_full_tiles, res_elements = divmod(total_size, tile_size)
 
     # When use_dge=True (inside dynamic loops), avoid the residual path which triggers
     # NCC_IGCA108 (loop-carried dependency). Instead, load full tiles and residual into
@@ -656,7 +667,7 @@ def _load_transposed_tile(
                 dge_mode=_DGE_MODE_UNKNOWN if use_dge else _DGE_MODE_NONE,
             )
         else:
-            # Workaround for dynamic access not supported by dma_transpose (NKI-415)
+            # Workaround for dynamic access not supported by dma_transpose
             tmp_sbuf = sbm.alloc_stack(
                 shape=(num_full_tiles, tile_size),
                 dtype=src_tensor.dtype,
@@ -695,7 +706,7 @@ def _load_transposed_tile(
         )
 
 
-def _clamp_lower_upper_limit(tensor: nl.NkiTensor, lower_limit, upper_limit) -> None:
+def _clamp_lower_upper_limit(tensor: nl.NkiTensor, lower_limit: float | None, upper_limit: float | None) -> None:
     """Apply optional lower and upper clamping to a tensor in-place."""
     if upper_limit is not None:
         nisa.tensor_scalar(data=tensor, dst=tensor, op0=nl.minimum, operand0=upper_limit)
@@ -707,7 +718,7 @@ def transpose_store(
     output_temp: nl.NkiTensor,
     output: nl.NkiTensor,
     dims: MLPTKGConstantsDimensionSizes,
-    output_dtype: nki.dtype,
+    output_dtype: nl.DType,
     sbm: SbufManager,
     T_offset: int = 0,
 ) -> None:
@@ -722,7 +733,7 @@ def transpose_store(
         output_temp (nl.NkiTensor): Temporary output tensor storage [H0, H1, T] in SBUF.
         output (nl.NkiTensor): Final output tensor [T, H] in HBM.
         dims (MLPTKGConstantsDimensionSizes): Dimension sizes object.
-        output_dtype (nki.dtype): Data type of the output tensor.
+        output_dtype (nl.DType): Data type of the output tensor.
         sbm (SbufManager): SbufManager for buffer allocation.
         T_offset (int): Offset into the T dimension for storing output. Default 0.
     """
@@ -742,14 +753,11 @@ def transpose_store(
             (T, H0),
             dtype=output_dtype,
             buffer=nl.psum,
-            address=None if sbm.is_auto_alloc() else (0, psum_idx * dims._psum_fmax * 4),
+            address=None if sbm.is_auto_alloc() else (0, psum_idx * dims._psum_fmax * sizeinbytes(nl.float32)),
         )
         nisa.nc_transpose(dst=tp_psum[0:T, 0:H0], data=output_temp[0:H0, h1_tile_idx, 0:T])
         interleave_copy(
-            dst=output_sb.ap(
-                pattern=[[dims.H_per_shard, T], [H1, H0]],
-                offset=h1_tile_idx,
-            ),
+            dst=output_sb[0:T, :].reshape_dim(1, (H0, H1))[:, :, h1_tile_idx],
             src=tp_psum[0:T, 0:H0],
             index=h1_tile_idx,
         )
@@ -764,7 +772,7 @@ def transpose_store_sbuf_copy(
     output_temp: nl.NkiTensor,
     output: nl.NkiTensor,
     dims: MLPTKGConstantsDimensionSizes,
-    output_dtype: nki.dtype,
+    output_dtype: nl.DType,
     sbm: SbufManager,
     T_offset: int = 0,
 ) -> None:
@@ -780,7 +788,7 @@ def transpose_store_sbuf_copy(
         output_temp (nl.NkiTensor): Temporary output tensor storage [H0, H1_shard, T] in SBUF.
         output (nl.NkiTensor): Final output tensor [T, H] in HBM.
         dims (MLPTKGConstantsDimensionSizes): Dimension sizes object.
-        output_dtype (nki.dtype): Data type of the output tensor.
+        output_dtype (nl.DType): Data type of the output tensor.
         sbm (SbufManager): SbufManager for buffer allocation.
         T_offset (int): Offset along the T dimension for the output store.
     """

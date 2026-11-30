@@ -17,7 +17,7 @@ PyTorch reference for attention_tkg kernel
 """
 
 import math
-from typing import Optional, Protocol, Tuple
+from typing import Protocol
 
 import torch
 
@@ -61,6 +61,8 @@ Args:
     DBG_TENSORS: Debug tensors tuple
     max_context_len: Optional int32 array [1] for dynamic FA early exit. Limits KV context processed.
     dtype_mode: Quantization dtype policy (accepted for kernel signature parity; unused on CPU).
+    active_mask: Active mask [s_active, B, H, s_active], required to append when cfg.use_pos_id is
+        False. `mask` is then prior-only over all curr_sprior slots.
 
 Returns:
     Tuple of (out, k_out) tensors. When cfg.return_cp_softmax_stats=True, out is unnormalized and
@@ -77,18 +79,19 @@ def _attention_tkg_torch_ref_impl(
     mask: torch.Tensor,
     out: torch.Tensor,
     cfg: AttnTKGConfig,
-    sbm: Optional[SbufManager],
-    inv_freqs: Optional[torch.Tensor] = None,
-    rope_pos_ids: Optional[torch.Tensor] = None,
-    start_pos_ids: Optional[torch.Tensor] = None,
-    sink: Optional[torch.Tensor] = None,
-    active_blocks_table: Optional[torch.Tensor] = None,
-    k_out: Optional[torch.Tensor] = None,
-    cp_softmax_stats_out: Optional[dict] = None,
-    DBG_TENSORS: Optional[tuple] = None,
+    sbm: SbufManager | None,
+    inv_freqs: torch.Tensor | None = None,
+    rope_pos_ids: torch.Tensor | None = None,
+    start_pos_ids: torch.Tensor | None = None,
+    sink: torch.Tensor | None = None,
+    active_blocks_table: torch.Tensor | None = None,
+    k_out: torch.Tensor | None = None,
+    cp_softmax_stats_out: dict | None = None,
+    DBG_TENSORS: tuple | None = None,
     max_context_len=None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,  # noqa: ARG001 — accepted for kernel signature parity (no FP8 tile allocations on CPU)
-) -> Tuple[torch.Tensor, torch.Tensor | None]:
+    active_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Reference implementation for attention_tkg. See attention_tkg_torch_ref for the full contract."""
     LNC = attention_tkg_torch_ref.lnc
     """
@@ -108,6 +111,9 @@ def _attention_tkg_torch_ref_impl(
     is_block_kv = active_blocks_table is not None
     out_in_sb = cfg.out_in_sb
     k_out_in_sb = cfg.k_out_in_sb
+    # Append unless `mask` is a pre-generated mask whose tail carries the active section (no active_mask).
+    # DBG_TENSORS keeps the overwrite, as the kernel does: the debug tensors are shaped for curr_sprior keys.
+    append_active_kv = (cfg.use_pos_id or active_mask is not None) and DBG_TENSORS is None
     attn_out_shape = (d_head, batch * q_head * s_active) if out_in_sb else (batch, q_head, d_head, s_active)
     k_out_shape = (d_head, batch * s_active) if k_out_in_sb else (batch, 1, d_head, s_active)
 
@@ -126,7 +132,8 @@ def _attention_tkg_torch_ref_impl(
     v_prior = v_prior.to(torch.float32)
     mask = mask.to(torch.uint8)
 
-    active_mask = mask
+    # `mask` in kernel layout. Under append it is prior-only; otherwise its tail is the active mask.
+    full_mask = mask
 
     reduced_blk_len = None
     DBG_ACTIVE_TABLE = None
@@ -164,8 +171,8 @@ def _attention_tkg_torch_ref_impl(
             where fold = f // block_len, blk_offset = f % block_len
             token = fold * P_MAX * block_len + p * block_len + blk_offset
             """
-            active_mask = (
-                active_mask.permute(1, 2, 3, 0)
+            full_mask = (
+                full_mask.permute(1, 2, 3, 0)
                 .reshape((-1, reduced_blk_len, P_MAX))
                 .permute(0, 2, 1)
                 .reshape((batch, q_head, s_active, s_prior))
@@ -174,7 +181,14 @@ def _attention_tkg_torch_ref_impl(
 
         DBG_ACTIVE_TABLE = _get_dbg_active_table(active_blocks_table, resize_factor, batch, P_MAX)
 
-    active_mask = active_mask.permute(1, 2, 0, 3)  # [b, n, s_prior, s_active]
+    full_mask = full_mask.permute(1, 2, 0, 3)  # [b, n, s_prior, s_active]
+
+    # Under append the active mask is a separate [b, n, s_active, s_active] block: `mask` itself when
+    # use_pos_id (it already IS the active mask), else the caller's active_mask argument.
+    append_active_mask = None
+    if append_active_kv:
+        append_active_mask = full_mask if cfg.use_pos_id else active_mask.to(torch.uint8).permute(1, 2, 0, 3)
+
     q, k_active = _reshape_q_and_k_active(q, k_active, cfg)
     k_prior, v_prior = _slice_and_reshape_kv_prior(k_prior, v_prior, cfg)
 
@@ -190,12 +204,14 @@ def _attention_tkg_torch_ref_impl(
             v_active=v_active,
             k_prior=k_prior,
             v_prior=v_prior,
-            active_mask=active_mask,
+            full_mask=full_mask,
+            append_active_mask=append_active_mask,
             inv_freqs=inv_freqs,
             rope_pos_ids=rope_pos_ids,
             start_pos_ids=start_pos_ids,
             sink=sink,
             cfg=cfg,
+            append_active_kv=append_active_kv,
         )
     )
 
@@ -248,7 +264,7 @@ def _attention_tkg_torch_ref_impl(
 
 def _reshape_q_and_k_active(
     q: torch.Tensor, k_active: torch.Tensor, cfg: AttnTKGConfig
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Reshape/transpose q and k_active into the layout the torch reference expects."""
     # attention_tkg supports qk tensors starting out in sbuf instead of hbm
     # in this case, we need to transpose them into dimension config that torch expects
@@ -267,7 +283,7 @@ def _reshape_q_and_k_active(
 
 def _slice_and_reshape_kv_prior(
     k_prior: torch.Tensor, v_prior: torch.Tensor, cfg: AttnTKGConfig
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Slice prior KV to the active batch and reshape into the layout the torch reference expects."""
     batch, s_prior = cfg.bs, cfg.curr_sprior
 
@@ -313,7 +329,7 @@ def _get_dbg_active_table(
     return dbg_active_table
 
 
-def _gen_rope_coeff(inv_freq: torch.Tensor, pos_ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+def _gen_rope_coeff(inv_freq: torch.Tensor, pos_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Generate the cos/sin RoPE coefficients from inverse frequencies and position ids."""
     d_head_half, _ = inv_freq.shape
     batch, seqlen = pos_ids.shape
@@ -355,13 +371,15 @@ def _attention_tkg_fwd_ref(
     v_active: torch.Tensor,
     k_prior: torch.Tensor,
     v_prior: torch.Tensor,
-    active_mask: torch.Tensor,
-    inv_freqs: Optional[torch.Tensor],
-    rope_pos_ids: Optional[torch.Tensor],
-    start_pos_ids: Optional[torch.Tensor],
-    sink: Optional[torch.Tensor],
+    full_mask: torch.Tensor,
+    append_active_mask: torch.Tensor | None,
+    inv_freqs: torch.Tensor | None,
+    rope_pos_ids: torch.Tensor | None,
+    start_pos_ids: torch.Tensor | None,
+    sink: torch.Tensor | None,
     cfg: AttnTKGConfig,
-) -> Tuple[torch.Tensor, ...]:
+    append_active_kv: bool,
+) -> tuple[torch.Tensor, ...]:
     """Core forward reference: optional RoPE, masked QK^T, online-softmax stats, and softmax @ V.
 
     Returns (out, k_active, score_max, score_sum, DBG_QK, DBG_QK_MAX, DBG_QK_EXP, DBG_EXP_SUM).
@@ -378,7 +396,8 @@ def _attention_tkg_fwd_ref(
         q = q / math.sqrt(d_head)
         k_active = _apply_rope(k_active, freq_cos, freq_sin, d_head)
 
-    # If use_pos_id, generate the prior mask with pos_id, then overwrite the last portion with active_mask
+    # full_mask is whatever the caller assembled: the active mask under use_pos_id, else the prior mask.
+    # Under use_pos_id the prior mask is regenerated here from pos_ids and only full_mask's dtype is used.
     if cfg.use_pos_id:
         if start_pos_ids is not None:
             # SWA path: use build_swa_attention_mask for per-query windowed masks.
@@ -399,10 +418,10 @@ def _attention_tkg_fwd_ref(
                     num_heads=q_head,
                     s_active=s_active,
                     s_ctx=s_prior,
-                    active_mask=causal_active,
+                    active_mask=None if append_active_kv else causal_active,
                 )
                 .permute(0, 1, 3, 2)
-                .to(active_mask.dtype)
+                .to(full_mask.dtype)
             )  # [batch, q_head, s_ctx, s_active] -> [batch, q_head, s_prior, s_active]
         else:
             # Standard path: build_full_attention_mask returns [batch, num_heads, s_active, s_ctx]
@@ -414,17 +433,24 @@ def _attention_tkg_fwd_ref(
                     num_heads=q_head,
                     s_active=s_active,
                     s_ctx=s_prior,
-                    include_active_mask=True,
+                    include_active_mask=not append_active_kv,
                 )
                 .permute(0, 1, 3, 2)
-                .to(active_mask.dtype)
+                .to(full_mask.dtype)
             )  # [batch, q_head, s_ctx, s_active] -> [batch, q_head, s_prior, s_active]
     else:
-        mask = active_mask
+        mask = full_mask
 
-    # Overwrite active onto last portion of prior
-    k_prior[..., -s_active:] = k_active
-    v_prior[..., -s_active:, :] = v_active
+    if append_active_kv:
+        # Append the active KV as s_active extra key positions and extend the mask to match, so no
+        # prior slot is displaced. Same contract attention_cte already uses for its prior prefix.
+        mask = torch.cat([mask, append_active_mask], dim=2)  # [b, n, s_prior + s_active, s_active]
+        k_prior = torch.cat([k_prior, k_active], dim=-1)  # [b, 1, d, s_prior + s_active]
+        v_prior = torch.cat([v_prior, v_active], dim=-2)  # [b, 1, s_prior + s_active, d]
+    else:
+        # Overwrite active onto last portion of prior
+        k_prior[..., -s_active:] = k_active
+        v_prior[..., -s_active:, :] = v_active
 
     # K @ Q^T (note that k_prior and q here are both already transposed)
     score = k_prior.permute(0, 1, 3, 2) @ q  # [b, n, s_prior, s_active]
@@ -536,18 +562,19 @@ class _AttentionTkgTorchRefFn(Protocol):
         mask: torch.Tensor,
         out: torch.Tensor,
         cfg: AttnTKGConfig,
-        sbm: Optional[SbufManager],
-        inv_freqs: Optional[torch.Tensor] = None,
-        rope_pos_ids: Optional[torch.Tensor] = None,
-        start_pos_ids: Optional[torch.Tensor] = None,
-        sink: Optional[torch.Tensor] = None,
-        active_blocks_table: Optional[torch.Tensor] = None,
-        k_out: Optional[torch.Tensor] = None,
-        cp_softmax_stats_out: Optional[dict] = None,
-        DBG_TENSORS: Optional[tuple] = None,
+        sbm: SbufManager | None,
+        inv_freqs: torch.Tensor | None = None,
+        rope_pos_ids: torch.Tensor | None = None,
+        start_pos_ids: torch.Tensor | None = None,
+        sink: torch.Tensor | None = None,
+        active_blocks_table: torch.Tensor | None = None,
+        k_out: torch.Tensor | None = None,
+        cp_softmax_stats_out: dict | None = None,
+        DBG_TENSORS: tuple | None = None,
         max_context_len=None,
         dtype_mode: DtypeMode = DtypeMode.NON_OCP,
-    ) -> Tuple[torch.Tensor, torch.Tensor | None]:
+        active_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """
         PyTorch reference for NKI kernel attention.attention_tkg.attention_tkg.
 
@@ -573,6 +600,8 @@ class _AttentionTkgTorchRefFn(Protocol):
             DBG_TENSORS: Debug tensors tuple
             max_context_len: Optional int32 array [1] for dynamic FA early exit. Limits KV context processed.
             dtype_mode: Quantization dtype policy (accepted for kernel signature parity; unused on CPU).
+            active_mask: Active mask [s_active, B, H, s_active], required to append when cfg.use_pos_id is
+                False. `mask` is then prior-only over all curr_sprior slots.
 
         Returns:
             Tuple of (out, k_out) tensors. When cfg.return_cp_softmax_stats=True, out is unnormalized and

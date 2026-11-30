@@ -20,12 +20,12 @@ from typing import Optional, TypedDict, final
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.output_projection.output_projection_cte import output_projection_cte
-from nkilib_src.nkilib.core.output_projection.output_projection_cte.output_projection_cte_torch import (
+from nkilib.core.output_projection.output_projection_cte import output_projection_cte
+from nkilib.core.output_projection.output_projection_cte.output_projection_cte_torch import (
     output_projection_cte_mx_torch_ref,
     output_projection_cte_torch_ref,
 )
-from nkilib_src.nkilib.core.utils.common_types import DtypeMode, OProjAttentionLayout, QuantizationType
+from nkilib.core.utils.common_types import DtypeMode, OProjAttentionLayout, QuantizationType
 
 try:
     from test.integration.nkilib.core.output_projection.test_output_proj_cte_model_config import (
@@ -78,11 +78,13 @@ def generate_output_proj_cte_inputs(
     quantization_type: QuantizationType = QuantizationType.NONE,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
     attention_layout: Optional[OProjAttentionLayout] = None,
+    test_out_gate: bool = False,
 ) -> dict:
     """Generate inputs for output projection CTE test.
 
     ``attention_layout=None`` is passed through to the kernel unchanged so tests exercise
     the pre-tag default; the generated tensor follows the layout that resolves to.
+    ``test_out_gate=True`` adds an ``out_gate`` input; otherwise the inputs do not change.
     """
     dtype = nl.bfloat16
     input_scales = None
@@ -139,7 +141,7 @@ def generate_output_proj_cte_inputs(
         # [B, N, D, S] -> [B, N, S, D]
         attention = np.ascontiguousarray(attention.transpose(0, 1, 3, 2))
 
-    return {
+    inputs = {
         "attention": attention,
         "weight": weight,
         "bias": bias,
@@ -149,6 +151,12 @@ def generate_output_proj_cte_inputs(
         "dtype_mode": dtype_mode,
         "attention_layout": attention_layout,
     }
+    if test_out_gate:
+        # A gate with a wide spread around 1.0, so a gate on the wrong H column changes the result.
+        inputs["out_gate"] = gaussian_tensor_generator(mean=1.0, std=0.5)(
+            shape=(1, hidden), dtype=dtype, name="out_gate"
+        )
+    return inputs
 
 
 def generate_output_proj_cte_mx_inputs(
@@ -244,7 +252,7 @@ def generate_output_proj_cte_mx_compact_inputs(
     else:
         # quantize to fp8x4 with the standard MX block-32 pipeline, then collapse the dense scales to
         # compact block-128 by taking the per-block max.
-        from nkilib_src.nkilib.core.utils.mx_torch_common import quantize_to_mx
+        from nkilib.core.utils.mx_torch_common import quantize_to_mx
 
         # generate values within fp8 representable range (max=448).
         fp_weight = (np.random.random((nd // 4, hidden * 4)) * 2 - 1) * 16.0
@@ -340,43 +348,55 @@ OUTPUT_PROJ_CTE_UNIT_CASES = [
 
 # BSNd cases: attention arrives untransposed as [B, S, N, D]
 OUTPUT_PROJ_CTE_UNTRANSPOSED_ATTENTION_CASES = [
-    (1, 8192, 3072, 1, 64, True),
-    (1, 8192, 3072, 2, 64, True),
-    (1, 8192, 3072, 4, 64, True),
-    (1, 8192, 3072, 8, 64, True),
-    (1, 8192, 3072, 16, 64, True),
+    pytest.param(1, 8192, 3072, 1, 64, True, marks=pytest.mark.fast),
+    pytest.param(1, 8192, 3072, 2, 64, True, marks=pytest.mark.fast),
+    pytest.param(1, 8192, 3072, 4, 64, True, marks=pytest.mark.fast),
+    pytest.param(1, 8192, 3072, 8, 64, True, marks=pytest.mark.fast),
+    pytest.param(1, 8192, 3072, 16, 64, True, marks=pytest.mark.fast),
     (1, 1024, 3072, 1, 64, True),
     (1, 1024, 3072, 8, 64, True),
     (1, 2048, 3072, 8, 64, True),
-    (1, 16384, 3072, 8, 64, True),
-    (1, 32768, 3072, 1, 64, True),
-    (1, 576, 8192, 3, 128, False),
-    (4, 512, 7168, 4, 128, False),
-    (1, 4096, 8192, 2, 128, False),
-    (1, 512, 3072, 16, 10, True),
+    pytest.param(1, 16384, 3072, 8, 64, True, marks=pytest.mark.fast),
+    pytest.param(1, 32768, 3072, 1, 64, True, marks=pytest.mark.fast),
+    pytest.param(1, 576, 8192, 3, 128, False, marks=pytest.mark.fast),
+    pytest.param(4, 512, 7168, 4, 128, False, marks=pytest.mark.fast),
+    pytest.param(1, 4096, 8192, 2, 128, False, marks=pytest.mark.fast),
+    pytest.param(1, 512, 3072, 16, 10, True, marks=pytest.mark.fast),
     (1, 1024, 3072, 8, 192, True),
-    (1, 1024, 8192, 4, 256, False),
+    pytest.param(1, 1024, 8192, 4, 256, False, marks=pytest.mark.fast),
 ]
 
 # BNSd cases: attention arrives untransposed heads-outer as [B, N, S, D], i.e. the
 # attention CTE output with heads folded into batch and tp_out=False.
 OUTPUT_PROJ_CTE_HEADS_OUTER_ATTENTION_CASES = [
-    (1, 8192, 3072, 1, 64, True),
-    (1, 8192, 3072, 2, 64, True),
-    (1, 8192, 3072, 8, 64, True),
-    (1, 8192, 3072, 16, 64, True),
-    (1, 1024, 3072, 1, 64, True),
+    pytest.param(1, 8192, 3072, 1, 64, True, marks=pytest.mark.fast),
+    pytest.param(1, 8192, 3072, 2, 64, True, marks=pytest.mark.fast),
+    pytest.param(1, 8192, 3072, 8, 64, True, marks=pytest.mark.fast),
+    pytest.param(1, 8192, 3072, 16, 64, True, marks=pytest.mark.fast),
+    pytest.param(1, 1024, 3072, 1, 64, True, marks=pytest.mark.fast),
     (1, 2048, 3072, 8, 64, True),
-    (1, 16384, 3072, 8, 64, True),
-    (1, 576, 8192, 3, 128, False),
-    (4, 512, 7168, 4, 128, False),
-    (1, 4096, 8192, 2, 128, False),
+    pytest.param(1, 16384, 3072, 8, 64, True, marks=pytest.mark.fast),
+    pytest.param(1, 576, 8192, 3, 128, False, marks=pytest.mark.fast),
+    pytest.param(4, 512, 7168, 4, 128, False, marks=pytest.mark.fast),
+    pytest.param(1, 4096, 8192, 2, 128, False, marks=pytest.mark.fast),
     # group_size > 1: N folds into D, so a packed tile spans several heads.
-    (1, 512, 3072, 16, 10, True),
+    pytest.param(1, 512, 3072, 16, 10, True, marks=pytest.mark.fast),
     (1, 128, 3072, 8, 32, True),
     # D > 128: D folds back into N, so a packed tile is a column band of one head.
-    (1, 1024, 3072, 8, 192, True),
-    (1, 1024, 8192, 4, 256, False),
+    pytest.param(1, 1024, 3072, 8, 192, True, marks=pytest.mark.fast),
+    pytest.param(1, 1024, 8192, 4, 256, False, marks=pytest.mark.fast),
+]
+
+# out_gate cases: (batch, seqlen, hidden, n_head, d_head, test_bias, attention_layout)
+OUTPUT_PROJ_CTE_OUT_GATE_CASES = [
+    pytest.param(1, 128, 3072, 16, 10, True, OProjAttentionLayout.BNdS, marks=pytest.mark.fast),  # group_size 8
+    (1, 1024, 3072, 8, 192, True, OProjAttentionLayout.BNdS),  # D > 128 folded into N
+    (2, 256, 3072, 8, 64, False, OProjAttentionLayout.BNdS),
+    (1, 512, 6144, 16, 128, True, OProjAttentionLayout.BNdS),  # 2 H blocks per core, short last block
+    (1, 512, 3072, 16, 10, True, OProjAttentionLayout.BSNd),
+    (1, 1024, 4096, 8, 128, True, OProjAttentionLayout.BSNd),  # LTX-2 video attention, one TP4 rank
+    (1, 512, 6144, 16, 128, False, OProjAttentionLayout.BSNd),
+    (1, 512, 3072, 8, 64, True, OProjAttentionLayout.BNSd),
 ]
 
 # Slow unit cases (>2min compile time), run in full pipeline but not dry-run
@@ -391,6 +411,8 @@ OUTPUT_PROJ_CTE_SLOW_UNIT_CASES = [
 
 OUTPUT_PROJ_CTE_UNIT_PARAMS = "batch, seqlen, hidden, n_head, d_head, test_bias"
 _ABBREVS = {"batch": "b", "seqlen": "s", "hidden": "h", "n_head": "nh", "d_head": "dh", "test_bias": "bias"}
+OUTPUT_PROJ_CTE_OUT_GATE_PARAMS = OUTPUT_PROJ_CTE_UNIT_PARAMS + ", attention_layout"
+_OUT_GATE_ABBREVS = {**_ABBREVS, "attention_layout": "layout"}
 
 
 # Each method that consumes OUTPUT_PROJ_CTE_UNIT_CASES has its own set of fast keys
@@ -411,7 +433,6 @@ def _output_proj_cte_with_fast_keys(fast_keys):
 
 _OPROJ_CTE_UNIT_BF16_FAST = _output_proj_cte_with_fast_keys(
     {
-        (1, 128, 3072, 16, 10, True),
         (1, 8192, 16384, 1, 128, False),
     }
 )
@@ -427,7 +448,6 @@ _OPROJ_CTE_UNIT_STATIC_FP8_FAST = _output_proj_cte_with_fast_keys(
 )
 _OPROJ_CTE_UNIT_MXFP4_FAST = _output_proj_cte_with_fast_keys(
     {
-        (1, 1024, 3072, 16, 64, True),
         (1, 128, 3072, 16, 10, True),
         (1, 16384, 16384, 1, 128, False),
         (1, 1024, 2048, 1, 64, False),
@@ -468,7 +488,6 @@ _OPROJ_CTE_UNIT_ROW_MXFP8_FAST = _output_proj_cte_with_fast_keys(
 )
 _OPROJ_CTE_UNIT_ROW_FP8_FAST = _output_proj_cte_with_fast_keys(
     {
-        (1, 1024, 3072, 16, 64, True),
         (1, 128, 8192, 1, 128, False),
         (1, 1024, 3072, 8, 192, False),
         (1, 1024, 8192, 3, 256, False),
@@ -635,7 +654,6 @@ class TestOutputProjCteKernel:
             atol=1e-5,
         )
 
-    @pytest.mark.fast
     @pytest_parametrize(OUTPUT_PROJ_CTE_UNIT_PARAMS, OUTPUT_PROJ_CTE_UNTRANSPOSED_ATTENTION_CASES, abbrevs=_ABBREVS)
     def test_output_proj_cte_bf16_untransposed_attention_unit(
         self,
@@ -680,7 +698,6 @@ class TestOutputProjCteKernel:
             atol=1e-5,
         )
 
-    @pytest.mark.fast
     @pytest_parametrize(OUTPUT_PROJ_CTE_UNIT_PARAMS, OUTPUT_PROJ_CTE_HEADS_OUTER_ATTENTION_CASES, abbrevs=_ABBREVS)
     def test_output_proj_cte_bf16_heads_outer_attention_unit(
         self,
@@ -706,6 +723,52 @@ class TestOutputProjCteKernel:
                 d_head=d_head,
                 test_bias=test_bias,
                 attention_layout=OProjAttentionLayout.BNSd,
+            )
+
+        def output_tensors(kernel_input):
+            return {"out": np.zeros((batch, seqlen, hidden), dtype=dtype)}
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=output_projection_cte,
+            torch_ref=torch_ref_wrapper(output_projection_cte_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensors,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=CompilerArgs(platform_target=platform_target),
+            rtol=2e-2,
+            atol=1e-5,
+        )
+
+    @pytest_parametrize(OUTPUT_PROJ_CTE_OUT_GATE_PARAMS, OUTPUT_PROJ_CTE_OUT_GATE_CASES, abbrevs=_OUT_GATE_ABBREVS)
+    def test_output_proj_cte_bf16_out_gate_unit(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        batch: int,
+        seqlen: int,
+        hidden: int,
+        n_head: int,
+        d_head: int,
+        test_bias: bool,
+        attention_layout: OProjAttentionLayout,
+        platform_target: Platforms,
+    ):
+        """bf16 projection with a per-output-channel gate: out = out_gate * (attention @ weight + bias)."""
+        dtype = nl.bfloat16
+
+        def input_generator(test_config):
+            return generate_output_proj_cte_inputs(
+                batch=batch,
+                seqlen=seqlen,
+                hidden=hidden,
+                n_head=n_head,
+                d_head=d_head,
+                test_bias=test_bias,
+                attention_layout=attention_layout,
+                test_out_gate=True,
             )
 
         def output_tensors(kernel_input):
@@ -1494,8 +1557,27 @@ class TestOutputProjCteKernel:
         "test_bias": True,
     }
 
-    @pytest.mark.fast
-    @pytest.mark.parametrize("dtype_mode", [DtypeMode.NON_OCP, DtypeMode.OCP, DtypeMode.AUTO])
+    @pytest.mark.parametrize(
+        "dtype_mode",
+        [
+            pytest.param(
+                DtypeMode.NON_OCP,
+                marks=pytest.mark.fast(cases=[{"quantization_type": QuantizationType.ROW}]),
+            ),
+            pytest.param(
+                DtypeMode.OCP,
+                marks=[
+                    pytest.mark.fast,
+                    pytest.mark.keep_fast(
+                        reason="only fast rows tracing STATIC and ROW with OCP float8_e4m3fn weights "
+                        "(E4M3-variant consistency check)",
+                        cases=[{"platform_target": Platforms.TRN3_A0}],
+                    ),
+                ],
+            ),
+            DtypeMode.AUTO,
+        ],
+    )
     @pytest.mark.parametrize("quantization_type", [QuantizationType.STATIC, QuantizationType.ROW])
     def test_output_proj_cte_by_dtype_mode(
         self,

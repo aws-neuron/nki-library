@@ -14,8 +14,6 @@
 
 """PyTorch reference implementation for MoE CTE blockwise matrix multiplication kernels."""
 
-from typing import Optional
-
 import torch
 
 from ...utils.common_types import ActFnType, ExpertAffinityScaleMode
@@ -33,13 +31,13 @@ def _moe_cte_torch_ref_impl(
     block_size: int,
     bwmm_func,
     lnc_degree: int = 2,
-    conditions: Optional[torch.Tensor] = None,
-    gate_and_up_proj_bias: Optional[torch.Tensor] = None,
-    down_proj_bias: Optional[torch.Tensor] = None,
-    gate_up_proj_scale: Optional[torch.Tensor] = None,
-    down_proj_scale: Optional[torch.Tensor] = None,
-    gate_up_hidden_scale: Optional[torch.Tensor] = None,
-    down_hidden_scale: Optional[torch.Tensor] = None,
+    conditions: torch.Tensor | None = None,
+    gate_and_up_proj_bias: torch.Tensor | None = None,
+    down_proj_bias: torch.Tensor | None = None,
+    gate_up_proj_scale: torch.Tensor | None = None,
+    down_proj_scale: torch.Tensor | None = None,
+    gate_up_hidden_scale: torch.Tensor | None = None,
+    down_hidden_scale: torch.Tensor | None = None,
     is_block_quant: bool = False,
     is_per_tensor: bool = False,
     activation_function: ActFnType = ActFnType.SiLU,
@@ -47,20 +45,20 @@ def _moe_cte_torch_ref_impl(
     compute_dtype=None,
     is_tensor_update_accumulating: bool = True,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.POST_SCALE,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
     checkpoint_activation: bool = False,
     expert_affinity_multiply_on_I: bool = False,
     n_block_per_iter: int = 1,
     block_sharding_strategy=None,
-    num_static_block: Optional[int] = None,
-    gate_up_activations_T: Optional[torch.Tensor] = None,
-    down_activations: Optional[torch.Tensor] = None,
+    num_static_block: int | None = None,
+    gate_up_activations_T: torch.Tensor | None = None,
+    down_activations: torch.Tensor | None = None,
     top_k: int = 1,
-    down_bias_tp_degree: Optional[int] = None,
-    down_bias_tp_rank: Optional[int] = None,
+    down_bias_tp_degree: int | None = None,
+    down_bias_tp_rank: int | None = None,
     accumulation_dtype=None,
     skip_gate_proj: bool = False,
 ) -> dict:

@@ -21,8 +21,8 @@ import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils.kernel_assert import kernel_assert
-from nkilib_src.nkilib.core.utils.tiled_tensor import TiledTensor
+from nkilib.core.utils.kernel_assert import kernel_assert
+from nkilib.core.utils.tiled_tensor import TiledTensor
 
 from test.utils.common_dataclasses import (
     CompilerArgs,
@@ -1623,8 +1623,7 @@ class TestTiledTensorKernels:
             compiler_args=CompilerArgs(platform_target=platform_target, logical_nc_config=1),
         )
 
-    @pytest.mark.fast
-    @pytest.mark.parametrize("row_idx", [0, 2, 3])
+    @pytest.mark.parametrize("row_idx", [pytest.param(0, marks=pytest.mark.fast), 2, 3])
     def test_tiled_row_select_copy(self, test_manager, platform_target, row_idx):
         np.random.seed(42)
         src = np.random.randn(512, 1024).astype(np.float32)

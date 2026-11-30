@@ -31,7 +31,8 @@ def ms_deformable_attention_torch_ref(
     gather_method: str = "transpose",
 ) -> torch.Tensor:
     """
-    PyTorch reference implementation of multi-scale deformable attention forward pass.
+    PyTorch reference implementation of multi-scale deformable attention forward pass. The gather options pick the
+    kernel's gather, not the result, so they are ignored here.
 
     Args:
         value: (B, L, N_h, C_h) or (B, N_h, L, C_h)

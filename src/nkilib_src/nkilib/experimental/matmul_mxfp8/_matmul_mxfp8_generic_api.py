@@ -135,14 +135,22 @@ def _compute_spill_reload_tile_shapes(
     lhs_load_tile_shape: tuple,
     rhs_load_tile_shape: tuple,
 ) -> Tuple[tuple, tuple]:
-    """Compute load tile shapes for spill-reloaded (quantized x4) data."""
+    """Compute load tile shapes for spill-reloaded (quantized x4) data.
+
+    A logical-layout operand spills in the swizzled form it is loaded into, so it reloads with
+    its own load tile shape.
+    """
     lhsq_load_tile_shape = (
-        lhs_matmul_tile_shape_physical
+        lhs_load_tile_shape
+        if lhs_td.is_prequant_logical_layout
+        else lhs_matmul_tile_shape_physical
         if not lhs_td.is_swizzled
         else (lhs_load_tile_shape[0], lhs_load_tile_shape[1] // _quantize_mxfp8_utils.INTERLEAVE_FACTOR)
     )
     rhsq_load_tile_shape = (
-        rhs_matmul_tile_shape_physical
+        rhs_load_tile_shape
+        if rhs_td.is_prequant_logical_layout
+        else rhs_matmul_tile_shape_physical
         if not rhs_td.is_swizzled
         else (rhs_load_tile_shape[0], rhs_load_tile_shape[1] // _quantize_mxfp8_utils.INTERLEAVE_FACTOR)
     )
@@ -187,22 +195,16 @@ def extract_from_sbuf_td(sbuf_td: TensorDescriptor) -> tuple:
     return sbuf_td.data, None, None
 
 
-def _quantize_and_spill_operand(
+def _quantize_operand(
     loaded: nl.NkiTensor,
     quantize_tile_shape: tuple,
     float8_dtype: str,
     use_scale_packing: bool,
     TILES_IN_BLOCK_K: int,
-    spill_reload: bool,
-    spill_td: TensorDescriptor,
-    idx_k: int,
-    idx_f: int,
-    BLOCK_K_LOGICAL: int,
-    BLOCK_F_LOGICAL: int,
     sbuf_td: TensorDescriptor,
     sbuf_has_data: bool,
 ) -> tuple:
-    """Quantize a loaded operand and optionally spill to HBM.
+    """Quantize a loaded operand.
 
     Returns:
         (data_loaded, scales_loaded) after quantization.
@@ -235,19 +237,6 @@ def _quantize_and_spill_operand(
             quantize_tile_shape,
             True,
             float8_dtype,
-        )
-
-    if spill_reload:
-        spill_block(
-            spill_td.data,
-            spill_td.scales,
-            data_loaded,
-            scales_loaded,
-            idx_k,
-            idx_f,
-            BLOCK_K_LOGICAL // _quantize_mxfp8_utils.INTERLEAVE_FACTOR,
-            BLOCK_F_LOGICAL,
-            use_scale_packing,
         )
 
     if sbuf_td != None and not sbuf_has_data:
@@ -368,7 +357,10 @@ def generic_matmul_mxfp8_api(
             TensorDescriptor when LHS and RHS need different ratios.
         spill_reload: Spill quantized blocks to HBM for reuse.
         lhsq_td: Pre-allocated quantized spill/reload buffer for LHS. Its
-            presence enables LHS spill/reload independently of RHS.
+            presence enables LHS spill/reload independently of RHS. For a logical-layout
+            pre-quantized LHS it holds the swizzled form: the first N block loads the logical
+            layout (transposing it on chip) and spills the swizzled result, and every later N
+            block reloads that with plain DMAs, so the conversion runs once per block.
         rhsq_td: Pre-allocated quantized spill/reload buffer for RHS. Its
             presence enables RHS spill/reload independently of LHS.
         lhs_sbuf_td: If provided, skip LHS loading — use this pre-loaded SBUF data
@@ -461,11 +453,15 @@ def generic_matmul_mxfp8_api(
     K_PHYSICAL_LHS, _ = lhs_hbm_td.physical_shape
     if not lhs_hbm_td.is_swizzled:
         K_PHYSICAL_LHS //= _quantize_mxfp8_utils.INTERLEAVE_FACTOR
-    NUM_TILES_IN_K = div_ceil(K_PHYSICAL_LHS, MATMUL_TILE_K)
 
     _, M_LOGICAL = lhs_hbm_td.sharded_logical_shape
     _, N_LOGICAL = rhs_hbm_td.sharded_logical_shape
     K_LOGICAL = lhs_hbm_td.logical_shape[0]
+    if lhs_hbm_td.effective_k_dim is not None:
+        # An LHS K-slice contracts only its window, so the window sets the matmul K.
+        K_LOGICAL = lhs_hbm_td.effective_k_dim
+        K_PHYSICAL_LHS = K_LOGICAL // _quantize_mxfp8_utils.INTERLEAVE_FACTOR
+    NUM_TILES_IN_K = div_ceil(K_PHYSICAL_LHS, MATMUL_TILE_K)
 
     # A K-slice reads a contraction window (length effective_k_dim, start rhs/lhs_k_offset)
     # of a wider operand; guard it matches the matmul K and stays in bounds.
@@ -481,9 +477,12 @@ def generic_matmul_mxfp8_api(
             f"RHS K ({rhs_hbm_td.logical_shape[0]})",
         )
     if lhs_hbm_td.effective_k_dim is not None:
+        # K_LOGICAL is the LHS window. An RHS without its own window may be wider (the
+        # backward's cached gate/up halves are padded to whole K blocks), but must cover it.
         kernel_assert(
-            lhs_hbm_td.effective_k_dim == K_LOGICAL,
-            f"lhs effective_k_dim ({lhs_hbm_td.effective_k_dim}) must equal contraction K ({K_LOGICAL})",
+            rhs_hbm_td.effective_k_dim is not None or rhs_k_offset + K_LOGICAL <= rhs_hbm_td.logical_shape[0],
+            f"lhs effective_k_dim ({K_LOGICAL}) at rhs_k_offset {rhs_k_offset} exceeds RHS K "
+            f"({rhs_hbm_td.logical_shape[0]})",
         )
         kernel_assert(
             lhs_k_offset + lhs_hbm_td.effective_k_dim <= lhs_hbm_td.logical_shape[0],
@@ -544,8 +543,18 @@ def generic_matmul_mxfp8_api(
 
             for idx_k in range(k_start, k_end):
                 # --- Determine effective TDs (original vs spill-reload) ---
-                lhs_load_from_hbm = lhs_hbm_td.is_quantized or not spill_lhs or idx_n == 0
-                rhs_load_from_hbm = rhs_hbm_td.is_quantized or not spill_rhs or idx_m == 0
+                # Swizzled MXFP8 always loads from HBM; a logical-layout operand reloads its spilled
+                # swizzled copy like a BF16 one.
+                lhs_load_from_hbm = (
+                    (lhs_hbm_td.is_quantized and not lhs_hbm_td.is_prequant_logical_layout)
+                    or not spill_lhs
+                    or idx_n == 0
+                )
+                rhs_load_from_hbm = (
+                    (rhs_hbm_td.is_quantized and not rhs_hbm_td.is_prequant_logical_layout)
+                    or not spill_rhs
+                    or idx_m == 0
+                )
 
                 eff_lhs_td = lhs_hbm_td if lhs_load_from_hbm else lhsq_td
                 eff_rhs_td = rhs_hbm_td if rhs_load_from_hbm else rhsq_td
@@ -614,42 +623,68 @@ def generic_matmul_mxfp8_api(
 
                 # --- Quantize LHS if needed ---
                 if lhs_loaded != None:
-                    lhs_data_loaded, lhs_scales_loaded = _quantize_and_spill_operand(
+                    lhs_data_loaded, lhs_scales_loaded = _quantize_operand(
                         loaded=lhs_loaded,
                         quantize_tile_shape=lhs_quantize_tile_shape,
                         float8_dtype=float8_dtype,
                         use_scale_packing=use_scale_packing,
                         TILES_IN_BLOCK_K=bd.TILES_IN_BLOCK_K,
-                        spill_reload=spill_lhs,
-                        spill_td=lhsq_td,
-                        idx_k=idx_k,
-                        idx_f=idx_m,
-                        BLOCK_K_LOGICAL=bd.BLOCK_K_LOGICAL,
-                        BLOCK_F_LOGICAL=bd.BLOCK_M_LOGICAL,
                         sbuf_td=lhs_sbuf_td,
                         sbuf_has_data=lhs_sbuf_has_data,
                     )
 
                 # --- Quantize RHS if needed ---
                 if rhs_loaded != None:
-                    rhs_data_loaded, rhs_scales_loaded = _quantize_and_spill_operand(
+                    rhs_data_loaded, rhs_scales_loaded = _quantize_operand(
                         loaded=rhs_loaded,
                         quantize_tile_shape=rhs_quantize_tile_shape,
                         float8_dtype=float8_dtype,
                         use_scale_packing=use_scale_packing,
                         TILES_IN_BLOCK_K=bd.TILES_IN_BLOCK_K,
-                        spill_reload=spill_rhs,
-                        spill_td=rhsq_td,
-                        idx_k=idx_k,
-                        idx_f=idx_n,
-                        BLOCK_K_LOGICAL=bd.BLOCK_K_LOGICAL,
-                        BLOCK_F_LOGICAL=bd.BLOCK_N_LOGICAL,
                         sbuf_td=rhs_sbuf_td,
                         sbuf_has_data=rhs_sbuf_has_data,
                     )
 
+                # --- Spill blocks converted from the original operand for the later reloads ---
+                # BF16 spills once quantized (lhs_loaded != None); a logical-layout operand after its
+                # first HBM load. Swizzled MXFP8 never spills.
+                if spill_lhs and (
+                    lhs_loaded != None
+                    or (lhs_load_from_hbm and not lhs_sbuf_has_data and lhs_hbm_td.is_prequant_logical_layout)
+                ):
+                    spill_block(
+                        lhsq_td.data,
+                        lhsq_td.scales,
+                        lhs_data_loaded,
+                        lhs_scales_loaded,
+                        idx_k,
+                        idx_m,
+                        bd.BLOCK_K_LOGICAL // _quantize_mxfp8_utils.INTERLEAVE_FACTOR,
+                        bd.BLOCK_M_LOGICAL,
+                        use_scale_packing,
+                    )
+                if spill_rhs and (
+                    rhs_loaded != None
+                    or (rhs_load_from_hbm and not rhs_sbuf_has_data and rhs_hbm_td.is_prequant_logical_layout)
+                ):
+                    spill_block(
+                        rhsq_td.data,
+                        rhsq_td.scales,
+                        rhs_data_loaded,
+                        rhs_scales_loaded,
+                        idx_k,
+                        idx_n,
+                        bd.BLOCK_K_LOGICAL // _quantize_mxfp8_utils.INTERLEAVE_FACTOR,
+                        bd.BLOCK_N_LOGICAL,
+                        use_scale_packing,
+                    )
+
                 # --- Tiled matmul ---
                 accumulate_output = (not initialize_accumulator) or idx_k > k_start
+                kernel_assert(
+                    not accumulate_output or output_sbuf.dtype == nl.float32,
+                    f"Accumulating across K blocks requires an FP32 output accumulator, got {output_sbuf.dtype}",
+                )
 
                 global_k_tile_start = idx_k * bd.TILES_IN_BLOCK_K
                 # Load/quantize buffers keep the configured block shape even for
@@ -672,7 +707,8 @@ def generic_matmul_mxfp8_api(
                     m_log_end=m_block_size,
                     n_log_end=n_block_size,
                     enable_scale_packing=use_scale_packing,
-                    psum_dtype=output_dtype if bd.TILES_IN_BLOCK_K == 1 and output_dtype != nl.float32 else nl.float32,
+                    # TODO: Drop the output_is_hbm condition once the compiler bug is fixed
+                    psum_dtype=output_sbuf.dtype if output_is_hbm and num_k_tiles_in_block == 1 else nl.float32,
                     num_k_tiles=num_k_tiles_in_block,
                     psum_copy_in_schedule=psum_copy_in_schedule,
                 )

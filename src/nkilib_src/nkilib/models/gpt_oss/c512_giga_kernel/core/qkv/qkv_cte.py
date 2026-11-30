@@ -37,6 +37,7 @@ from ..utils.common_types import (
     QuantizationType,
     StridedInputConfig,
 )
+from ..utils.dma_names import dma_name, inst_name
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
 from ..utils.logging import get_logger
@@ -95,12 +96,12 @@ def _scalar_activation_bias_supported() -> bool:
     return nki.isa.get_nc_version() >= nki.isa.nc_version.gen4
 
 
-def _make_activation_constant_bias(value: float, sbm: SbufManager, pmax: int, dtype=nl.float32):
+def _make_activation_constant_bias(value: float, sbm: SbufManager, pmax: int, dtype=nl.float32, name_tag: str = ""):
     """Create a constant bias for nisa.activation, broadcast across all partitions."""
     if _scalar_activation_bias_supported():
         return value
     buf = sbm.alloc_stack((pmax, 1), dtype=dtype, buffer=nl.sbuf)
-    nisa.memset(dst=buf, value=value)
+    nisa.memset(dst=buf, value=value, name=inst_name(f"act_const_bias_memset_{name_tag}"))
     return buf
 
 
@@ -129,16 +130,24 @@ def _alloc_qk_norm_position_buffers(bufs, prefix, qk_norm_cfg, sbm, pmax, d_head
 
     Sets bufs.{prefix}_eps_sb, bufs.{prefix}_q_gamma_sb, bufs.{prefix}_k_gamma_sb.
     """
-    eps_sb = _make_activation_constant_bias(qk_norm_cfg.eps, sbm, pmax)
+    eps_sb = _make_activation_constant_bias(qk_norm_cfg.eps, sbm, pmax, name_tag=f"qknorm_{prefix}_eps")
     q_gamma_sb = None
     k_gamma_sb = None
     if qk_norm_cfg.q_gamma_norm_weights is not None:
         q_gamma_sb = sbm.alloc_stack((pmax, d_head), dtype=dtype, buffer=nl.sbuf)
-        nisa.dma_copy(dst=q_gamma_sb[0:1, :], src=qk_norm_cfg.q_gamma_norm_weights)
+        nisa.dma_copy(
+            dst=q_gamma_sb[0:1, :],
+            src=qk_norm_cfg.q_gamma_norm_weights,
+            name=dma_name(f"qknorm_{prefix}_q_gamma_load"),
+        )
         stream_shuffle_broadcast(q_gamma_sb[0:1, :], q_gamma_sb)
     if qk_norm_cfg.k_gamma_norm_weights is not None:
         k_gamma_sb = sbm.alloc_stack((pmax, d_head), dtype=dtype, buffer=nl.sbuf)
-        nisa.dma_copy(dst=k_gamma_sb[0:1, :], src=qk_norm_cfg.k_gamma_norm_weights)
+        nisa.dma_copy(
+            dst=k_gamma_sb[0:1, :],
+            src=qk_norm_cfg.k_gamma_norm_weights,
+            name=dma_name(f"qknorm_{prefix}_k_gamma_load"),
+        )
         stream_shuffle_broadcast(k_gamma_sb[0:1, :], k_gamma_sb)
     if prefix == "pre_rope":
         bufs.pre_rope_eps_sb = eps_sb
@@ -162,7 +171,7 @@ def _allocate_qk_norm_buffers(cfg, dims, sbm, pmax):
         sbm.alloc_stack((pmax, 1), dtype=nl.float32, buffer=nl.sbuf),
     ]
     bufs.zero_bias_sb = sbm.alloc_stack((pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.memset(dst=bufs.zero_bias_sb, value=0)
+    nisa.memset(dst=bufs.zero_bias_sb, value=0, name=inst_name("qknorm_zero_bias_memset"))
 
     if cfg.qk_norm_pre_rope is not None:
         _alloc_qk_norm_position_buffers(
@@ -708,12 +717,12 @@ def qkv_cte(
     # This is required when qkv_cte is called by the attention_block_tkg kernel
     _, _n_prgs, _ = get_verified_program_sharding_info("qkv_cte_barrier", (0, 1), 2)
     if _n_prgs == 2:
-        nisa.core_barrier(output_hbm, (0, 1))
+        nisa.core_barrier(output_hbm, (0, 1), name=inst_name("qkv_output_core_barrier"))
 
     return output_hbm
 
 
-def _compute_and_store_squared_sum(segment_sb, squared_scratch_sb, squared_sum_sb, squared_sum_dst):
+def _compute_and_store_squared_sum(segment_sb, squared_scratch_sb, squared_sum_sb, squared_sum_dst, name_tag: str = ""):
     """Reduce ``sum(segment_sb ** 2)`` over the free dimension into
     ``squared_sum_sb``, then store it to ``squared_sum_dst``.
 
@@ -733,8 +742,14 @@ def _compute_and_store_squared_sum(segment_sb, squared_scratch_sb, squared_sum_s
         data=segment_sb,
         reduce_op=nl.add,
         reduce_res=squared_sum_sb,
+        name=inst_name(f"squared_sum_reduce_{name_tag}"),
     )
-    nisa.dma_copy(dst=squared_sum_dst, src=squared_sum_sb, dge_mode=dge_mode.swdge)
+    nisa.dma_copy(
+        dst=squared_sum_dst,
+        src=squared_sum_sb,
+        dge_mode=dge_mode.swdge,
+        name=dma_name(f"squared_sum_store_{name_tag}"),
+    )
 
 
 def _quantize_and_store_kv(
@@ -768,7 +783,11 @@ def _quantize_and_store_kv(
     if scale_sb is not None:
         # FP8 quantization path: scale, clamp, then store
         inv_scale_sb = sbm.alloc_stack((nl.tile_size.pmax, 1), dtype=scale_sb.dtype, buffer=nl.sbuf)
-        nisa.reciprocal(dst=inv_scale_sb[0:s_tile_sz, 0:1], data=scale_sb[0:s_tile_sz, 0:1])
+        nisa.reciprocal(
+            dst=inv_scale_sb[0:s_tile_sz, 0:1],
+            data=scale_sb[0:s_tile_sz, 0:1],
+            name=inst_name(f"kv_inv_scale_recip_b{i_batch}_s{s_tile_global_offset}_off{kv_offset}"),
+        )
 
         clamped_sb = sbm.alloc_stack((nl.tile_size.pmax, kv_dim), dtype=cfg.kv_dtype, buffer=nl.sbuf)
 
@@ -777,6 +796,7 @@ def _quantize_and_store_kv(
             data=output_sb[0:s_tile_sz, kv_offset : kv_offset + kv_dim],
             op0=nl.multiply,
             operand0=inv_scale_sb[0:s_tile_sz, 0:1],
+            name=inst_name(f"kv_scale_b{i_batch}_s{s_tile_global_offset}_off{kv_offset}"),
         )
         nisa.tensor_scalar(
             dst=clamped_sb[0:s_tile_sz, 0:kv_dim],
@@ -785,6 +805,7 @@ def _quantize_and_store_kv(
             operand0=cfg.fp8_min,
             op1=nl.minimum,
             operand1=cfg.fp8_max,
+            name=inst_name(f"kv_clamp_b{i_batch}_s{s_tile_global_offset}_off{kv_offset}"),
         )
         src_sb = clamped_sb[0:s_tile_sz, 0:kv_dim]
     else:
@@ -818,6 +839,7 @@ def _quantize_and_store_kv(
                 data=slot_mapping_sb[0:s_tile_sz, 0:1],
                 op0=nl.right_shift,
                 operand0=log2_block_size,
+                name=inst_name(f"kv_vslot_shift_b{i_batch}_s{s_tile_global_offset}_off{kv_offset}"),
             )
             # v_slot = block_idx * (num_kv_heads - 1) * block_size + slot
             nisa.scalar_tensor_tensor(
@@ -827,6 +849,7 @@ def _quantize_and_store_kv(
                 operand0=float((num_kv_heads - 1) * block_size),
                 op1=nl.add,
                 operand1=slot_mapping_sb[0:s_tile_sz, 0:1],
+                name=inst_name(f"kv_vslot_madd_b{i_batch}_s{s_tile_global_offset}_off{kv_offset}"),
             )
 
         for h in range(num_kv_heads):
@@ -839,6 +862,7 @@ def _quantize_and_store_kv(
                 ),
                 src=src_sb[0:s_tile_sz, nl.ds(h * d_head, d_head)],
                 dge_mode=dge_mode.swdge,
+                name=dma_name(f"kv_cache_store_fp8packed_b{i_batch}_s{s_tile_global_offset}_off{kv_offset}_h{h}"),
             )
     elif cfg.use_block_kv:
         # Block KV layout: [num_blocks, block_size, kv_dim]
@@ -856,6 +880,7 @@ def _quantize_and_store_kv(
             ),
             src=src_sb,
             dge_mode=dge_mode.swdge,
+            name=dma_name(f"kv_cache_store_blockkv_b{i_batch}_s{s_tile_global_offset}_off{kv_offset}"),
         )
     else:
         # Cache layout: [B, max_seq_len, kv_dim] - same pattern as BSD output store
@@ -865,6 +890,7 @@ def _quantize_and_store_kv(
             dst=cache_hbm.flatten_dims(start_dim=0, end_dim=1).slice(0, cache_row, cache_row + s_tile_sz),
             src=src_sb,
             dge_mode=dge_mode.swdge,
+            name=dma_name(f"kv_cache_store_flat_b{i_batch}_s{s_tile_global_offset}_off{kv_offset}"),
         )
 
 
@@ -933,6 +959,7 @@ def _quantize_and_store_k_transposed(
         dims,
         sbm,
         transposed_sb,
+        name_tag=f"b{i_batch}_s{s_tile_global_offset}",
     )
 
     if cfg.use_block_kv:
@@ -967,6 +994,7 @@ def _quantize_and_store_k_transposed(
             data=slot_mapping_sb[0:s_tile_sz, 0:1],
             op0=nl.multiply,
             operand0=num_kv_heads * d_head,
+            name=inst_name(f"kxpose_block_base_b{i_batch}_s{s_tile_global_offset}"),
         )
 
         # Loop over full blocks: scalar_offset reads from partition token_start.
@@ -988,6 +1016,7 @@ def _quantize_and_store_k_transposed(
                 .slice(0, 0, d_head)
                 .slice(2, token_start, token_start + block_size),
                 dge_mode=dge_mode.swdge,
+                name=dma_name(f"k_xpose_store_blockkv_full_b{i_batch}_s{s_tile_global_offset}_blk{i_block}"),
             )
 
         # Handle remainder (partial last block) if any.
@@ -1001,6 +1030,7 @@ def _quantize_and_store_k_transposed(
                 data=slot_mapping_sb[token_start : token_start + 1, 0:1],
                 op0=nl.bitwise_and,
                 operand0=block_size_mask,
+                name=inst_name(f"kxpose_slot_in_block_b{i_batch}_s{s_tile_global_offset}"),
             )
             # Compute block_idx * block_stride for remainder (can't reuse block_base_sb
             # since it has slot * num_kv_heads * d_head which includes slot_in_block).
@@ -1010,6 +1040,7 @@ def _quantize_and_store_k_transposed(
                 data=slot_mapping_sb[token_start : token_start + 1, 0:1],
                 op0=nl.right_shift,
                 operand0=log2_block_size,
+                name=inst_name(f"kxpose_base_off_shift_b{i_batch}_s{s_tile_global_offset}"),
             )
             nisa.scalar_tensor_tensor(
                 dst=base_offset_sb[0:1, 0:1],
@@ -1018,6 +1049,7 @@ def _quantize_and_store_k_transposed(
                 operand0=float(block_stride),
                 op1=nl.add,
                 operand1=slot_in_block_sb[0:1, 0:1],
+                name=inst_name(f"kxpose_base_off_madd_b{i_batch}_s{s_tile_global_offset}"),
             )
 
             nisa.dma_copy(
@@ -1031,6 +1063,7 @@ def _quantize_and_store_k_transposed(
                 .slice(0, 0, d_head)
                 .slice(2, token_start, token_start + remainder),
                 dge_mode=dge_mode.swdge,
+                name=dma_name(f"k_xpose_store_blockkv_rem_b{i_batch}_s{s_tile_global_offset}"),
             )
 
     else:
@@ -1050,6 +1083,7 @@ def _quantize_and_store_k_transposed(
             .slice(0, 0, d_head)
             .slice(2, 0, s_tile_sz),
             dge_mode=dge_mode.swdge,
+            name=dma_name(f"k_xpose_store_flat_b{i_batch}_s{s_tile_global_offset}"),
         )
 
 
@@ -1063,6 +1097,7 @@ def _quantize_and_store_k_fp8_packed(
     dims: QKV_CTE_Dims,
     sbm: SbufManager,
     packed_slot_sb: nl.NkiTensor,
+    name_tag: str = "",
 ):
     """
     Quantize K values to FP8, pack consecutive pairs, and store to packed block KV cache.
@@ -1123,6 +1158,7 @@ def _quantize_and_store_k_fp8_packed(
             transposed_sb=combined_fp8_sb,
             num_tiles_per_head=num_tiles,
             tile_idx=t_idx,
+            name_tag=name_tag,
         )
 
     # Stage 2: Per-head second transpose (bf16 reinterpretation → store orientation).
@@ -1157,6 +1193,7 @@ def _quantize_and_store_k_fp8_packed(
                     1, start=head_bf16_offset, end=head_bf16_offset + num_packed_rows
                 ),
                 dst=transpose_psum_bufs2[j][0:num_packed_rows, 0:d_head],
+                name=inst_name(f"kpacked_xpose2_{name_tag}_h{i_head}"),
             )
 
             # Copy PSUM → packed_sb at the correct head offset
@@ -1164,6 +1201,7 @@ def _quantize_and_store_k_fp8_packed(
                 dst=packed_sb[0:num_packed_rows, nl.ds(i_head * d_head, d_head)],
                 src=transpose_psum_bufs2[j][0:num_packed_rows, 0:d_head],
                 engine=nisa.vector_engine if i_head % 2 == 0 else nisa.scalar_engine,
+                name=inst_name(f"kpacked_xpose2_evict_{name_tag}_h{i_head}"),
             )
 
     # Stage 3: Scatter DMA store to packed block KV cache.
@@ -1185,6 +1223,7 @@ def _quantize_and_store_k_fp8_packed(
             ),
             src=packed_sb_fp8[:num_packed_rows, nl.ds(i * d_head * 2, d_head * 2)],
             dge_mode=dge_mode.swdge,
+            name=dma_name(f"k_fp8packed_store_{name_tag}_h{i}"),
         )
 
 
@@ -1199,6 +1238,7 @@ def _scale_and_transpose_per_head(
     transposed_sb: nl.NkiTensor,
     num_tiles_per_head: int = 1,
     tile_idx: int = 0,
+    name_tag: str = "",
 ) -> nl.NkiTensor:
     """Optionally scale K values, nc_transpose per head, clamp to FP8 on PSUM eviction (FP8 path).
 
@@ -1232,6 +1272,7 @@ def _scale_and_transpose_per_head(
             data=output_sb[0:s_tile_sz, kv_offset : kv_offset + kv_dim],
             op0=nl.multiply,
             operand0=inv_scale_sb[0:s_tile_sz, 0:1],
+            name=inst_name(f"kxpose_scale_{name_tag}_t{tile_idx}"),
         )
         transpose_src_sb = scaled_sb
     else:
@@ -1254,6 +1295,7 @@ def _scale_and_transpose_per_head(
             nisa.nc_transpose(
                 data=transpose_src_sb[0:s_tile_sz, nl.ds(i_head * d_head, d_head)],
                 dst=transpose_psum_bufs[j][0:d_head, 0:s_tile_sz],
+                name=inst_name(f"kxpose_xpose1_{name_tag}_t{tile_idx}_h{i_head}"),
             )
             if inv_scale_sb is not None:
                 # FP8 path: clamp during PSUM→SBUF eviction
@@ -1269,6 +1311,7 @@ def _scale_and_transpose_per_head(
                     operand0=cfg.fp8_min,
                     op1=nl.minimum,
                     operand1=cfg.fp8_max,
+                    name=inst_name(f"kxpose_clamp_{name_tag}_t{tile_idx}_h{i_head}"),
                 )
             else:
                 # bf16 path: plain copy from PSUM→SBUF
@@ -1281,6 +1324,7 @@ def _scale_and_transpose_per_head(
                     ],
                     src=transpose_psum_bufs[j][0:d_head, 0:s_tile_sz],
                     engine=nisa.vector_engine if (i_head + tile_idx) % 2 == 0 else nisa.scalar_engine,
+                    name=inst_name(f"kxpose_evict_{name_tag}_t{tile_idx}_h{i_head}"),
                 )
 
     return transposed_sb
@@ -1390,9 +1434,11 @@ def _qkv_cte_impl(
     # Allocate zero_bias_sb, norm_eps_sb, bias_sb, gamma_norm_weights_sb, layer_norm_bias_sb
 
     zero_bias_sb = sbm.alloc_stack((nl.tile_size.pmax, 1), dtype=cfg.compute_mm_dtype, buffer=nl.sbuf)
-    nisa.memset(dst=zero_bias_sb, value=0)
+    nisa.memset(dst=zero_bias_sb, value=0, name=inst_name("qkv_zero_bias_memset"))
 
-    norm_eps_sb = _make_activation_constant_bias(norm_eps, sbm, nl.tile_size.pmax, dtype=cfg.compute_mm_dtype)
+    norm_eps_sb = _make_activation_constant_bias(
+        norm_eps, sbm, nl.tile_size.pmax, dtype=cfg.compute_mm_dtype, name_tag="norm_eps"
+    )
 
     if cfg.add_bias:
         # Load Bias (1, I) to SBUF as (1, I), and broadcast it to (128, I) using stream_shuffle.
@@ -1414,7 +1460,9 @@ def _qkv_cte_impl(
         """
         if cfg.add_layer_norm_bias:
             # Shape: [128, ceil(H / nl.tile_size.pmax)]
-            layer_norm_bias_sb = _load_norm_weights(norm_weights_hbm=layer_norm_bias_hbm, cfg=cfg, dims=dims, sbm=sbm)
+            layer_norm_bias_sb = _load_norm_weights(
+                norm_weights_hbm=layer_norm_bias_hbm, cfg=cfg, dims=dims, sbm=sbm, name_tag="layer_norm_bias"
+            )
 
     # Load KV quantization scales if enabled (not needed for bf16 KV cache)
     k_scale_sb = None
@@ -1428,17 +1476,19 @@ def _qkv_cte_impl(
             dst=k_scale_sb[0 : nl.tile_size.pmax, 0:1],
             src=k_scale_hbm[0 : nl.tile_size.pmax, 0:1],
             dge_mode=dge_mode.swdge,
+            name=dma_name("kv_k_scale_load"),
         )
         nisa.dma_copy(
             dst=v_scale_sb[0 : nl.tile_size.pmax, 0:1],
             src=v_scale_hbm[0 : nl.tile_size.pmax, 0:1],
             dge_mode=dge_mode.swdge,
+            name=dma_name("kv_v_scale_load"),
         )
         # Precompute inverse scales (1/scale) once — avoids redundant reciprocal per tile.
         k_inv_scale_sb = sbm.alloc_stack((nl.tile_size.pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
         v_inv_scale_sb = sbm.alloc_stack((nl.tile_size.pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.reciprocal(dst=k_inv_scale_sb, data=k_scale_sb)
-        nisa.reciprocal(dst=v_inv_scale_sb, data=v_scale_sb)
+        nisa.reciprocal(dst=k_inv_scale_sb, data=k_scale_sb, name=inst_name("kv_k_inv_scale_recip"))
+        nisa.reciprocal(dst=v_inv_scale_sb, data=v_scale_sb, name=inst_name("kv_v_inv_scale_recip"))
 
     # Load quantization scales
     w_scale_tile, in_scale_tile = None, None
@@ -1447,31 +1497,37 @@ def _qkv_cte_impl(
         w_scale_tile = sbm.alloc_stack(shape=(nl.tile_size.pmax, 3), dtype=qkv_w_scale.dtype, buffer=nl.sbuf)
         # Load and broadcast weight scale
         if qkv_w_scale.shape[0] == 1:
-            nisa.dma_copy(dst=w_scale_tile[0, :], src=qkv_w_scale[0, :])
+            nisa.dma_copy(dst=w_scale_tile[0, :], src=qkv_w_scale[0, :], name=dma_name("qkv_w_scale_load"))
             stream_shuffle_broadcast(w_scale_tile, w_scale_tile)
         else:
-            nisa.dma_copy(dst=w_scale_tile, src=qkv_w_scale)
+            nisa.dma_copy(dst=w_scale_tile, src=qkv_w_scale, name=dma_name("qkv_w_scale_load"))
 
         in_scale_tile = sbm.alloc_stack(shape=(nl.tile_size.pmax, 1), dtype=qkv_in_scale.dtype)
         if qkv_in_scale.shape[0] == 1:
-            nisa.dma_copy(dst=in_scale_tile[0, :], src=qkv_in_scale[0, :])
+            nisa.dma_copy(dst=in_scale_tile[0, :], src=qkv_in_scale[0, :], name=dma_name("qkv_in_scale_load"))
             stream_shuffle_broadcast(in_scale_tile, in_scale_tile)
         else:
-            nisa.dma_copy(dst=in_scale_tile, src=qkv_in_scale)
+            nisa.dma_copy(dst=in_scale_tile, src=qkv_in_scale, name=dma_name("qkv_in_scale_load"))
         # pre-apply input scales onto the weight scaling
-        nisa.activation(dst=w_scale_tile, op=nl.copy, data=w_scale_tile, scale=in_scale_tile)
+        nisa.activation(
+            dst=w_scale_tile,
+            op=nl.copy,
+            data=w_scale_tile,
+            scale=in_scale_tile,
+            name=inst_name("qkv_wscale_apply_inscale"),
+        )
 
         if not _is_fp8_input:
             # Compute reciprocal once for quantization: 1/scale
-            nisa.reciprocal(dst=in_scale_tile, data=in_scale_tile)
+            nisa.reciprocal(dst=in_scale_tile, data=in_scale_tile, name=inst_name("qkv_in_scale_recip"))
     elif cfg.quantization_config.quantization_type == QuantizationType.ROW:
         # ROW quantization: per-column weight scale [P_MAX, I] or [1, I]
         row_w_scale_sb = sbm.alloc_stack(shape=(nl.tile_size.pmax, I), dtype=qkv_w_scale.dtype, buffer=nl.sbuf)
         if qkv_w_scale.shape[0] == 1:
-            nisa.dma_copy(dst=row_w_scale_sb[0:1, :], src=qkv_w_scale[0:1, :I])
+            nisa.dma_copy(dst=row_w_scale_sb[0:1, :], src=qkv_w_scale[0:1, :I], name=dma_name("qkv_row_w_scale_load"))
             stream_shuffle_broadcast(row_w_scale_sb, row_w_scale_sb)
         else:
-            nisa.dma_copy(dst=row_w_scale_sb, src=qkv_w_scale[:, :I])
+            nisa.dma_copy(dst=row_w_scale_sb, src=qkv_w_scale[:, :I], name=dma_name("qkv_row_w_scale_load"))
 
     ######################## QK-Norm SBUF Allocations ########################################
     qk_norm_bufs = _allocate_qk_norm_buffers(cfg, dims, sbm, nl.tile_size.pmax)
@@ -1534,6 +1590,7 @@ def _qkv_cte_impl(
                     0, i_tile_H * nl.tile_size.pmax, i_tile_H * nl.tile_size.pmax + h_tile_sz
                 ),
                 dge_mode=dge_mode.swdge,
+                name=dma_name(f"qkv_w_prefetch_h{i_tile_H}"),
             )
         weights_sb.append(weights_prefetched_sb)
 
@@ -1650,6 +1707,7 @@ def _qkv_cte_impl(
                             ],
                             scales=[1.0, 1.0, 1.0],
                             reduce_op=nl.add,
+                            name=inst_name(f"qkv_input_residual_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                         )
                     else:  # Do a regular input load without the fused residual add.
                         s_tile_global_offset = i_batch * dims.S * H + (dims.S_shard_offset + s_tile_local_offset) * H
@@ -1659,6 +1717,7 @@ def _qkv_cte_impl(
                                 0, s_tile_global_offset // H, s_tile_global_offset // H + s_tile_sz
                             ),
                             dge_mode=dge_mode.swdge,
+                            name=dma_name(f"qkv_input_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                         )
 
                     ######################################################################################################
@@ -1676,6 +1735,7 @@ def _qkv_cte_impl(
                             cfg=cfg,
                             dims=dims,
                             sbm=sbm,
+                            name_tag=f"b{i_batch}_bs{i_block_S}_s{i_tile_S}",
                         )
 
                     elif cfg.fused_norm_type == NormType.LAYER_NORM:
@@ -1692,6 +1752,7 @@ def _qkv_cte_impl(
                             cfg=cfg,
                             dims=dims,
                             sbm=sbm,
+                            name_tag=f"b{i_batch}_bs{i_block_S}_s{i_tile_S}",
                         )
 
                     #######################################################################################################
@@ -1720,6 +1781,7 @@ def _qkv_cte_impl(
                                 operand0=mean,
                                 op1=nl.multiply,
                                 operand1=rvar,
+                                name=inst_name(f"qkv_ln_center_b{i_batch}_bs{i_block_S}_s{i_tile_S}_h{i_tile_H}"),
                             )
 
                         # Transpose each [S (128), H (512)] tile of input buffer -> PSUM.
@@ -1767,6 +1829,9 @@ def _qkv_cte_impl(
                                     nl.ds(h_subtile_offset_dst, s_tile_sz),
                                     0,
                                 ],
+                                name=inst_name(
+                                    f"qkv_input_xpose_b{i_batch}_bs{i_block_S}_s{i_tile_S}_h{i_tile_H}_j{j_subtile_H}"
+                                ),
                             )
 
                         # Copy transposed [128 (H), 512 (S)] tile from PSUM -> SBUF, and apply gamma_weights.
@@ -1801,6 +1866,9 @@ def _qkv_cte_impl(
                                         ],
                                         op0=nl.multiply,
                                         operand0=gamma_norm_weights_sb[0:h_subtile_sz, nl.ds(gamma_tile_index, 1)],
+                                        name=inst_name(
+                                            f"qkv_gamma_mul_b{i_batch}_bs{i_block_S}_s{i_tile_S}_h{i_tile_H}_j{j_subtile_H}"
+                                        ),
                                     )
                                 else:  # In addition to gamma weights, multiply with beta weights as well (layer_norm_bias).
                                     beta_tile_index = gamma_tile_index
@@ -1818,6 +1886,9 @@ def _qkv_cte_impl(
                                         operand0=gamma_norm_weights_sb[0:h_subtile_sz, nl.ds(gamma_tile_index, 1)],
                                         op1=nl.add,
                                         operand1=layer_norm_bias_sb[0:h_subtile_sz, nl.ds(beta_tile_index, 1)],
+                                        name=inst_name(
+                                            f"qkv_gamma_beta_mul_b{i_batch}_bs{i_block_S}_s{i_tile_S}_h{i_tile_H}_j{j_subtile_H}"
+                                        ),
                                     )
 
                                 # Input quantization after norm
@@ -1829,6 +1900,9 @@ def _qkv_cte_impl(
                                         data=input_sb[i_tile_S][0:h_subtile_sz, nl.ds(s_tile_offset_sbuf, s_tile_sz)],
                                         op0=nl.multiply,
                                         operand0=in_scale_tile,
+                                        name=inst_name(
+                                            f"qkv_inquant_scale_b{i_batch}_bs{i_block_S}_s{i_tile_S}_h{i_tile_H}_j{j_subtile_H}"
+                                        ),
                                     )
 
                                     fp8_max_val = _get_fp8_e4m3_max_pos_val()
@@ -1843,6 +1917,9 @@ def _qkv_cte_impl(
                                         operand0=fp8_max_val,
                                         op1=nl.maximum,
                                         operand1=-fp8_max_val,
+                                        name=inst_name(
+                                            f"qkv_inquant_clamp_b{i_batch}_bs{i_block_S}_s{i_tile_S}_h{i_tile_H}_j{j_subtile_H}"
+                                        ),
                                     )
 
                         else:  # In NO_NORM, RMS_NORM_SKIP_GAMMA, we just copy the transposed PSUM tile to SBUF.
@@ -1852,6 +1929,7 @@ def _qkv_cte_impl(
                             nisa.tensor_copy(
                                 dst=input_sb[i_tile_S][0 : nl.tile_size.pmax, nl.ds(h_tile_offset, h_tile_sz)],
                                 src=input_transposed_psum[tp_psum_bank_idx][0 : nl.tile_size.pmax, 0:h_tile_sz, 0],
+                                name=inst_name(f"qkv_xpose_evict_b{i_batch}_bs{i_block_S}_s{i_tile_S}_h{i_tile_H}"),
                             )
 
                             if cfg.quantization_config.quantization_type == QuantizationType.STATIC:
@@ -1869,6 +1947,9 @@ def _qkv_cte_impl(
                                         ],
                                         op0=nl.multiply,
                                         operand0=in_scale_tile,
+                                        name=inst_name(
+                                            f"qkv_inquant_scale_nonorm_b{i_batch}_bs{i_block_S}_s{i_tile_S}_h{i_tile_H}"
+                                        ),
                                     )
 
                                     fp8_max_val = _get_fp8_e4m3_max_pos_val()
@@ -1883,6 +1964,9 @@ def _qkv_cte_impl(
                                         operand0=fp8_max_val,
                                         op1=nl.maximum,
                                         operand1=-fp8_max_val,
+                                        name=inst_name(
+                                            f"qkv_inquant_clamp_nonorm_b{i_batch}_bs{i_block_S}_s{i_tile_S}_h{i_tile_H}"
+                                        ),
                                     )
 
                         # End of i_tile_H loop.
@@ -1984,6 +2068,7 @@ def _qkv_cte_impl(
                         .slice(1, 0, min(nl.tile_size.pmax, H - weight_load_offset))
                         .permute([1, 0, 2]),
                         dge_mode=dge_mode.swdge,
+                        name=dma_name(f"qkv_w_b{i_batch}_bs{i_block_S}_wl{i_weight_load}"),
                     )
 
                     """
@@ -2093,6 +2178,9 @@ def _qkv_cte_impl(
                                 .slice(2, 0, s_tile_sz),
                                 op0=nl.multiply,
                                 operand0=in_scale_tile,
+                                name=inst_name(
+                                    f"qkv_dmaxpose_inquant_scale_b{i_batch}_bs{i_block_S}_wl{i_weight_load}_s{i_tile_S}"
+                                ),
                             )
 
                             fp8_max_val = _get_fp8_e4m3_max_pos_val()
@@ -2117,6 +2205,9 @@ def _qkv_cte_impl(
                                 operand0=fp8_max_val,
                                 op1=nl.maximum,
                                 operand1=-fp8_max_val,
+                                name=inst_name(
+                                    f"qkv_dmaxpose_inquant_clamp_b{i_batch}_bs{i_block_S}_wl{i_weight_load}_s{i_tile_S}"
+                                ),
                             )
 
                     if cfg.quantization_config.quantization_type == QuantizationType.STATIC:
@@ -2164,6 +2255,10 @@ def _qkv_cte_impl(
                                     ),
                                     dst=qkv_MM_output_psum[psum_accumulation_bank_id][0:s_tile_sz, 0:i_tile_sz],
                                     perf_mode="double_row",
+                                    name=inst_name(
+                                        f"qkv_matmul_static_b{i_batch}_bs{i_block_S}_wl{i_weight_load}_s{i_tile_S}"
+                                        f"_j{j_256_subtile_of_weight_load}_k{k_tile_I}"
+                                    ),
                                 )
                     else:
                         for j_128_subtile_of_weight_load in nl.affine_range(curr_num_128_H_subtiles_per_weight_block):
@@ -2192,6 +2287,10 @@ def _qkv_cte_impl(
                                         nl.ds(nl.tile_size.psum_fmax * k_tile_I, i_tile_sz),
                                     ],
                                     dst=qkv_MM_output_psum[psum_accumulation_bank_id][0:s_tile_sz, 0:i_tile_sz],
+                                    name=inst_name(
+                                        f"qkv_matmul_b{i_batch}_bs{i_block_S}_wl{i_weight_load}_s{i_tile_S}"
+                                        f"_j{j_128_subtile_of_weight_load}_k{k_tile_I}"
+                                    ),
                                 )
                 # End of i_weight_load loop
 
@@ -2232,6 +2331,7 @@ def _qkv_cte_impl(
                             nisa.tensor_copy(
                                 dst=output_sb[i_tile_S][0:s_tile_sz, nl.ds(nl.tile_size.psum_fmax * k_tile_I, num_i)],
                                 src=qkv_MM_output_psum[psum_accumulation_bank_id][0:s_tile_sz, 0:num_i],
+                                name=inst_name(f"qkv_evict_static_b{i_batch}_bs{i_block_S}_s{i_tile_S}_k{k_tile_I}"),
                             )
 
                         if cfg.add_bias:
@@ -2243,6 +2343,7 @@ def _qkv_cte_impl(
                                 operand0=w_scale_tile[0:s_tile_sz, 0],
                                 op1=nl.add,
                                 operand1=bias_sb[0:s_tile_sz, : dims.num_q_heads * dims.d_head],
+                                name=inst_name(f"qkv_dequant_bias_q_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                             )
 
                             nisa.scalar_tensor_tensor(
@@ -2258,6 +2359,7 @@ def _qkv_cte_impl(
                                 operand1=bias_sb[
                                     0:s_tile_sz, nl.ds(dims.num_q_heads * dims.d_head, dims.num_kv_heads * dims.d_head)
                                 ],
+                                name=inst_name(f"qkv_dequant_bias_k_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                             )
 
                             nisa.scalar_tensor_tensor(
@@ -2285,6 +2387,7 @@ def _qkv_cte_impl(
                                         dims.num_kv_heads * dims.d_head,
                                     ),
                                 ],
+                                name=inst_name(f"qkv_dequant_bias_v_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                             )
 
                         else:
@@ -2294,6 +2397,7 @@ def _qkv_cte_impl(
                                 data=output_sb[i_tile_S][0:s_tile_sz, : dims.num_q_heads * dims.d_head],
                                 op0=nl.multiply,
                                 operand0=w_scale_tile[0:s_tile_sz, 0],
+                                name=inst_name(f"qkv_dequant_q_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                             )
 
                             nisa.tensor_scalar(
@@ -2305,6 +2409,7 @@ def _qkv_cte_impl(
                                 ],
                                 op0=nl.multiply,
                                 operand0=w_scale_tile[0:s_tile_sz, 1],
+                                name=inst_name(f"qkv_dequant_k_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                             )
 
                             nisa.tensor_scalar(
@@ -2324,6 +2429,7 @@ def _qkv_cte_impl(
                                 ],
                                 op0=nl.multiply,
                                 operand0=w_scale_tile[0:s_tile_sz, 2],
+                                name=inst_name(f"qkv_dequant_v_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                             )
 
                     else:
@@ -2339,6 +2445,7 @@ def _qkv_cte_impl(
                                     data1=qkv_MM_output_psum[psum_accumulation_bank_id][0:s_tile_sz, 0:num_i],
                                     data2=bias_sb[0:s_tile_sz, nl.ds(nl.tile_size.psum_fmax * k_tile_I, num_i)],
                                     op=nl.add,
+                                    name=inst_name(f"qkv_evict_bias_b{i_batch}_bs{i_block_S}_s{i_tile_S}_k{k_tile_I}"),
                                 )
                             else:
                                 nisa.tensor_copy(
@@ -2346,6 +2453,7 @@ def _qkv_cte_impl(
                                         0:s_tile_sz, nl.ds(nl.tile_size.psum_fmax * k_tile_I, num_i)
                                     ],
                                     src=qkv_MM_output_psum[psum_accumulation_bank_id][0:s_tile_sz, 0:num_i],
+                                    name=inst_name(f"qkv_evict_b{i_batch}_bs{i_block_S}_s{i_tile_S}_k{k_tile_I}"),
                                 )
 
                         # ROW dequantization: element-wise multiply with per-column weight scale
@@ -2355,6 +2463,7 @@ def _qkv_cte_impl(
                                 data1=output_sb[i_tile_S][0:s_tile_sz, :I],
                                 data2=row_w_scale_sb[0:s_tile_sz, :I],
                                 op=nl.multiply,
+                                name=inst_name(f"qkv_row_dequant_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                             )
 
                 # End of i_tile_S loop.
@@ -2396,6 +2505,7 @@ def _qkv_cte_impl(
                             ),
                             src=output_sb[i_tile_S][0:s_tile_sz, 0 : dims.q_dim],
                             dge_mode=dge_mode.swdge,
+                            name=dma_name(f"qkv_q_store_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                         )
 
                     # Load slot_mapping for block KV cache
@@ -2411,6 +2521,7 @@ def _qkv_cte_impl(
                                 i_batch * dims.S + s_tile_global_offset + s_tile_sz,
                             ),
                             dge_mode=dge_mode.none,  # to remove gpsimd contention with the cache write
+                            name=dma_name(f"slot_mapping_load_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                         )
                     if cfg.fp8_packed:
                         # Accumulate tiles for paired processing (full 128-partition transpose+DMA).
@@ -2438,6 +2549,7 @@ def _qkv_cte_impl(
                                     step=2,
                                 ),
                                 dge_mode=dge_mode.none,  # to remove gpsimd contention with the cache write
+                                name=dma_name(f"packed_slot_load_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                             )
                             # slot_mapping holds flat indices into [num_blocks * block_size].
                             # Right-shift by 1 (= divide by 2) converts to packed row indices
@@ -2449,6 +2561,7 @@ def _qkv_cte_impl(
                                 data=packed_slot_sb[0:num_packed_rows, 0:1],
                                 op0=nl.right_shift,
                                 operand0=1,
+                                name=inst_name(f"qkv_packedslot_shift_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                             )
                             # Head-major cache layout [num_blocks, num_kv_heads, block_size//2, d_head, 2]:
                             # the row for (block, head, pair) is
@@ -2466,6 +2579,7 @@ def _qkv_cte_impl(
                                     data=packed_slot_sb[0:num_packed_rows, 0:1],
                                     op0=nl.right_shift,
                                     operand0=log2_block_size_half,
+                                    name=inst_name(f"qkv_packedslot_blockidx_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                                 )
                                 nisa.scalar_tensor_tensor(
                                     dst=packed_slot_sb[0:num_packed_rows, 0:1],
@@ -2474,6 +2588,7 @@ def _qkv_cte_impl(
                                     operand0=float(block_size_half * (dims.num_kv_heads - 1)),
                                     op1=nl.add,
                                     operand1=packed_slot_sb[0:num_packed_rows, 0:1],
+                                    name=inst_name(f"qkv_packedslot_madd_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                                 )
                             _quantize_and_store_k_fp8_packed(
                                 output_sb_tiles=fp8_pack_pending_tiles,
@@ -2485,6 +2600,7 @@ def _qkv_cte_impl(
                                 dims=dims,
                                 sbm=sbm,
                                 packed_slot_sb=packed_slot_sb,
+                                name_tag=f"b{i_batch}_s{fp8_pack_first_tile_offset}",
                             )
                             fp8_pack_pending_tiles = []
                             fp8_pack_first_tile_offset = None
@@ -2546,6 +2662,7 @@ def _qkv_cte_impl(
                         ),
                         src=output_sb[i_tile_S][0:s_tile_sz, 0:I],
                         dge_mode=dge_mode.swdge,
+                        name=dma_name(f"qkv_output_bsd_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                     )
 
             else:  # NBSd = [heads, B, S, head_dim], I = heads * head_dim
@@ -2567,6 +2684,7 @@ def _qkv_cte_impl(
                             .slice(0, 0, s_tile_sz)
                             .slice(1, i_head * d_head, i_head * d_head + num_d),
                             dge_mode=dge_mode.swdge,
+                            name=dma_name(f"qkv_output_nbsd_b{i_batch}_bs{i_block_S}_h{i_head}_s{i_tile_S}"),
                         )
 
             # Optional: per-segment sum of squares over the head dimension,
@@ -2600,6 +2718,7 @@ def _qkv_cte_impl(
                             squared_scratch_sb=q_sq_scratch_sb[0:s_tile_sz, 0 : dims.q_dim],
                             squared_sum_sb=q_sq_reduced_sb[0:s_tile_sz, 0:1],
                             squared_sum_dst=q_sq_flat[sq_flat_offset : sq_flat_offset + s_tile_sz, :],
+                            name_tag=f"q_b{i_batch}_s{s_tile_global_offset}",
                         )
                     if k_squared_sum_hbm is not None:
                         k_sq_scratch_sb = sbm.alloc_stack(
@@ -2614,6 +2733,7 @@ def _qkv_cte_impl(
                             squared_scratch_sb=k_sq_scratch_sb[0:s_tile_sz, 0 : dims.kv_dim],
                             squared_sum_sb=k_sq_reduced_sb[0:s_tile_sz, 0:1],
                             squared_sum_dst=k_sq_flat[sq_flat_offset : sq_flat_offset + s_tile_sz, :],
+                            name_tag=f"k_b{i_batch}_s{s_tile_global_offset}",
                         )
                     if v_squared_sum_hbm is not None:
                         v_sq_scratch_sb = sbm.alloc_stack(
@@ -2628,6 +2748,7 @@ def _qkv_cte_impl(
                             squared_scratch_sb=v_sq_scratch_sb[0:s_tile_sz, 0 : dims.kv_dim],
                             squared_sum_sb=v_sq_reduced_sb[0:s_tile_sz, 0:1],
                             squared_sum_dst=v_sq_flat[sq_flat_offset : sq_flat_offset + s_tile_sz, :],
+                            name_tag=f"v_b{i_batch}_s{s_tile_global_offset}",
                         )
 
             sbm.close_scope()  # Deallocate all multi-buffered tensors.
@@ -2773,9 +2894,11 @@ def _qkv_cte_mx_impl(
     # Load norm weights only for non-swizzled path
     if not cfg.is_input_swizzled:
         zero_bias_sb = sbm.alloc_stack((P_MAX, 1), dtype=cfg.compute_mm_dtype, buffer=nl.sbuf)
-        nisa.memset(dst=zero_bias_sb, value=0)
+        nisa.memset(dst=zero_bias_sb, value=0, name=inst_name("mx_zero_bias_memset"))
 
-        norm_eps_sb = _make_activation_constant_bias(norm_eps, sbm, P_MAX, dtype=cfg.compute_mm_dtype)
+        norm_eps_sb = _make_activation_constant_bias(
+            norm_eps, sbm, P_MAX, dtype=cfg.compute_mm_dtype, name_tag="mx_norm_eps"
+        )
     else:
         input_view = input_hbm.reshape((dims.B, dims.S * H_pack, H_128_tiles, P_MAX))
 
@@ -2836,7 +2959,7 @@ def _qkv_cte_mx_impl(
         )
         if cfg.add_layer_norm_bias:
             layer_norm_bias_sb = _load_norm_weights_mx(
-                norm_weights_hbm=layer_norm_bias_hbm, cfg=cfg, dims=dims, sbm=sbm
+                norm_weights_hbm=layer_norm_bias_hbm, cfg=cfg, dims=dims, sbm=sbm, name_tag="layer_norm_bias"
             )
 
     # Replace the manual multi-buffering calculation with:
@@ -2854,17 +2977,25 @@ def _qkv_cte_mx_impl(
     _needs_neutral_scale = _use_dma_xpose_mx_path or _is_mx_native_row_input or qkv_w_scale is None
     if _needs_neutral_scale:
         neutral_scale_sb = sbm.alloc_stack((P_MAX, 1, F_MAX), dtype=nl.uint8, buffer=nl.sbuf)
-        nisa.memset(dst=neutral_scale_sb, value=MX_NEUTRAL_SCALE)
+        nisa.memset(dst=neutral_scale_sb, value=MX_NEUTRAL_SCALE, name=inst_name("mx_neutral_scale_memset"))
 
     # ROW_MX: load per-channel weight scale [P_MAX, I] float32 into SBUF (global allocation)
     row_mx_w_channel_scale_sb = None
     if _is_row_mx:
         row_mx_w_channel_scale_sb = sbm.alloc_stack((P_MAX, I), dtype=nl.float32, buffer=nl.sbuf)
         if row_mx_w_channel_scale.shape[0] == 1:
-            nisa.dma_copy(dst=row_mx_w_channel_scale_sb[0:1, 0:I], src=row_mx_w_channel_scale[0:1, 0:I])
+            nisa.dma_copy(
+                dst=row_mx_w_channel_scale_sb[0:1, 0:I],
+                src=row_mx_w_channel_scale[0:1, 0:I],
+                name=dma_name("mx_row_w_channel_scale_load"),
+            )
             stream_shuffle_broadcast(row_mx_w_channel_scale_sb, row_mx_w_channel_scale_sb)
         else:
-            nisa.dma_copy(dst=row_mx_w_channel_scale_sb, src=row_mx_w_channel_scale)
+            nisa.dma_copy(
+                dst=row_mx_w_channel_scale_sb,
+                src=row_mx_w_channel_scale,
+                name=dma_name("mx_row_w_channel_scale_load"),
+            )
 
     if use_weight_prefetch_mx:
         num_weight_load_blocks_mx = H_128_tiles
@@ -2886,6 +3017,7 @@ def _qkv_cte_mx_impl(
                             0, hbm_row_offset // I, hbm_row_offset // I + SCALE_P_PER_QUAD
                         ),
                         dge_mode=dge_mode.hwdge,
+                        name=dma_name(f"mx_w_scale_prefetch_ht{h_tile_idx}_q{quad_idx}"),
                     )
             # Partial last tile (if exists)
             _is_remainder = H_128_tiles > H_128_tiles_full
@@ -2898,6 +3030,7 @@ def _qkv_cte_mx_impl(
                             0, hbm_row_offset // I, hbm_row_offset // I + SCALE_P_PER_QUAD
                         ),
                         dge_mode=dge_mode.hwdge,
+                        name=dma_name(f"mx_w_scale_prefetch_rem_q{quad_idx}"),
                     )
             weight_scale_sb.append(mx_weight_scale_sb)
 
@@ -2920,6 +3053,7 @@ def _qkv_cte_mx_impl(
                     0, h_tile_idx * P_MAX, h_tile_idx * P_MAX + h_tile_sz
                 ),
                 dge_mode=dge_mode.hwdge,
+                name=dma_name(f"mx_w_prefetch_ht{h_tile_idx}"),
             )
         mx_weights_sb = mx_weights_sb.view(nl.float8_e4m3fn_x4)
         weights_sb.append(mx_weights_sb)
@@ -2949,26 +3083,36 @@ def _qkv_cte_mx_impl(
     if _use_static_dequant:
         mx_dequant_sb = sbm.alloc_stack(shape=(P_MAX, 3), dtype=qkv_in_scale.dtype, buffer=nl.sbuf)
         if mx_static_dequant_w_scale.shape[0] == 1:
-            nisa.dma_copy(dst=mx_dequant_sb[0, :], src=mx_static_dequant_w_scale[0, :])
+            nisa.dma_copy(
+                dst=mx_dequant_sb[0, :],
+                src=mx_static_dequant_w_scale[0, :],
+                name=dma_name("mx_static_dequant_w_scale_load"),
+            )
             stream_shuffle_broadcast(mx_dequant_sb, mx_dequant_sb)
         else:
-            nisa.dma_copy(dst=mx_dequant_sb, src=mx_static_dequant_w_scale)
+            nisa.dma_copy(
+                dst=mx_dequant_sb,
+                src=mx_static_dequant_w_scale,
+                name=dma_name("mx_static_dequant_w_scale_load"),
+            )
 
         in_scale_sb = sbm.alloc_stack(shape=(P_MAX, 1), dtype=qkv_in_scale.dtype, buffer=nl.sbuf)
         if qkv_in_scale.shape[0] == 1:
-            nisa.dma_copy(dst=in_scale_sb[0, :], src=qkv_in_scale[0, :])
+            nisa.dma_copy(dst=in_scale_sb[0, :], src=qkv_in_scale[0, :], name=dma_name("mx_in_scale_load"))
             stream_shuffle_broadcast(in_scale_sb, in_scale_sb)
         else:
-            nisa.dma_copy(dst=in_scale_sb, src=qkv_in_scale)
+            nisa.dma_copy(dst=in_scale_sb, src=qkv_in_scale, name=dma_name("mx_in_scale_load"))
 
         # Pre-fuse: mx_dequant_sb = w_scale * in_scale (single post-matmul multiply)
-        nisa.activation(dst=mx_dequant_sb, op=nl.copy, data=mx_dequant_sb, scale=in_scale_sb)
+        nisa.activation(
+            dst=mx_dequant_sb, op=nl.copy, data=mx_dequant_sb, scale=in_scale_sb, name=inst_name("mx_dequant_fuse")
+        )
 
         # BF16 path needs 1/in_scale for static quantization before quantize_mx
         inv_in_scale_sb = None
         if _is_bf16_with_static_quant:
             inv_in_scale_sb = sbm.alloc_stack(shape=(P_MAX, 1), dtype=qkv_in_scale.dtype, buffer=nl.sbuf)
-            nisa.reciprocal(dst=inv_in_scale_sb, data=in_scale_sb)
+            nisa.reciprocal(dst=inv_in_scale_sb, data=in_scale_sb, name=inst_name("mx_inv_in_scale_recip"))
     # Native MX with row-quantized FP8 input: per-row scale will be extracted per-tile
     # in the main loop (same as ROW_MX). No global scale buffer needed here.
 
@@ -3052,6 +3196,7 @@ def _qkv_cte_mx_impl(
                             src=input_view.flatten_dims(start_dim=0, end_dim=1).slice(
                                 0, s_tile_global_offset, s_tile_global_offset + s_tile_sz * H_pack
                             ),
+                            name=dma_name(f"mx_input_swizzled_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                         )
                     else:
                         if cfg.fused_residual_add:
@@ -3073,6 +3218,7 @@ def _qkv_cte_mx_impl(
                                 ],
                                 scales=[1.0, 1.0, 1.0],
                                 reduce_op=nl.add,
+                                name=inst_name(f"mx_input_residual_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                             )
                         else:
                             s_tile_global_offset = (
@@ -3084,6 +3230,7 @@ def _qkv_cte_mx_impl(
                                     0, s_tile_global_offset // H, s_tile_global_offset // H + s_tile_sz
                                 ),
                                 dge_mode=dge_mode.swdge,
+                                name=dma_name(f"mx_input_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                             )
 
                     if cfg.fused_norm_type == NormType.RMS_NORM or cfg.fused_norm_type == NormType.RMS_NORM_SKIP_GAMMA:
@@ -3096,6 +3243,7 @@ def _qkv_cte_mx_impl(
                             cfg=cfg,
                             dims=dims,
                             sbm=sbm,
+                            name_tag=f"b{i_batch}_bs{i_block_S}_s{i_tile_S}",
                         )
                     elif cfg.fused_norm_type == NormType.LAYER_NORM:
                         _compute_layer_norm_stats(
@@ -3106,6 +3254,7 @@ def _qkv_cte_mx_impl(
                             cfg=cfg,
                             dims=dims,
                             sbm=sbm,
+                            name_tag=f"b{i_batch}_bs{i_block_S}_s{i_tile_S}",
                         )
 
                         # Apply (x - mean) * rvar * gamma [+ beta]
@@ -3120,6 +3269,7 @@ def _qkv_cte_mx_impl(
                             operand0=mean,
                             op1=nl.multiply,
                             operand1=rvar,
+                            name=inst_name(f"mx_ln_center_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                         )
 
                     sbm.close_scope()
@@ -3155,6 +3305,7 @@ def _qkv_cte_mx_impl(
                                     nisa.nc_transpose(
                                         data=input_sb[i_tile_S][0:P_MAX, h_tile, 0:P_MAX],
                                         dst=transpose_psum[bank][0:P_MAX, idx * P_MAX : (idx + 1) * P_MAX],
+                                        name=inst_name(f"mx_swz_xpose_b{i_batch}_bs{i_block_S}_s{i_tile_S}_ht{h_tile}"),
                                     )
 
                             # Evict full bank - copy all transposes at once
@@ -3164,6 +3315,9 @@ def _qkv_cte_mx_impl(
                                     nisa.tensor_copy(
                                         dst=transposed_buffer_sb[0:P_MAX, h_tile, nl.ds(i_tile_S * P_MAX, P_MAX)],
                                         src=transpose_psum[bank][0:P_MAX, idx * P_MAX : (idx + 1) * P_MAX],
+                                        name=inst_name(
+                                            f"mx_swz_xpose_evict_b{i_batch}_bs{i_block_S}_s{i_tile_S}_ht{h_tile}"
+                                        ),
                                     )
 
                 else:
@@ -3198,6 +3352,9 @@ def _qkv_cte_mx_impl(
                                     .reshape_dim(1, [H_padded // H_pack, H_pack])
                                     .slice(1, h_tile * P_MAX, h_tile * P_MAX + P_MAX)[:, :, h_sub],
                                     dst=transpose_psum[h_sub][0:P_MAX, 0:P_MAX],
+                                    name=inst_name(
+                                        f"mx_xpose_b{i_batch}_bs{i_block_S}_ht{h_tile}_st{s_tile}_hs{h_sub}"
+                                    ),
                                 )
 
                             # Copy to output with interleaved pattern, optionally applying gamma
@@ -3221,6 +3378,9 @@ def _qkv_cte_mx_impl(
                                             data=transpose_psum[h_sub][0:P_MAX, 0:P_MAX],
                                             op0=nl.multiply,
                                             operand0=gamma_norm_weights_sb[0:P_MAX, nl.ds(gamma_tile_index, 1)],
+                                            name=inst_name(
+                                                f"mx_xpose_gamma_b{i_batch}_bs{i_block_S}_ht{h_tile}_st{s_tile}_hs{h_sub}"
+                                            ),
                                         )
                                     else:
                                         nisa.tensor_scalar(
@@ -3230,11 +3390,17 @@ def _qkv_cte_mx_impl(
                                             operand0=gamma_norm_weights_sb[0:P_MAX, nl.ds(gamma_tile_index, 1)],
                                             op1=nl.add,
                                             operand1=layer_norm_bias_sb[0:P_MAX, nl.ds(gamma_tile_index, 1)],
+                                            name=inst_name(
+                                                f"mx_xpose_gamma_beta_b{i_batch}_bs{i_block_S}_ht{h_tile}_st{s_tile}_hs{h_sub}"
+                                            ),
                                         )
                                 else:  # NO_NORM or RMS_NORM_SKIP_GAMMA
                                     nisa.tensor_copy(
                                         dst=dst_ap,
                                         src=transpose_psum[h_sub][0:P_MAX, 0:P_MAX],
+                                        name=inst_name(
+                                            f"mx_xpose_evict_b{i_batch}_bs{i_block_S}_ht{h_tile}_st{s_tile}_hs{h_sub}"
+                                        ),
                                     )
 
                 # Step 3: Quantize using nisa.quantize_mx
@@ -3249,6 +3415,7 @@ def _qkv_cte_mx_impl(
                     src=transposed_buffer_sb[0:P_MAX, 0:H_128_tiles, 0:quant_src_size],
                     dst=hidden_qtz_sb[0:P_MAX, 0:H_128_tiles, 0:quant_s_tiles],
                     dst_scale=hidden_scale_sb[0:P_MAX, 0:H_128_tiles, 0:quant_s_tiles],
+                    name=inst_name(f"mx_quantize_b{i_batch}_bs{i_block_S}"),
                 )
 
             # RoPE buffers: allocated for both BF16 and FP8 paths (used in Step 5 post-matmul)
@@ -3302,6 +3469,7 @@ def _qkv_cte_mx_impl(
                                     0, hbm_row_offset // I, hbm_row_offset // I + SCALE_P_PER_QUAD
                                 ),
                                 dge_mode=dge_mode.hwdge,
+                                name=dma_name(f"mx_w_scale_b{i_batch}_bs{i_block_S}_wb{i_weight_block}_q{quad_idx}"),
                             )
 
                     # Load weights for this h_tile from HBM [H//4, I, 4] fp8.
@@ -3314,6 +3482,7 @@ def _qkv_cte_mx_impl(
                             0, h_tile_idx * P_MAX, h_tile_idx * P_MAX + h_tile_sz
                         ),
                         dge_mode=dge_mode.hwdge,
+                        name=dma_name(f"mx_w_b{i_batch}_bs{i_block_S}_wb{i_weight_block}"),
                     )
                     weights_sb[buf_idx] = weights_sb_fp8.view(nl.float8_e4m3fn_x4)
 
@@ -3359,6 +3528,7 @@ def _qkv_cte_mx_impl(
                                     + _xpose_row_stride
                                     - 1,
                                 ),
+                                name=dma_name(f"mx_row_input_scale_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                             )
 
                         # BF16: quantize the transposed staging data for this (H_128_tile, S_tile)
@@ -3375,6 +3545,7 @@ def _qkv_cte_mx_impl(
                                 H_128_tiles=H_128_tiles,
                                 H_pack=H_pack,
                                 S_TILE_SIZE=S_TILE_SIZE,
+                                name_tag=f"b{i_batch}_bs{i_block_S}",
                             )
 
                     for k_tile_I in nl.affine_range(dims.num_512_tiles_per_I):
@@ -3424,6 +3595,10 @@ def _qkv_cte_mx_impl(
                                 ],
                                 stationary_scale=stat_scale,
                                 moving_scale=mov_scale,
+                                name=inst_name(
+                                    f"mx_matmul_b{i_batch}_bs{i_block_S}_wb{i_weight_block}_s{i_tile_S}"
+                                    f"_k{k_tile_I}_p{partition_idx}"
+                                ),
                             )
 
             # Step 5: Copy PSUM to SBUF, apply RoPE/bias
@@ -3464,6 +3639,7 @@ def _qkv_cte_mx_impl(
                         ),
                         src=output_sb[i_tile_S][0:s_tile_sz, 0:I],
                         dge_mode=dge_mode.hwdge,
+                        name=dma_name(f"mx_output_bsd_b{i_batch}_bs{i_block_S}_s{i_tile_S}"),
                     )
             else:  # NBSd = [heads, B, S, head_dim]
                 d_head = int(dims.d_head)
@@ -3484,6 +3660,7 @@ def _qkv_cte_mx_impl(
                             .slice(0, 0, s_tile_sz)
                             .slice(1, i_head * d_head, i_head * d_head + num_d),
                             dge_mode=dge_mode.hwdge,
+                            name=dma_name(f"mx_output_nbsd_b{i_batch}_bs{i_block_S}_h{i_head}_s{i_tile_S}"),
                         )
             sbm.close_scope()
     sbm.close_scope()
@@ -3496,6 +3673,7 @@ def _dequant_row_mx(
     row_scale: nl.NkiTensor,
     channel_scale: nl.NkiTensor,
     bias: Optional[nl.NkiTensor] = None,
+    name_tag: str = "",
 ) -> None:
     """Apply ROW_MX two-scale dequant: dst = psum * row_scale * channel_scale [+ bias].
 
@@ -3513,9 +3691,10 @@ def _dequant_row_mx(
         operand0=row_scale,
         op1=nl.multiply,
         operand1=channel_scale,
+        name=inst_name(f"dequant_row_mx_{name_tag}"),
     )
     if bias is not None:
-        nisa.tensor_tensor(dst=dst, data1=dst, data2=bias, op=nl.add)
+        nisa.tensor_tensor(dst=dst, data1=dst, data2=bias, op=nl.add, name=inst_name(f"dequant_row_mx_bias_{name_tag}"))
 
 
 def _dequant_row_input_only(
@@ -3523,6 +3702,7 @@ def _dequant_row_input_only(
     psum_src: nl.NkiTensor,
     row_scale: nl.NkiTensor,
     bias: Optional[nl.NkiTensor] = None,
+    name_tag: str = "",
 ) -> None:
     """Apply row-input-only dequant: dst = psum * row_scale [+ bias].
 
@@ -3543,9 +3723,12 @@ def _dequant_row_input_only(
             operand0=row_scale,
             op1=nl.add,
             operand1=bias,
+            name=inst_name(f"dequant_row_input_bias_{name_tag}"),
         )
     else:
-        nisa.tensor_scalar(dst=dst, data=psum_src, op0=nl.multiply, operand0=row_scale)
+        nisa.tensor_scalar(
+            dst=dst, data=psum_src, op0=nl.multiply, operand0=row_scale, name=inst_name(f"dequant_row_input_{name_tag}")
+        )
 
 
 def _evict_psum_to_sbuf(
@@ -3577,6 +3760,7 @@ def _evict_psum_to_sbuf(
     - bulk: straight copy ± bias
     """
     _has_qk_norm = cfg.qk_norm_pre_rope is not None or cfg.qk_norm_post_rope is not None
+    _evict_tag = f"b{i_batch}_so{s_tile_local_offset}"
     if cfg.fused_rope or _has_qk_norm:
         _evict_and_postprocess_per_head(
             qkv_MM_output_psum=qkv_MM_output_psum,
@@ -3606,6 +3790,7 @@ def _evict_psum_to_sbuf(
             kv_dim=dims.num_kv_heads * dims.d_head,
             I=I,
             num_512_tiles_per_I=dims.num_512_tiles_per_I,
+            name_tag=_evict_tag,
         )
     elif row_mx_input_scale is not None and row_mx_w_channel_scale_sb is None:
         _evict_psum_to_sbuf_bulk_row_input_only(
@@ -3617,6 +3802,7 @@ def _evict_psum_to_sbuf(
             row_mx_input_scale=row_mx_input_scale,
             I=I,
             num_512_tiles_per_I=dims.num_512_tiles_per_I,
+            name_tag=_evict_tag,
         )
     elif row_mx_w_channel_scale_sb is not None:
         _evict_psum_to_sbuf_bulk_row_mx(
@@ -3629,6 +3815,7 @@ def _evict_psum_to_sbuf(
             row_mx_w_channel_scale_sb=row_mx_w_channel_scale_sb,
             I=I,
             num_512_tiles_per_I=dims.num_512_tiles_per_I,
+            name_tag=_evict_tag,
         )
     else:
         _evict_psum_to_sbuf_bulk(
@@ -3639,6 +3826,7 @@ def _evict_psum_to_sbuf(
             bias_sb=bias_sb,
             I=I,
             num_512_tiles_per_I=dims.num_512_tiles_per_I,
+            name_tag=_evict_tag,
         )
 
 
@@ -3650,6 +3838,7 @@ def _evict_psum_to_sbuf_bulk(
     bias_sb: Optional[nl.NkiTensor],
     I: int,
     num_512_tiles_per_I: int,
+    name_tag: str = "",
 ) -> None:
     """Plain PSUM eviction: copy PSUM banks to SBUF, optionally fusing bias add.
 
@@ -3675,11 +3864,13 @@ def _evict_psum_to_sbuf_bulk(
                 data1=qkv_MM_output_psum[psum_accumulation_bank_id][0:s_tile_sz, 0:num_i],
                 data2=bias_sb[0:s_tile_sz, nl.ds(k_tile_I * F_MAX, num_i)],
                 op=nl.add,
+                name=inst_name(f"evict_bulk_bias_{name_tag}_k{k_tile_I}"),
             )
         else:
             nisa.tensor_copy(
                 dst=output_sb[0:s_tile_sz, nl.ds(k_tile_I * F_MAX, num_i)],
                 src=qkv_MM_output_psum[psum_accumulation_bank_id][0:s_tile_sz, 0:num_i],
+                name=inst_name(f"evict_bulk_copy_{name_tag}_k{k_tile_I}"),
             )
 
 
@@ -3693,6 +3884,7 @@ def _evict_psum_to_sbuf_bulk_row_mx(
     row_mx_w_channel_scale_sb: nl.NkiTensor,
     I: int,
     num_512_tiles_per_I: int,
+    name_tag: str = "",
 ) -> None:
     """ROW_MX PSUM eviction: apply two-scale dequant (± bias) across all banks.
 
@@ -3718,6 +3910,7 @@ def _evict_psum_to_sbuf_bulk_row_mx(
             row_scale=row_mx_input_scale[0:s_tile_sz, 0:1],
             channel_scale=row_mx_w_channel_scale_sb[0:s_tile_sz, nl.ds(bank_start, num_i)],
             bias=bias_sb[0:s_tile_sz, nl.ds(bank_start, num_i)] if bias_sb is not None else None,
+            name_tag=f"{name_tag}_k{k_tile_I}",
         )
 
 
@@ -3730,6 +3923,7 @@ def _evict_psum_to_sbuf_bulk_row_input_only(
     row_mx_input_scale: nl.NkiTensor,
     I: int,
     num_512_tiles_per_I: int,
+    name_tag: str = "",
 ) -> None:
     """PSUM eviction with per-row input dequant only (no per-channel weight scale).
 
@@ -3756,6 +3950,7 @@ def _evict_psum_to_sbuf_bulk_row_input_only(
             psum_src=qkv_MM_output_psum[psum_accumulation_bank_id][0:s_tile_sz, 0:num_i],
             row_scale=row_mx_input_scale[0:s_tile_sz, 0:1],
             bias=bias_sb[0:s_tile_sz, nl.ds(bank_start, num_i)] if bias_sb is not None else None,
+            name_tag=f"{name_tag}_k{k_tile_I}",
         )
 
 
@@ -3770,6 +3965,7 @@ def _evict_psum_to_sbuf_per_segment(
     kv_dim: int,
     I: int,
     num_512_tiles_per_I: int,
+    name_tag: str = "",
 ) -> None:
     """Single-pass PSUM eviction with fused dequant scale (± bias) per Q/K/V segment.
 
@@ -3814,6 +4010,7 @@ def _evict_psum_to_sbuf_per_segment(
                     operand0=mx_dequant_sb[0:s_tile_sz, seg_idx],
                     op1=nl.add,
                     operand1=bias_sb[0:s_tile_sz, nl.ds(col_start, num_cols)],
+                    name=inst_name(f"evict_seg_bias_{name_tag}_seg{seg_idx}_k{k_tile_I}"),
                 )
             else:
                 nisa.tensor_scalar(
@@ -3821,6 +4018,7 @@ def _evict_psum_to_sbuf_per_segment(
                     data=qkv_MM_output_psum[psum_accumulation_bank_id][0:s_tile_sz, nl.ds(psum_offset, num_cols)],
                     op0=nl.multiply,
                     operand0=mx_dequant_sb[0:s_tile_sz, seg_idx],
+                    name=inst_name(f"evict_seg_{name_tag}_seg{seg_idx}_k{k_tile_I}"),
                 )
 
 
@@ -3849,6 +4047,7 @@ def _dma_xpose_input_non_strided(
             pattern=[[H, s_tile_sz], [1, 1], [pmax, H_subtiles], [1, pmax]],
             offset=src_offset,
         ),
+        name=dma_name(f"qkv_input_xpose_b{i_batch}_wo{weight_load_offset}_so{s_tile_local_offset}"),
     )
 
 
@@ -3888,6 +4087,7 @@ def _dma_xpose_input_strided_packed(
             offset=src_offset,
         ),
         dge_mode=packed_dge_mode,
+        name=dma_name(f"qkv_input_xpose_strided_packed_b{i_batch}_wo{weight_load_offset}_so{s_tile_local_offset}"),
     )
 
 
@@ -3922,6 +4122,7 @@ def _dma_xpose_input_strided_contiguous(
             pattern=[[H, s_tile_sz], [1, 1], [pmax, H_subtiles], [1, pmax]],
             offset=src_offset,
         ),
+        name=dma_name(f"qkv_input_xpose_strided_contig_b{i_batch}_wo{weight_load_offset}_so{s_tile_local_offset}"),
     )
 
 
@@ -3986,6 +4187,7 @@ def _dma_transpose_mx_tile(
             offset=dst_offset,
             dtype=view_dtype,
         ),
+        name=dma_name(f"mx_input_xpose_b{i_batch}_wb{i_weight_block}_sg{s_global}"),
     )
 
 
@@ -4001,6 +4203,7 @@ def _static_mx_quantize_bf16_hidden_tile(
     H_128_tiles: int,
     H_pack: int,
     S_TILE_SIZE: int,
+    name_tag: str = "",
 ) -> None:
     """Static-quantize and MX-quantize one (H_128_tile, S_tile) from the BF16 DMA transpose staging buffer.
 
@@ -4047,18 +4250,21 @@ def _static_mx_quantize_bf16_hidden_tile(
         operand0=inv_in_scale_sb[0:P_MAX, 0:1],
         op1=nl.minimum,
         operand1=fp8_max,
+        name=inst_name(f"static_mx_quant_scale_{name_tag}_wb{i_weight_block}_s{i_tile_S}"),
     )
     nisa.tensor_scalar(
         dst=src_ap,
         data=src_ap,
         op0=nl.maximum,
         operand0=-fp8_max,
+        name=inst_name(f"static_mx_quant_clamp_{name_tag}_wb{i_weight_block}_s{i_tile_S}"),
     )
 
     nisa.quantize_mx(
         src=src_ap,
         dst=hidden_qtz_sb[0:P_MAX, i_weight_block, nl.ds(i_tile_S * P_MAX, s_tile_sz)],
         dst_scale=hidden_scale_sb[0:P_MAX, i_weight_block, nl.ds(i_tile_S * P_MAX, s_tile_sz)],
+        name=inst_name(f"static_mx_quant_qtz_{name_tag}_wb{i_weight_block}_s{i_tile_S}"),
     )
 
 
@@ -4082,6 +4288,7 @@ def _load_and_broadcast_bias(
             dst=bias_sb[0 : nl.tile_size.pmax, 0 : dims.I],
             src=bias_hbm[0 : nl.tile_size.pmax, 0 : dims.I],
             dge_mode=dge_mode.swdge,
+            name=dma_name("qkv_bias_bcast_load"),
         )
     else:
         # Bias is [1, I] — load and broadcast to [pmax, I] using stream_shuffle.
@@ -4089,6 +4296,7 @@ def _load_and_broadcast_bias(
             dst=bias_sb[0:1, 0 : dims.I],
             src=bias_hbm[0:1, 0 : dims.I],
             dge_mode=dge_mode.swdge,
+            name=dma_name("qkv_bias_bcast_load"),
         )
         # Stream Shuffle works on 32 partitions only, apply it nl.tile_size.pmax // 32 = 4 times.
         NUM_BROADCASTS = nl.tile_size.pmax // MAX_STREAM_SHUFFLE_PARTITIONS
@@ -4100,6 +4308,7 @@ def _load_and_broadcast_bias(
                 ],
                 src=bias_sb[0:1, 0 : dims.I],
                 shuffle_mask=[0] * MAX_STREAM_SHUFFLE_PARTITIONS,
+                name=inst_name(f"qkv_bias_bcast_shuffle_b{broadcast_idx}"),
             )
     return bias_sb
 
@@ -4109,6 +4318,7 @@ def _load_norm_weights(
     cfg: QKV_CTE_Config,
     dims: QKV_CTE_Dims,
     sbm: SbufManager,
+    name_tag: str = "gamma",
 ) -> nl.NkiTensor:
     """
     Loads norm_weights with shape [H] to SBUF as [nl.tile_size.pmax, H // nl.tile_size.pmax].
@@ -4135,6 +4345,7 @@ def _load_norm_weights(
             dst=norm_weights_sb[0 : nl.tile_size.pmax, nl.ds(i_gamma_tile, 1)],
             src=norm_weights_hbm[nl.ds(i_gamma_tile * nl.tile_size.pmax, nl.tile_size.pmax), 0:1],
             dge_mode=dge_mode.swdge,
+            name=dma_name(f"{name_tag}_norm_w_load_h{i_gamma_tile}"),
         )
     return norm_weights_sb
 
@@ -4144,6 +4355,7 @@ def _load_norm_weights_mx(
     cfg: QKV_CTE_Config,
     dims: QKV_CTE_Dims,
     sbm: SbufManager,
+    name_tag: str = "gamma",
 ) -> nl.NkiTensor:
     """
     Load normalization weights to SBUF in swizzled format for MX path.
@@ -4180,7 +4392,7 @@ def _load_norm_weights_mx(
     # Zero-init so unused sub-tile columns in the last partial tile are zero.
     # This ensures padded zeros in input_sb remain zero after gamma multiply.
     if dims.H % (P_MAX * H_pack) != 0:
-        nisa.memset(dst=gamma_sb, value=0)
+        nisa.memset(dst=gamma_sb, value=0, name=inst_name(f"{name_tag}_norm_mx_memset"))
 
     H_128_tiles_full = dims.H // (P_MAX * H_pack)
 
@@ -4210,6 +4422,7 @@ def _load_norm_weights_mx(
                     step=H_pack,
                 ),
                 dge_mode=dge_mode.swdge,
+                name=dma_name(f"{name_tag}_norm_mx_w_load_ht{h_tile_idx}_sub{h_sub_idx}"),
             )
     return gamma_sb
 
@@ -4638,6 +4851,7 @@ def _apply_rms_normalization(
     cfg: QKV_CTE_Config,
     dims: QKV_CTE_Dims,
     sbm: SbufManager,
+    name_tag: str = "",
 ) -> None:
     """
     Apply RMS normalization to input tile in-place (no gamma weights applied yet).
@@ -4663,6 +4877,7 @@ def _apply_rms_normalization(
         reduce_op=nl.add,
         reduce_res=square_sum_row_sb[0:s_tile_sz, 0:1],
         bias=zero_bias[0:s_tile_sz, 0:1],
+        name=inst_name(f"rms_sumsq_{name_tag}"),
     )
 
     # Reciprocal square root: 1 / RMS(x) =  1 / sqrt(eps + (1 / hidden_actual) * (x1^2 + x2^2 + ... + xn^2)).
@@ -4672,6 +4887,7 @@ def _apply_rms_normalization(
         data=square_sum_row_sb[0:s_tile_sz, 0:1],
         bias=_slice_activation_constant_bias(norm_eps, s_tile_sz),
         scale=float(1.0 / dims.H_actual),
+        name=inst_name(f"rms_rsqrt_{name_tag}"),
     )
 
     # Apply normalization: Multiply input_sb by 1 / RMS(x).
@@ -4681,6 +4897,7 @@ def _apply_rms_normalization(
         op0=nl.multiply,
         operand0=square_sum_row_sb[0:s_tile_sz, 0:1],
         engine=nisa.vector_engine,
+        name=inst_name(f"rms_scale_{name_tag}"),
     )
 
 
@@ -4692,6 +4909,7 @@ def _compute_layer_norm_stats(
     cfg: QKV_CTE_Config,
     dims: QKV_CTE_Dims,
     sbm: SbufManager,
+    name_tag: str = "",
 ) -> None:
     """
     Compute LayerNorm statistics for row of input_sb and store it bn_aggr_result_tile.
@@ -4724,6 +4942,7 @@ def _compute_layer_norm_stats(
         nisa.bn_stats(
             dst=bn_stats_result_sb[0:s_tile_sz, nl.ds(i_bn_tile * BN_STATS_DST_SIZE, BN_STATS_DST_SIZE)],
             data=input_row_sb[0:s_tile_sz, nl.ds(bn_tile_offset, bn_tile_sz)],
+            name=inst_name(f"ln_bn_stats_{name_tag}_t{i_bn_tile}"),
         )
 
     # Aggregate 6 bn_stats metrics into mean and variance
@@ -4731,6 +4950,7 @@ def _compute_layer_norm_stats(
     nisa.bn_aggr(
         dst=bn_aggr_result_tile[0:s_tile_sz, 0:NUM_AGGR_STATS],
         data=bn_stats_result_sb[0:s_tile_sz, 0 : BN_STATS_DST_SIZE * NUM_512_BN_STATS_TILES_H],
+        name=inst_name(f"ln_bn_aggr_{name_tag}"),
     )
 
     # Compute reciprocal square root of variance for normalization
@@ -4739,6 +4959,7 @@ def _compute_layer_norm_stats(
         data=bn_aggr_result_tile[0:s_tile_sz, 1:NUM_AGGR_STATS],
         bias=_slice_activation_constant_bias(norm_eps, s_tile_sz),
         op=nl.rsqrt,
+        name=inst_name(f"ln_rsqrt_{name_tag}"),
     )
 
 
@@ -4768,6 +4989,7 @@ def _rms_norm_impl(
     is_pre_rope: bool,
     qk_norm_bufs: QKNormBuffers,
     norm_config: QKNormConfig,
+    name_tag: str = "",
 ) -> None:
     """RMSNorm: x / sqrt(mean(x²) + eps) * gamma.
 
@@ -4791,6 +5013,7 @@ def _rms_norm_impl(
         reduce_op=nl.add,
         reduce_res=norm_scratch_sb[0:s_tile_sz, 0:1],
         bias=norm_zero_bias_sb[0:s_tile_sz, 0:1],
+        name=inst_name(f"qknorm_sumsq_{name_tag}"),
     )
 
     # 1/sqrt(mean(x²) + eps) -> [s_tile_sz, 1]
@@ -4800,6 +5023,7 @@ def _rms_norm_impl(
         data=norm_scratch_sb[0:s_tile_sz, 0:1],
         bias=_slice_activation_constant_bias(eps_sb, s_tile_sz),
         scale=1.0 / d_head,
+        name=inst_name(f"qknorm_rsqrt_{name_tag}"),
     )
 
     # x *= 1/sqrt(mean(x²) + eps), optionally fused with gamma multiply
@@ -4811,6 +5035,7 @@ def _rms_norm_impl(
             operand0=norm_scratch_sb[0:s_tile_sz, 0:1],
             op1=nl.multiply,
             operand1=gamma_sb[0:s_tile_sz, 0:d_head],
+            name=inst_name(f"qknorm_scale_gamma_{name_tag}"),
         )
     else:
         nisa.tensor_scalar(
@@ -4818,6 +5043,7 @@ def _rms_norm_impl(
             data=head_sb,
             op0=nl.multiply,
             operand0=norm_scratch_sb[0:s_tile_sz, 0:1],
+            name=inst_name(f"qknorm_scale_{name_tag}"),
         )
 
 
@@ -4829,6 +5055,7 @@ def _apply_qk_norm_to_head(
     norm_func: str,
     qk_norm_bufs: QKNormBuffers,
     norm_config: QKNormConfig,
+    name_tag: str = "",
 ) -> None:
     """Dispatch per-head norm to the registered implementation.
 
@@ -4848,7 +5075,8 @@ def _apply_qk_norm_to_head(
         f"[QKV CTE Kernel] QK norm type '{norm_func}' is not registered. Registered: {list(_QK_NORM_REGISTRY.keys())}.",
     )
     impl = _QK_NORM_REGISTRY[norm_func]
-    impl(head_sb, i_head, num_q_heads, is_pre_rope, qk_norm_bufs, norm_config)
+    _full_tag = f"{name_tag}_h{i_head}_{'pre' if is_pre_rope else 'post'}"
+    impl(head_sb, i_head, num_q_heads, is_pre_rope, qk_norm_bufs, norm_config, name_tag=_full_tag)
 
 
 def _apply_rope_to_head(
@@ -4859,6 +5087,7 @@ def _apply_rope_to_head(
     s_tile_sz: int,
     d_head: int,
     num_d: int,
+    name_tag: str = "",
 ):
     """Apply RoPE rotation to a single head.
 
@@ -4879,6 +5108,7 @@ def _apply_rope_to_head(
         operand0=-1.0,
         op1=nl.multiply,
         operand1=sin_sb[0:s_tile_sz, 0:num_d_half],
+        name=inst_name(f"rope_negx2sin_{name_tag}"),
     )
 
     # X1 * sin
@@ -4887,6 +5117,7 @@ def _apply_rope_to_head(
         data1=src_sb[0:s_tile_sz, 0:num_d_half],
         data2=sin_sb[0:s_tile_sz, 0:num_d_half],
         op=nl.multiply,
+        name=inst_name(f"rope_x1sin_{name_tag}"),
     )
 
     # X * cos
@@ -4895,6 +5126,7 @@ def _apply_rope_to_head(
         data1=src_sb[0:s_tile_sz, 0:num_d],
         data2=cos_sb[0:s_tile_sz, 0:num_d],
         op=nl.multiply,
+        name=inst_name(f"rope_xcos_{name_tag}"),
     )
 
     # X * cos + [-X2 * sin, X1 * sin] → dst
@@ -4903,6 +5135,7 @@ def _apply_rope_to_head(
         data1=src_sb[0:s_tile_sz, 0:num_d],
         data2=src_sb[0:s_tile_sz, nl.ds(d_head, num_d)],
         op=nl.add,
+        name=inst_name(f"rope_add_{name_tag}"),
     )
 
 
@@ -4949,6 +5182,7 @@ def _evict_and_postprocess_per_head(
     d_head = dims.d_head
     d_head_half = d_head // 2
     NUM_HEADS_PER_PSUM_BANK = 512 // d_head
+    _pph_tag = f"b{i_batch}_so{s_tile_local_offset}"
     _has_qk_norm = cfg.qk_norm_pre_rope is not None or cfg.qk_norm_post_rope is not None
     _gamma_fused_in_rope = (
         cfg.qk_norm_pre_rope is not None and cfg.qk_norm_pre_rope.gamma_fused_in_rope_caches and cfg.fused_rope
@@ -4969,6 +5203,7 @@ def _evict_and_postprocess_per_head(
                 row_mx_w_channel_scale_sb=row_mx_w_channel_scale_sb,
                 I=dims.I,
                 num_512_tiles_per_I=dims.num_512_tiles_per_I,
+                name_tag=_pph_tag,
             )
         elif row_mx_input_scale is not None and row_mx_w_channel_scale_sb is None:
             _evict_psum_to_sbuf_bulk_row_input_only(
@@ -4980,6 +5215,7 @@ def _evict_and_postprocess_per_head(
                 row_mx_input_scale=row_mx_input_scale,
                 I=dims.I,
                 num_512_tiles_per_I=dims.num_512_tiles_per_I,
+                name_tag=_pph_tag,
             )
         elif w_scale_tile is not None:
             _evict_psum_to_sbuf_per_segment(
@@ -4993,6 +5229,7 @@ def _evict_and_postprocess_per_head(
                 kv_dim=dims.num_kv_heads * d_head,
                 I=dims.I,
                 num_512_tiles_per_I=dims.num_512_tiles_per_I,
+                name_tag=_pph_tag,
             )
         else:
             _evict_psum_to_sbuf_bulk(
@@ -5003,6 +5240,7 @@ def _evict_and_postprocess_per_head(
                 bias_sb=bias_sb,
                 I=dims.I,
                 num_512_tiles_per_I=dims.num_512_tiles_per_I,
+                name_tag=_pph_tag,
             )
 
         # ROW dequantization after bulk eviction (before per-head processing)
@@ -5012,6 +5250,7 @@ def _evict_and_postprocess_per_head(
                 data1=output_sb[i_tile_S][0:s_tile_sz, : dims.I],
                 data2=row_w_scale_sb[0:s_tile_sz, : dims.I],
                 op=nl.multiply,
+                name=inst_name(f"pph_row_dequant_norope_{_pph_tag}"),
             )
 
         # Step 2: Per-head QK-norm in-place on already-evicted output_sb
@@ -5032,6 +5271,7 @@ def _evict_and_postprocess_per_head(
                         norm_func=_pre_norm_func.name,
                         qk_norm_bufs=qk_norm_bufs,
                         norm_config=cfg.qk_norm_pre_rope,
+                        name_tag=_pph_tag,
                     )
 
             if cfg.qk_norm_post_rope is not None:
@@ -5047,6 +5287,7 @@ def _evict_and_postprocess_per_head(
                         norm_func=_post_norm_func.name,
                         qk_norm_bufs=qk_norm_bufs,
                         norm_config=cfg.qk_norm_post_rope,
+                        name_tag=_pph_tag,
                     )
         return
 
@@ -5092,6 +5333,7 @@ def _evict_and_postprocess_per_head(
             use_activation_for_scale=_has_qk_norm,
             row_mx_input_scale=_row_mx_in_scale,
             row_mx_w_scale_slice=_row_mx_w_scale,
+            name_tag=f"{_pph_tag}_h{i_head}",
         )
 
         # ROW dequantization: per-element weight scale applied after eviction
@@ -5101,6 +5343,7 @@ def _evict_and_postprocess_per_head(
                 data1=evict_dst,
                 data2=row_w_scale_sb[0:s_tile_sz, nl.ds(head_offset, num_d)],
                 op=nl.multiply,
+                name=inst_name(f"pph_row_dequant_qk_{_pph_tag}_h{i_head}"),
             )
 
         if _gamma_fused_in_rope:
@@ -5118,6 +5361,7 @@ def _evict_and_postprocess_per_head(
                 qk_norm_bufs=qk_norm_bufs,
                 _rope_buf=_rope_buf,
                 _norm_scratch=_norm_scratch,
+                name_tag=f"{_pph_tag}_h{i_head}",
             )
         else:
             # Non-fusion: QK-norm on evict_dst, then out-of-place RoPE, then post-RoPE QK-norm
@@ -5134,6 +5378,7 @@ def _evict_and_postprocess_per_head(
                         norm_func=_pre_norm_func.name,
                         qk_norm_bufs=qk_norm_bufs,
                         norm_config=cfg.qk_norm_pre_rope,
+                        name_tag=_pph_tag,
                     )
 
             if cfg.fused_rope:
@@ -5145,6 +5390,7 @@ def _evict_and_postprocess_per_head(
                     s_tile_sz=s_tile_sz,
                     d_head=d_head,
                     num_d=num_d,
+                    name_tag=f"{_pph_tag}_h{i_head}",
                 )
 
             if cfg.qk_norm_post_rope is not None:
@@ -5160,6 +5406,7 @@ def _evict_and_postprocess_per_head(
                         norm_func=_post_norm_func.name,
                         qk_norm_bufs=qk_norm_bufs,
                         norm_config=cfg.qk_norm_post_rope,
+                        name_tag=_pph_tag,
                     )
 
     # V heads: evict only
@@ -5189,6 +5436,7 @@ def _evict_and_postprocess_per_head(
             use_activation_for_scale=_has_qk_norm,
             row_mx_input_scale=_row_mx_in_scale,
             row_mx_w_scale_slice=_row_mx_w_scale,
+            name_tag=f"{_pph_tag}_h{i_head}",
         )
 
         # ROW dequantization: per-element weight scale applied after eviction
@@ -5198,6 +5446,7 @@ def _evict_and_postprocess_per_head(
                 data1=output_sb[i_tile_S][0:s_tile_sz, nl.ds(head_offset, num_d)],
                 data2=row_w_scale_sb[0:s_tile_sz, nl.ds(head_offset, num_d)],
                 op=nl.multiply,
+                name=inst_name(f"pph_row_dequant_v_{_pph_tag}_h{i_head}"),
             )
 
 
@@ -5219,6 +5468,7 @@ def _load_rope_caches(rope_bufs, cfg, dims, i_tile_S, s_tile_sz, i_batch, s_tile
         dst=rope_bufs.cos_sb[i_tile_S].slice(0, 0, s_tile_sz),
         src=rope_bufs.cos_hbm.flatten_dims(start_dim=0, end_dim=1).slice(0, cos_src_row, cos_src_row + s_tile_sz),
         dge_mode=dge_mode.swdge,
+        name=dma_name(f"rope_cos_b{i_batch}_so{s_tile_local_offset}"),
     )
     sin_src_offset = i_batch * dims.S * d_head + (dims.S_shard_offset + s_tile_local_offset) * d_head
     nisa.dma_copy(
@@ -5227,6 +5477,7 @@ def _load_rope_caches(rope_bufs, cfg, dims, i_tile_S, s_tile_sz, i_batch, s_tile
         .slice(0, sin_src_offset // d_head, sin_src_offset // d_head + s_tile_sz)
         .slice(1, 0, sin_fdim),
         dge_mode=dge_mode.swdge,
+        name=dma_name(f"rope_sin_b{i_batch}_so{s_tile_local_offset}"),
     )
 
     if rope_bufs.k_cos_hbm is not None:
@@ -5234,6 +5485,7 @@ def _load_rope_caches(rope_bufs, cfg, dims, i_tile_S, s_tile_sz, i_batch, s_tile
             dst=rope_bufs.k_cos_sb[i_tile_S].slice(0, 0, s_tile_sz),
             src=rope_bufs.k_cos_hbm.flatten_dims(start_dim=0, end_dim=1).slice(0, cos_src_row, cos_src_row + s_tile_sz),
             dge_mode=dge_mode.swdge,
+            name=dma_name(f"rope_k_cos_b{i_batch}_so{s_tile_local_offset}"),
         )
         nisa.dma_copy(
             dst=rope_bufs.k_sin_sb[i_tile_S].slice(0, 0, s_tile_sz),
@@ -5241,6 +5493,7 @@ def _load_rope_caches(rope_bufs, cfg, dims, i_tile_S, s_tile_sz, i_batch, s_tile
             .slice(0, sin_src_offset // d_head, sin_src_offset // d_head + s_tile_sz)
             .slice(1, 0, sin_fdim),
             dge_mode=dge_mode.swdge,
+            name=dma_name(f"rope_k_sin_b{i_batch}_so{s_tile_local_offset}"),
         )
 
 
@@ -5257,6 +5510,7 @@ def _postprocess_one_qk_head(
     qk_norm_bufs,
     _rope_buf,
     _norm_scratch,
+    name_tag: str = "",
 ) -> None:
     """Fused rsqrt-in-RoPE for a single Q/K head (gamma_fused_in_rope_caches path).
 
@@ -5284,6 +5538,7 @@ def _postprocess_one_qk_head(
         reduce_op=nl.add,
         reduce_res=_norm_scratch[0:s_tile_sz, 0:1],
         bias=_slice_activation_constant_bias(qk_norm_bufs.zero_bias_sb, s_tile_sz),
+        name=inst_name(f"pph_fused_sumsq_{name_tag}"),
     )
 
     # 2. rsqrt(mean(x²) + eps)
@@ -5293,6 +5548,7 @@ def _postprocess_one_qk_head(
         data=_norm_scratch[0:s_tile_sz, 0:1],
         bias=_slice_activation_constant_bias(qk_norm_bufs.pre_rope_eps_sb, s_tile_sz),
         scale=1.0 / num_d,
+        name=inst_name(f"pph_fused_rsqrt_{name_tag}"),
     )
     _rsqrt = _norm_scratch[0:s_tile_sz, 0:1]
 
@@ -5304,6 +5560,7 @@ def _postprocess_one_qk_head(
         operand0=-1.0,
         op1=nl.multiply,
         operand1=_fused_sin[0:s_tile_sz, nl.ds(d_head_half, num_d_half)],
+        name=inst_name(f"pph_fused_negx2sin_{name_tag}"),
     )
 
     # 4. x1 * sin_lo_fused → scratch[d_half:d]
@@ -5312,6 +5569,7 @@ def _postprocess_one_qk_head(
         data1=head_sb[0:s_tile_sz, 0:num_d_half],
         data2=_fused_sin[0:s_tile_sz, 0:num_d_half],
         op=nl.multiply,
+        name=inst_name(f"pph_fused_x1sin_{name_tag}"),
     )
 
     # 5. x * rsqrt * cos_fused → head_sb
@@ -5322,6 +5580,7 @@ def _postprocess_one_qk_head(
         operand0=_rsqrt,
         op1=nl.multiply,
         operand1=_fused_cos[0:s_tile_sz, 0:num_d],
+        name=inst_name(f"pph_fused_xcos_{name_tag}"),
     )
 
     # 6. sin_terms * rsqrt + cos_result → head_sb
@@ -5332,6 +5591,7 @@ def _postprocess_one_qk_head(
         operand0=_rsqrt,
         op1=nl.add,
         operand1=head_sb,
+        name=inst_name(f"pph_fused_add_{name_tag}"),
     )
 
 
@@ -5344,6 +5604,7 @@ def _evict_one_head(
     use_activation_for_scale: bool,
     row_mx_input_scale=None,
     row_mx_w_scale_slice=None,
+    name_tag: str = "",
 ) -> None:
     """Evict a single head from PSUM to SBUF with optional dequant and bias.
 
@@ -5373,6 +5634,7 @@ def _evict_one_head(
             row_scale=row_mx_input_scale,
             channel_scale=row_mx_w_scale_slice,
             bias=bias_slice,
+            name_tag=name_tag,
         )
     elif row_mx_input_scale is not None and row_mx_w_scale_slice is None:
         _dequant_row_input_only(
@@ -5380,6 +5642,7 @@ def _evict_one_head(
             psum_src=psum_src,
             row_scale=row_mx_input_scale,
             bias=bias_slice,
+            name_tag=name_tag,
         )
     elif bias_slice is not None:
         if w_scale is not None:
@@ -5390,13 +5653,24 @@ def _evict_one_head(
                 operand0=w_scale,
                 op1=nl.add,
                 operand1=bias_slice,
+                name=inst_name(f"evict_head_dequant_bias_{name_tag}"),
             )
         else:
-            nisa.tensor_tensor(dst=dst, data1=psum_src, data2=bias_slice, op=nl.add)
+            nisa.tensor_tensor(
+                dst=dst, data1=psum_src, data2=bias_slice, op=nl.add, name=inst_name(f"evict_head_bias_{name_tag}")
+            )
     elif w_scale is not None:
         if use_activation_for_scale:
-            nisa.activation(dst=dst, op=nl.copy, data=psum_src, scale=w_scale)
+            nisa.activation(
+                dst=dst, op=nl.copy, data=psum_src, scale=w_scale, name=inst_name(f"evict_head_dequant_act_{name_tag}")
+            )
         else:
-            nisa.tensor_scalar(dst=dst, data=psum_src, op0=nl.multiply, operand0=w_scale)
+            nisa.tensor_scalar(
+                dst=dst,
+                data=psum_src,
+                op0=nl.multiply,
+                operand0=w_scale,
+                name=inst_name(f"evict_head_dequant_{name_tag}"),
+            )
     else:
-        nisa.tensor_copy(dst=dst, src=psum_src)
+        nisa.tensor_copy(dst=dst, src=psum_src, name=inst_name(f"evict_head_copy_{name_tag}"))

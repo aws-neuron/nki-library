@@ -23,7 +23,6 @@ import os as _os
 import nki
 import nki.isa as nisa
 import nki.language as nl
-from nki.isa import core_barrier, engine, reduce_cmd
 
 from ..utils import (
     cross_partition_copy,
@@ -32,6 +31,8 @@ from ..utils import (
     tiled_range,
 )
 from ..utils.common_types import RouterActFnType
+from ..utils.dma_names import dma_name, inst_name, pop_schedule_handle
+from ..utils.engine_pin import engine_pin_ref, ref_dge_mode, ref_engine
 from ..utils.kernel_assert import kernel_assert
 
 P_MAX = 128
@@ -314,7 +315,9 @@ def router_topk(
     E_padded = max(E, 8)
     router_logits_sb = nl.ndarray((t_p_dim, num_t_tiles, E_padded), dtype=nl.float32, buffer=nl.sbuf)
     if E_padded > E:
-        nisa.memset(router_logits_sb, value=-3.4028235e38)  # float32 min so padding never wins top-K
+        nisa.memset(
+            router_logits_sb, value=-3.4028235e38, name=inst_name("router_logits_pad_memset")
+        )  # float32 min so padding never wins top-K
     # Sliced view for operations that only touch the valid E columns
     router_logits_sb_valid = router_logits_sb[:, :, :E]
 
@@ -359,18 +362,32 @@ def router_topk(
         nisa.dma_copy(
             dst=router_logits_bias_vector_sb,
             src=w_bias,
+            dge_mode=ref_dge_mode(nisa.dge_mode.none),
+            name=dma_name("router_bias_load"),
         )
         if use_PE_broadcast_w_bias:  # Use TensorE/matmul to do the broadcast
             ones_mask = nl.ndarray((1, t_tile_size), dtype=router_logits_bias_vector_sb.dtype, buffer=nl.sbuf)
-            nisa.memset(dst=ones_mask, value=1.0, engine=engine.gpsimd)
+            # VLLM_NEURON_MEGA_CONST_MEMSET_OPT=1: keep this 1-row constant off the GpSimd queue.
+            _ones_eng = (
+                nisa.engine.vector
+                if _os.environ.get("VLLM_NEURON_MEGA_CONST_MEMSET_OPT") == "1"
+                else nisa.engine.gpsimd
+            )
+            nisa.memset(dst=ones_mask, value=1.0, engine=_ones_eng, name=inst_name("router_bias_ones_memset"))
             bias_bc_psum = nl.ndarray((t_tile_size, E), dtype=nl.float32, buffer=nl.psum)
             nisa.nc_matmul(
                 dst=bias_bc_psum,
                 stationary=ones_mask[...],
                 moving=router_logits_bias_vector_sb[...],
                 is_stationary_onezero=True,
+                name=inst_name("router_bias_broadcast_matmul"),
             )
-            nisa.tensor_copy(dst=router_logits_bias_broadcasted_sb, src=bias_bc_psum[...], engine=engine.scalar)
+            nisa.tensor_copy(
+                dst=router_logits_bias_broadcasted_sb,
+                src=bias_bc_psum[...],
+                engine=nisa.engine.scalar,
+                name=inst_name("router_bias_broadcast_copy"),
+            )
         else:
             stream_shuffle_broadcast.stream_shuffle_broadcast(
                 router_logits_bias_vector_sb, router_logits_bias_broadcasted_sb
@@ -427,6 +444,7 @@ def router_topk(
                 moving=w_tile_sb,
                 tile_position=tile_position,
                 tile_size=tile_size,
+                name=inst_name(f"router_logits_matmul_t{t_tile_idx}_h{h_tile_idx}"),
             )
 
         """Apply bias."""
@@ -446,6 +464,7 @@ def router_topk(
                 data1=router_logits_psum[:t_tile_size_actual, :E],
                 data2=router_logits_bias_broadcasted_sb[:t_tile_size_actual, :E],
                 op=nl.add,
+                name=inst_name(f"router_bias_add_t{t_tile_idx}"),
             )
 
         """Merge column tiles."""
@@ -454,6 +473,7 @@ def router_topk(
             nisa.tensor_copy(
                 dst=router_logits_sb_valid[:t_tile_size_actual, t_tile_idx, :],
                 src=router_logits_psum[:t_tile_size_actual, :E],
+                name=inst_name(f"router_logits_merge_copy_t{t_tile_idx}"),
             )
 
         # Accumulate the remaining tile results. This loop does not execute if use_column_tiling==false (i.e. num_pe_array_column_tiles==1)
@@ -467,6 +487,7 @@ def router_topk(
                 data1=router_logits_sb_valid[:t_tile_size_actual, t_tile_idx, :],
                 data2=router_logits_psum[nl.ds(current_column_tile_column_offset, t_tile_size_actual), :],
                 op=nl.add,
+                name=inst_name(f"router_logits_coltile_add_t{t_tile_idx}_c{column_tile_idx}"),
             )
 
     """Store router_logits."""
@@ -485,11 +506,13 @@ def router_topk(
             nisa.dma_copy(
                 src=router_logits_sb[:t_p_dim, :num_t_whole_tiles, :E],
                 dst=_hbm_tiled_store_view(router_logits, T_offset, num_t_whole_tiles, t_p_dim),
+                name=dma_name(f"router_logits_store_t{T_offset}"),
             )
         if t_remainder > 0:
             nisa.dma_copy(
                 src=router_logits_sb[:t_remainder, num_t_whole_tiles, :E],
                 dst=_hbm_remainder_store_view(router_logits, T_offset, num_t_whole_tiles, t_p_dim, t_remainder),
+                name=dma_name(f"router_logits_store_rem_t{T_offset}"),
             )
 
     """Configure Pipeline Flags."""
@@ -551,6 +574,7 @@ def router_topk(
                 act_fn,
                 complete_activation=True,
                 input_dtype=input_dtype,
+                name_tag="router_act1",
             )
 
         if not pipeline_enable_scatter:
@@ -561,15 +585,17 @@ def router_topk(
                 nisa.dma_copy(
                     src=expert_affinities_full_sb[:t_p_dim, :num_t_whole_tiles, :E],
                     dst=_hbm_tiled_store_view(expert_affinities, T_offset, num_t_whole_tiles, t_p_dim),
+                    name=dma_name(f"router_affinity_full_store_t{T_offset}"),
                 )
             if t_remainder > 0:
                 nisa.dma_copy(
                     src=expert_affinities_full_sb[:t_remainder, num_t_whole_tiles, :E],
                     dst=_hbm_remainder_store_view(expert_affinities, T_offset, num_t_whole_tiles, t_p_dim, t_remainder),
+                    name=dma_name(f"router_affinity_full_store_rem_t{T_offset}"),
                 )
 
             if n_prgs > 1:
-                core_barrier(expert_affinities, (0, 1))
+                nisa.core_barrier(expert_affinities, (0, 1), name=inst_name("router_affinity_full_barrier"))
 
     """topK."""
 
@@ -598,11 +624,15 @@ def router_topk(
         # topk_input_sb has nominal shape [T,E], folded into SBUF shape [128,T/128,E] = [128,num_t_tiles,k]
         router_logits_top8_sb = nl.ndarray((t_tile_size_actual, 8), dtype=topk_input_sb.dtype, buffer=nl.sbuf)
         nisa.max8(
-            dst=router_logits_top8_sb[:t_tile_size_actual, :], src=topk_input_sb[:t_tile_size_actual, t_tile_idx, :]
+            dst=router_logits_top8_sb[:t_tile_size_actual, :],
+            src=topk_input_sb[:t_tile_size_actual, t_tile_idx, :],
+            name=inst_name(f"router_topk_max8_t{t_tile_idx}"),
         )  # returns [t_tile_size,8]
         nisa.tensor_copy(
             dst=router_logits_topk_sb[:t_tile_size_actual, t_tile_idx, :],
             src=router_logits_top8_sb[:t_tile_size_actual, :k],
+            engine=ref_engine(nisa.engine.vector),
+            name=inst_name(f"router_topk_values_copy_t{t_tile_idx}"),
         )  # Take the topK values from the 8 --> [t_tile_size:k]
 
         # Now get the indexes (locations) of those top-8 values.
@@ -612,15 +642,20 @@ def router_topk(
             dst=tmp_buffer[:t_tile_size_actual, :],
             data=topk_input_sb[:t_tile_size_actual, t_tile_idx, :],
             vals=router_logits_top8_sb,
+            name=inst_name(f"router_topk_find_index8_t{t_tile_idx}"),
         )
         nisa.tensor_copy(
-            dst=router_indexes_topk_sb[:t_tile_size_actual, t_tile_idx, :k], src=tmp_buffer[:t_tile_size_actual, :k]
+            dst=router_indexes_topk_sb[:t_tile_size_actual, t_tile_idx, :k],
+            src=tmp_buffer[:t_tile_size_actual, :k],
+            name=inst_name(f"router_topk_index_copy_t{t_tile_idx}"),
         )
 
         # Cast to fp32 for later use in the one-hot scatter. Nominal shape (T,k), but in SB we must fold to [128,num_t_tiles,k]
         nisa.tensor_copy(
             dst=router_indexes_topk_truek_sb_fp32[:t_tile_size_actual, t_tile_idx, :],
             src=router_indexes_topk_sb[:t_tile_size_actual, t_tile_idx, :k],
+            engine=ref_engine(nisa.engine.vector),
+            name=inst_name(f"router_topk_index_fp32_copy_t{t_tile_idx}"),
         )
 
     """Store expert_index."""
@@ -630,13 +665,18 @@ def router_topk(
             if T <= PE_COLUMN_TILE_128:
                 expert_index_send = nl.ndarray((T_sendrecv_size, k), dtype=nl.uint32, buffer=nl.sbuf)
                 expert_index_recv = nl.ndarray((T_sendrecv_size, k), dtype=nl.uint32, buffer=nl.sbuf)
-                nisa.tensor_copy(src=router_indexes_topk_sb[:T_local, 0, :], dst=expert_index_send[:T_local, :])
+                nisa.tensor_copy(
+                    src=router_indexes_topk_sb[:T_local, 0, :],
+                    dst=expert_index_send[:T_local, :],
+                    name=inst_name("router_expert_index_send_copy"),
+                )
                 nisa.sendrecv(
                     dst=expert_index_recv,
                     src=expert_index_send,
                     send_to_rank=1 - prg_id,
                     recv_from_rank=1 - prg_id,
                     pipe_id=0,
+                    name=inst_name("router_expert_index_sendrecv"),
                 )
                 other_offset = T_first_shard if prg_id == 0 else 0
                 # Core 0: T_offset=0, other_offset=T_first_shard → write local first
@@ -689,6 +729,7 @@ def router_topk(
                 nisa.tensor_copy(
                     src=router_indexes_topk_sb[:, :, :],
                     dst=expert_index[:t_p_dim, t_local_slice, :],
+                    name=inst_name("router_expert_index_tile_copy"),
                 )
                 # Exchange data between cores via sendrecv on tile dimension
                 nisa.sendrecv(
@@ -697,12 +738,15 @@ def router_topk(
                     send_to_rank=1 - prg_id,
                     recv_from_rank=1 - prg_id,
                     pipe_id=0,
+                    name=inst_name("router_expert_index_tile_sendrecv"),
                 )
         else:
             # For SBUF output, copy router_indexes_topk_sb to expert_index
             if num_t_tiles == 1:
                 router_indexes_topk_sb = router_indexes_topk_sb.reshape((t_p_dim, k))
-            nisa.tensor_copy(src=router_indexes_topk_sb, dst=expert_index)
+            nisa.tensor_copy(
+                src=router_indexes_topk_sb, dst=expert_index, name=inst_name("router_expert_index_sb_copy")
+            )
     elif not skip_store_expert_index:
         # copy from
         # router_indexes_topk_sb has SB shape [t_p_dim, num_t_tiles, k]
@@ -713,11 +757,13 @@ def router_topk(
             nisa.dma_copy(
                 src=router_indexes_topk_sb[:t_p_dim, :num_t_whole_tiles, :k],
                 dst=_hbm_tiled_store_view(expert_index, T_offset, num_t_whole_tiles, t_p_dim),
+                name=dma_name(f"router_expert_index_store_t{T_offset}"),
             )
         if t_remainder > 0:
             nisa.dma_copy(
                 src=router_indexes_topk_sb[:t_remainder, num_t_whole_tiles, :k],
                 dst=_hbm_remainder_store_view(expert_index, T_offset, num_t_whole_tiles, t_p_dim, t_remainder),
+                name=dma_name(f"router_expert_index_store_rem_t{T_offset}"),
             )
     """ACT2 -- Activation Function on top-K values, tensor declarations."""
 
@@ -735,11 +781,22 @@ def router_topk(
         # In case of using indirect DMA for storing expert_affinities, we need to memset the output buffer on HBM to zero
         # We need to init this zero tile here and keep reusing them
         expert_affinities_zero_tile = nl.ndarray(shape=(t_p_dim, E), dtype=input_dtype)
-        nisa.memset(dst=expert_affinities_zero_tile[:t_p_dim, :E], value=0.0)
+        nisa.memset(
+            dst=expert_affinities_zero_tile[:t_p_dim, :E], value=0.0, name=inst_name("router_affinity_zero_memset")
+        )
 
     if T_pad > 0:
-        nisa.memset(dst=expert_affinities_topk_sb[:t_p_dim, num_t_tiles - 1, :], value=0.0)
-        nisa.memset(dst=expert_affinities_one_hot_scattered_sb, value=0.0, engine=engine.gpsimd)
+        nisa.memset(
+            dst=expert_affinities_topk_sb[:t_p_dim, num_t_tiles - 1, :],
+            value=0.0,
+            name=inst_name("router_affinity_topk_pad_memset"),
+        )
+        nisa.memset(
+            dst=expert_affinities_one_hot_scattered_sb,
+            value=0.0,
+            engine=nisa.engine.gpsimd,
+            name=inst_name("router_onehot_pad_memset"),
+        )
 
     # for t_tile_idx in range(num_t_tiles):
     for t_tile in tiled_range.TiledRange(T_local, ST_F_MAX):
@@ -763,6 +820,7 @@ def router_topk(
                     complete_activation=True,
                     return_intermediates=(act_fn == RouterActFnType.SOFTMAX),
                     input_dtype=input_dtype,
+                    name_tag="router_act2",
                 )
 
             elif act_fn == RouterActFnType.SOFTMAX:
@@ -776,6 +834,7 @@ def router_topk(
                     router_logits_topk_exp_sum_sb,
                     complete_activation=False,
                     input_dtype=input_dtype,
+                    name_tag="router_act2_partial",
                 )
             else:
                 kernel_assert(
@@ -798,11 +857,14 @@ def router_topk(
                 data=router_logits_topk_sb[:t_tile_size, t_tile_idx, :],
                 axis=1,
                 keepdims=True,
+                name=inst_name(f"router_norm_sum_reduce_t{t_tile_idx}"),
             )
 
             # Take reciprocal to convert sum into scaling factor
             nisa.reciprocal(
-                dst=sum_of_max_sb[:t_tile_size, t_tile_idx, :], data=sum_of_max_sb[:t_tile_size, t_tile_idx, :]
+                dst=sum_of_max_sb[:t_tile_size, t_tile_idx, :],
+                data=sum_of_max_sb[:t_tile_size, t_tile_idx, :],
+                name=inst_name(f"router_norm_reciprocal_t{t_tile_idx}"),
             )
 
             # Multiply each topK value by the scaling factor (L1 normalization)
@@ -812,6 +874,7 @@ def router_topk(
                 data=router_logits_topk_sb[:t_tile_size, t_tile_idx, :],
                 op0=nl.multiply,
                 operand0=sum_of_max_sb[:t_tile_size, t_tile_idx, :],
+                name=inst_name(f"router_norm_scale_t{t_tile_idx}"),
             )
 
         """Scatter -- expert_affinities."""
@@ -846,15 +909,27 @@ def router_topk(
                         op=nl.exp,
                         data=router_logits_sb_valid[:t_tile_size, t_tile_idx, :],
                         bias=router_logits_topk_negmax_sb[:t_tile_size, t_tile_idx : t_tile_idx + 1],
+                        name=inst_name(f"router_softmax_exp_t{t_tile_idx}"),
                     )
                     # Still use the denominator computed above: router_logits_topk_exp_sum_sb
                     # Apply the denominator
-                    nisa.tensor_scalar(
-                        dst=router_logits_softmax_sb[:t_tile_size, t_tile_idx, :],
-                        data=router_logits_exp_sb[:t_tile_size, t_tile_idx, :],
-                        op0=nl.multiply,
-                        operand0=router_logits_topk_exp_sum_sb[:t_tile_size, t_tile_idx, :],
-                    )  # [T,K]
+                    if engine_pin_ref():
+                        # Same fp32 multiply as the tensor_scalar below, issued on the Scalar engine as a scale.
+                        nisa.activation(
+                            dst=router_logits_softmax_sb[:t_tile_size, t_tile_idx, :],
+                            op=nl.copy,
+                            data=router_logits_exp_sb[:t_tile_size, t_tile_idx, :],
+                            scale=router_logits_topk_exp_sum_sb[:t_tile_size, t_tile_idx, :],
+                            name=inst_name(f"router_softmax_denom_t{t_tile_idx}"),
+                        )  # [T,K]
+                    else:
+                        nisa.tensor_scalar(
+                            dst=router_logits_softmax_sb[:t_tile_size, t_tile_idx, :],
+                            data=router_logits_exp_sb[:t_tile_size, t_tile_idx, :],
+                            op0=nl.multiply,
+                            operand0=router_logits_topk_exp_sum_sb[:t_tile_size, t_tile_idx, :],
+                            name=inst_name(f"router_softmax_denom_t{t_tile_idx}"),
+                        )  # [T,K]
                     # At this point we have a softmax on router-logits where the negmax and the denominator
                     # came from the topk values.
 
@@ -868,11 +943,27 @@ def router_topk(
 
                 # mask_sbuf = nisa.memset((t_p_dim, E), 0.0, dtype=router_logits_sb.dtype, engine=nisa.engine.gpsimd)
                 mask_sbuf = nl.ndarray(shape=(t_tile_size, E), dtype=router_logits_sb.dtype, buffer=nl.sbuf)
-                nisa.memset(dst=mask_sbuf, value=0.0, engine=nisa.gpsimd_engine)
+                # ROUTER_FUSE: build the mask as (iota == idx_0) then (iota == idx_i) + mask with one
+                # scalar_tensor_tensor per expert -- no zero memset and half the Vector ops on the
+                # chain that gates the EP AllGather trigger. Exact 0/1 arithmetic; bit-identical.
+                _fuse_onehot = _os.environ.get("VLLM_NEURON_MEGA_ROUTER_FUSE") == "1"
+                if not _fuse_onehot:
+                    nisa.memset(
+                        dst=mask_sbuf,
+                        value=0.0,
+                        engine=nisa.gpsimd_engine,
+                        name=inst_name(f"router_onehot_mask_memset_t{t_tile_idx}"),
+                    )
 
                 # [1,E] tensor of incrementing ints
                 expert_num_idx_arr_sbuf = nl.ndarray((t_p_dim, E), dtype=router_indexes_topk_sb.dtype, buffer=nl.sbuf)
-                nisa.iota(dst=expert_num_idx_arr_sbuf, pattern=[[1, E]], offset=0, channel_multiplier=0)
+                nisa.iota(
+                    dst=expert_num_idx_arr_sbuf,
+                    pattern=[[1, E]],
+                    offset=0,
+                    channel_multiplier=0,
+                    name=inst_name(f"router_expert_num_iota_t{t_tile_idx}"),
+                )
 
                 """
                 nl.equal is a tensor_scalar where a broadcastable vector is compared against a tensor.
@@ -890,6 +981,26 @@ def router_topk(
                     # index, per token (row) repeated across all columns.
                     # Therefore the equals operator returns a '1' precisely in the expert index location.
 
+                    if _fuse_onehot:
+                        if expert_idx == 0:
+                            nisa.tensor_scalar(
+                                dst=mask_sbuf[:t_tile_size, :],
+                                op0=nl.equal,
+                                data=expert_num_idx_arr_sbuf[:t_tile_size, :],
+                                operand0=router_indexes_topk_truek_sb_fp32[:t_tile_size, t_tile_idx, expert_idx],
+                                name=inst_name(f"router_onehot_eq_t{t_tile_idx}_e{expert_idx}"),
+                            )
+                        else:
+                            nisa.scalar_tensor_tensor(
+                                dst=mask_sbuf[:t_tile_size, :],
+                                data=expert_num_idx_arr_sbuf[:t_tile_size, :],
+                                op0=nl.equal,
+                                operand0=router_indexes_topk_truek_sb_fp32[:t_tile_size, t_tile_idx, expert_idx],
+                                op1=nl.add,
+                                operand1=mask_sbuf[:t_tile_size, :],
+                                name=inst_name(f"router_onehot_eqacc_t{t_tile_idx}_e{expert_idx}"),
+                            )
+                        continue
                     export_check = nl.ndarray(shape=(t_tile_size, E), dtype=mask_sbuf.dtype, buffer=nl.sbuf)
                     nisa.tensor_scalar(
                         dst=export_check[:t_tile_size, :],
@@ -898,6 +1009,7 @@ def router_topk(
                         operand0=router_indexes_topk_truek_sb_fp32[
                             :t_tile_size, t_tile_idx, expert_idx
                         ],  # column vector [t_p_dim, 1] should be the operand
+                        name=inst_name(f"router_onehot_eq_t{t_tile_idx}_e{expert_idx}"),
                     )
 
                     nisa.tensor_tensor(
@@ -905,6 +1017,7 @@ def router_topk(
                         data1=mask_sbuf[:t_tile_size, :],
                         op=nl.add,
                         data2=export_check[:t_tile_size, :],
+                        name=inst_name(f"router_onehot_accum_t{t_tile_idx}_e{expert_idx}"),
                     )
 
                 # Now multiply with the mask to select the affinities we want in the topK positions
@@ -917,6 +1030,7 @@ def router_topk(
                             data=expert_affinities_full_sb[:t_tile_size, t_tile_idx, :],
                             op0=nl.multiply,
                             operand0=sum_of_max_sb[:t_tile_size, t_tile_idx, :],
+                            name=inst_name(f"router_act1_norm_scale_t{t_tile_idx}"),
                         )
                     # Apply mask to expert_affinities_full_sb
                     nisa.tensor_tensor(
@@ -924,6 +1038,7 @@ def router_topk(
                         data1=mask_sbuf[:t_tile_size, :],
                         op=nl.multiply,
                         data2=expert_affinities_full_sb[:t_tile_size, t_tile_idx, :],
+                        name=inst_name(f"router_onehot_apply_act1_t{t_tile_idx}"),
                     )
                 else:
                     # ACT2 path: multiply mask with router_logits_softmax_sb
@@ -932,6 +1047,7 @@ def router_topk(
                         data1=mask_sbuf[:t_tile_size, :],
                         op=nl.multiply,
                         data2=router_logits_softmax_sb[:t_tile_size, t_tile_idx, :],
+                        name=inst_name(f"router_onehot_apply_act2_t{t_tile_idx}"),
                     )
 
                 if expert_affin_in_sb:
@@ -970,6 +1086,7 @@ def router_topk(
                 nisa.dma_copy(
                     dst=expert_affinities[T_offset + t_tile_idx * t_p_dim : T_offset + (t_tile_idx + 1) * t_p_dim, :],
                     src=expert_affinities_zero_tile,
+                    name=dma_name(f"router_affinity_zero_t{t_tile_idx}"),
                 )
                 # Prepare the funky index vector.
 
@@ -992,6 +1109,7 @@ def router_topk(
                     pattern=[[1, 1]],
                     offset=offset,
                     channel_multiplier=E,
+                    name=inst_name(f"router_index_offset_iota_t{t_tile_idx}"),
                 )
 
                 """
@@ -1023,6 +1141,7 @@ def router_topk(
                     data=router_indexes_topk_sb[:, t_tile_idx, :],
                     op0=nl.add,
                     operand0=index_offset_sb,
+                    name=inst_name(f"router_index_flatten_t{t_tile_idx}"),
                 )
 
                 # Now that we have the funky index vector prepared, perform the indirect-DMA.
@@ -1039,6 +1158,7 @@ def router_topk(
                     nisa.dma_copy(
                         dst=expert_affinities_hbm_1d.reshape((T * E, 1)).vector_select(0, index_column),
                         src=expert_affinities_topk_sb.reshape((t_p_dim, num_t_tiles * k))[:, flat_col : flat_col + 1],
+                        name=dma_name(f"router_affinity_scatter_{flat_col}"),
                     )
 
     # when using one-hot scatter method, spill expert affinities to HBM outside of t_tile loop
@@ -1048,15 +1168,17 @@ def router_topk(
                 nisa.dma_copy(
                     src=expert_affinities_one_hot_scattered_sb[:t_p_dim, :num_t_whole_tiles, :E],
                     dst=_hbm_tiled_store_view(expert_affinities, T_offset, num_t_whole_tiles, t_p_dim),
+                    name=dma_name(f"router_affinity_store_t{T_offset}"),
                 )
             if t_remainder > 0:
                 nisa.dma_copy(
                     src=expert_affinities_one_hot_scattered_sb[:t_remainder, num_t_whole_tiles, :E],
                     dst=_hbm_remainder_store_view(expert_affinities, T_offset, num_t_whole_tiles, t_p_dim, t_remainder),
+                    name=dma_name(f"router_affinity_store_rem_t{T_offset}"),
                 )
 
             if n_prgs > 1:
-                core_barrier(expert_affinities, cores=[0, 1])
+                nisa.core_barrier(expert_affinities, cores=[0, 1], name=inst_name("router_affinity_onehot_barrier"))
 
         # When expert_affin_in_sb and shard_on_tokens, exchange data between cores via sendrecv
         if expert_affin_in_sb and shard_on_tokens and (not use_indirect_dma_scatter):
@@ -1065,6 +1187,7 @@ def router_topk(
             nisa.tensor_copy(
                 src=expert_affinities_one_hot_scattered_sb[:T_local, 0, :],
                 dst=expert_affin_send[:T_local, :],
+                name=inst_name("router_affinity_send_copy"),
             )
             nisa.sendrecv(
                 dst=expert_affin_recv,
@@ -1072,6 +1195,7 @@ def router_topk(
                 send_to_rank=1 - prg_id,
                 recv_from_rank=1 - prg_id,
                 pipe_id=0,
+                name=inst_name("router_affinity_sendrecv"),
             )
             other_offset = T_first_shard if prg_id == 0 else 0
             if T_offset == 0:
@@ -1122,13 +1246,18 @@ def router_topk(
             expert_affinities_topk_full = nl.ndarray((T, k), dtype=nl.float32, buffer=nl.sbuf)
             eager_affi_send = nl.ndarray((T_sendrecv_size, k), dtype=nl.float32, buffer=nl.sbuf)
             eager_affi_recv = nl.ndarray((T_sendrecv_size, k), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_copy(src=expert_affinities_topk_sb[:T_local, 0, :], dst=eager_affi_send[:T_local, :])
+            nisa.tensor_copy(
+                src=expert_affinities_topk_sb[:T_local, 0, :],
+                dst=eager_affi_send[:T_local, :],
+                name=inst_name("router_eager_affi_send_copy"),
+            )
             nisa.sendrecv(
                 dst=eager_affi_recv,
                 src=eager_affi_send,
                 send_to_rank=1 - prg_id,
                 recv_from_rank=1 - prg_id,
                 pipe_id=0,
+                name=inst_name("router_eager_affi_sendrecv"),
             )
             other_offset = T_first_shard if prg_id == 0 else 0
             if T_offset == 0:
@@ -1339,6 +1468,7 @@ def router_topk_input_x_load(x: nl.NkiTensor, hbm_layout=XHBMLayout_H_T__0, sb_l
         nisa.dma_copy(
             src=(x.reshape_dim(dim=1, shape=(P_MAX, num_h_tiles)).permute((1, 0, 2))),
             dst=x_sb,
+            name=dma_name("router_x_load_sb0"),
         )
 
     # sb_layout == 1
@@ -1390,6 +1520,7 @@ def router_topk_input_x_load(x: nl.NkiTensor, hbm_layout=XHBMLayout_H_T__0, sb_l
         nisa.dma_copy(
             src=x_reshape.permute([2, 0, 1, 3]),
             dst=x_sb,
+            name=dma_name("router_x_load_sb1"),
         )
         # We reshape to 3D to maintain compatibility with existing upstream kernels who produce this this layout in this 3D shape:
         x_sb = x_sb.reshape((P_MAX, T, num_h_tiles))
@@ -1432,6 +1563,7 @@ def router_topk_input_x_load(x: nl.NkiTensor, hbm_layout=XHBMLayout_H_T__0, sb_l
         nisa.dma_copy(
             src=x_reshape.permute([2, 0, 1]),
             dst=x_sb,
+            name=dma_name("router_x_load_sb2"),
         )
     # sb_layout == 3
 
@@ -1485,6 +1617,7 @@ def router_topk_input_x_load(x: nl.NkiTensor, hbm_layout=XHBMLayout_H_T__0, sb_l
         nisa.dma_copy(
             src=(x.reshape_dim(dim=0, shape=(num_h_tiles, P_MAX)).permute((1, 0, 2))),
             dst=x_sb,
+            name=dma_name("router_x_load_sb3"),
         )
 
     else:
@@ -1580,7 +1713,7 @@ def router_topk_input_w_load(w: nl.NkiTensor, x_sb_layout):
 
         w_reshape = w.reshape((P_MAX, num_h_tiles, E))
         w_sb = nl.ndarray((P_MAX, num_h_tiles, E), dtype=w.dtype, buffer=nl.sbuf)
-        nisa.dma_copy(src=w_reshape, dst=w_sb)
+        nisa.dma_copy(src=w_reshape, dst=w_sb, name=dma_name("router_w_load_sb0"))
 
     elif x_sb_layout == XSBLayout_tp2013__1:
         # First, understand the above diagram for x_sb_layout==0.
@@ -1667,6 +1800,7 @@ def router_topk_input_w_load(w: nl.NkiTensor, x_sb_layout):
             nisa.dma_copy(
                 src=w_reshape.permute([1, 0, 2, 3]),
                 dst=w_sb_4d,
+                name=dma_name("router_w_load_sb1"),
             )
         else:
             # Unbalanced: load each half with correct stride to match x layout
@@ -1675,11 +1809,11 @@ def router_topk_input_w_load(w: nl.NkiTensor, x_sb_layout):
             # Half 0: [h2_first * P_MAX, E] -> [P_MAX, h2_first, E]
             w_half0_view = w.slice(dim=0, start=0, end=h2_first * P_MAX).reshape_dim(dim=0, shape=[P_MAX, h2_first])
             w_sb_half0 = w_sb.slice(dim=1, start=0, end=h2_first)
-            nisa.dma_copy(src=w_half0_view, dst=w_sb_half0)
+            nisa.dma_copy(src=w_half0_view, dst=w_sb_half0, name=dma_name("router_w_load_sb1_half0"))
             # Half 1: [h2_second * P_MAX, E] -> [P_MAX, h2_second, E]
             w_half1_view = w.slice(dim=0, start=h2_first * P_MAX, end=H).reshape_dim(dim=0, shape=[P_MAX, h2_second])
             w_sb_half1 = w_sb.slice(dim=1, start=h2_first, end=num_h_tiles)
-            nisa.dma_copy(src=w_half1_view, dst=w_sb_half1)
+            nisa.dma_copy(src=w_half1_view, dst=w_sb_half1, name=dma_name("router_w_load_sb1_half1"))
 
     else:  # x_sb_layout = 2,3
         # HBM tensor shape [H,E] reshaped (new view) as [num_h_tiles, 128, E].
@@ -1730,11 +1864,17 @@ def router_topk_input_w_load(w: nl.NkiTensor, x_sb_layout):
         # gather-transposes. engine= requires dge_mode=hwdge.
         _eng = _os.environ.get("VLLM_NEURON_MEGA_ROUTERW_DMA_ENGINE", "")
         _kw = {"engine": getattr(nisa.engine, _eng), "dge_mode": nisa.dge_mode.hwdge} if _eng else {}
-        nisa.dma_copy(
+        _w_load = nisa.dma_copy(
             src=(w.reshape_dim(dim=0, shape=(num_h_tiles, P_MAX)).permute((1, 0, 2))),
             dst=w_sb,
             **_kw,
+            name=dma_name("router_w_load"),
         )
+        # ATTN_INPUT_GUARD (set by the decode layer): in layers without V gathers this load is the first bulk
+        # GpSimd DMA after the attention input AllGather, so it waits for that AllGather to complete.
+        _input_ag = pop_schedule_handle("attn_input_ag")
+        if _input_ag is not None and _w_load is not None:
+            _w_load.depends_on(_input_ag, kind=nisa.dependency.runtime)
 
     return w_sb
 
@@ -1749,6 +1889,7 @@ def compute_activation(
     complete_activation=False,
     return_intermediates=False,
     input_dtype=nl.float32,
+    name_tag: str | None = None,
 ) -> None:
     """
     Compute activation function intermediates and optionally complete activation result.
@@ -1771,7 +1912,10 @@ def compute_activation(
     t_tile_size = t_tile.size
     if act_fn == RouterActFnType.SIGMOID:
         nisa.activation(
-            dst=dst_tensor[:t_tile_size, t_tile_idx, :], op=nl.sigmoid, data=input_tensor[:t_tile_size, t_tile_idx, :]
+            dst=dst_tensor[:t_tile_size, t_tile_idx, :],
+            op=nl.sigmoid,
+            data=input_tensor[:t_tile_size, t_tile_idx, :],
+            name=inst_name(f"{name_tag}_sigmoid_t{t_tile_idx}"),
         )
 
     elif act_fn == RouterActFnType.SOFTMAX:
@@ -1792,6 +1936,7 @@ def compute_activation(
             axis=1,
             negate=True,
             keepdims=True,
+            name=inst_name(f"{name_tag}_negmax_reduce_t{t_tile_idx}"),
         )
         result_exp = nl.ndarray((t_tile_size, 1, input_tensor.shape[2]), dtype=nl.float32, buffer=nl.sbuf)
         nisa.activation(
@@ -1801,11 +1946,14 @@ def compute_activation(
             bias=local_negmax_sb[:t_tile_size, t_tile_idx : t_tile_idx + 1],
             reduce_op=nl.add,
             reduce_res=(local_exp_sum_sb.slice(dim=0, start=0, end=t_tile_size).select(dim=1, index=t_tile_idx)),
-            reduce_cmd=reduce_cmd.reset_reduce,
+            reduce_cmd=nisa.reduce_cmd.reset_reduce,
+            name=inst_name(f"{name_tag}_exp_t{t_tile_idx}"),
         )
 
         nisa.reciprocal(
-            dst=local_exp_sum_sb[:t_tile_size, t_tile_idx, :], data=local_exp_sum_sb[:t_tile_size, t_tile_idx, :]
+            dst=local_exp_sum_sb[:t_tile_size, t_tile_idx, :],
+            data=local_exp_sum_sb[:t_tile_size, t_tile_idx, :],
+            name=inst_name(f"{name_tag}_recip_t{t_tile_idx}"),
         )
 
         # Complete softmax if requested
@@ -1815,6 +1963,7 @@ def compute_activation(
                 data=result_exp,
                 op0=nl.multiply,
                 operand0=local_exp_sum_sb[:t_tile_size, t_tile_idx, :],
+                name=inst_name(f"{name_tag}_softmax_mul_t{t_tile_idx}"),
             )
 
         return None

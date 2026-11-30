@@ -112,7 +112,9 @@ def get_tile_sizes(K, M, N):
     """
     tile_m = TILE_M if M >= TILE_M else M
     tile_n = TILE_N if N >= TILE_N else N
-    l_tile_k = L_TILE_K if K >= L_TILE_K else K
+    # Round a short K up to a legal MX contraction tile (physical K 32/64/128); the
+    # loaders zero-pad the tail, so e.g. K = 320 or 384 runs as one 512 tile.
+    l_tile_k = L_TILE_K if K > 256 else (256 if K > 128 else 128)
     return build_tile_sizes(tile_m=tile_m, l_tile_k=l_tile_k, tile_n=tile_n)
 
 

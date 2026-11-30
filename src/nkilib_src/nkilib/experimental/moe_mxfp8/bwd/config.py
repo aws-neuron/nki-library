@@ -22,7 +22,6 @@ import nki
 import nki.language as nl
 from nki.dtype import float8_e4m3fn_x4
 
-from ....core.utils.kernel_assert import kernel_assert
 from ....core.utils.kernel_helpers import _NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE
 from ...matmul_mxfp8.matmul_mxfp8_config import (
     MatmulMxfp8KernelConfig,
@@ -39,6 +38,7 @@ from ...mxfp_utils.mxfp8_utils.common_dataclasses import (
     SwizzleMode,
     TensorDescriptor,
 )
+from .._config_helpers import BWD_PHASE_NAMES, phase_presets, resolve_quant_scheme
 from ..config_helpers import ExecutionMode
 
 
@@ -59,18 +59,18 @@ __all__ = [
 ]
 
 
-def _default_matmul_config():
-    return MatmulMxfp8KernelConfig(
-        M=0,
-        K=0,
-        N=0,
-        TILES_IN_BLOCK_M=1,
-        TILES_IN_BLOCK_N=1,
-        TILES_IN_BLOCK_K=1,
-        quant_scheme=QuantScheme._1x32,
-        spill_reload=True,
-        enable_scale_packing=True,
-    )
+# MXFP8MOEBwdConfig fields holding each BF16 operand's swizzle mode. Phases 1 and 2 contract
+# over H and 2 * I_TP; phases 3 and 4 take them as the free dim.
+_OPERAND_SWIZZLE_MODE_NAMES = (
+    "output_grad_swizzle_mode",
+    "down_weight_swizzle_mode",
+    "d_gate_up_swizzle_mode",
+    "gate_up_weight_swizzle_mode",
+    "d_gate_up_t_swizzle_mode",
+    "hidden_states_t_swizzle_mode",
+    "output_grad_t_swizzle_mode",
+    "scaled_intermediate_t_swizzle_mode",
+)
 
 
 @dataclass
@@ -80,6 +80,7 @@ class MXFP8MOEBwdConfig(nl.NKIObject):
     Phase configs remain None until the cache has been checked. A miss or a
     conflicting hit resolves them through the existing phase defaults.
     execution_mode is the source of truth for dense MoE, routed MoE and MLP.
+    quant_scheme is computed from the phase configs, not a preset.
     """
 
     # Compute settings
@@ -92,7 +93,8 @@ class MXFP8MOEBwdConfig(nl.NKIObject):
     affinity_option: AffinityOption = AffinityOption.AFFINITY_ON_I
 
     # Unset phases receive one-tile-per-block defaults after the cache lookup.
-    # The kernel fills shape-dependent fields after input validation.
+    # The kernel fills shape-dependent fields after input validation. Their shared
+    # quant_scheme is _1x32 by default; set phaseN_config quant_scheme=WRAPX for WRAPX.
     phase1_config: MatmulMxfp8KernelConfig = None
     phase2_config: MatmulMxfp8KernelConfig = None
     phase3_config: MatmulMxfp8KernelConfig = None
@@ -100,11 +102,17 @@ class MXFP8MOEBwdConfig(nl.NKIObject):
 
     # Accumulation
     accumulate_hidden_states_grad: bool = False
+    # Routed only: the caller passes zeroed *_grad_out buffers instead.
     skip_grad_initialization: bool = False
 
-    # Single-expert inputs packed in block order. Routing tensors are not read.
-    # Contiguous MLP without routing, expert affinities, or dynamic blocks.
+    # DENSE_MOE (default): single-expert inputs packed in block order; routing tensors are
+    # not read. ROUTED_MOE: blocks gather their tokens through token_position_to_id and take
+    # their expert from block_to_expert. MLP: contiguous MLP without routing, expert
+    # affinities, or dynamic blocks.
     execution_mode: ExecutionMode = ExecutionMode.DENSE_MOE
+    # Static blocks before the dynamic block loop when num_valid_tokens is given (None:
+    # N - 2, clamped to [min(2, N), N]). With a token_offset it is the window length in
+    # blocks (>= 1). Pass the forward's value.
     num_static_block: Optional[int] = None
 
     # Direct 4D DMA gather-transpose for unswizzled BF16 matmul operands.
@@ -128,7 +136,10 @@ class MXFP8MOEBwdConfig(nl.NKIObject):
     phase4_transpose_mode: Optional[TransposeMode] = None
 
     # Per-operand tensor-local matmul layout conversion mode (DGT or PE).
-    # TODO: support PE for the two weight modes with E > 1 (only E == 1 works today).
+    # TODO: support PE for the two BF16 weight modes with WRAPX and E > 1 or routed
+    # execution (only dense E == 1 works today; routed E == 1 is rejected too). Under 1x32,
+    # BF16 weights load through the 1x32 PE loader in either weight mode (no DGT setup);
+    # pre-quantized weights load through dma_copy.
     output_grad_swizzle_mode: Optional[SwizzleMode] = None
     down_weight_swizzle_mode: Optional[SwizzleMode] = None
     d_gate_up_swizzle_mode: Optional[SwizzleMode] = None
@@ -140,45 +151,53 @@ class MXFP8MOEBwdConfig(nl.NKIObject):
 
     # Optional data-free raw-BF16 weight layout descriptors. None preserves the
     # backward-natural input contract. Pre-quantized x4 weights keep their fixed layout.
+    # Only orientation is read; quant_scheme must equal the phase-config quant_scheme.
+    # 1x32 loads forward-natural (K_BY_F) weights directly (a routed block selects its
+    # expert with a K-row offset); wrapX transposes them to backward-natural in HBM once
+    # per call.
     gate_up_weight_td: Optional[TensorDescriptor] = None
     down_weight_td: Optional[TensorDescriptor] = None
 
     dma_transpose_enabled: bool = not _NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE
 
+    # Per-block-size matmul configs, one set per phase (MXFP8MOEBlockMatmulConfig).
+    # Each phase of a block of R rows runs, in order: its entry for R, the cache
+    # entry for R, or the default. Entries for sizes the call never runs are ignored.
+    # A phase takes these or its every-size phaseN_config, not both.
+    phase1_block_configs: tuple = ()
+    phase2_block_configs: tuple = ()
+    phase3_block_configs: tuple = ()
+    phase4_block_configs: tuple = ()
+    # Dtype of the sums across token blocks: the weight and bias gradients and, with
+    # top-k, the hidden-state gradient. nl.float32 sums in FP32 HBM accumulators and
+    # rounds once into the outputs; nl.bfloat16 sums in the BF16 outputs directly.
+    accumulation_dtype: nki.dtype = nl.float32
+
     def __post_init__(self):
         """Validate supplied phases without filling unset phase presets."""
+        if self.accumulation_dtype != nl.float32 and self.accumulation_dtype != nl.bfloat16:
+            raise ValueError(f"accumulation_dtype must be nl.float32 or nl.bfloat16, got {self.accumulation_dtype}")
         if self.fast_dma_transpose == None:
             self.fast_dma_transpose = self.dma_transpose_enabled
         # TODO: deprecate explicit fast_dma_transpose=False when DMA transpose is enabled.
-        quant_scheme = None
-        for name in ("phase1_config", "phase2_config", "phase3_config", "phase4_config"):
-            phase_config = getattr(self, name)
-            if phase_config is None:
-                continue
-            if not isinstance(phase_config, MatmulMxfp8KernelConfig):
-                raise TypeError(f"{name} must be a MatmulMxfp8KernelConfig")
-            if not isinstance(phase_config.quant_scheme, QuantScheme):
-                raise TypeError(f"{name}.quant_scheme must be a QuantScheme")
-            if quant_scheme is None:
-                quant_scheme = phase_config.quant_scheme
-            kernel_assert(
-                phase_config.quant_scheme == quant_scheme,
-                "All MXFP8 MoE backward phases must use the same quantization scheme",
-            )
+        for name in BWD_PHASE_NAMES:
+            for phase_config in phase_presets(self, (name,)):
+                if phase_config is None:
+                    continue
+                if not isinstance(phase_config, MatmulMxfp8KernelConfig):
+                    raise TypeError(f"{name} must be a MatmulMxfp8KernelConfig")
+                if not isinstance(phase_config.quant_scheme, QuantScheme):
+                    raise TypeError(f"{name}.quant_scheme must be a QuantScheme")
+        if hasattr(self, "quant_scheme"):
+            raise TypeError("MXFP8MOEBwdConfig.quant_scheme is computed from the phase configs; set their quant_scheme")
+        # A plain attribute, not a dataclass field, so the cache key, cache records and
+        # copy_config ignore it; construction (including copies) recomputes it.
+        self.quant_scheme: QuantScheme = resolve_quant_scheme(phase_presets(self, BWD_PHASE_NAMES))
         if self.phase3_transpose_mode is not None and not isinstance(self.phase3_transpose_mode, TransposeMode):
             raise TypeError("phase3_transpose_mode must be a TransposeMode")
         if self.phase4_transpose_mode is not None and not isinstance(self.phase4_transpose_mode, TransposeMode):
             raise TypeError("phase4_transpose_mode must be a TransposeMode")
-        for mode_name in (
-            "output_grad_swizzle_mode",
-            "down_weight_swizzle_mode",
-            "d_gate_up_swizzle_mode",
-            "gate_up_weight_swizzle_mode",
-            "d_gate_up_t_swizzle_mode",
-            "hidden_states_t_swizzle_mode",
-            "output_grad_t_swizzle_mode",
-            "scaled_intermediate_t_swizzle_mode",
-        ):
+        for mode_name in _OPERAND_SWIZZLE_MODE_NAMES:
             if getattr(self, mode_name) not in (None, SwizzleMode.DGT, SwizzleMode.PE):
                 raise ValueError(f"Unsupported {mode_name}: {getattr(self, mode_name)}")
         if self.clamp_limits == None:
@@ -190,30 +209,23 @@ class MXFP8MOEBwdConfig(nl.NKIObject):
         for name in ("phase3_transpose_mode", "phase4_transpose_mode"):
             if getattr(self, name) == None:
                 setattr(self, name, TransposeMode.NC)
-        for name in (
-            "output_grad_swizzle_mode",
-            "down_weight_swizzle_mode",
-            "d_gate_up_swizzle_mode",
-            "gate_up_weight_swizzle_mode",
-            "d_gate_up_t_swizzle_mode",
-            "hidden_states_t_swizzle_mode",
-            "output_grad_t_swizzle_mode",
-            "scaled_intermediate_t_swizzle_mode",
-        ):
+        for name in _OPERAND_SWIZZLE_MODE_NAMES:
             if getattr(self, name) == None:
                 setattr(self, name, SwizzleMode.PE)
-        scheme = QuantScheme._1x32
-        for phase in (self.phase1_config, self.phase2_config, self.phase3_config, self.phase4_config):
-            if phase != None:
-                scheme = phase.quant_scheme
-                break
+        self.quant_scheme = resolve_quant_scheme(phase_presets(self, BWD_PHASE_NAMES))
         for name in ("phase1_config", "phase2_config", "phase3_config", "phase4_config"):
             if getattr(self, name) == None:
-                phase = _default_matmul_config()
-                phase.quant_scheme = scheme
+                # One-tile-per-block default with spill/reload and scale packing on.
+                phase = MatmulMxfp8KernelConfig(
+                    M=0,
+                    K=0,
+                    N=0,
+                    TILES_IN_BLOCK_M=1,
+                    TILES_IN_BLOCK_N=1,
+                    TILES_IN_BLOCK_K=1,
+                    quant_scheme=QuantScheme._1x32,
+                    spill_reload=True,
+                    enable_scale_packing=True,
+                )
+                phase.quant_scheme = self.quant_scheme
                 setattr(self, name, phase)
-        for phase in (self.phase1_config, self.phase2_config, self.phase3_config, self.phase4_config):
-            kernel_assert(
-                phase.quant_scheme == scheme,
-                "All MXFP8 MoE backward phases must use the same quantization scheme",
-            )

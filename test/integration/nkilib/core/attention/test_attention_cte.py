@@ -28,7 +28,7 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.core.attention.attention_cte import (
+from nkilib.core.attention.attention_cte import (
     _MAX_BS,
     _MAX_BS_TIMES_SEQLEN_QK,
     _MAX_GLOBAL_CP_DEGREE,
@@ -37,7 +37,7 @@ from nkilib_src.nkilib.core.attention.attention_cte import (
     _MIN_GLOBAL_CP_DEGREE,
     attention_cte,
 )
-from nkilib_src.nkilib.core.attention.attention_cte_torch import (
+from nkilib.core.attention.attention_cte_torch import (
     attention_cte_torch_ref,
 )
 
@@ -208,7 +208,7 @@ def _output_tensors(kernel_input):
     bs = q.shape[0]
     seqlen_q = q.shape[1] if tp_q else q.shape[2]
     d = q.shape[2] if tp_q else q.shape[1]
-    dtype = q.dtype
+    dtype = np.float32 if kernel_input.get("out_dtype") == nl.float32 else q.dtype
 
     out_shape = (bs, d, seqlen_q) if tp_out else (bs, seqlen_q, d)
     outputs = {"out": np.ndarray(shape=out_shape, dtype=dtype)}
@@ -430,6 +430,7 @@ class TestRangedAttentionCTEKernels:
         n_packed_sequences=None,
         d_v=None,
         allow_vector_exp=None,
+        out_dtype=None,
     ):
         skip_validation = False
         seqlen_kv_total = (seqlen_kv + seqlen_kv_prior) if seqlen_kv_prior else seqlen_kv
@@ -466,6 +467,8 @@ class TestRangedAttentionCTEKernels:
             )
             if allow_vector_exp is not None:
                 kernel_input["allow_vector_exp"] = allow_vector_exp
+            if out_dtype is not None:
+                kernel_input["out_dtype"] = out_dtype
             return kernel_input
 
         # Build custom validation args when skipping validation for large configs
@@ -884,6 +887,63 @@ class TestRangedAttentionCTEKernels:
             use_cp=False,
             prior_used_len=prior_used_len,
             allow_vector_exp=allow_vector_exp,
+        )
+
+    # fmt: off
+    attention_cte_fp32_out_unit_params = \
+        "vnc_degree, bs, seqlen_kv, seqlen_q, prior_len, prior_used_len, d, cache_softmax, tp_out"
+    attention_cte_fp32_out_unit_perms = [
+        pytest.param(2, 1, 512, 512, None, None, 128, True, False, marks=pytest.mark.fast),
+        pytest.param(2, 1, 512, 512, 256, 200, 128, False, True, marks=pytest.mark.fast),
+    ]
+    # fmt: on
+
+    @pytest_parametrize(
+        attention_cte_fp32_out_unit_params, attention_cte_fp32_out_unit_perms, abbrevs=_ATTN_CTE_ABBREVS
+    )
+    def test_attention_cte_fp32_out_unit(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+        vnc_degree,
+        bs,
+        seqlen_kv,
+        seqlen_q,
+        prior_len,
+        prior_used_len,
+        d,
+        cache_softmax,
+        tp_out,
+    ):
+        """bf16 inputs with a float32 output, the form attention_bwd needs for training."""
+        compiler_args = CompilerArgs(logical_nc_config=vnc_degree, platform_target=platform_target)
+        self.run_attention_cte_test(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            collector=collector,
+            bool_dims={
+                CAUSAL_MASK_DIM_NAME: True,
+                TP_Q_DIM_NAME: False,
+                TP_OUT_DIM_NAME: tp_out,
+                TP_K_DIM_NAME: False,
+                SINK_DIM_NAME: False,
+            },
+            bs=bs,
+            bs_kv=bs,
+            cache_softmax=cache_softmax,
+            cp_degree=None,
+            d=d,
+            dtype=nl.bfloat16,
+            seqlen_kv=seqlen_kv,
+            seqlen_kv_prior=prior_len,
+            seqlen_q=seqlen_q,
+            sliding_window=0,
+            softmax_scale=1.0,
+            cp_rank_id=None,
+            use_cp=False,
+            prior_used_len=prior_used_len,
+            out_dtype=nl.float32,
         )
 
     # fmt: off
@@ -1497,7 +1557,7 @@ class TestRangedAttentionCTEKernels:
         "bs, bs_kv, q_seqlen_partial, kv_seqlen, kv_seqlen_prior, kv_prior_used_len, d, softmax_scale, dtype, tp_q, tp_k, tp_out, cp_rank_id, cp_degree, sink, sliding_window, qor"
     attention_cte_cp_barometer_klr_perms = [
         [2, 1, 729, 14580, None, None, 64, 1.0, nl.float32, True, True, True, 19, 20, True, 0, 319e6],
-        [3, 3, 729, 14580, 123, 1, 127, 1.0, nl.bfloat16, True, False, True, 1, 20, True, 0, 462e6],
+        pytest.param(3, 3, 729, 14580, 123, 1, 127, 1.0, nl.bfloat16, True, False, True, 1, 20, True, 0, 462e6, marks=pytest.mark.fast),
         [4, 1, 640, 10240, None, None, 128, 1.0, nl.bfloat16, True, True, True, 7, 16, False, 128, 104e6],
         [4, 1, 640, 10240, 2044, 123, 128, 1.0, nl.bfloat16, True, True, True, 5, 16, True, 121, 159e6],
         [4, 2, 640, 10240, 1245, 142, 64, 1.0, nl.bfloat16, False, False, False, 11, 16, False, 1024, 155e6],
@@ -2594,15 +2654,118 @@ class TestRangedAttentionCTEKernels:
         )
 
     @pytest.mark.parametrize(
-        "bs, seqlen, d, sliding_window",
+        "bs, seqlen, d, lnc, tp_k, causal_mask, dtype, bias_scale",
         [
-            (1, 256, 64, 128),
-            (1, 512, 128, 128),
-            (1, 1024, 128, 128),
-            (1, 2048, 128, 128),
-            (1, 4096, 128, 128),
-            (1, 8192, 128, 128),
-            (1, 1536, 128, 128),
+            # Small-bias controls (the scale the other position_bias tests use).
+            (16, 128, 32, 2, True, False, np.float32, 0.01),
+            (8, 128, 32, 1, True, False, np.float32, 0.01),
+            # O(1-10) bias, batch tiled across the launch grid.
+            pytest.param(16, 128, 32, 2, True, False, np.float32, 5.0, marks=pytest.mark.fast),
+            (16, 128, 32, 1, True, False, np.float32, 5.0),
+            (8, 128, 32, 2, True, False, np.float32, 5.0),
+            pytest.param(8, 128, 32, 1, True, False, np.float32, 5.0, marks=pytest.mark.fast),
+            (16, 128, 32, 2, True, False, nl.bfloat16, 5.0),
+            # O(1-10) bias, single batch line, other head dims / K layouts / masks.
+            (1, 128, 64, 2, True, False, np.float32, 5.0),
+            (1, 128, 128, 2, False, True, np.float32, 5.0),
+            (2, 256, 32, 2, True, False, np.float32, 5.0),
+            (16, 256, 64, 2, True, True, nl.bfloat16, 5.0),
+            (1, 1024, 128, 2, False, True, nl.bfloat16, 5.0),
+        ],
+        ids=[
+            "bs16_lnc2_s128_d32_fp32_bias0.01",
+            "bs8_lnc1_s128_d32_fp32_bias0.01",
+            "bs16_lnc2_s128_d32_fp32_bias5",
+            "bs16_lnc1_s128_d32_fp32_bias5",
+            "bs8_lnc2_s128_d32_fp32_bias5",
+            "bs8_lnc1_s128_d32_fp32_bias5",
+            "bs16_lnc2_s128_d32_bf16_bias5",
+            "bs1_lnc2_s128_d64_fp32_bias5",
+            "bs1_lnc2_s128_d128_causal_fp32_bias5",
+            "bs2_lnc2_s256_d32_fp32_bias5",
+            "bs16_lnc2_s256_d64_causal_bf16_bias5",
+            "bs1_lnc2_s1024_d128_causal_bf16_bias5",
+        ],
+    )
+    def test_attention_cte_position_bias_dense_large_bias(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+        bs,
+        seqlen,
+        d,
+        lnc,
+        tp_k,
+        causal_mask,
+        dtype,
+        bias_scale,
+    ):
+        """Dense ``position_bias`` with O(1-10) magnitude. At x0.01 an error in how the bias
+        reaches the scores stays under rtol, so these cases use a bias that is comparable to
+        QK, a non-unit softmax scale, and batches tiled across the launch grid."""
+        if platform_target.is_trn3():
+            pytest.xfail("NKI-2105: nc_matmul(accumulate=True) broken on trn3")
+        np.random.seed(42)
+        compiler_args = CompilerArgs(platform_target=platform_target, logical_nc_config=lnc)
+        softmax_scale = 1.0 if causal_mask else 1.0 / math.sqrt(d)
+        rng = np.random.default_rng(1234)
+        bias = rng.standard_normal((bs, seqlen, seqlen)).astype(np.float32) * bias_scale
+        position_bias = bias if dtype == np.float32 else dt.static_cast(bias, dtype)
+
+        def input_generator(test_config):
+            return build_attention_cte_input(
+                bs=bs,
+                bs_kv=bs,
+                d=d,
+                dtype=dtype,
+                seqlen_q=seqlen,
+                seqlen_kv=seqlen,
+                is_prefix_caching=False,
+                seqlen_kv_prior=None,
+                prior_used_len=None,
+                tp_q=True,
+                tp_k=tp_k,
+                tp_out=False,
+                sink=False,
+                softmax_scale=softmax_scale,
+                causal_mask=causal_mask,
+                sliding_window=0,
+                use_cp=False,
+                cp_strided_q_slicing=False,
+                cp_degree=None,
+                cp_rank_id=None,
+                cache_softmax=False,
+                position_bias=position_bias,
+            )
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=attention_cte,
+            torch_ref=torch_ref_wrapper(attention_cte_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=_output_tensors,
+            collector=collector,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=compiler_args,
+            rtol=2e-2,
+            atol=1e-5,
+        )
+
+    @pytest.mark.parametrize(
+        "bs, seqlen, d, sliding_window, bias_scale",
+        [
+            (1, 256, 64, 128, 0.01),
+            (1, 512, 128, 128, 0.01),
+            (1, 1024, 128, 128, 0.01),
+            (1, 2048, 128, 128, 0.01),
+            (1, 4096, 128, 128, 0.01),
+            (1, 8192, 128, 128, 0.01),
+            (1, 1536, 128, 128, 0.01),
+            (1, 256, 64, 128, 5.0),
+            (2, 512, 128, 128, 5.0),
         ],
         ids=[
             "swa_s256_d64_sw128",
@@ -2612,6 +2775,8 @@ class TestRangedAttentionCTEKernels:
             "swa_s4096_d128_sw128",
             "swa_s8192_d128_sw128",
             "swa_s1536_d128_sw128",
+            "swa_s256_d64_sw128_bias5",
+            "swa_bs2_s512_d128_sw128_bias5",
         ],
     )
     def test_attention_cte_position_bias_dense_swa(
@@ -2623,6 +2788,7 @@ class TestRangedAttentionCTEKernels:
         seqlen,
         d,
         sliding_window,
+        bias_scale,
     ):
         """Dense ``position_bias`` with sliding-window attention — exercises the
         dynamic range_select mask path."""
@@ -2631,7 +2797,7 @@ class TestRangedAttentionCTEKernels:
         np.random.seed(42)
         compiler_args = CompilerArgs(platform_target=platform_target)
 
-        position_bias = np_random_sample()(shape=(bs, seqlen, seqlen), dtype=nl.bfloat16) * 0.01
+        position_bias = np_random_sample()(shape=(bs, seqlen, seqlen), dtype=nl.bfloat16) * bias_scale
 
         def input_generator(test_config):
             return build_attention_cte_input(
@@ -2675,16 +2841,18 @@ class TestRangedAttentionCTEKernels:
         )
 
     @pytest.mark.parametrize(
-        "bs, seqlen, seqlen_prior, prior_used_len, d",
+        "bs, seqlen, seqlen_prior, prior_used_len, d, bias_scale",
         [
-            pytest.param(1, 256, 512, 256, 64, marks=pytest.mark.fast),
-            (1, 384, 512, 256, 64),
-            (1, 512, 512, 512, 128),
-            (1, 1024, 512, 512, 128),
-            (1, 1536, 1024, 768, 128),
-            (1, 2048, 1024, 512, 128),
-            (1, 4096, 2048, 1024, 128),
-            (1, 8192, 4096, 4096, 128),
+            pytest.param(1, 256, 512, 256, 64, 0.01, marks=pytest.mark.fast),
+            (1, 384, 512, 256, 64, 0.01),
+            (1, 512, 512, 512, 128, 0.01),
+            (1, 1024, 512, 512, 128, 0.01),
+            (1, 1536, 1024, 768, 128, 0.01),
+            (1, 2048, 1024, 512, 128, 0.01),
+            (1, 4096, 2048, 1024, 128, 0.01),
+            (1, 8192, 4096, 4096, 128, 0.01),
+            (1, 256, 512, 256, 64, 5.0),
+            (2, 512, 512, 512, 128, 5.0),
         ],
         ids=[
             "pc_s256_prior512_pul256_d64",
@@ -2695,6 +2863,8 @@ class TestRangedAttentionCTEKernels:
             "pc_s2048_prior1024_pul512_d128",
             "pc_s4096_prior2048_pul1024_d128",
             "pc_s8192_prior4096_pul4096_d128",
+            "pc_s256_prior512_pul256_d64_bias5",
+            "pc_bs2_s512_prior512_pul512_d128_bias5",
         ],
     )
     def test_attention_cte_position_bias_dense_prefix_caching(
@@ -2707,6 +2877,7 @@ class TestRangedAttentionCTEKernels:
         seqlen_prior,
         prior_used_len,
         d,
+        bias_scale,
     ):
         """Dense ``position_bias`` laid out in the kernel's padded
         ``[prior_padded | active]`` KV layout."""
@@ -2715,10 +2886,10 @@ class TestRangedAttentionCTEKernels:
         np.random.seed(42)
         compiler_args = CompilerArgs(platform_target=platform_target)
 
-        from nkilib_src.nkilib.core.utils.allocator import align_to
+        from nkilib.core.utils.allocator import align_to
 
         seqlen_kv_total = align_to(seqlen_prior, 512) + seqlen
-        position_bias = np_random_sample()(shape=(bs, seqlen, seqlen_kv_total), dtype=nl.bfloat16) * 0.01
+        position_bias = np_random_sample()(shape=(bs, seqlen, seqlen_kv_total), dtype=nl.bfloat16) * bias_scale
 
         def input_generator(test_config):
             return build_attention_cte_input(
@@ -2745,6 +2916,322 @@ class TestRangedAttentionCTEKernels:
                 cache_softmax=False,
                 position_bias=position_bias,
             )
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=attention_cte,
+            torch_ref=torch_ref_wrapper(attention_cte_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=_output_tensors,
+            collector=collector,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=compiler_args,
+            rtol=2e-2,
+            atol=1e-5,
+        )
+
+    @staticmethod
+    def _k_rank_blocks(k, k_blocks):
+        """(bs_kv, d, seqlen) K stored as [k_blocks, bs_kv, d, seqlen / k_blocks] (what an all-gather of
+        (bs_kv, d, seqlen / k_blocks) shards over k_blocks ranks produces), viewed as (bs_kv, d, seqlen)."""
+        bs_kv, d, seqlen = k.shape
+        blocks = k.reshape(bs_kv, d, k_blocks, seqlen // k_blocks).transpose(2, 0, 1, 3)
+        return np.ascontiguousarray(blocks).reshape(bs_kv, d, seqlen)
+
+    @pytest.mark.parametrize(
+        "bs, bs_kv, seqlen_q, seqlen_kv, seqlen_prior, prior_used_len, d, k_blocks, causal_mask, cache_softmax",
+        [
+            # one chunk all-gathered over 16 ranks, one section
+            (10, 10, 384, 4320, 0, 0, 128, 16, False, False),
+            # a cached chunk as the prior + the new chunk, both rank-blocked, one section
+            pytest.param(10, 10, 384, 4320, 4320, 4320, 128, 16, False, True, marks=pytest.mark.fast),
+            # three flash sections whose boundaries fall inside rank blocks
+            pytest.param(10, 10, 384, 4320, 12960, 12960, 128, 16, False, False, marks=pytest.mark.fast),
+            # queries not padded to a multiple of 128
+            pytest.param(2, 2, 288, 4320, 0, 0, 128, 16, False, False, marks=pytest.mark.fast),
+            # causal, 4 ranks
+            (2, 2, 2048, 2048, 0, 0, 128, 4, True, False),
+            # causal with 32 query groups: rank-blocked K copies, but one copy per V tile
+            (2, 2, 4096, 4096, 0, 0, 128, 4, True, False),
+            # GQA, d = 64
+            (8, 2, 512, 4096, 0, 0, 64, 8, False, True),
+            # two flash sections at block boundaries
+            (1, 1, 1024, 16384, 0, 0, 128, 8, False, False),
+            # part of the prior used
+            (1, 1, 512, 2048, 4096, 3000, 128, 8, False, False),
+        ],
+        ids=[
+            "kb16_s384_kv4320",
+            "kb16_s384_prior4320_kv4320_cache",
+            "kb16_s384_prior12960_kv4320",
+            "kb16_s288_kv4320",
+            "kb4_causal_s2048",
+            "kb4_causal_s4096",
+            "kb8_gqa4_s512_kv4096_d64_cache",
+            "kb8_s1024_kv16384",
+            "kb8_s512_prior4096_pul3000_kv2048",
+        ],
+    )
+    def test_attention_cte_k_blocks(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+        bs,
+        bs_kv,
+        seqlen_q,
+        seqlen_kv,
+        seqlen_prior,
+        prior_used_len,
+        d,
+        k_blocks,
+        causal_mask,
+        cache_softmax,
+    ):
+        """K and K prior in rank-blocked memory (``k_blocks``), read without a permute. The torch
+        reference restores the plain key order, so the expected values are those of the plain layout."""
+        np.random.seed(42)
+        compiler_args = CompilerArgs(platform_target=platform_target)
+        is_prefix_caching = seqlen_prior > 0
+
+        def input_generator(test_config):
+            kernel_input = build_attention_cte_input(
+                bs=bs,
+                bs_kv=bs_kv,
+                d=d,
+                dtype=nl.bfloat16,
+                seqlen_q=seqlen_q,
+                seqlen_kv=seqlen_kv,
+                is_prefix_caching=is_prefix_caching,
+                seqlen_kv_prior=seqlen_prior if is_prefix_caching else None,
+                prior_used_len=prior_used_len if is_prefix_caching else None,
+                tp_q=True,
+                tp_k=False,
+                tp_out=False,
+                sink=False,
+                softmax_scale=1.0,
+                causal_mask=causal_mask,
+                sliding_window=0,
+                use_cp=False,
+                cp_strided_q_slicing=False,
+                cp_degree=None,
+                cp_rank_id=None,
+                cache_softmax=cache_softmax,
+            )
+            kernel_input["k"] = self._k_rank_blocks(kernel_input["k"], k_blocks)
+            if is_prefix_caching:
+                kernel_input["k_prior"] = self._k_rank_blocks(kernel_input["k_prior"], k_blocks)
+            kernel_input["k_blocks"] = k_blocks
+            return kernel_input
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=attention_cte,
+            torch_ref=torch_ref_wrapper(attention_cte_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=_output_tensors,
+            collector=collector,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=compiler_args,
+            rtol=2e-2,
+            atol=1e-5,
+        )
+
+    @staticmethod
+    def _v_token_major(v):
+        """(bs_kv, seqlen, d) V stored token-major, [seqlen, bs_kv, d] (what an all-gather of (seqlen / B, bs_kv, d)
+        shards over B sequence-parallel ranks produces), viewed as (bs_kv, seqlen, d)."""
+        bs_kv, seqlen, d = v.shape
+        return np.ascontiguousarray(v.transpose(1, 0, 2)).reshape(bs_kv, seqlen, d)
+
+    @pytest.mark.parametrize(
+        "bs, bs_kv, seqlen_q, seqlen_kv, seqlen_prior, prior_used_len, d, k_blocks, tp_out, causal_mask, cache_softmax",
+        [
+            # one chunk all-gathered over 16 ranks (K rank-blocked too), one section: grouped V copies
+            (10, 10, 384, 4320, 0, 0, 128, 16, False, False, False),
+            # a cached chunk as the prior + the new chunk, one section
+            (10, 10, 384, 4320, 4320, 4320, 128, 16, False, False, True),
+            # three flash sections
+            (10, 10, 384, 4320, 12960, 12960, 128, 1, False, False, False),
+            # queries not padded to a multiple of 128
+            (2, 2, 288, 4320, 0, 0, 128, 1, False, False, False),
+            # causal
+            (2, 2, 2048, 2048, 0, 0, 128, 1, False, True, False),
+            # causal with 32 query groups: one copy per V tile
+            (2, 2, 4096, 4096, 0, 0, 128, 1, False, True, False),
+            # GQA, d = 64
+            (8, 2, 512, 4096, 0, 0, 64, 1, False, False, True),
+            # transposed output (tp_out): one copy per V tile
+            pytest.param(4, 4, 512, 2048, 0, 0, 128, 1, True, False, False, marks=pytest.mark.fast),
+            # part of the prior used
+            (1, 1, 512, 2048, 4096, 3000, 128, 1, False, False, False),
+        ],
+        ids=[
+            "vtm_kb16_s384_kv4320",
+            "vtm_kb16_s384_prior4320_kv4320_cache",
+            "vtm_s384_prior12960_kv4320",
+            "vtm_s288_kv4320",
+            "vtm_causal_s2048",
+            "vtm_causal_s4096",
+            "vtm_gqa4_s512_kv4096_d64_cache",
+            "vtm_tpout_s512_kv2048",
+            "vtm_s512_prior4096_pul3000_kv2048",
+        ],
+    )
+    def test_attention_cte_v_token_major(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+        bs,
+        bs_kv,
+        seqlen_q,
+        seqlen_kv,
+        seqlen_prior,
+        prior_used_len,
+        d,
+        k_blocks,
+        tp_out,
+        causal_mask,
+        cache_softmax,
+    ):
+        """V and V prior in token-major memory (``v_token_major``), read without a permute, in some cases with
+        K rank-blocked too, as a context-parallel caller passes both. The torch reference restores the plain
+        layouts, so the expected values are those of plain-layout attention."""
+        np.random.seed(42)
+        compiler_args = CompilerArgs(platform_target=platform_target)
+        is_prefix_caching = seqlen_prior > 0
+
+        def input_generator(test_config):
+            kernel_input = build_attention_cte_input(
+                bs=bs,
+                bs_kv=bs_kv,
+                d=d,
+                dtype=nl.bfloat16,
+                seqlen_q=seqlen_q,
+                seqlen_kv=seqlen_kv,
+                is_prefix_caching=is_prefix_caching,
+                seqlen_kv_prior=seqlen_prior if is_prefix_caching else None,
+                prior_used_len=prior_used_len if is_prefix_caching else None,
+                tp_q=True,
+                tp_k=False,
+                tp_out=tp_out,
+                sink=False,
+                softmax_scale=1.0,
+                causal_mask=causal_mask,
+                sliding_window=0,
+                use_cp=False,
+                cp_strided_q_slicing=False,
+                cp_degree=None,
+                cp_rank_id=None,
+                cache_softmax=cache_softmax,
+            )
+            kernel_input["v"] = self._v_token_major(kernel_input["v"])
+            if is_prefix_caching:
+                kernel_input["v_prior"] = self._v_token_major(kernel_input["v_prior"])
+            kernel_input["v_token_major"] = True
+            if k_blocks > 1:
+                kernel_input["k"] = self._k_rank_blocks(kernel_input["k"], k_blocks)
+                if is_prefix_caching:
+                    kernel_input["k_prior"] = self._k_rank_blocks(kernel_input["k_prior"], k_blocks)
+                kernel_input["k_blocks"] = k_blocks
+            return kernel_input
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=attention_cte,
+            torch_ref=torch_ref_wrapper(attention_cte_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=_output_tensors,
+            collector=collector,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=compiler_args,
+            rtol=2e-2,
+            atol=1e-5,
+        )
+
+    @pytest.mark.parametrize(
+        "bs, bs_kv, seqlen_q, seqlen_kv, seqlen_prior, d, causal_mask, sliding_window, cache_softmax, cp_layouts",
+        [
+            # a 4320-key cached chunk (its last K tile partial) + the new chunk, one section
+            pytest.param(10, 10, 384, 4320, 4320, 128, False, 0, True, False, marks=pytest.mark.fast),
+            # the same with K rank-blocked and V token-major, as a context-parallel caller passes them
+            pytest.param(10, 10, 384, 4320, 4320, 128, False, 0, True, True, marks=pytest.mark.fast),
+            # causal over the active keys
+            (4, 4, 2048, 2048, 2048, 128, True, 0, False, False),
+            # GQA, d = 64, two flash sections
+            (8, 2, 512, 4096, 8192, 64, False, 0, False, False),
+            # sliding window: the prior keeps its range_select mask
+            (2, 2, 1024, 1024, 1536, 128, True, 256, False, False),
+        ],
+        ids=[
+            "pfull_s384_prior4320_kv4320_cache",
+            "pfull_kb16_vtm_s384_prior4320_kv4320_cache",
+            "pfull_causal_s2048_prior2048",
+            "pfull_gqa4_s512_prior8192_kv4096_d64",
+            "pfull_swa256_s1024_prior1536",
+        ],
+    )
+    def test_attention_cte_prior_full(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+        bs,
+        bs_kv,
+        seqlen_q,
+        seqlen_kv,
+        seqlen_prior,
+        d,
+        causal_mask,
+        sliding_window,
+        cache_softmax,
+        cp_layouts,
+    ):
+        """Prefix caching with the whole prior used (``prior_full``): the prior's K tiles skip the dynamic
+        prior_used_len mask, so the expected values are those of the masked call."""
+        np.random.seed(42)
+        compiler_args = CompilerArgs(platform_target=platform_target)
+
+        def input_generator(test_config):
+            kernel_input = build_attention_cte_input(
+                bs=bs,
+                bs_kv=bs_kv,
+                d=d,
+                dtype=nl.bfloat16,
+                seqlen_q=seqlen_q,
+                seqlen_kv=seqlen_kv,
+                is_prefix_caching=True,
+                seqlen_kv_prior=seqlen_prior,
+                prior_used_len=seqlen_prior,
+                tp_q=True,
+                tp_k=False,
+                tp_out=False,
+                sink=False,
+                softmax_scale=1.0,
+                causal_mask=causal_mask,
+                sliding_window=sliding_window,
+                use_cp=False,
+                cp_strided_q_slicing=False,
+                cp_degree=None,
+                cp_rank_id=None,
+                cache_softmax=cache_softmax,
+            )
+            kernel_input["prior_full"] = True
+            if cp_layouts:
+                kernel_input["k"] = self._k_rank_blocks(kernel_input["k"], 16)
+                kernel_input["k_prior"] = self._k_rank_blocks(kernel_input["k_prior"], 16)
+                kernel_input["v"] = self._v_token_major(kernel_input["v"])
+                kernel_input["v_prior"] = self._v_token_major(kernel_input["v_prior"])
+                kernel_input["k_blocks"] = 16
+                kernel_input["v_token_major"] = True
+            return kernel_input
 
         framework = UnitTestFramework(
             test_manager=test_manager,
@@ -2825,27 +3312,30 @@ class TestRangedAttentionCTEKernels:
         return banded, active_offset, total_band_cols
 
     @pytest.mark.parametrize(
-        "bs, bs_kv, seqlen, d, sliding_window, prior_band_width, seqlen_prior, prior_used_len, use_sink",
+        "bs, bs_kv, seqlen, d, sliding_window, prior_band_width, seqlen_prior, prior_used_len, use_sink, bias_scale",
         [
             # SWA only (no prior band, no prefix caching).
-            (1, None, 256, 64, 128, 0, None, None, False),
-            (1, None, 512, 128, 128, 0, None, None, False),
-            (2, None, 256, 64, 128, 0, None, None, False),
+            (1, None, 256, 64, 128, 0, None, None, False, 0.01),
+            (1, None, 512, 128, 128, 0, None, None, False, 0.01),
+            (2, None, 256, 64, 128, 0, None, None, False, 0.01),
             # SWA + prefix caching (prior band active).
-            (1, None, 256, 64, 128, 128, 128, 128, False),
-            (1, None, 256, 64, 128, 128, 128, 64, False),
-            pytest.param(1, None, 256, 64, 128, 128, 128, 0, False, marks=pytest.mark.fast),
+            (1, None, 256, 64, 128, 128, 128, 128, False, 0.01),
+            (1, None, 256, 64, 128, 128, 128, 64, False, 0.01),
+            pytest.param(1, None, 256, 64, 128, 128, 128, 0, False, 0.01, marks=pytest.mark.fast),
             # GQA + sinks.
-            pytest.param(4, 2, 256, 64, 128, 128, 128, 128, True, marks=pytest.mark.fast),
-            (4, 2, 256, 64, 128, 128, 128, 64, True),
+            pytest.param(4, 2, 256, 64, 128, 128, 128, 128, True, 0.01, marks=pytest.mark.fast),
+            (4, 2, 256, 64, 128, 128, 128, 64, True, 0.01),
             # Production scale.
-            (1, None, 1024, 128, 128, 0, None, None, False),
-            (1, None, 2048, 128, 128, 0, None, None, False),
-            (1, None, 4096, 128, 128, 0, None, None, False),
-            (1, None, 8192, 128, 128, 0, None, None, False),
+            (1, None, 1024, 128, 128, 0, None, None, False, 0.01),
+            (1, None, 2048, 128, 128, 0, None, None, False, 0.01),
+            (1, None, 4096, 128, 128, 0, None, None, False, 0.01),
+            (1, None, 8192, 128, 128, 0, None, None, False, 0.01),
             # Prior band spans two 512 K-tiles with a narrow band -> banded prior
             # out-of-band (return False) + partial-band memset arcs (3562/3567/3737).
-            pytest.param(1, None, 256, 64, 128, 128, 640, 600, False, marks=pytest.mark.fast),
+            pytest.param(1, None, 256, 64, 128, 128, 640, 600, False, 0.01, marks=pytest.mark.fast),
+            (1, None, 256, 64, 128, 0, None, None, False, 5.0),
+            (1, None, 256, 64, 128, 128, 128, 64, False, 5.0),
+            (4, 2, 256, 64, 128, 128, 128, 128, True, 5.0),
         ],
         ids=[
             "swa_s256_d64",
@@ -2861,6 +3351,9 @@ class TestRangedAttentionCTEKernels:
             "swa_s4096_d128",
             "swa_s8192_d128",
             "swa_prefix_prior_oob_s256_prior640_pul600",
+            "swa_s256_d64_bias5",
+            "swa_prefix_s256_prior128_pul64_bias5",
+            "gqa_sink_swa_prefix_s256_pul128_bias5",
         ],
     )
     def test_attention_cte_position_bias_banded(
@@ -2877,6 +3370,7 @@ class TestRangedAttentionCTEKernels:
         seqlen_prior,
         prior_used_len,
         use_sink,
+        bias_scale,
     ):
         """Banded ``position_bias`` with causal SWA. Builds the banded tensor from
         an equivalent dense bias (zeroed outside the band) so both kernel and
@@ -2885,17 +3379,77 @@ class TestRangedAttentionCTEKernels:
         The kernel gets the banded tensor + ``bias_band_params``; the torch ref
         gets the equivalent dense bias (since the reference operates on dense
         tensors only)."""
+        self._run_position_bias_banded(
+            test_manager,
+            collector,
+            platform_target,
+            bs=bs,
+            bs_kv=bs_kv,
+            seqlen=seqlen,
+            d=d,
+            sliding_window=sliding_window,
+            prior_band_width=prior_band_width,
+            seqlen_prior=seqlen_prior,
+            prior_used_len=prior_used_len,
+            use_sink=use_sink,
+            bias_scale=bias_scale,
+            active_band_width=sliding_window,
+        )
+
+    @pytest.mark.fast
+    def test_attention_cte_position_bias_banded_prior_only(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+    ):
+        """Banded ``position_bias`` with an empty active band: only prior K tiles carry bias."""
+        self._run_position_bias_banded(
+            test_manager,
+            collector,
+            platform_target,
+            bs=1,
+            bs_kv=None,
+            seqlen=256,
+            d=64,
+            sliding_window=128,
+            prior_band_width=128,
+            seqlen_prior=128,
+            prior_used_len=128,
+            use_sink=False,
+            bias_scale=0.01,
+            active_band_width=0,
+        )
+
+    def _run_position_bias_banded(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+        *,
+        bs,
+        bs_kv,
+        seqlen,
+        d,
+        sliding_window,
+        prior_band_width,
+        seqlen_prior,
+        prior_used_len,
+        use_sink,
+        bias_scale,
+        active_band_width,
+    ):
+        """Run attention_cte with a banded bias built from an equivalent dense bias zeroed outside the band."""
         if platform_target.is_trn3():
             pytest.xfail("NKI-2105: nc_matmul(accumulate=True) broken on trn3")
         np.random.seed(42)
         compiler_args = CompilerArgs(platform_target=platform_target)
 
-        from nkilib_src.nkilib.core.utils.allocator import align_to
+        from nkilib.core.utils.allocator import align_to
 
         bs_kv_actual = bs_kv if bs_kv is not None else bs
         assert bs % bs_kv_actual == 0, f"bs={bs} must be a multiple of bs_kv={bs_kv_actual}"
 
-        active_band_width = sliding_window
         active_origin = -(active_band_width - 1)  # column (active_band_width-1) == diagonal (causal SWA)
 
         is_prefix_caching = seqlen_prior is not None
@@ -2909,7 +3463,7 @@ class TestRangedAttentionCTEKernels:
                 np_random_sample()(shape=(bs, seqlen, seqlen_kv_total), dtype=nl.bfloat16),
                 dtype=np.float32,
             )
-            * 0.01
+            * bias_scale
         )
 
         # Zero prior padding past prior_band_width.
@@ -3013,6 +3567,10 @@ class TestRangedAttentionCTEKernels:
             cp_striped_input=False,
             skip_output_normalization=False,
             allow_vector_exp=True,
+            out_dtype=None,
+            k_blocks=1,
+            v_token_major=False,
+            prior_full=False,
         ):
             return attention_cte_torch_ref(
                 q=q,
@@ -3040,6 +3598,9 @@ class TestRangedAttentionCTEKernels:
                 skip_output_normalization=skip_output_normalization,
                 # Replace banded bias with the equivalent dense bias for the reference.
                 position_bias=dense_bias_torch_input,
+                k_blocks=k_blocks,
+                v_token_major=v_token_major,
+                prior_full=prior_full,
             )
 
         framework = UnitTestFramework(

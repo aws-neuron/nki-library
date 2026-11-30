@@ -2590,8 +2590,8 @@ surprises" performance model while removing the boilerplate — which is how the
 
 
 The day-to-day quick reference: the anti-patterns to avoid and a task→API lookup. For the
-per-API contract see the `nt.*` docstrings; for cross-cutting behavior and the NKI parser
-constraints see Appendix A.
+per-API contract see the `nt.*` docstrings; for cross-cutting behavior and NKI tracing
+guidance see Appendix A.
 
 
 
@@ -2689,7 +2689,7 @@ out = nki.simulate(my_kernel)(x_np, w_np)   # CPU run, no device -- check logic 
 > The per-API contract (signatures, parameters, validation rules) lives in the `nt.*`
 > docstrings — read with `help(nt.tiles)`. This appendix collects what the docstrings do not:
 > the architecture of the view type, the library-wide behavioral guarantees, the access-pattern
-> emission mechanism, the NKI parser constraints, and an error-message → fix index.
+> emission mechanism, NKI tracing guidance, and an error-message → fix index.
 
 
 
@@ -2699,8 +2699,8 @@ out = nki.simulate(my_kernel)(x_np, w_np)   # CPU run, no device -- check logic 
 The per-API contract is in the docstrings ([A.2](#a2--per-api-contract-see-the-docstrings)).
 This appendix covers the cross-cutting material that is not tied to a single API: the view-type
 architecture ([A.1](#a1--architecture--core-types)), the library-wide behavioral contracts
-([A.3](#a3--library-wide-behavioral-contracts)), the NKI parser constraints
-([A.4](#a4--nki-parser-constraints)), and an error-message index
+([A.3](#a3--library-wide-behavioral-contracts)), NKI tracing guidance
+([A.4](#a4--nki-tracing)), and an error-message index
 ([A.5](#a5--error-message--causefix-index)).
 
 
@@ -2772,8 +2772,8 @@ tile count after indexing.
 
 The rest of this appendix covers only what the docstrings do not: the architecture
 of the view type ([A.1](#a1--architecture--core-types)), the cross-cutting
-behavioral contracts ([A.3](#a3--library-wide-behavioral-contracts)), the NKI
-parser constraints ([A.4](#a4--nki-parser-constraints)), and the
+behavioral contracts ([A.3](#a3--library-wide-behavioral-contracts)), NKI
+tracing guidance ([A.4](#a4--nki-tracing)), and the
 error-message → fix index ([A.5](#a5--error-message--causefix-index)).
 
 
@@ -2797,27 +2797,18 @@ The cross-cutting guarantees, collected:
 
 
 
-## A.4 — NKI parser constraints
+## A.4 — NKI tracing
 
 
-The static NKI parser rejects or mistraces several ordinary Python constructs inside an
-`@nki.jit` function. The normative checklist:
+NKI kernels compile with the tracer frontend. Distinguish Python values resolved during
+tracing from tensor values produced on the device:
 
 
-- No exceptions (`raise` / `try` / `except`); use `assert cond, "msg"`.
-- No `is` / `is not`; use `==` / `!=`.
-- No `set()`, `sorted()`, `getattr`, `hasattr`, `import`, `**kwargs` in kernel bodies.
-- No list literals; use tuples.
-- No string buffer args; use `nl.sbuf` / `nl.psum` / `nl.shared_hbm`.
-- `int + object` trap: route runtime values through indirect / `nl.ds`, not raw arithmetic on
-  a `LoopVar`.
-- Module-level `slice` constants don't trace — build them in the body.
-- LoopVar tiers: `affine_range` / `sequential_range` are full expressions; `dynamic_range` is a
-  scalar (no arithmetic, no `.ap(offset=)`).
-- `nl.fori_loop(start, stop, body, step)` is the parser-frontend path for runtime trip counts:
-  it follows Pallas `fori_loop` semantics (body is a function called per index). No loop-carried
-  dependencies yet — keep cross-iteration state in SBUF and mutate in place.
-- Output tensors use `nl.shared_hbm`, not `nl.hbm`.
+- Shapes and tile extents used to construct layouts must be resolvable during tracing.
+- Use view indexing and indirect loads for runtime tile indices (see the
+  `NDSlice.__getitem__` and `NDSlice.load` docstrings).
+- Use `nl.sbuf`, `nl.psum`, and `nl.shared_hbm` for buffer arguments. Output tensors
+  use `nl.shared_hbm`.
 
 
 
@@ -2844,6 +2835,5 @@ A lookup from an assert excerpt or compiler error to the rule and the fix.
 | `grid tiles exceed the 8 available PSUM banks` | all-fanout pool needs > 8 banks | reduce the grid or use slot-packing |
 | a PSUM bank-conflict / scheduling compile error | PSUM tiles closer than `slot_stride` | honor `slot_stride = max(512, 4*tile_f)` (the `nt.psum_pool` docstring) |
 | `Tensor Engine transpose limited to [128, 128]` | `nc_transpose` on a tile with F > 128 | use `load(transpose=True)` (DMA transpose) or tile to ≤ 128 |
-| `(int, object)` | `int + LoopVar` arithmetic in a traced branch | route through indirect / `nl.ds` ([A.4](#a4--nki-parser-constraints)) |
+| `(int, object)` | `int + LoopVar` arithmetic in a traced branch | route through indirect / `nl.ds` ([A.4](#a4--nki-tracing)) |
 | `failed to specialize` | a shape/bound isn't compile-time resolvable | make the value static, or consult the specialization-debugging guidance |
-| "entry function not found" / "unsupported expression" | a rejected Python construct in the kernel body | check the parser checklist ([A.4](#a4--nki-parser-constraints)) |

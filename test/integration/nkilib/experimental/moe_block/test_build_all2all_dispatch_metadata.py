@@ -16,10 +16,10 @@
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.moe_block.build_all2all_dispatch_metadata import (
+from nkilib.experimental.moe_block.build_all2all_dispatch_metadata import (
     build_all2all_dispatch_metadata,
 )
-from nkilib_src.nkilib.experimental.moe_block.build_all2all_dispatch_metadata_torch import (
+from nkilib.experimental.moe_block.build_all2all_dispatch_metadata_torch import (
     build_all2all_dispatch_metadata_torch_ref,
 )
 
@@ -58,7 +58,7 @@ TEST_CASES = [
     # Other configs
     (8, 2, 2, 2, 8194),      # E_L=1
     (8, 4, 32, 4, 8200),     # 4 ranks
-    (1, 4, 16, 2, 8202),     # single token
+    pytest.param(1, 4, 16, 2, 8202, marks=pytest.mark.fast),  # single token
 ]
 # fmt: on
 
@@ -66,7 +66,6 @@ TEST_CASES = [
 @pytest_test_metadata(name="Build All2All Dispatch Metadata")
 @pytest_marks(["moe", "a2av", "metadata"])
 class TestBuildAll2allDispatchMetadata:
-    @pytest.mark.fast
     @pytest.mark.platforms(exclude=[Platforms.TRN1])
     @pytest.mark.parametrize(PARAMS, TEST_CASES)
     def test_build_all2all_dispatch_metadata(

@@ -19,8 +19,8 @@ from typing import List, Optional
 import ml_dtypes
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.attention.ring_attention_fwd import ring_attention_spmd_fwd
-from nkilib_src.nkilib.experimental.attention.ring_attention_fwd_torch import ring_attention_spmd_fwd_torch_ref
+from nkilib.experimental.attention.ring_attention_fwd import ring_attention_spmd_fwd
+from nkilib.experimental.attention.ring_attention_fwd_torch import ring_attention_spmd_fwd_torch_ref
 
 from test.integration.nkilib.utils.sequence_packing_helpers import (
     cu_seqlens_to_striped_bounds,

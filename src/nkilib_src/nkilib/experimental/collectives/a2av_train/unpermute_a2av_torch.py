@@ -30,8 +30,17 @@ def unpermute_a2av_torch_ref(
     replica_group: ReplicaGroup,
     regroup_indices: np.ndarray = None,
     num_local_experts: int = 1,
+    graph_owned_buffers: bool = False,
+    *,
+    name_prefix: str = "",
 ) -> dict:
-    """Emulate packed reverse A2AV and restore unique routed rows."""
+    """Emulate packed reverse A2AV and restore unique routed rows.
+
+    With ``send_counts`` summing to ``S < N`` (a partial-prefix dispatch) only the rows
+    ``packed_source_indices[:S]`` come back; the reference leaves the others zero, where the
+    kernel leaves them undefined. ``name_prefix`` names kernel buffers only and does not affect
+    the reference.
+    """
     N = packed_source_indices.shape[0]
     EP = send_counts.shape[1]
     _, H = output.shape
@@ -63,6 +72,9 @@ def unpermute_a2av_torch_ref(
         group=pg,
     )
 
+    returned = int(send_counts.sum())
     result = np.zeros((N, H), dtype=dtype)
-    result[packed_source_indices.astype(np.intp), :] = _to_numpy(recv_flat.reshape(N, H), dtype)
+    if returned:
+        rows = packed_source_indices[:returned].astype(np.intp)
+        result[rows, :] = _to_numpy(recv_flat.reshape(returned, H), dtype)
     return {"result": result}

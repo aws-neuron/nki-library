@@ -17,8 +17,9 @@ Uses AST-based reverse import analysis to find transitive dependents of changed
 source and test files, then maps them to test directories.
 
 Handles two kinds of cross-file dependencies:
-1. Source-to-source: ``from nkilib_src.nkilib.core.x import y`` or relative imports
-   within ``src/nkilib_src/nkilib/``.
+1. Imports of the kernel library: relative imports within ``src/nkilib_src/nkilib/``, and
+   absolute ``from nkilib.core.x import y`` (the name tests use) or
+   ``from nkilib_src.nkilib.core.x import y``.
 2. Test-to-test: ``from test.integration.nkilib.core.x import y`` between test files
    under ``test/integration/nkilib/``.
 """
@@ -39,8 +40,9 @@ _SRC_PREFIX = Path("src/nkilib_src/nkilib")
 # Test prefix relative to repo root
 _TEST_PREFIX = Path("test/integration/nkilib")
 
-# Absolute import prefix used within the nkilib package
-_ABSOLUTE_IMPORT_PREFIX = "nkilib_src.nkilib."
+# Absolute import prefixes that map to src/nkilib_src/nkilib/: the kernel library's public name,
+# which tests use, and its source-tree name.
+_ABSOLUTE_IMPORT_PREFIXES = ("nkilib.", "nkilib_src.nkilib.")
 
 # Absolute import prefix used for cross-test imports
 _TEST_IMPORT_PREFIX = "test.integration.nkilib."
@@ -286,8 +288,8 @@ class RelevantTestFinder:
         Handles all Python import styles:
         - ``from .foo import bar`` (relative ImportFrom, level > 0)
         - ``from .foo import bar as baz`` (same AST node, alias ignored)
-        - ``from nkilib_src.nkilib.core.x import y`` (absolute ImportFrom, level == 0)
-        - ``import nkilib_src.nkilib.core.x`` (absolute Import)
+        - ``from nkilib.core.x import y`` (absolute ImportFrom, level == 0; also ``nkilib_src.nkilib``)
+        - ``import nkilib.core.x`` (absolute Import; also ``nkilib_src.nkilib``)
         - ``from test.integration.nkilib.core.x import y`` (cross-test ImportFrom)
 
         Returns:
@@ -301,7 +303,7 @@ class RelevantTestFinder:
         # Scan source files for source-to-source imports. We include
         # __init__.py: kernel packages commonly re-export their implementation
         # via ``from .kernel import kernel`` in __init__.py, and tests import
-        # the package (``from nkilib_src.nkilib.core.x import ...``). Skipping
+        # the package (``from nkilib.core.x import ...``). Skipping
         # __init__.py drops the ``__init__.py -> kernel.py`` edge, so an edit
         # to the implementation file resolves to no tests and falls back to a
         # full run. Scanning __init__.py restores that edge.
@@ -335,7 +337,7 @@ class RelevantTestFinder:
                 imported_file = self._resolve_relative_import(py_file, node.module or "", node.level)
 
             elif isinstance(node, ast.ImportFrom) and node.module:
-                if node.module.startswith(_ABSOLUTE_IMPORT_PREFIX):
+                if _library_module_suffix(node.module) is not None:
                     imported_file = self._resolve_absolute_import(node.module)
                 elif node.module.startswith(_TEST_IMPORT_PREFIX):
                     imported_file = self._resolve_test_import(node.module)
@@ -343,7 +345,7 @@ class RelevantTestFinder:
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     resolved = None
-                    if alias.name.startswith(_ABSOLUTE_IMPORT_PREFIX):
+                    if _library_module_suffix(alias.name) is not None:
                         resolved = self._resolve_absolute_import(alias.name)
                     elif alias.name.startswith(_TEST_IMPORT_PREFIX):
                         resolved = self._resolve_test_import(alias.name)
@@ -389,9 +391,8 @@ class RelevantTestFinder:
         return None
 
     def _resolve_absolute_import(self, module: str) -> Path | None:
-        """Resolve an absolute import like 'nkilib_src.nkilib.core.x.y' to a file path."""
-        # Strip the prefix that maps to src/nkilib_src/nkilib/
-        suffix = module[len(_ABSOLUTE_IMPORT_PREFIX) :]
+        """Resolve an absolute import like 'nkilib.core.x.y' or 'nkilib_src.nkilib.core.x.y' to a file path."""
+        suffix = _library_module_suffix(module)
         if not suffix:
             return None
         parts = suffix.split(".")
@@ -484,3 +485,14 @@ def _is_under(path: Path, prefix: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _library_module_suffix(module: str) -> str | None:
+    """Return the part of a kernel library module path below its root, or None for any other module.
+
+    Example: both ``nkilib.core.x`` and ``nkilib_src.nkilib.core.x`` give ``core.x``.
+    """
+    for prefix in _ABSOLUTE_IMPORT_PREFIXES:
+        if module.startswith(prefix):
+            return module[len(prefix) :]
+    return None

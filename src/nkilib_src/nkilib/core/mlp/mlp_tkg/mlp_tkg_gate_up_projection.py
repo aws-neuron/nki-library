@@ -17,7 +17,7 @@
 import nki.isa as nisa
 import nki.language as nl
 
-from ...utils.allocator import SbufManager
+from ...utils.allocator import SbufManager, sizeinbytes
 from ...utils.interleave_copy import interleave_copy
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import div_ceil, get_nl_act_fn_from_type, resolve_fp8_e4m3_dtype
@@ -43,6 +43,9 @@ from .mlp_tkg_utils import (
 
 _DGE_MODE_UNKNOWN = 0  # Compiler decides best DMA mode internally
 _DGE_MODE_NONE = 3  # Use STATIC DMA mode
+
+# Bytes per PSUM element (fp32). _psum_fmax counts fp32 elements per bank, so bank byte addresses scale by this.
+_PSUM_ELEMENT_SIZE_BYTES = sizeinbytes(nl.float32)
 
 
 def gate_up_projection(
@@ -138,7 +141,7 @@ def gate_up_projection(
             dtype=nl.float32,
             name=f"{op_name}_{sbm.get_name_prefix()}_psum_{psum_idx}",
             buffer=nl.psum,
-            address=None if sbm.is_auto_alloc() else (0, psum_idx * dims._psum_fmax * 4),
+            address=None if sbm.is_auto_alloc() else (0, psum_idx * dims._psum_fmax * _PSUM_ELEMENT_SIZE_BYTES),
         )
         result_psums.append(result_psum)
 
@@ -178,7 +181,6 @@ def gate_up_projection(
         weight_view = weight.reshape_dim(dim=0, shape=(H0, H1_shard)).slice(
             dim=1, start=h_offset, end=h_offset + h1_tiles
         )
-        # Slice weight tile
         weight_sb_tile_slice = weight_tiles[weight_idx].slice(dim=1, start=0, end=h1_tiles).slice(dim=2, start=0, end=I)
 
         nisa.dma_copy(
@@ -204,12 +206,10 @@ def gate_up_projection(
                         tile_position=(0, dims.column_tiling_dim * column_idx),
                         tile_size=(H0, dims.column_tiling_dim),
                     )
-            # Update used column numbers
             used_columns = max(used_columns, column_tile.size)
 
     # ---------- Accumulate PSUMs into output ----------
     for i_tile in TiledRange(I, dims._psum_fmax):
-        # Create sliced output view for this I tile
         sliced_output = output_tile.slice(dim=1, start=i_tile.start_offset, end=i_tile.end_offset)
         # Copy PSUM to SBUF
         nisa.activation(
@@ -263,9 +263,18 @@ def run_gate_up_projection_non_lhs_rhs_swap(
     This is the `if` branch of `process_gate_up_projection` when
     `params.use_tkg_gate_up_proj_column_tiling` is True.
 
+    Args:
+        hidden (nl.NkiTensor): Hidden tensor used as the matmul input.
+        output (nl.NkiTensor): Not read or written in this function.
+        params (MLPParameters): MLP parameters. Provide the Gate and Up weights, quantization and tiling options.
+        dims (MLPTKGConstantsDimensionSizes): Dimension sizes of the MLP.
+        sbm (SbufManager): SBUF manager used for allocations.
+
     Returns:
         tiles, gate_sb_view, up_sb_view, gate_up_recv,
         use_fused_gate_up_sendrecv, gate_up_sb_fp32
+
+        tuple: tiles is an MLPTKGConstantsGateUpTileCounts. gate_sb_view and up_sb_view are fp32 SBUF tensors of shape (T, I), where gate_sb_view is None when params.skip_gate_proj is set. gate_up_recv is the fp32 receive buffer, None unless dims.num_shards > 1. use_fused_gate_up_sendrecv is a bool. gate_up_sb_fp32 is the fp32 (T, 2 * I) tensor that gate_sb_view and up_sb_view slice, None unless the fused send/recv is used.
     """
     gate_w, up_w = params.gate_proj_weights_tensor, params.up_proj_weights_tensor
     gate_b, up_b, gate_w_scale, up_w_scale = prepare_gate_up_bias_and_scale(params, dims)
@@ -417,12 +426,14 @@ def _post_process_gate_up(
     params: MLPParameters,
     dims: MLPTKGConstantsDimensionSizes,
     sbm: SbufManager,
-    gate_sb_view,
-    up_sb_view,
-    gate_up_recv,
+    gate_sb_view: nl.NkiTensor | None,
+    up_sb_view: nl.NkiTensor,
+    gate_up_recv: nl.NkiTensor | None,
     use_fused_gate_up_sendrecv: bool,
-    gate_up_sb_fp32,
+    gate_up_sb_fp32: nl.NkiTensor | None,
     tiles: MLPTKGConstantsGateUpTileCounts,
+    lora_gate_bias_hbm: nl.NkiTensor | None = None,
+    lora_up_bias_hbm: nl.NkiTensor | None = None,
 ):
     """Post-processing: sendrecv, activation, multiply, transpose."""
     if params.skip_gate_proj:
@@ -436,7 +447,9 @@ def _post_process_gate_up(
             )
             nisa.tensor_tensor(dst=up_sb_view, data1=up_sb_view, data2=gate_up_recv, op=nl.add)
 
-        _clamp_lower_upper_limit(up_sb_view, params.up_clamp_lower_limit, params.up_clamp_upper_limit)
+        _clamp_lower_upper_limit(
+            tensor=up_sb_view, lower_limit=params.up_clamp_lower_limit, upper_limit=params.up_clamp_upper_limit
+        )
 
         nisa.activation(
             dst=up_sb_view if params.use_tkg_gate_up_proj_column_tiling else output,
@@ -474,7 +487,18 @@ def _post_process_gate_up(
                 )
                 nisa.tensor_tensor(dst=up_sb_view, data1=up_sb_view, data2=gate_up_recv, op=nl.add)
 
-        _clamp_lower_upper_limit(gate_sb_view, params.gate_clamp_lower_limit, params.gate_clamp_upper_limit)
+        _clamp_lower_upper_limit(
+            tensor=gate_sb_view, lower_limit=params.gate_clamp_lower_limit, upper_limit=params.gate_clamp_upper_limit
+        )
+
+        if lora_gate_bias_hbm != None:
+            gate_bias = nl.ndarray(lora_gate_bias_hbm.shape, dtype=lora_gate_bias_hbm.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=gate_bias, src=lora_gate_bias_hbm)
+            nisa.tensor_tensor(dst=gate_sb_view, data1=gate_sb_view, data2=gate_bias, op=nl.add)
+        if lora_up_bias_hbm != None:
+            up_bias = nl.ndarray(lora_up_bias_hbm.shape, dtype=lora_up_bias_hbm.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=up_bias, src=lora_up_bias_hbm)
+            nisa.tensor_tensor(dst=up_sb_view, data1=up_sb_view, data2=up_bias, op=nl.add)
 
         nisa.activation(
             dst=gate_sb_view,
@@ -483,7 +507,9 @@ def _post_process_gate_up(
             scale=1.0,
         )
 
-        _clamp_lower_upper_limit(up_sb_view, params.up_clamp_lower_limit, params.up_clamp_upper_limit)
+        _clamp_lower_upper_limit(
+            tensor=up_sb_view, lower_limit=params.up_clamp_lower_limit, upper_limit=params.up_clamp_upper_limit
+        )
 
         mul_dst = up_sb_view if params.use_tkg_gate_up_proj_column_tiling else output
         nisa.tensor_tensor(dst=mul_dst, data1=gate_sb_view, data2=up_sb_view, op=nl.multiply)
@@ -497,7 +523,7 @@ def _post_process_gate_up(
                 dtype=up_sb_view.dtype,
                 buffer=nl.psum,
                 name=f"{sbm.get_name_prefix()}transpose_psum_{i_tile.index}",
-                address=None if sbm.is_auto_alloc() else (0, psum_idx * dims._psum_fmax * 4),
+                address=None if sbm.is_auto_alloc() else (0, psum_idx * dims._psum_fmax * _PSUM_ELEMENT_SIZE_BYTES),
             )
             nisa.nc_transpose(
                 dst=tp_psum,
@@ -523,12 +549,20 @@ def process_gate_up_projection(
     sbm: SbufManager,
     T_offset: int = 0,
     share_memory_scope: bool = False,
+    lora_gate_bias_hbm: nl.NkiTensor | None = None,
+    lora_up_bias_hbm: nl.NkiTensor | None = None,
 ):
     """
     Performs the Gate/Up projection for MLP (T = BxS).
 
     Dispatches to column tiling or LHS/RHS swap path based on
     `params.use_tkg_gate_up_proj_column_tiling`, then runs shared post-processing.
+
+    Args:
+        lora_gate_bias_hbm (nl.NkiTensor, optional): fp32 [T, I] per-token LoRA gate bias in HBM, added to
+            the gate projection result before the activation. Default: None.
+        lora_up_bias_hbm (nl.NkiTensor, optional): fp32 [T, I] per-token LoRA up bias in HBM, added to the
+            up projection result before the gate * up multiply. Default: None.
     """
     if params.use_tkg_gate_up_proj_column_tiling:
         kernel_assert(not share_memory_scope, "share_memory_scope is not supported with column tiling")
@@ -563,6 +597,8 @@ def process_gate_up_projection(
         up_sb_view=up_sb_view,
         gate_up_recv=gate_up_recv,
         use_fused_gate_up_sendrecv=use_fused_gate_up_sendrecv,
+        lora_gate_bias_hbm=lora_gate_bias_hbm,
+        lora_up_bias_hbm=lora_up_bias_hbm,
         gate_up_sb_fp32=gate_up_sb_fp32,
         tiles=tiles,
     )

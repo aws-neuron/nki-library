@@ -14,8 +14,6 @@
 
 """MLP CTE MX quantization functions for STATIC_MX and ROW_MX quantization types."""
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -34,31 +32,31 @@ def perform_intermediate_quantization(
     bxs_tile_idx: int,
     src_proj_res_sbuf_list: list[nl.NkiTensor],
     quantized_output_sbuf_list: list[nl.NkiTensor],
-    dequant_scales_output_sbuf_list: Optional[nl.NkiTensor],
-    static_input_quant_scale_sbuf: Optional[nl.NkiTensor],
+    dequant_scales_output_sbuf_list: list[nl.NkiTensor] | None,
+    static_input_quant_scale_sbuf: nl.NkiTensor | None,
     sbm: SbufManager,
 ):
     if mlp_params.quant_params.is_logical_quant_static():
         _perform_intermediate_static_quantization(
-            mlp_params,
-            tile_info,
-            constants,
-            bxs_tile_idx,
-            src_proj_res_sbuf_list,
-            quantized_output_sbuf_list,
-            static_input_quant_scale_sbuf,
+            mlp_params=mlp_params,
+            tile_info=tile_info,
+            constants=constants,
+            bxs_tile_idx=bxs_tile_idx,
+            src_proj_res_sbuf_list=src_proj_res_sbuf_list,
+            quantized_output_sbuf_list=quantized_output_sbuf_list,
+            static_input_quant_scale_sbuf=static_input_quant_scale_sbuf,
         )
     elif (
         mlp_params.quant_params.is_quant_row_mx() or mlp_params.quant_params.is_quant_mx()
     ):  # pragma: no branch - exhaustive (STATIC_MX else), false arc dead
         _perform_intermediate_mx_quantization(
-            mlp_params,
-            tile_info,
-            constants,
-            bxs_tile_idx,
-            src_proj_res_sbuf_list,
-            quantized_output_sbuf_list,
-            dequant_scales_output_sbuf_list,
+            mlp_params=mlp_params,
+            tile_info=tile_info,
+            constants=constants,
+            bxs_tile_idx=bxs_tile_idx,
+            src_proj_res_sbuf_list=src_proj_res_sbuf_list,
+            quantized_output_sbuf_list=quantized_output_sbuf_list,
+            dequant_scales_output_sbuf_list=dequant_scales_output_sbuf_list,
         )
 
 
@@ -69,7 +67,7 @@ def _perform_intermediate_static_quantization(
     bxs_tile_idx: int,
     src_proj_res_sbuf_list: list[nl.NkiTensor],
     quantized_output_sbuf_list: list[nl.NkiTensor],
-    static_input_quant_scale_sbuf: Optional[nl.NkiTensor],
+    static_input_quant_scale_sbuf: nl.NkiTensor | None,
 ):
     bxs_dim_tile = tile_info.down_proj_bxs_dim_tile
     int_dim_tile = tile_info.intermediate_dim_tile
@@ -134,11 +132,6 @@ def _perform_intermediate_mx_quantization(
     for bxs_subtile in TiledRange(current_bxs_tile, BXS_SUBTILE_SIZE):
         for int_tile in TiledRange(mlp_params.intermediate_size, int_dim_tile.tile_size):
             int_subtiles = TiledRange(int_tile, INT_SUBTILE_SIZE)
-            bf16_pattern = [
-                [INT_TILE_COUNT * BXS_SUBTILE_SIZE * INT_SUBTILE_SIZE, len(int_subtiles)],
-                [INT_SUBTILE_SIZE, bxs_subtile.size],
-                [1, INT_SUBTILE_SIZE],
-            ]
             fp8x4_pattern = [
                 [INT_TILE_COUNT * BXS_SUBTILE_SIZE, len(int_subtiles)],
                 [1, bxs_subtile.size],
@@ -147,9 +140,9 @@ def _perform_intermediate_mx_quantization(
                 dst=quantized_output_sbuf_list[bxs_subtile.index].ap(
                     fp8x4_pattern, dtype=nl.float8_e4m3fn_x4, offset=int_tile.index * BXS_SUBTILE_SIZE
                 ),
-                src=src_proj_res_sbuf_list[bxs_subtile.index].ap(
-                    bf16_pattern, offset=int_tile.index * BXS_SUBTILE_SIZE * INT_SUBTILE_SIZE
-                ),
+                src=src_proj_res_sbuf_list[bxs_subtile.index][
+                    : len(int_subtiles), int_tile.index, : bxs_subtile.size, :
+                ],
                 dst_scale=dequant_scales_output_sbuf_list[bxs_subtile.index][
                     : len(int_subtiles), int_tile.index, : bxs_subtile.size
                 ],

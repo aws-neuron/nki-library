@@ -27,6 +27,19 @@ from ..mlp_parameters import (
     override_inter_size,
 )
 
+# Heuristic thresholds for sharding on the intermediate dimension (I).
+# MX dtypes: shard on I when I exceeds the minimum and is a multiple of the given value.
+_MX_SHARD_ON_INTER_MIN_INTERMEDIATE_SIZE = 4096
+_MX_SHARD_ON_INTER_INTERMEDIATE_SIZE_MULTIPLE = 1024
+# Non-MX dtypes: shard on I when I exceeds the minimum and is a multiple of the given value.
+_SHARD_ON_INTER_MIN_INTERMEDIATE_SIZE = 2048
+_SHARD_ON_INTER_INTERMEDIATE_SIZE_MULTIPLE = 256
+# Conservative guard: do not shard on I when H or I is below these sizes.
+_SHARD_ON_INTER_MIN_HIDDEN_SIZE = 7168
+_SHARD_ON_INTER_MIN_INTERMEDIATE_SIZE_GUARD = 1024
+# Always shard on I when I is at least this size.
+_FORCE_SHARD_ON_INTER_MIN_INTERMEDIATE_SIZE = 4096
+
 
 # Calculate the type of sharding we should do given the MLP parameters
 # NOTE: Sharding on just batch * sequence length is supported through the code but is never activated.
@@ -60,26 +73,39 @@ def calculate_sharding(mlp_params: MLPParameters):
     shard_on_inter = (num_shard_workers == 2) and (bxs <= 256) and not mlpp_has_projection_bias(mlp_params)
     if mlp_params.quant_params.is_dtype_mx():
         shard_on_inter = shard_on_inter or (
-            mlp_params.intermediate_size > 4096 and mlp_params.intermediate_size % 1024 == 0
+            mlp_params.intermediate_size > _MX_SHARD_ON_INTER_MIN_INTERMEDIATE_SIZE
+            and mlp_params.intermediate_size % _MX_SHARD_ON_INTER_INTERMEDIATE_SIZE_MULTIPLE == 0
         )
     else:
         shard_on_inter = shard_on_inter or (
-            mlp_params.intermediate_size > 2048 and mlp_params.intermediate_size % 256 == 0
+            mlp_params.intermediate_size > _SHARD_ON_INTER_MIN_INTERMEDIATE_SIZE
+            and mlp_params.intermediate_size % _SHARD_ON_INTER_INTERMEDIATE_SIZE_MULTIPLE == 0
         )
     # Put some heuristics on shard on I that are conservative. There are clearly cases where the performance of sharding
     # on S is better for small sizes of S.  Those cases are where both I and H are small.
-    if mlp_params.hidden_size < 7168 or mlp_params.intermediate_size < 1024:
+    if (
+        mlp_params.hidden_size < _SHARD_ON_INTER_MIN_HIDDEN_SIZE
+        or mlp_params.intermediate_size < _SHARD_ON_INTER_MIN_INTERMEDIATE_SIZE_GUARD
+    ):
         shard_on_inter = False
 
-    if mlp_params.intermediate_size >= 4096:
+    if mlp_params.intermediate_size >= _FORCE_SHARD_ON_INTER_MIN_INTERMEDIATE_SIZE:
         shard_on_inter = True
 
     if shard_on_inter:
+        kernel_assert(
+            num_shard_workers == 2,
+            f"Intermediate-dimension sharding requires exactly 2 shard workers, got num_shard_workers={num_shard_workers}",
+        )
         sharded_dim = ShardedDim.INTERMEDIATE
-        shards = _calculate_intermediate_sharding(mlp_params, program_id, num_shard_workers)
+        shards = _calculate_intermediate_sharding(
+            mlp_params=mlp_params, program_id=program_id, num_shard_workers=num_shard_workers
+        )
     else:
         sharded_dim = ShardedDim.BATCH_X_SEQUENCE_LENGTH
-        shards = _calculate_bxs_sharding(mlp_params, program_id, num_shard_workers)
+        shards = _calculate_bxs_sharding(
+            mlp_params=mlp_params, program_id=program_id, num_shard_workers=num_shard_workers
+        )
 
     return ShardInfo(sharded_dim, shards)
 

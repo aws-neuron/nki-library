@@ -15,7 +15,7 @@
 """PyTorch reference implementation for output projection CTE kernel."""
 
 import math
-from typing import Any, Optional
+from typing import Any
 
 import nki.language as nl
 import numpy as np
@@ -154,17 +154,18 @@ def _perform_projection(
 def output_projection_cte_torch_ref(
     attention: torch.Tensor,
     weight: torch.Tensor,
-    bias: Optional[torch.Tensor] = None,
-    input_scales: Optional[torch.Tensor] = None,
-    weight_scales: Optional[torch.Tensor] = None,
+    bias: torch.Tensor | None = None,
+    input_scales: torch.Tensor | None = None,
+    weight_scales: torch.Tensor | None = None,
     quantization_type: QuantizationType = QuantizationType.NONE,
     output_dtype=torch.float32,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
     compact_weight_scales: bool = False,  # noqa: ARG001 — accepted for kernel signature parity (only used by MX-compact ref)
-    attention_layout: Optional[OProjAttentionLayout] = None,
+    attention_layout: OProjAttentionLayout | None = None,
     # Destination buffer, not an input to the arithmetic; accepted for signature parity.
     out: Any = None,  # noqa: ARG001
     out_s_offset: int = 0,
+    out_gate: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     PyTorch reference implementation of output projection for CTE.
@@ -191,6 +192,8 @@ def output_projection_cte_torch_ref(
         weight_scales (Optional[torch.Tensor]): [128, 1], Weight quantization scale (for STATIC).
         quantization_type (QuantizationType): Type of quantization (NONE, STATIC).
         dtype: Output data type.
+        out_gate (Optional[torch.Tensor]): [1, H], Optional per-output-channel gate,
+            applied as out_gate * (attention @ weight + bias).
 
     Returns:
         torch.Tensor: [B, S, H], Output tensor.
@@ -210,6 +213,7 @@ def output_projection_cte_torch_ref(
         else:
             out = attn_reshaped @ weight
         out = out + bias if bias else out
+        out = out * out_gate if out_gate else out
         return out
     """
     assert out_s_offset == 0, (  # noqa: S101
@@ -316,6 +320,9 @@ def output_projection_cte_torch_ref(
     if bias != None:
         out = out + bias.float()
 
+    if out_gate != None:
+        out = out * out_gate.float()
+
     return out.to(output_dtype)
 
 
@@ -329,10 +336,11 @@ def output_projection_cte_mx_torch_ref(
     output_dtype=None,  # noqa: ARG001 — unused (output is bf16/fp32 to match kernel)
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,  # noqa: ARG001 — accepted for framework signature parity (MX is structurally OCP)
     compact_weight_scales: bool = False,
-    attention_layout: Optional[OProjAttentionLayout] = None,  # noqa: ARG001 — accepted for kernel signature parity (MX requires BNdS)
+    attention_layout: OProjAttentionLayout | None = None,  # noqa: ARG001 — accepted for kernel signature parity (MX requires BNdS)
     # Destination buffer, not an input to the arithmetic; accepted for signature parity.
     out: Any = None,  # noqa: ARG001
     out_s_offset: int = 0,
+    out_gate=None,
 ) -> dict[str, np.ndarray]:
     """PyTorch reference for MX output projection CTE.
 
@@ -354,6 +362,7 @@ def output_projection_cte_mx_torch_ref(
         input_scales: Pre-quantized only: numpy uint8 [B, D_packed//8, S]. None for online.
         weight_scales: dense [N*D//32, H] (block-32) or compact [N*D//128, H//128] (block-128).
         compact_weight_scales: True selects FP8 + compact block-128 scales.
+        out_gate: Must be None. The kernel supports out_gate only on the float path.
 
     Returns:
         dict with "out": numpy float32 [B, S, H].
@@ -361,6 +370,7 @@ def output_projection_cte_mx_torch_ref(
     assert out_s_offset == 0, (  # noqa: S101
         "output_projection_cte_mx_torch_ref does not model out_s_offset != 0"
     )
+    assert out_gate is None, "out_gate is only supported on the float path"  # noqa: S101
     # Convert to numpy if torch tensors (torch_ref_wrapper may pass tensors)
     if isinstance(attention, torch.Tensor):
         attention = attention.numpy()

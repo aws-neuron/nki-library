@@ -22,7 +22,7 @@ Attention TKG model configuration data
 Config format: [AttnTKGConfig, AttnTKGTestParams]
 """
 
-from nkilib_src.nkilib.core.attention.attention_tkg_utils import AttnTKGConfig
+from nkilib.core.attention.attention_tkg_utils import AttnTKGConfig
 from test.integration.nkilib.core.attention.test_attention_tkg_utils import AttnTKGTestParams
 
 attention_tkg_model_configs = []

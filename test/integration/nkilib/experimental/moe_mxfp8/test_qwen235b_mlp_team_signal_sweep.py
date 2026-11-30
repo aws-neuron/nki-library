@@ -29,12 +29,12 @@ import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.mlp_mxfp8.mlp_bwd_mxfp8 import mlp_backward_mxfp8_nki
-from nkilib_src.nkilib.experimental.mlp_mxfp8.mlp_fwd_mxfp8 import mlp_forward_mxfp8_nki
-from nkilib_src.nkilib.experimental.moe_mxfp8.bwd.config import TransposeMode
-from nkilib_src.nkilib.experimental.moe_mxfp8.config_helpers import ExecutionMode
-from nkilib_src.nkilib.experimental.moe_mxfp8.fwd.config import MXFP8MOEFwdConfig
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
+from nkilib.experimental.mlp_mxfp8.mlp_bwd_mxfp8 import mlp_backward_mxfp8_nki, mlp_bwd_mxfp8_kernel
+from nkilib.experimental.mlp_mxfp8.mlp_fwd_mxfp8 import mlp_forward_mxfp8_nki, mlp_fwd_mxfp8_kernel
+from nkilib.experimental.moe_mxfp8.bwd.config import TransposeMode
+from nkilib.experimental.moe_mxfp8.config_helpers import ExecutionMode
+from nkilib.experimental.moe_mxfp8.fwd.config import MXFP8MOEFwdConfig
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
     QuantScheme,
     SwizzleMode,
     TensorDescriptor,
@@ -67,6 +67,14 @@ from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
 
 TOKENS, HIDDEN, INTERMEDIATE = 8192, 4096, 1536
 BLOCK_SIZE = TOKENS // 2
+# The config cache stores single-block times keyed by the rows each core runs, so a
+# cache sweep runs the one block whose per-core rows match a wrapper call at TOKENS.
+# The forward halves a lone block across the cores, so it runs one TOKENS block; the
+# backward runs every row on both cores, so it runs one BLOCK_SIZE block.
+CACHE_SWEEP = os.environ.get("NKILIB_MXFP8_CACHE_SWEEP") == "1"
+# (tokens, block_size) of each direction's run.
+FWD_SHAPE = (TOKENS, TOKENS) if CACHE_SWEEP else (TOKENS, BLOCK_SIZE)
+BWD_SHAPE = (BLOCK_SIZE, BLOCK_SIZE) if CACHE_SWEEP else (TOKENS, BLOCK_SIZE)
 NO_DMA_ENV = "NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE"
 PRIMARY_SWIZZLE_FIELDS = (
     "output_grad_swizzle_mode",
@@ -107,18 +115,24 @@ def _env_guard(column: str) -> None:
     assert force_pe == (column in "IJ"), f"{column} requires {NO_DMA_ENV}={'true' if column in 'IJ' else 'unset'}"
 
 
-def _record(test_manager: Orchestrator, direction: str, column: str, config_id: str, config) -> None:
+def _one_block(tokens: int) -> int:
+    return tokens
+
+
+def _record(
+    test_manager: Orchestrator, direction: str, column: str, config_id: str, config, tokens: int, block_size: int
+) -> None:
     test_manager.collector.set_kernel_params(
         {
             "model": "qwen3_235b",
             "kernel": "mlp_mxfp8",
             "direction": direction,
             "table_column": column,
-            "tokens": TOKENS,
+            "tokens": tokens,
             "hidden": HIDDEN,
             "intermediate": INTERMEDIATE,
-            "block_size": BLOCK_SIZE,
-            "num_blocks": 2,
+            "block_size": block_size,
+            "num_blocks": tokens // block_size,
             "quant_scheme": "wrapX" if column in "CD" else "1x32",
             "weight_input": "bf16" if column in "CGI" else "prequantized",
             "no_dma_transpose": column in "IJ",
@@ -146,7 +160,6 @@ def _fwd(
         down_config=tuned.down_config,
         execution_mode=ExecutionMode.MLP,
         dma_transpose_enabled=column not in "IJ",
-        use_1x32_pe_swizzle=not wrapx,
         reuse_spilled_weights=True,
         gate_up_weight_td=TensorDescriptor(
             orientation=weight_orientation if bf16_weights else TensorOrientation.K_BY_F,
@@ -161,7 +174,8 @@ def _fwd(
             disable_dma_transpose=column in "IJ",
         ),
     )
-    x, gate_up, down, _ = _inputs(TOKENS, HIDDEN, INTERMEDIATE)
+    tokens, block_size = FWD_SHAPE
+    x, gate_up, down, _ = _inputs(tokens, HIDDEN, INTERMEDIATE)
     inputs = {"hidden_states": x, "config": config}
     if bf16_weights:
         inputs["gate_up_proj_weight"] = (
@@ -183,13 +197,17 @@ def _fwd(
     def ref(**kwargs):
         kwargs["gate_up_proj_weight"] = torch.from_numpy(gate_up.astype(np.float32))
         kwargs["down_proj_weight"] = torch.from_numpy(down.astype(np.float32))
-        return _fwd_ref(**kwargs)
+        outputs = _fwd_ref(**kwargs)
+        outputs["gate_up_proj_act_checkpoint_T"] = _checkpoint(
+            kwargs["hidden_states"], kwargs["gate_up_proj_weight"], block_size
+        )
+        return outputs
 
-    _record(test_manager, "forward", column, config_id, config)
-    record_cache_candidate(test_manager, inputs)
+    _record(test_manager, "forward", column, config_id, config, tokens, block_size)
+    record_cache_candidate(test_manager, inputs, block_size=block_size)
     shapes = {
-        "output_hidden_states": ((TOKENS, HIDDEN), nl.bfloat16),
-        "gate_up_proj_act_checkpoint_T": ((TOKENS // BLOCK_SIZE, 2, BLOCK_SIZE, INTERMEDIATE), nl.bfloat16),
+        "output_hidden_states": ((tokens, HIDDEN), nl.bfloat16),
+        "gate_up_proj_act_checkpoint_T": ((tokens // block_size, 2, block_size, INTERMEDIATE), nl.bfloat16),
     }
     framework = UnitTestFramework(
         test_manager=test_manager,
@@ -230,12 +248,13 @@ def _bwd(test_manager: Orchestrator, platform_target, column: str, config_id: st
         setattr(config, field, SwizzleMode.PE)
     config.phase3_transpose_mode = TransposeMode.NC
     config.phase4_transpose_mode = TransposeMode.NC
-    x, gate_up, down, dy = _inputs(TOKENS, HIDDEN, INTERMEDIATE)
+    tokens, block_size = BWD_SHAPE
+    x, gate_up, down, dy = _inputs(tokens, HIDDEN, INTERMEDIATE)
     checkpoint = (
         _checkpoint(
             torch.from_numpy(x.astype(np.float32)),
             torch.from_numpy(gate_up.astype(np.float32)),
-            BLOCK_SIZE,
+            block_size,
         )
         .numpy()
         .astype(ml_dtypes.bfloat16)
@@ -267,10 +286,10 @@ def _bwd(test_manager: Orchestrator, platform_target, column: str, config_id: st
         kwargs["down_proj_weight"] = torch.from_numpy(down.astype(np.float32))
         return _bwd_ref(**kwargs)
 
-    _record(test_manager, "backward", column, config_id, config)
-    record_cache_candidate(test_manager, inputs, backward=True)
+    _record(test_manager, "backward", column, config_id, config, tokens, block_size)
+    record_cache_candidate(test_manager, inputs, backward=True, block_size=block_size)
     shapes = {
-        "hidden_states_grad": ((TOKENS, HIDDEN), nl.bfloat16),
+        "hidden_states_grad": ((tokens, HIDDEN), nl.bfloat16),
         "gate_up_proj_weight_grad": ((HIDDEN, 2, INTERMEDIATE), nl.bfloat16),
         "down_proj_weight_grad": ((INTERMEDIATE, HIDDEN), nl.bfloat16),
     }
@@ -296,9 +315,16 @@ def _bwd(test_manager: Orchestrator, platform_target, column: str, config_id: st
 @pytest.mark.platforms(exclude=[common_dataclasses.Platforms.TRN1, common_dataclasses.Platforms.TRN2])
 @final
 class TestQwen235BMlpTeamSignalSweep:
+    @pytest.fixture(autouse=True)
+    def _single_block_cache_sweep(self, monkeypatch):
+        # The wrappers otherwise split T into two blocks of T/2.
+        if CACHE_SWEEP:
+            monkeypatch.setattr(mlp_fwd_mxfp8_kernel, "_get_mlp_block_size", _one_block)
+            monkeypatch.setattr(mlp_bwd_mxfp8_kernel, "_get_mlp_block_size", _one_block)
+
     @pytest.mark.parametrize("config_id", ["baseline", "wide_m8", "asymmetric", "full_k_gate"])
     def test_fwd_1x32_shared_bf16_inputs(self, test_manager: Orchestrator, platform_target, monkeypatch, config_id):
-        from nkilib_src.nkilib.experimental.moe_mxfp8 import _best_config_cache
+        from nkilib.experimental.moe_mxfp8 import _best_config_cache
 
         # Each worker sweeps with isolated empty tables; the committed cache is preserved.
         monkeypatch.setattr(_best_config_cache, "_MOE_FWD_CONFIG_CACHE", {})

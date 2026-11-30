@@ -15,7 +15,6 @@
 """Utility functions and constants for MoE Block TKG kernel."""
 
 from dataclasses import dataclass
-from typing import Optional
 
 import nki.language as nl
 
@@ -24,7 +23,7 @@ from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
 
 # Constants
-_pmax = 128  # sbuf max partition dim (nl.tile_size.pmax)
+_pmax = nl.tile_size.pmax  # sbuf max partition dim
 _q_width = 4  # MX quantization block width
 _MX_SUPPORTED_DTYPES = (
     nl.float4_e2m1fn_x4,
@@ -110,12 +109,12 @@ def parse_moe_block_config(
     inp: nl.NkiTensor,
     router_weights: nl.NkiTensor,
     expert_gate_up_weights: nl.NkiTensor,
-    shared_expert_gate_w: Optional[nl.NkiTensor],
+    shared_expert_gate_w: nl.NkiTensor | None,
     top_k: int,
-    hidden_actual: Optional[int],
+    hidden_actual: int | None,
     is_all_expert: bool,
-    expert_gate_up_weights_scale: Optional[nl.NkiTensor] = None,
-    expert_gate_up_input_scale: Optional[nl.NkiTensor] = None,
+    expert_gate_up_weights_scale: nl.NkiTensor | None = None,
+    expert_gate_up_input_scale: nl.NkiTensor | None = None,
     inp_layout: MoEBlockIOLayout = MoEBlockIOLayout.B_S_H,
 ) -> tuple[MoEBlockTKGDims, QuantizationConfig, ExpertConfig]:
     """
@@ -189,14 +188,14 @@ def validate_moe_block_inputs(
     dims: MoEBlockTKGDims,
     quant_config: QuantizationConfig,
     expert_config: ExpertConfig,
-    shared_expert_gate_w: Optional[nl.NkiTensor],
-    shared_expert_up_w: Optional[nl.NkiTensor],
-    shared_expert_down_w: Optional[nl.NkiTensor],
-    hidden_act_scale_factor: Optional[float],
-    hidden_act_bias: Optional[nl.NkiTensor],
-    router_mm_dtype,
-    rank_id: Optional[nl.NkiTensor],
-    residual: Optional[nl.NkiTensor],
+    shared_expert_gate_w: nl.NkiTensor | None,
+    shared_expert_up_w: nl.NkiTensor | None,
+    shared_expert_down_w: nl.NkiTensor | None,
+    hidden_act_scale_factor: float | None,
+    hidden_act_bias: nl.NkiTensor | None,
+    router_mm_dtype: nl.DType,
+    rank_id: nl.NkiTensor | None,
+    residual: nl.NkiTensor | None,
 ):
     """
     Validate input parameters for MoE Block TKG kernel.
@@ -241,12 +240,12 @@ def validate_moe_block_inputs(
         )
         kernel_assert(
             shared_expert_gate_w.shape == shared_expert_up_w.shape,
-            "shared gate & up weight shapes must match",
+            f"shared gate & up weight shapes must match ({shared_expert_gate_w.shape=}, {shared_expert_up_w.shape=})",
         )
         kernel_assert(
             shared_expert_gate_w.shape[0] == shared_expert_down_w.shape[1]
             and shared_expert_gate_w.shape[1] == shared_expert_down_w.shape[0],
-            "shared gate/up weight and down weight shapes must match",
+            f"shared gate/up weight and down weight shapes must match ({shared_expert_gate_w.shape[0]=}, {shared_expert_down_w.shape[1]=}, {shared_expert_gate_w.shape[1]=}, {shared_expert_down_w.shape[0]=})",
         )
 
     # All-expert mode specific validation
@@ -301,7 +300,7 @@ _SBUF_USABLE_PER_PARTITION = {
 }
 
 
-def _dtype_size(dtype) -> int:
+def _dtype_size(dtype: nl.DType) -> int:
     """Return size in bytes for a given NKI dtype."""
     return _DTYPE_SIZE.get(dtype, 2)
 
@@ -312,8 +311,8 @@ def _get_tile_size(
     E_L: int,
     I: int,
     is_mx: bool,
-    input_dtype=nl.bfloat16,
-    weight_dtype=nl.bfloat16,
+    input_dtype: nl.DType = nl.bfloat16,
+    weight_dtype: nl.DType = nl.bfloat16,
     is_all_expert_static_mx: bool = False,
 ) -> int:
     """

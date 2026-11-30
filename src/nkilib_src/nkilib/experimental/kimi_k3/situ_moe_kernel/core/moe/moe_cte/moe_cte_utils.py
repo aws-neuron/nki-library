@@ -271,8 +271,7 @@ class Configs(NKIObject):
     skip_gate_proj: bool = False
     # Accumulator/checkpoint precision; None = io_dtype (default). Set fp32 to reduce bf16 error.
     accumulation_dtype: Any = None
-    # Flat quant fields. Kept flat (not on a nested QuantConfig) because the NKI
-    # parser frontend cannot read attributes off a nested NKIObject inside a kernel.
+    # Flat quant configuration fields.
     quant_activation_mode: ActivationQuantMode = ActivationQuantMode.NONE
     quant_is_per_tensor: bool = False
     is_block_quant: bool = False

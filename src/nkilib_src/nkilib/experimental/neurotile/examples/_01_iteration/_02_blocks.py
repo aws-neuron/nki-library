@@ -20,8 +20,7 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 import torch
-
-from nkilib_src.nkilib.experimental import neurotile as nt
+from nkilib.experimental import neurotile as nt
 
 TILE_P, TILE_F = 128, 128
 BLOCK_P, BLOCK_F = 2, 2

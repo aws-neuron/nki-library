@@ -297,10 +297,7 @@ class SBUFLayout(nl.NKIObject):
         ``step`` is in tile-slot units (the layout's native stride unit).
         Callers obtain it from ``advance_step(grid, dim)`` so they don't
         need to know the SBUF flat-F mapping. Runtime ``k`` (CExpr /
-        LoopVar) routes to ``set_indirect`` -- the parser would otherwise
-        choke on ``int + object`` when statically tracing the runtime
-        branch of caller dispatch (the compile-time branch never executes
-        with runtime ``k`` at runtime, but the parser checks both).
+        LoopVar) routes to ``set_indirect`` for device-side indexing.
         """
         if not isinstance(k, int):
             return self.set_indirect(IndirectKind.SCALAR, k, dim)

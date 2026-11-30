@@ -1104,7 +1104,6 @@ def _mm2_compute_chunk(scores_data, scores_scale, v_buf, tp, sm_state):
     quadrants) against the matching V fold, accumulating into this row-tile's acc.
     """
     score_free_per_band = tp.rows_per_tile
-    scale_partition_count = TC.p_max // TC.mx_group_partitions
 
     for fold_idx in range(tp.folds_per_chunk):
         v_fold = v_buf[:, fold_idx, :]
@@ -1114,7 +1113,7 @@ def _mm2_compute_chunk(scores_data, scores_scale, v_buf, tp, sm_state):
             stationary=scores_data[:, nl.ds(fold_idx * score_free_per_band, score_free_per_band)],
             moving=v_fold[:, nl.ds(0, tp.block_len)].view(nl.float8_e4m3fn_x4),
             stationary_scale=scores_scale[:, nl.ds(fold_idx * score_free_per_band, score_free_per_band)],
-            moving_scale=v_fold[nl.ds(0, scale_partition_count), nl.ds(tp.block_len, tp.block_len // 4)].view(nl.uint8),
+            moving_scale=v_fold[:, nl.ds(tp.block_len, tp.block_len // 4)].view(nl.uint8),
         )
 
 

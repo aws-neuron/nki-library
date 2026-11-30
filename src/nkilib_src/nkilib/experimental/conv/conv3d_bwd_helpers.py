@@ -14,6 +14,7 @@
 
 """conv3d_bwd building blocks: constants, geometry, enums, config/context state, and the alloc/load/store/transpose/reduce ops the compute kernels are assembled from."""
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -512,6 +513,156 @@ def _bwd_shard(ctx: Conv3dBwdCtx, allow_ci_co_shard: bool = True) -> None:
     ctx.Bp = ctx.b_hi - ctx.b_lo
     ctx.dw_has_work = ctx.Bp > 0
     ctx.reduce_across = n_prgs == 2 and not ctx.shard_ci and not ctx.shard_co
+
+
+_DXPS_MAX_PLANES = 8  # Rotating dx output planes so scatter copies overlap the store DMAs.
+
+
+def _plan_dx_pointwise_strided(cfg: Conv3dBwdConfig, fold_db: bool, free_bytes: int | None = None) -> dict | None:
+    """SBUF plan for the 1x1 stride>1 dx (_conv3d_dx_pointwise_strided) within free_bytes (default: all of SBUF); None when nothing fits.
+
+    dx is computed per unit: whole images packed side by side when spatial_out <= F_MAX, else a
+    band of output rows of one (batch, depth) plane, so every matmul's moving width is <= F_MAX
+    (rows wider than F_MAX run one row per band in F_MAX column segments). Each unit's result is
+    scattered onto the stride grid of a zeroed plane covering the unit's contiguous input extent.
+
+    Prefers, in order: all C_in tiles' transposed weights resident (dy loaded once), the largest
+    unit, double-buffered dy, then as many output planes as fit (at least two). The plan also
+    reports `live_bytes`, the working buffers dx keeps until it returns, and `db_bytes`, the db
+    partials that stay allocated after it.
+    """
+    P_MAX, F_MAX = nl.tile_size.pmax, nl.tile_size.psum_fmax
+    ds = cfg.dtype_size
+    total = nl.tile_size.total_available_sbuf_size if free_bytes == None else free_bytes
+    budget = total - _SBUF_HEADROOM
+    ci_tile, n_ci, n_co = cfg.ci_tile, cfg.n_ci, cfg.n_co
+    spatial_out = cfg.spatial_out
+    spatial_in = cfg.D * cfg.H * cfg.W
+    whole = spatial_out <= F_MAX
+    if whole:
+        n_local = div_ceil(cfg.B, cfg.n_prgs) if cfg.is_sharded else cfg.B
+        max_size = min(F_MAX // spatial_out, n_local)
+    else:
+        max_size = min(cfg.H_out, F_MAX // cfg.W_out) if cfg.W_out <= F_MAX else 1
+    build = P_MAX * ds + 2 * cfg.C_out * ds  # identity + two-slot filter staging ring (the minimum)
+    ci_grp = n_ci
+    while ci_grp >= 1:
+        n_grp = div_ceil(n_ci, ci_grp)
+        wt = ci_grp * n_co * ci_tile * ds
+        size = max_size
+        while size >= 1:
+            if whole:
+                unit_out, unit_in = size * spatial_out, size * spatial_in
+            else:
+                unit_out = size * cfg.W_out
+                unit_in = min(size * cfg.stride_h, cfg.H) * cfg.W
+            db_recv = n_co if cfg.is_sharded else 0
+            db_tmp = 1 if n_co > 1 else 0  # one co tile accumulates in the Scalar reduce registers instead
+            db = (n_co + db_recv + db_tmp + unit_out) * _ACC_DTYPE_SIZE if fold_db else 0  # db_part/recv/tmp/scr
+            fixed = wt + db
+            # One group builds its weights before the streaming buffers exist; more groups rebuild alongside them.
+            if fixed + build <= budget:
+                for n_dy in (2, 1):
+                    left = budget - fixed - n_dy * n_co * unit_out * ds - (build if n_grp > 1 else 0)
+                    n_plane = min(_DXPS_MAX_PLANES, left // (unit_in * ds))
+                    if n_plane >= 2:
+                        # A lone group stages every ci tile's filter rows at once so the weight
+                        # build is not serialized behind the ring; otherwise use a two-slot ring.
+                        all_stage = P_MAX * ds + ci_grp * cfg.C_out * ds
+                        n_stage = ci_grp if n_grp == 1 and fixed + all_stage <= budget else min(2, ci_grp)
+                        live = (
+                            ci_grp * n_co * align_to(ci_tile * ds, _SBUF_ALIGN)  # transposed weights
+                            + n_dy * n_co * unit_out * ds  # dy
+                            + n_plane * unit_in * ds  # output planes
+                            + ((db_tmp + unit_out) * _ACC_DTYPE_SIZE if fold_db else 0)  # db_tmp + db_scr
+                        )
+                        return {
+                            "whole": whole,
+                            "size": size,
+                            "unit_out": unit_out,
+                            "unit_in": unit_in,
+                            "ci_grp": ci_grp,
+                            "n_dy": n_dy,
+                            "n_plane": n_plane,
+                            "n_stage": n_stage,
+                            "live_bytes": live,
+                            "db_bytes": (n_co + db_recv) * _ACC_DTYPE_SIZE if fold_db else 0,
+                        }
+            size -= 1
+        ci_grp = ci_grp // 2 if ci_grp > 1 else 0
+    return None
+
+
+_DW_PW_TP_BANKS = 4  # PSUM banks the staged 1x1 dw keeps for PE transposes; the rest hold accumulators.
+
+
+def _dw_pointwise_staged(cfg: Conv3dBwdConfig) -> bool:
+    """True when the 1x1 dw stages x channel-major (strided subsampling or batch packing), i.e. runs _conv3d_dw_pointwise_strided."""
+    packable = cfg.spatial_out < nl.tile_size.pmax and cfg.B > 1
+    return cfg.stride != (1, 1, 1) or packable
+
+
+def _dw_pw_blocks(cfg: Conv3dBwdConfig) -> tuple[list, list]:
+    """This core's (ci tile, co block) dw blocks, and those blocks grouped to fit the accumulator banks."""
+    all_blocks = [(i, c) for i in range(cfg.n_ci) for c in range(cfg.n_cb)]
+    my_blocks = all_blocks[cfg.prg_id :: cfg.n_prgs] if cfg.is_sharded else all_blocks
+    n_acc = _NUM_PSUM_BANKS - _DW_PW_TP_BANKS
+    return my_blocks, [my_blocks[g : g + n_acc] for g in range(0, len(my_blocks), n_acc)]
+
+
+def _plan_dw_pointwise_strided(cfg: Conv3dBwdConfig, free_bytes: int) -> dict | None:
+    """SBUF plan for the staged 1x1 dw (_conv3d_dw_pointwise_strided) within free_bytes; None when nothing fits.
+
+    Packed (spatial_out < P_MAX, B > 1): whole images staged in groups of `size` batches; the
+    transposed dy is shared across accumulator groups only when one group holds every batch.
+    Banded (otherwise): x staged one slab at a time, a whole image when it fits, else `size` output
+    rows of one (batch, depth) plane, rounded so a band is a whole number of 128-position steps
+    where possible. Both prefer the largest slab; a whole-batch / whole-image slab is the
+    unbanded schedule.
+    """
+    P_MAX = nl.tile_size.pmax
+    ds = cfg.dtype_size
+    budget = free_bytes - _SBUF_HEADROOM
+    spatial_out = cfg.spatial_out
+    spatial_in = cfg.D * cfg.H * cfg.W
+    ci_tile, n_ci = cfg.ci_tile, cfg.n_ci
+    co_blk = cfg.co_blk
+    n_csub = div_ceil(co_blk, P_MAX)
+    my_blocks, block_groups = _dw_pw_blocks(cfg)
+    ncb_local = len({c for _, c in my_blocks})
+    grp_ci_max = max([len({i for i, _ in g}) for g in block_groups] + [1])
+    xt_b = align_to(ci_tile * ds, _SBUF_ALIGN)
+    dyt_b = align_to(co_blk * ds, _SBUF_ALIGN)
+    common = P_MAX * ds + co_blk * ds  # identity + result
+    if spatial_out < P_MAX and cfg.B > 1:
+        size = cfg.B
+        while size >= 1:
+            G = size * spatial_out
+            n_steps = div_ceil(G, P_MAX)
+            total = (
+                common
+                + n_ci * size * spatial_in * ds  # x_plane
+                + n_ci * G * ds  # x_stage
+                + ncb_local * n_csub * G * ds  # dy_pack
+                + n_steps * ncb_local * dyt_b  # transposed dy
+                + n_steps * grp_ci_max * xt_b  # transposed x for one accumulator group
+            )
+            if total <= budget:
+                return {"pack": True, "size": size}
+            size -= 1
+        return None
+    PP = cfg.degree("operands", 2)
+    fixed = common + PP * n_ci * xt_b + PP * ncb_local * dyt_b
+    if fixed + n_ci * (spatial_in + spatial_out) * ds <= budget:
+        return {"pack": False, "size": 0}  # whole image
+    row_bytes = n_ci * (cfg.stride_h * cfg.W + cfg.W_out) * ds
+    rows = min(cfg.H_out, (budget - fixed) // row_bytes) if budget > fixed else 0
+    if rows < 1:
+        return None
+    step_rows = P_MAX // math.gcd(cfg.W_out, P_MAX)  # rows per whole number of 128-position steps
+    if rows >= step_rows:
+        rows = rows - rows % step_rows
+    return {"pack": False, "size": rows}
 
 
 _DW_SPATIAL_TILE = 8 * 1024

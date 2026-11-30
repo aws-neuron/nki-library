@@ -28,7 +28,7 @@ Python and runs under the simulator with no device kernel or marker.
 from typing import Protocol
 
 import pytest
-from nkilib_src.nkilib.core.utils.lnc_subscriptable import (
+from nkilib.core.utils.lnc_subscriptable import (
     LncSubscriptable,
     _compare_docstrings,
     _extract_var_docstring,

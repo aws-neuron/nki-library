@@ -16,8 +16,8 @@
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.subkernels.indexed_flatten import indexed_flatten
-from nkilib_src.nkilib.core.subkernels.indexed_flatten_torch import indexed_flatten_torch_ref
+from nkilib.core.subkernels.indexed_flatten import indexed_flatten
+from nkilib.core.subkernels.indexed_flatten_torch import indexed_flatten_torch_ref
 
 from test.utils.common_dataclasses import CompilerArgs, Platforms
 from test.utils.pytest_parametrize import pytest_parametrize
@@ -118,12 +118,12 @@ BOUNDARY_STRADDLE_TEST_PARAMS = [
     # LNC2 oob_mode.skip dropped the ENTIRE straddling tile, losing that expert's in-bounds
     # blocks; the kernel now over-allocates internally so the in-bounds blocks survive.
     # partitions_per_row = T//f_len = 16 here; earlier experts fit, only the last straddles.
-    (1, 2048, 3, 128, [2048, 2048, 200]),
+    pytest.param(1, 2048, 3, 128, [2048, 2048, 200], marks=pytest.mark.fast),
     (2, 2048, 3, 128, [2048, 2048, 200]),
     (1, 2048, 4, 128, [2048, 2048, 2048, 128]),
-    (2, 2048, 4, 128, [2048, 2048, 2048, 128]),
-    (1, 4096, 2, 128, [4096, 256]),
-    (2, 4096, 2, 128, [4096, 256]),
+    pytest.param(2, 2048, 4, 128, [2048, 2048, 2048, 128], marks=pytest.mark.fast),
+    pytest.param(1, 4096, 2, 128, [4096, 256], marks=pytest.mark.fast),
+    pytest.param(2, 4096, 2, 128, [4096, 256], marks=pytest.mark.fast),
 ]
 # fmt: on
 
@@ -273,7 +273,6 @@ class TestIndexedFlattenKernel:
 
         self._run_test(test_manager, platform_target, lnc_degree, input_generator)
 
-    @pytest.mark.fast
     @pytest_parametrize(BOUNDARY_STRADDLE_PARAM_NAMES, BOUNDARY_STRADDLE_TEST_PARAMS, abbrevs=_LNC_ABBREVS)
     def test_indexed_flatten_boundary_straddle(
         self,

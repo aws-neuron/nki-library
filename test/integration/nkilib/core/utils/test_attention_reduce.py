@@ -29,12 +29,12 @@ import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.core.utils.attention_reduce import (
+from nkilib.core.utils.attention_reduce import (
     _MAX_FREE_TILES,
     normalize_one_batch,
     reduce_one_batch,
 )
-from nkilib_src.nkilib.core.utils.modular_allocator import ModularAllocator
+from nkilib.core.utils.modular_allocator import ModularAllocator
 
 from test.utils.common_dataclasses import CompilerArgs
 from test.utils.pytest_parametrize import pytest_parametrize

@@ -20,7 +20,7 @@ import ml_dtypes
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.experimental.deepseek_v32.deepseek_v3_router import (
+from nkilib.experimental.deepseek_v32.deepseek_v3_router import (
     RouterOutputs,
     deepseek_v3_router,
     deepseek_v3_router_torch_ref,

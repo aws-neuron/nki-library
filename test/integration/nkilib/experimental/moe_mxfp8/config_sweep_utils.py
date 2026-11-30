@@ -25,36 +25,37 @@ from tempfile import NamedTemporaryFile
 from types import SimpleNamespace
 
 import nki.language as nl
-from nkilib_src.nkilib.core.utils.kernel_assert import kernel_assert
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import MatmulMxfp8KernelConfig
-from nkilib_src.nkilib.experimental.moe.bwd.moe_bwd_parameters import (
+from nkilib.core.utils.kernel_assert import kernel_assert
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import MatmulMxfp8KernelConfig
+from nkilib.experimental.moe.bwd.moe_bwd_parameters import (
     ActFnType,
     AffinityOption,
     ClampLimits,
     ShardOption,
     SkipMode,
 )
-from nkilib_src.nkilib.experimental.moe_mxfp8 import _best_config_cache
-from nkilib_src.nkilib.experimental.moe_mxfp8._best_config_cache import CachedConfig
-from nkilib_src.nkilib.experimental.moe_mxfp8._config_cache import (
+from nkilib.experimental.moe_mxfp8 import _best_config_cache
+from nkilib.experimental.moe_mxfp8._best_config_cache import CachedConfig
+from nkilib.experimental.moe_mxfp8._config_cache import (
     get_cached_moe_bwd_config,
     get_cached_moe_fwd_config,
 )
-from nkilib_src.nkilib.experimental.moe_mxfp8._config_codec import _CONFIG_TYPES, decode_config
-from nkilib_src.nkilib.experimental.moe_mxfp8._config_helpers import (
+from nkilib.experimental.moe_mxfp8._config_codec import _CONFIG_TYPES, decode_config
+from nkilib.experimental.moe_mxfp8._config_helpers import (
     MoEConfigKey,
     MoEInputShape,
     WeightOrientation,
     copy_config,
+    fwd_rows_per_core,
     input_shape_from_tensors,
     make_moe_config_key,
 )
-from nkilib_src.nkilib.experimental.moe_mxfp8.bwd.blockwise_mm_backward_mxfp8 import _resolve_phase_configs
-from nkilib_src.nkilib.experimental.moe_mxfp8.bwd.config import MXFP8MOEBwdConfig, TransposeMode
-from nkilib_src.nkilib.experimental.moe_mxfp8.config_helpers import ExecutionMode
-from nkilib_src.nkilib.experimental.moe_mxfp8.fwd.config import MXFP8MOEFwdConfig, _auto_generate_moe_fwd_configs
-from nkilib_src.nkilib.experimental.moe_mxfp8.moe_mxfp8_checkpoint_config import MXFP8MOECheckpointConfig
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
+from nkilib.experimental.moe_mxfp8.bwd.blockwise_mm_backward_mxfp8 import _resolve_phase_configs
+from nkilib.experimental.moe_mxfp8.bwd.config import MXFP8MOEBwdConfig, TransposeMode
+from nkilib.experimental.moe_mxfp8.config_helpers import ExecutionMode
+from nkilib.experimental.moe_mxfp8.fwd.config import MXFP8MOEFwdConfig, _auto_generate_moe_fwd_configs
+from nkilib.experimental.moe_mxfp8.moe_mxfp8_checkpoint_config import MXFP8MOECheckpointConfig
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
     BlockDescriptor,
     LncShardingMode,
     LoopOrder,
@@ -161,6 +162,11 @@ def read_config_literal(source, constants=None, *, allow_positional=False):
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
             if type(node.operand.value) in (int, float):
                 return -node.operand.value
+        # Committed feature ratios may be written as constant fractions, e.g. ``1 / 3``.
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            numerator, denominator = read(node.left), read(node.right)
+            if type(numerator) in (int, float) and type(denominator) in (int, float) and denominator != 0:
+                return numerator / denominator
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             if node.value.id == "nl" and node.attr in _DTYPES:
                 return _DTYPES[node.attr]
@@ -195,9 +201,10 @@ def cache_lookup_config(key, cached_config, backward=False):
         if backward
         else ("gate_up_config", "down_config")
     )
+    # A non-default (WRAPX) scheme is only expressible through the phase configs.
     for name in phases:
         phase = getattr(config, name)
-        if not phase.enable_scale_packing or (backward and key.quant_scheme == QuantScheme.WRAPX):
+        if not phase.enable_scale_packing or key.quant_scheme != QuantScheme._1x32:
             phase.M, phase.K, phase.N = 0, 0, 0
             phase.lnc_sharding = LncShardingMode.AUTO
             for field_name in (
@@ -216,8 +223,15 @@ def cache_lookup_config(key, cached_config, backward=False):
     return config
 
 
-def record_cache_candidate(test_manager, inputs, backward=False):
-    """Prepare exact configs for sweep recording or populated-cache validation."""
+def record_cache_candidate(test_manager, inputs, backward=False, block_size=None):
+    """Prepare exact configs for sweep recording or populated-cache validation.
+
+    Sweeps must time a single block (T == block_size), and the entry's time is that of
+    one block. The key holds the rows each core runs for it: the forward halves a lone
+    block across the cores, while the backward runs all of it on both. ``block_size``
+    names the block an MLP wrapper runs; it defaults to the kernel input, or T/2 for
+    an MLP wrapper.
+    """
     sweep = os.environ.get("NKILIB_MXFP8_CACHE_SWEEP") == "1"
     validate = os.environ.get("NKILIB_MXFP8_CACHE_VALIDATE") == "1"
     if not sweep and not validate:
@@ -239,14 +253,17 @@ def record_cache_candidate(test_manager, inputs, backward=False):
         shape = (1, *tensor.shape) if mlp and weight else tensor.shape
         return SimpleNamespace(shape=shape)
 
+    tokens = inputs["hidden_states"].shape[0]
+    if block_size is None:
+        block_size = tokens // 2 if mlp else inputs.get("block_size", 4096)
+    if sweep and tokens != block_size:
+        raise ValueError(f"Cache sweeps must time a single block: T={tokens} must equal block_size={block_size}")
+    rows_per_core = block_size if backward else fwd_rows_per_core(block_size, block_size, -(-tokens // block_size))
     shape = input_shape_from_tensors(
-        shape_fact("hidden_states"),
         shape_fact("gate_up_proj_weight", weight=True),
         shape_fact("down_proj_weight", weight=True),
-        inputs["hidden_states"].shape[0] // 2 if mlp else inputs.get("block_size", 4096),
+        rows_per_core,
         config.execution_mode,
-        shape_fact("token_position_to_id"),
-        shape_fact("block_to_expert"),
         shape_fact("gate_up_weight_scales", weight=True),
         shape_fact("down_weight_scales", weight=True),
         shape_fact("num_valid_tokens"),
@@ -265,8 +282,7 @@ def record_cache_candidate(test_manager, inputs, backward=False):
             raise ValueError("The populated entry conflicts with its validation presets")
         direction = "bwd" if backward else "fwd"
         module = import_module(
-            f"nkilib_src.nkilib.experimental.moe_mxfp8.{direction}.blockwise_mm_"
-            f"{'backward' if backward else 'forward'}_mxfp8"
+            f"nkilib.experimental.moe_mxfp8.{direction}.blockwise_mm_{'backward' if backward else 'forward'}_mxfp8"
         )
 
         def checked_reader(key, user_config):
@@ -281,7 +297,7 @@ def record_cache_candidate(test_manager, inputs, backward=False):
         test_manager.collector.set_kernel_params(params)
         return inputs
     H = inputs["hidden_states"].shape[1]
-    B = shape.block_size
+    B = block_size
     if backward:
         I = inputs["gate_up_proj_act_checkpoint_T"].shape[-1]
         _resolve_phase_configs(
@@ -308,15 +324,16 @@ def record_cache_candidate(test_manager, inputs, backward=False):
             I = shape.down_weight_shape[-1]
         else:
             I = shape.down_weight_shape[-2]
+        # Phase defaults take key.quant_scheme.
         _auto_generate_moe_fwd_configs(config, B, H, I)
-        config.gate_up_config.quant_scheme = key.quant_scheme
-        config.down_config.quant_scheme = key.quant_scheme
     inputs["config"] = config
     params = dict(test_manager.collector.get_kernel_params())
     params["cache_candidate"] = {
         "direction": "backward" if backward else "forward",
         "key": config_literal(key),
         "config": config_literal(config),
+        "tokens": tokens,
+        "block_size": block_size,
     }
     test_manager.collector.set_kernel_params(params)
     return inputs
@@ -364,6 +381,8 @@ def select_cache_updates(records, forward_cache, backward_cache):
             raise ValueError("Cache key or config has the wrong type for this pass")
         if make_moe_config_key(key.input_shape, key.weight_dtype, config, backward) != key:
             raise ValueError("Measured config does not match its cache key")
+        if candidate.get("tokens") is None or candidate.get("tokens") != candidate.get("block_size"):
+            raise ValueError("Cache measurements must come from single-block runs (T == block_size)")
         phases = (
             (config.phase1_config, config.phase2_config, config.phase3_config, config.phase4_config)
             if backward
@@ -387,6 +406,14 @@ def select_cache_updates(records, forward_cache, backward_cache):
             for phase in phases
         ):
             raise ValueError("Measured cache configs must contain complete phase configs")
+        if not backward:
+            # The forward resolves its phases without the matmul cache, so an unset ratio ran
+            # disabled; store 0.0 so a later lookup cannot fill in a different ratio.
+            config = copy_config(config)
+            for phase in (config.gate_up_config, config.down_config):
+                for name in ("psum_copy_in_ratio", "strided_copy_swizzle_1x32_ratio"):
+                    if getattr(phase, name) is None:
+                        setattr(phase, name, 0.0)
         table = tables[direction]
         previous = table.get(key)
         if previous is not None and (

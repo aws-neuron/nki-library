@@ -21,9 +21,9 @@ import nki
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.moe_block.moe_block_tkg import moe_block_tkg as moe_block_tkg_kernel
-from nkilib_src.nkilib.core.moe_block.moe_block_tkg_torch import moe_block_tkg_torch_ref
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.moe_block.moe_block_tkg import moe_block_tkg as moe_block_tkg_kernel
+from nkilib.core.moe_block.moe_block_tkg_torch import moe_block_tkg_torch_ref
+from nkilib.core.utils.common_types import (
     ActFnType,
     ExpertAffinityScaleMode,
     MoEBlockIOLayout,
@@ -56,6 +56,7 @@ from test.utils.common_dataclasses import (
     prepare_model_parametrize,
 )
 from test.utils.metrics_collector import IMetricsCollector
+from test.utils.negative_test_helpers import assert_negative_test_case
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
 from test.utils.test_orchestrator import Orchestrator
 from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
@@ -152,8 +153,8 @@ def mx_moe_block_tkg_wrapper(
     expert_down_input_scale=None,
     is_all_expert_dynamic=False,
     block_size=None,
-    inp_layout=None,
-    outp_layout=None,
+    inp_layout=MoEBlockIOLayout.B_S_H,
+    outp_layout=MoEBlockIOLayout.B_S_H,
 ):
     """Wrapper that bitcasts unsigned integer weights to MX x4 dtype before calling the kernel.
 
@@ -204,6 +205,8 @@ def mx_moe_block_tkg_wrapper(
         expert_down_input_scale=expert_down_input_scale,
         is_all_expert_dynamic=is_all_expert_dynamic,
         block_size=block_size,
+        inp_layout=inp_layout,
+        outp_layout=outp_layout,
     )
 
 
@@ -533,12 +536,17 @@ MANUAL_PARAMS = [
     [2,     False,          1,      1,          3072,       None,           192,            128,                128,                4,          RouterActFnType.SOFTMAX,    ActFnType.Swish,    ExpertAffinityScaleMode.POST_SCALE,     nl.float16,             nl.float16,     False,              True,       True,       False,              False,              True,                   nl.float16, QuantizationType.NONE],
     [2,     False,          1,      1,          3072,       None,           576,            128,                128,                4,          RouterActFnType.SOFTMAX,    ActFnType.Swish,    ExpertAffinityScaleMode.POST_SCALE,     nl.float16,             nl.float16,     False,              True,       True,       False,              False,              True,                   nl.float16, QuantizationType.NONE],
     [2,     False,          1,      4,          3072,       2880,           192,            128,                128,                4,          RouterActFnType.SOFTMAX,    ActFnType.Swish,    ExpertAffinityScaleMode.POST_SCALE,     nl.float16,             nl.float16,     False,              True,       True,       False,              False,              True,                   nl.float16, QuantizationType.NONE],
-    pytest.param(2,     False,          1,      5,          3072,       None,           128,            128,                128,                4,          RouterActFnType.SOFTMAX,    ActFnType.Swish,    ExpertAffinityScaleMode.POST_SCALE,     nl.float16,             nl.float16,     False,              True,       True,       False,              False,              True,                   nl.float16, QuantizationType.NONE, marks=pytest.mark.fast),
+    [2,     False,          1,      5,          3072,       None,           128,            128,                128,                4,          RouterActFnType.SOFTMAX,    ActFnType.Swish,    ExpertAffinityScaleMode.POST_SCALE,     nl.float16,             nl.float16,     False,              True,       True,       False,              False,              True,                   nl.float16, QuantizationType.NONE],
     [2,     False,          4,      1,          3072,       2880,           192,            128,                128,                4,          RouterActFnType.SOFTMAX,    ActFnType.Swish,    ExpertAffinityScaleMode.POST_SCALE,     nl.float16,             nl.float16,     False,              True,       True,       False,              False,              True,                   nl.float16, QuantizationType.NONE],
     [2,     False,          8,      1,          3072,       None,           128,            128,                128,                4,          RouterActFnType.SOFTMAX,    ActFnType.Swish,    ExpertAffinityScaleMode.POST_SCALE,     nl.float16,             nl.float16,     False,              True,       True,       False,              False,              True,                   nl.float16, QuantizationType.NONE],
     [2,     False,          16,     1,          3072,       2880,           128,            128,                128,                4,          RouterActFnType.SOFTMAX,    ActFnType.Swish,    ExpertAffinityScaleMode.POST_SCALE,     nl.float16,             nl.float16,     False,              True,       True,       False,              False,              True,                   nl.float16, QuantizationType.NONE],
-    [2,     False,          19,     1,          3072,       None,           128,            128,                128,                4,          RouterActFnType.SOFTMAX,    ActFnType.Swish,    ExpertAffinityScaleMode.POST_SCALE,     nl.float16,             nl.float16,     False,              True,       True,       False,              False,              True,                   nl.float16, QuantizationType.NONE],
-    pytest.param(2,     False,          32,     1,          3072,       None,           128,            128,                128,                4,          RouterActFnType.SOFTMAX,    ActFnType.Swish,    ExpertAffinityScaleMode.POST_SCALE,     nl.float16,             nl.float16,     False,              True,       True,       False,              False,              True,                   nl.float16, QuantizationType.NONE, marks=pytest.mark.fast),
+    pytest.param(2,     False,          19,     1,          3072,       None,           128,            128,                128,                4,          RouterActFnType.SOFTMAX,    ActFnType.Swish,    ExpertAffinityScaleMode.POST_SCALE,     nl.float16,             nl.float16,     False,              True,       True,       False,              False,              True,                   nl.float16, QuantizationType.NONE, marks=[
+        pytest.mark.fast,
+        pytest.mark.keep_fast(
+            reason="only fast row that compiles the T > 16 dma_transpose path of gather_expert_affinities"
+        ),
+    ]),
+    [2,     False,          32,     1,          3072,       None,           128,            128,                128,                4,          RouterActFnType.SOFTMAX,    ActFnType.Swish,    ExpertAffinityScaleMode.POST_SCALE,     nl.float16,             nl.float16,     False,              True,       True,       False,              False,              True,                   nl.float16, QuantizationType.NONE],
     [2,     False,          38,     1,          3072,       None,           128,            128,                128,                4,          RouterActFnType.SOFTMAX,    ActFnType.Swish,    ExpertAffinityScaleMode.POST_SCALE,     nl.float16,             nl.float16,     False,              True,       True,       False,              False,              True,                   nl.float16, QuantizationType.NONE],
     [2,     False,          120,     1,         3072,       None,           128,            128,                128,                4,          RouterActFnType.SOFTMAX,    ActFnType.Swish,    ExpertAffinityScaleMode.POST_SCALE,     nl.float16,             nl.float16,     False,              True,       True,       False,              False,              True,                   nl.float16, QuantizationType.NONE],
     # Qwen3 235B
@@ -1264,6 +1272,51 @@ class TestMoEBlockTkgKernel:
             outp_layout=outp_layout,
             is_static=is_static,
         )
+
+    @pytest.mark.fast
+    @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+    @pytest.mark.parametrize("is_all_expert", [False, True])
+    def test_moe_block_mx_transposed_out_rejected(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+        is_all_expert,
+    ):
+        """MX weights with outp_layout=_128_Nprgs_Hfree_T are rejected for selective and all-expert MoE."""
+        with assert_negative_test_case(
+            True, expected_validation_error="outp_layout=_128_Nprgs_Hfree_T not supported with MX quantization"
+        ):
+            self._run_moe_block_test(
+                test_manager=test_manager,
+                collector=collector,
+                lnc=2,
+                is_all_expert=is_all_expert,
+                batch=1,
+                seqlen=1,
+                hidden=3072,
+                hidden_actual=None,
+                intermediate=384,
+                num_global_experts=8 if not is_all_expert else 128,
+                num_local_experts=8,
+                top_k=4,
+                router_fn=RouterActFnType.SOFTMAX,
+                hidden_act_fn=ActFnType.SiLU,
+                expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+                moe_weight_dtype=nl.float4_e2m1fn_x4,
+                input_dtype=nl.bfloat16,
+                has_shared_expert=False,
+                has_bias=False,
+                has_clamp=False,
+                router_act_first=True,
+                norm_topk_prob=True,
+                skip_router_logits=False,
+                router_mm_dtype=nl.bfloat16,
+                platform_target=platform_target,
+                inp_layout=MoEBlockIOLayout.B_S_H,
+                outp_layout=MoEBlockIOLayout._128_Nprgs_Hfree_T,
+                is_static=False,
+            )
 
 
 # MODEL TESTING ENTRY POINT

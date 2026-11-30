@@ -22,7 +22,7 @@ from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil, reduce
 from ..utils.tiled_range import TiledRange
 
-P_MAX = 128  # Partition dimension max (nl.tile_size.pmax returns non-int, compiler requires Python int for shapes)
+P_MAX = 128  # Partition dimension max (nl.tile_size.pmax)
 F_TILE_SIZE = 2048
 
 # tensor_scalar_cumulative rejects int32/uint32 src dtypes (ISA limitation), so
@@ -108,7 +108,6 @@ def cumsum(x: nl.NkiTensor, axis: int = -1) -> nl.NkiTensor:
     # the concrete input dtype, so the branch folds away at compile.
     use_tscr = x.dtype not in _TSCR_DISALLOWED_DTYPES
 
-    # Process partition tiles
     for p_tile in TiledRange(outer_dim, P_MAX):
         # Initialize carry for this partition tile
         # Note: float32 used for numerical stability; the scan auto-casts to float32 internally
@@ -127,7 +126,6 @@ def cumsum(x: nl.NkiTensor, axis: int = -1) -> nl.NkiTensor:
             f_end = min(f_start + F_TILE_SIZE, last_dim)
             f_size = f_end - f_start
 
-            # Load input tile to SBUF
             data_sb = nl.ndarray((P_MAX, F_TILE_SIZE), dtype=x.dtype, buffer=nl.sbuf)
             nisa.dma_copy(
                 dst=data_sb[0 : p_tile.size, 0:f_size],
@@ -158,7 +156,6 @@ def cumsum(x: nl.NkiTensor, axis: int = -1) -> nl.NkiTensor:
                     op1=nl.add,
                 )
 
-            # Store result to HBM
             nisa.dma_copy(
                 dst=y_2d[p_tile.start_offset : p_tile.start_offset + p_tile.size, f_start:f_end],
                 src=result_sb[0 : p_tile.size, 0:f_size],

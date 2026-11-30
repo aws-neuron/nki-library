@@ -18,14 +18,14 @@ from typing import NotRequired, TypedDict
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.moe.moe_tkg.moe_tkg import moe_tkg as moe_tkg_core
-from nkilib_src.nkilib.core.moe.moe_tkg.moe_tkg_torch import moe_tkg_torch_ref
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.moe.moe_tkg.moe_tkg import moe_tkg as moe_tkg_core
+from nkilib.core.moe.moe_tkg.moe_tkg_torch import moe_tkg_torch_ref
+from nkilib.core.utils.common_types import (
     ActFnType,
     ExpertAffinityScaleMode,
     QuantizationType,
 )
-from nkilib_src.nkilib.experimental.moe.moe_tkg.moe_tkg import moe_tkg as moe_tkg_primitives
+from nkilib.experimental.moe.moe_tkg.moe_tkg import moe_tkg as moe_tkg_primitives
 
 from test.integration.nkilib.core.moe.moe_tkg.test_moe_tkg_utils import build_moe_tkg, get_expert_affinity_dtype
 from test.integration.nkilib.core.moe.moe_tkg.test_moe_tkg_wrapper import moe_tkg_sbuf_io_wrapper

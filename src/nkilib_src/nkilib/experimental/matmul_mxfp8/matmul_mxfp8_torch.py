@@ -22,7 +22,9 @@ import neuron_dtypes as dtype
 import numpy as np
 
 from ...core.utils.mx_torch_common import nc_matmul_mx_golden, quantize_to_mx
+from ..mxfp_utils.mxfp8_utils._prequant_logical_layout import _logical_layout_of
 from ..mxfp_utils.mxfp8_utils.common_dataclasses import TensorOrientation
+from ..quantize_mxfp8.quantize_mxfp8_torch import _logical_to_swizzled_1x32
 from ..quantize_mxfp8.quantize_mxfp8_torch import interleave_tensor as quantize_interleave_tensor
 from .matmul_mxfp8_constants import QuantScheme
 
@@ -189,8 +191,15 @@ def matmul_mxfp8_torch_ref(
                 lhs_sw = swizzle(lhs.T.copy())
             a_data, a_scale = quantize_to_mx(lhs_sw, compute_dtype_x4)
         else:
-            # Pre-quantized: data may be non-x4 dtype, view as x4
+            # Pre-quantized: data may be non-x4 dtype, view as x4.
             a_data = lhs
+            is_logical, is_k_by_f = (
+                _logical_layout_of(a_data.shape, lhs_scales.shape)
+                if a_data.ndim == 2 and lhs_scales.ndim == 2
+                else (False, False)
+            )
+            if is_logical:
+                a_data, lhs_scales = _logical_to_swizzled_1x32(a_data, lhs_scales, is_k_by_f)
             if str(a_data.dtype) != str(compute_dtype_x4):
                 a_data = a_data.view(compute_dtype_x4)
             # HBM scales are dense [K // 32, F], the layout the golden consumes.
@@ -206,6 +215,13 @@ def matmul_mxfp8_torch_ref(
             b_data, b_scale = quantize_to_mx(rhs_sw, compute_dtype_x4)
         else:
             b_data = rhs
+            is_logical, is_k_by_f = (
+                _logical_layout_of(b_data.shape, rhs_scales.shape)
+                if b_data.ndim == 2 and rhs_scales.ndim == 2
+                else (False, False)
+            )
+            if is_logical:
+                b_data, rhs_scales = _logical_to_swizzled_1x32(b_data, rhs_scales, is_k_by_f)
             if str(b_data.dtype) != str(compute_dtype_x4):
                 b_data = b_data.view(compute_dtype_x4)
             # HBM scales are dense [K // 32, F], the layout the golden consumes.

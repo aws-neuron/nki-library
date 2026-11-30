@@ -20,8 +20,8 @@ import ml_dtypes
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.attention_mxfp8.attention_mxfp8_tkg import attention_mxfp8_tkg
-from nkilib_src.nkilib.experimental.attention_mxfp8.attention_mxfp8_tkg_torch import attention_mxfp8_tkg_torch_ref
+from nkilib.experimental.attention_mxfp8.attention_mxfp8_tkg import attention_mxfp8_tkg
+from nkilib.experimental.attention_mxfp8.attention_mxfp8_tkg_torch import attention_mxfp8_tkg_torch_ref
 
 from test.integration.nkilib.experimental.attention_mxfp8.mxfp8_attention_utils import (
     quantize_kv_cache_block,
@@ -75,9 +75,15 @@ class Mxfp8AttnTkgTestConfig:
 
 TEST_CONFIGS = [
     # Full pos_id sweep on the sharded path (bs=1, lnc=2)
-    pytest.param(Mxfp8AttnTkgTestConfig(pos_id=2048), marks=pytest.mark.fast),
+    Mxfp8AttnTkgTestConfig(pos_id=2048),
     # Not chunk-aligned: exercises the partial-chunk mask copy (clamped length + memset)
-    pytest.param(Mxfp8AttnTkgTestConfig(pos_id=3000), marks=pytest.mark.fast),
+    pytest.param(
+        Mxfp8AttnTkgTestConfig(pos_id=3000),
+        marks=[
+            pytest.mark.fast,
+            pytest.mark.keep_fast(reason="only fast row whose pos_id ends mid-fold (clamped-length mask copy)"),
+        ],
+    ),
     Mxfp8AttnTkgTestConfig(pos_id=8192),
     Mxfp8AttnTkgTestConfig(pos_id=65536),
     Mxfp8AttnTkgTestConfig(pos_id=131072),
@@ -94,11 +100,17 @@ TEST_CONFIGS = [
     # Speculative decoding: q_head=32, s_active=2 (band_p=64, reuses the q_head=64 geometry)
     Mxfp8AttnTkgTestConfig(pos_id=131072, q_head=32, s_active=2),
     # Speculative decoding: band_p=128 (single Q variant, no cross-band packing)
-    pytest.param(Mxfp8AttnTkgTestConfig(pos_id=2048, q_head=32, s_active=4), marks=pytest.mark.fast),
+    Mxfp8AttnTkgTestConfig(pos_id=2048, q_head=32, s_active=4),
     Mxfp8AttnTkgTestConfig(pos_id=131072, q_head=32, s_active=4),
     Mxfp8AttnTkgTestConfig(pos_id=131072, q_head=64, s_active=2),
     # Speculative decoding: band_p>128 (row-tiled query rows)
-    pytest.param(Mxfp8AttnTkgTestConfig(pos_id=2048, q_head=64, s_active=4), marks=pytest.mark.fast),
+    pytest.param(
+        Mxfp8AttnTkgTestConfig(pos_id=2048, q_head=64, s_active=4),
+        marks=[
+            pytest.mark.fast,
+            pytest.mark.keep_fast(reason="only fast row with two query row-tiles (q_head * s_active = 256 rows)"),
+        ],
+    ),
     Mxfp8AttnTkgTestConfig(pos_id=131072, q_head=64, s_active=4),
     Mxfp8AttnTkgTestConfig(pos_id=131072, q_head=64, s_active=8),
     Mxfp8AttnTkgTestConfig(pos_id=131072, q_head=32, s_active=8),

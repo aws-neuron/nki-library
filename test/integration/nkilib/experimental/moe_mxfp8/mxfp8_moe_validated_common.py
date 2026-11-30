@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 import pytest
+from nkilib.experimental.moe.bwd.moe_bwd_parameters import ClampLimits
 from typing_extensions import override
 
 from test.utils import common_dataclasses
@@ -41,6 +42,30 @@ MXFP8_COSINE_SIMILARITY_THRESHOLD = 0.99
 MXFP8_NORMALIZED_EUCLIDEAN_THRESHOLD = 0.70
 NUMERICAL_STABILITY_EPSILON = 1e-12
 DEFAULT_RTOL = 1e-3
+
+# GPT-OSS expert clamps (swiglu_limit=7): the gate is clamped from above only, and the up
+# window is shifted by the +1 GPT-OSS bakes into the up bias.
+GPT_OSS_CLAMP = ClampLimits(
+    non_linear_clamp_upper_limit=7.0, linear_clamp_lower_limit=-6.0, linear_clamp_upper_limit=8.0
+)
+# GPT-OSS-20B at TP4 (H=2880, I_TP=720) is unsupported: 1x32 needs I_TP to be a multiple of 32.
+GPT_OSS_TP4_XFAIL_REASON = "I_TP=720 (GPT-OSS-20B at TP4) is not a multiple of 32, which 1x32 needs"
+# The same clamp shape with limits tight enough to bind on the tests' inputs.
+GPT_OSS_STYLE_CLAMP = ClampLimits(
+    non_linear_clamp_upper_limit=1.0, linear_clamp_lower_limit=-0.5, linear_clamp_upper_limit=1.5
+)
+
+
+def routed_live_rows(token_experts, B, N):
+    """Rows of the live routed blocks, counted as the training framework counts them.
+
+    Every expert owns max(1, ceil(tokens / B)) blocks, so an expert with no tokens still
+    owns one all-padding block. The test tables give it none, so its block is one of the
+    trailing padding blocks. Capped at the N block slots.
+    """
+    blocks = np.maximum(1, -(-np.asarray(token_experts).sum(axis=0) // B)).sum()
+    return int(min(blocks, N)) * B
+
 
 # ============================================================================
 # Shared pytest param-marking helpers
@@ -146,6 +171,32 @@ def check_correctness(kernel_result: npt.NDArray, golden_result: npt.NDArray, rt
 # ============================================================================
 
 
+CANCELLING_EXPERTS = 6
+
+
+def mirror_cancelling_experts(inputs, tokens, pairs, scale):
+    """Make a top_k == E == 6 routing's top-k sums cancel except for two small experts.
+
+    For each (big, mirror) pair, ``big`` gets ``scale`` times its down weights and
+    ``mirror`` copies it with the down weights negated (same gate/up weights and
+    affinities), so the pair's contributions to every token cancel exactly, whatever
+    the MXFP8 rounding. The two experts outside ``pairs`` keep small contributions,
+    which a BF16 running sum rounds away next to the big ones and an FP32 sum keeps.
+    Choose ``pairs`` so a big contribution comes before the small ones in each sum
+    (see the callers).
+    """
+    E = CANCELLING_EXPERTS
+    gate_up, down = inputs["gate_up_proj_weight"], inputs["down_proj_weight"]
+    assert gate_up.shape[0] == E and down.shape[0] == E, f"expected {E} experts"  # noqa: S101
+    affinities = inputs["expert_affinities_masked"].reshape(tokens, E)
+    assert np.shares_memory(affinities, inputs["expert_affinities_masked"])  # noqa: S101
+    for big, mirror in pairs:
+        down[big] = down[big] * scale
+        down[mirror] = -down[big]
+        gate_up[mirror] = gate_up[big]
+        affinities[:, mirror] = affinities[:, big]
+
+
 def make_moe_validated_comparator(output_shapes, active_prefix=None):
     """Create a custom_comparator closure for the MXFP8 MoE validated tests.
 
@@ -158,8 +209,10 @@ def make_moe_validated_comparator(output_shapes, active_prefix=None):
             kernel_dtype is the actual dtype the kernel writes (bfloat16), which
             may differ from the golden's dtype (float32 from torch_ref_wrapper).
         active_prefix: optional dict mapping an output name to the number of leading
-            dim-0 entries the kernel actually wrote. Both sides are sliced to that
-            prefix before comparison. Needed by the dynamic block loop, which skips
+            dim-0 entries the kernel actually wrote, to a dim-0 ``slice`` when the
+            written region does not start at 0 (a token offset), or to a boolean mask
+            of the written elements (a shortened last block). Both sides are indexed
+            by it before comparison. Needed by the dynamic block loop, which skips
             padded blocks and leaves their region untouched — the output buffer is a
             shape/dtype placeholder, so those bytes are not guaranteed zero and must
             not enter the metric.
@@ -178,6 +231,8 @@ def make_moe_validated_comparator(output_shapes, active_prefix=None):
                 # than the loop variable `kernel_dtype` from the last iteration.
                 _kernel_dtype = kernel_dtype
                 _active = None if active_prefix is None else active_prefix.get(name)
+                if isinstance(_active, int):
+                    _active = slice(0, _active)
 
                 @override
                 def validate(self, inference_output: npt.NDArray[Any]) -> bool:
@@ -187,8 +242,8 @@ def make_moe_validated_comparator(output_shapes, active_prefix=None):
                     )
                     golden_f32 = self._golden.astype(np.float32)
                     if self._active is not None:
-                        reshaped = reshaped[: self._active]
-                        golden_f32 = golden_f32[: self._active]
+                        reshaped = reshaped[self._active]
+                        golden_f32 = golden_f32[self._active]
                     if np.linalg.norm(reshaped) == 0 and np.linalg.norm(golden_f32) == 0:
                         return True
                     passed, metrics = check_correctness(reshaped, golden_f32)

@@ -16,10 +16,10 @@
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.collectives.fgcc import (
+from nkilib.experimental.collectives.fgcc import (
     allgather_compute_matmul,
 )
-from nkilib_src.nkilib.experimental.collectives.fgcc_torch import (
+from nkilib.experimental.collectives.fgcc_torch import (
     allgather_compute_matmul_torch_ref,
 )
 

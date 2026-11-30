@@ -17,7 +17,7 @@
 import nki.isa as nisa
 import nki.language as nl
 
-from ...utils.allocator import SbufManager
+from ...utils.allocator import SbufManager, sizeinbytes
 from ...utils.interleave_copy import interleave_copy
 from ...utils.kernel_helpers import div_ceil, resolve_fp8_e4m3_dtype
 from ...utils.tiled_range import TiledRange
@@ -33,6 +33,8 @@ from .projection_utils import _down_proj_dge_mode, adaptive_dge_mode, prepare_do
 
 _DGE_MODE_UNKNOWN = 0  # Compiler decides best DMA mode internally
 _DGE_MODE_NONE = 3  # Use STATIC DMA mode
+# Scale values are fp32, so align to 4 bytes.
+_SCALE_TILE_ALIGN_BYTES = 4
 
 
 def down_projection(
@@ -94,15 +96,14 @@ def down_projection(
     I0, I1, T = hidden.shape
     I = weight.shape[0]
     H = dims.H_per_shard
-    num_Itiles = div_ceil(I, I0)
+    num_i_tiles = div_ceil(I, I0)
 
     weight_base_idx = tiles.weight_base_idx
 
     # ---------- Compute matmul  ----------
-    num_required_psums_per_HTile = div_ceil(tiles.HTile, dims._psum_fmax)
-    num_required_psum_after_column_tiling = div_ceil(num_required_psums_per_HTile, dims.column_tiling_factor)
+    num_required_psums_per_h_tile = div_ceil(tiles.HTile, dims._psum_fmax)
+    num_required_psum_after_column_tiling = div_ceil(num_required_psums_per_h_tile, dims.column_tiling_factor)
 
-    # Total PSUM banks divided by PSUMs needed per HTile
     num_available_psum_group = dims._psum_bmax // num_required_psum_after_column_tiling
 
     for hidden_tiles in TiledRange(H, tiles.HTile):
@@ -117,12 +118,16 @@ def down_projection(
                 dtype=nl.float32,
                 name=f"down_psum_{sbm.get_name_prefix()}_{hidden_tiles.index}_{psum_offset + psum_idx}",
                 buffer=nl.psum,
-                address=None if sbm.is_auto_alloc() else (0, (psum_offset + psum_idx) * dims._psum_fmax * 4),
+                address=None
+                if sbm.is_auto_alloc()
+                else (0, (psum_offset + psum_idx) * dims._psum_fmax * sizeinbytes(nl.float32)),
             )
             result_psums.append(result_psum)
 
         for i_tile in TiledRange(I, I0):
-            weight_idx = (weight_base_idx + hidden_tiles.index * num_Itiles + i_tile.index) % tiles.num_allocated_w_tile
+            weight_idx = (
+                weight_base_idx + hidden_tiles.index * num_i_tiles + i_tile.index
+            ) % tiles.num_allocated_w_tile
 
             hidden_sb_tile_slice = hidden.slice(dim=0, start=0, end=i_tile.size).slice(
                 dim=1, start=i_tile.index, end=i_tile.index + 1
@@ -145,8 +150,7 @@ def down_projection(
 
             # Matmul with column tiling: distribute tiles across columns and PSUM banks
             for compute_tile in TiledRange(hidden_tiles.size, dims._psum_fmax):
-                column_tile_index = compute_tile.index % dims.column_tiling_factor
-                psum_bank_index = compute_tile.index // dims.column_tiling_factor
+                psum_bank_index, column_tile_index = divmod(compute_tile.index, dims.column_tiling_factor)
                 nisa.nc_matmul(
                     dst=result_psums[psum_bank_index][
                         nl.ds(dims.column_tiling_dim * column_tile_index, T),
@@ -162,8 +166,7 @@ def down_projection(
 
         # ---------- Copy PSUM output to SBUF, optionally applying dequant scale ----------
         for compute_tile in TiledRange(hidden_tiles.size, dims._psum_fmax):
-            column_tile_index = compute_tile.index % dims.column_tiling_factor
-            psum_bank_index = compute_tile.index // dims.column_tiling_factor
+            psum_bank_index, column_tile_index = divmod(compute_tile.index, dims.column_tiling_factor)
             dst_offset = h_offset + compute_tile.index * dims._psum_fmax
             interleave_copy(
                 index=column_tile_index,
@@ -232,6 +235,17 @@ def process_down_projection(
     ---------
     Caller will have the flexibility to manage sbm:sbufManager's scope and interleave degree.
 
+    Args:
+        hidden (nl.NkiTensor): Intermediate activations in SBUF, expected shape [128(I0), I/128, T].
+        output (nl.NkiTensor): Destination tile passed to the down projection as output_tile.
+        params (MLPParameters): MLP parameters. Uses down_proj_weights_tensor, quant_params, dtype_mode and use_tkg_down_proj_column_tiling.
+        dims (MLPTKGConstantsDimensionSizes): Dimension sizes. The weight is sliced on dim 1 from H1_offset * H0 for H_per_shard elements.
+        gate_tile_info (MLPTKGConstantsGateUpTileCounts): Gate/up tile counts used to compute the down projection tiles.
+        sbm (SbufManager): SBUF manager used for the bias, dequant scale and weight tile allocations.
+        use_dge (bool): If True, uses hwdge for the bias load, forces hwdge for the scale load, and passes it to down_projection_lhs_rhs_swap (not used when column tiling is on). Otherwise adaptive mode is used for the bias load.
+
+    Returns:
+        tuple[nl.NkiTensor, MLPTKGConstantsDownTileCounts]: output and the computed down projection tile counts.
     """
     down_w = params.down_proj_weights_tensor
     down_b, down_w_scale = prepare_down_bias_and_scale(params, dims)
@@ -259,12 +273,12 @@ def process_down_projection(
             down_w_scale.shape,
             dtype=down_w_scale.dtype,
             name=f"down_w_scale_sb",
-            align=4,
+            align=_SCALE_TILE_ALIGN_BYTES,
         )
         nisa.dma_copy(
             dst=dequant_tile,
             src=down_w_scale,
-            dge_mode=_down_proj_dge_mode(down_w_scale, use_dge, sbm.is_auto_alloc()),
+            dge_mode=_down_proj_dge_mode(tensor=down_w_scale, use_dge=use_dge, auto_alloc=sbm.is_auto_alloc()),
         )
 
     # ---------------- Allocate Weight Tiles ----------------

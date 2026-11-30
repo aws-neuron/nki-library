@@ -23,22 +23,23 @@ import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.core.utils.kernel_assert import kernel_assert
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import MatmulMxfp8KernelConfig
-from nkilib_src.nkilib.experimental.mlp_mxfp8.mlp_bwd_mxfp8 import mlp_backward_mxfp8_nki
-from nkilib_src.nkilib.experimental.mlp_mxfp8.mlp_fwd_mxfp8 import mlp_forward_mxfp8_nki
-from nkilib_src.nkilib.experimental.moe_mxfp8 import _best_config_cache
-from nkilib_src.nkilib.experimental.moe_mxfp8._config_helpers import (
+from nkilib.core.utils.kernel_assert import kernel_assert
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import MatmulMxfp8KernelConfig
+from nkilib.experimental.mlp_mxfp8.mlp_bwd_mxfp8 import mlp_backward_mxfp8_nki, mlp_bwd_mxfp8_kernel
+from nkilib.experimental.mlp_mxfp8.mlp_fwd_mxfp8 import mlp_forward_mxfp8_nki, mlp_fwd_mxfp8_kernel
+from nkilib.experimental.moe.bwd.moe_bwd_parameters import ClampLimits
+from nkilib.experimental.moe_mxfp8 import _best_config_cache
+from nkilib.experimental.moe_mxfp8._config_helpers import (
     MoEInputShape,
     copy_config,
     make_moe_config_key,
 )
-from nkilib_src.nkilib.experimental.moe_mxfp8.bwd import blockwise_mm_backward_mxfp8 as bwd_entry
-from nkilib_src.nkilib.experimental.moe_mxfp8.bwd.config import MXFP8MOEBwdConfig, TransposeMode
-from nkilib_src.nkilib.experimental.moe_mxfp8.config_helpers import ExecutionMode
-from nkilib_src.nkilib.experimental.moe_mxfp8.fwd import blockwise_mm_forward_mxfp8 as fwd_entry
-from nkilib_src.nkilib.experimental.moe_mxfp8.fwd.config import MXFP8MOEFwdConfig, _auto_generate_moe_fwd_configs
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
+from nkilib.experimental.moe_mxfp8.bwd import blockwise_mm_backward_mxfp8 as bwd_entry
+from nkilib.experimental.moe_mxfp8.bwd.config import MXFP8MOEBwdConfig, TransposeMode
+from nkilib.experimental.moe_mxfp8.config_helpers import ExecutionMode
+from nkilib.experimental.moe_mxfp8.fwd import blockwise_mm_forward_mxfp8 as fwd_entry
+from nkilib.experimental.moe_mxfp8.fwd.config import MXFP8MOEFwdConfig, _auto_generate_moe_fwd_configs
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
     QuantScheme,
     SwizzleMode,
     TensorDescriptor,
@@ -61,6 +62,20 @@ from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
 _HIDDEN = 512
 _INTERMEDIATE = 256
 _TOKEN_COUNTS = [512, 1024, 1536, 2048]
+_CACHE_CASES = ["miss", "hit", "conflict"]
+
+
+def _grid_with_fast_cells(outer, inner, fast_cells):
+    """Cross two parametrize axes, marking only ``fast_cells`` fast (the rest add no branch coverage)."""
+    return [
+        pytest.param(o, i, id=f"{o}-{i}", marks=pytest.mark.fast if (o, i) in fast_cells else ())
+        for o in outer
+        for i in inner
+    ]
+
+
+def _one_block(tokens):
+    return tokens
 
 
 def _install_test_cache(monkeypatch, config, inputs, backward, cache_case):
@@ -72,7 +87,6 @@ def _install_test_cache(monkeypatch, config, inputs, backward, cache_case):
     monkeypatch.setattr(_best_config_cache, cache_name, table)
     block_size = inputs["hidden_states"].shape[0] // 2
     shape = MoEInputShape(
-        inputs["hidden_states"].shape,
         inputs["gate_up_proj_weight"].shape,
         inputs["down_proj_weight"].shape,
         block_size,
@@ -101,7 +115,8 @@ def _install_test_cache(monkeypatch, config, inputs, backward, cache_case):
         else:
             _auto_generate_moe_fwd_configs(cached, block_size, _HIDDEN, _INTERMEDIATE)
         if cache_case == "conflict":
-            cached.bias = True
+            # An unrequested clamp is a preset conflict; bias is not (it leaves the tiling alone).
+            cached.clamp_limits = ClampLimits(linear_clamp_upper_limit=1.0)
             phase = cached.phase1_config if backward else cached.gate_up_config
             phase.TILES_IN_BLOCK_M = 999
         direction = "backward" if backward else "forward"
@@ -221,7 +236,6 @@ def _make_fwd_config(load_path, weight_orientation, spill_reload, scale_packing,
         execution_mode=ExecutionMode.MLP,
         dma_transpose_enabled=load_path != "1x32_pe_no_dma",
         fast_dma_transpose=load_path == "wrapx_fast_dgt",
-        use_1x32_pe_swizzle=is_1x32,
         reuse_spilled_weights=reuse_spilled_weights,
         gate_up_weight_td=weight_td(),
         down_weight_td=weight_td(),
@@ -297,9 +311,12 @@ class TestMlpMoeBasedMxfp8:
         reuse_spilled_weights,
         cache_case="miss",
         monkeypatch=None,
+        hidden=_HIDDEN,
+        intermediate=_INTERMEDIATE,
+        one_block=False,
     ):
-        block_size = tokens // 2
-        x, gate_up, down, _ = _inputs(tokens, _HIDDEN, _INTERMEDIATE)
+        block_size = tokens if one_block else tokens // 2
+        x, gate_up, down, _ = _inputs(tokens, hidden, intermediate)
         config = _make_fwd_config(
             load_path,
             weight_orientation,
@@ -339,12 +356,16 @@ class TestMlpMoeBasedMxfp8:
         def ref(**kwargs):
             kwargs["gate_up_proj_weight"] = torch.from_numpy(gate_up.astype(np.float32))
             kwargs["down_proj_weight"] = torch.from_numpy(down.astype(np.float32))
-            return _fwd_ref(**kwargs)
+            outputs = _fwd_ref(**kwargs)
+            outputs["gate_up_proj_act_checkpoint_T"] = _checkpoint(
+                kwargs["hidden_states"], kwargs["gate_up_proj_weight"], block_size
+            )
+            return outputs
 
         shapes = {
-            "output_hidden_states": ((tokens, _HIDDEN), nl.bfloat16),
+            "output_hidden_states": ((tokens, hidden), nl.bfloat16),
             "gate_up_proj_act_checkpoint_T": (
-                (2, 2, block_size, _INTERMEDIATE),
+                (tokens // block_size, 2, block_size, intermediate),
                 nl.bfloat16,
             ),
         }
@@ -375,9 +396,12 @@ class TestMlpMoeBasedMxfp8:
         scale_packing,
         cache_case="miss",
         monkeypatch=None,
+        hidden=_HIDDEN,
+        intermediate=_INTERMEDIATE,
+        one_block=False,
     ):
-        block_size = tokens // 2
-        x, gate_up, down, output_grad = _inputs(tokens, _HIDDEN, _INTERMEDIATE)
+        block_size = tokens if one_block else tokens // 2
+        x, gate_up, down, output_grad = _inputs(tokens, hidden, intermediate)
         checkpoint = (
             _checkpoint(
                 torch.from_numpy(x.astype(np.float32)),
@@ -423,9 +447,9 @@ class TestMlpMoeBasedMxfp8:
             return _bwd_ref(**kwargs)
 
         shapes = {
-            "hidden_states_grad": ((tokens, _HIDDEN), nl.bfloat16),
-            "gate_up_proj_weight_grad": ((_HIDDEN, 2, _INTERMEDIATE), nl.bfloat16),
-            "down_proj_weight_grad": ((_INTERMEDIATE, _HIDDEN), nl.bfloat16),
+            "hidden_states_grad": ((tokens, hidden), nl.bfloat16),
+            "gate_up_proj_weight_grad": ((hidden, 2, intermediate), nl.bfloat16),
+            "down_proj_weight_grad": ((intermediate, hidden), nl.bfloat16),
         }
         framework = UnitTestFramework(
             test_manager=test_manager,
@@ -442,9 +466,9 @@ class TestMlpMoeBasedMxfp8:
             custom_comparator=make_moe_validated_comparator(shapes),
         )
 
-    @pytest.mark.fast
-    @pytest.mark.parametrize("cache_case", ["miss", "hit", "conflict"])
-    @pytest.mark.parametrize("tokens", _TOKEN_COUNTS)
+    @pytest.mark.parametrize(
+        ("tokens", "cache_case"), _grid_with_fast_cells(_TOKEN_COUNTS, _CACHE_CASES, {(512, "hit"), (512, "conflict")})
+    )
     def test_forward_fast(
         self,
         test_manager: Orchestrator,
@@ -467,9 +491,41 @@ class TestMlpMoeBasedMxfp8:
             monkeypatch=monkeypatch,
         )
 
-    @pytest.mark.fast
-    @pytest.mark.parametrize("cache_case", ["miss", "hit", "conflict"])
-    @pytest.mark.parametrize("tokens", _TOKEN_COUNTS)
+    @pytest.mark.fast(cases=[{"backward": True}])
+    @pytest.mark.parametrize("backward", [False, True], ids=["forward", "backward"])
+    def test_single_block(self, test_manager: Orchestrator, platform_target, monkeypatch, backward):
+        """One T-token block, split across the cores in the forward, as the cache sweeps time it."""
+        monkeypatch.setattr(mlp_fwd_mxfp8_kernel, "_get_mlp_block_size", _one_block)
+        monkeypatch.setattr(mlp_bwd_mxfp8_kernel, "_get_mlp_block_size", _one_block)
+        if backward:
+            self._run_backward(
+                test_manager,
+                platform_target,
+                tokens=512,
+                weight_input="bf16",
+                layout_path="1x32_pe_only",
+                transpose_path="nc",
+                spill_reload=False,
+                scale_packing=True,
+                one_block=True,
+            )
+        else:
+            self._run_forward(
+                test_manager,
+                platform_target,
+                tokens=512,
+                weight_input="bf16",
+                load_path="1x32_pe",
+                weight_orientation=TensorOrientation.K_BY_F,
+                spill_reload=True,
+                scale_packing=True,
+                reuse_spilled_weights=False,
+                one_block=True,
+            )
+
+    @pytest.mark.parametrize(
+        ("tokens", "cache_case"), _grid_with_fast_cells(_TOKEN_COUNTS, _CACHE_CASES, {(512, "hit")})
+    )
     def test_backward_fast(
         self,
         test_manager: Orchestrator,
@@ -531,7 +587,91 @@ class TestMlpMoeBasedMxfp8:
             reuse_spilled_weights,
         )
 
-    @pytest.mark.fast
+    # 1x32 with hidden / intermediate multiples of 32 but not of 128 (K tails of
+    # 160 / 32 / 416 load as one zero-padded tile), across the 1x32 load paths.
+    _DIV32_DIMS = [pytest.param(672, 160, id="h672_i160"), pytest.param(1056, 416, id="h1056_i416")]
+
+    @pytest.mark.parametrize(("hidden", "intermediate"), _DIV32_DIMS)
+    @pytest.mark.parametrize(
+        ("weight_input", "load_path", "weight_orientation"),
+        [
+            pytest.param("bf16", "1x32_pe", TensorOrientation.K_BY_F, id="bf16_kbyf"),
+            pytest.param("bf16", "1x32_pe", TensorOrientation.F_BY_K, id="bf16_fbyk"),
+            pytest.param("bf16", "1x32_pe_no_dma", TensorOrientation.K_BY_F, id="bf16_kbyf_no_dma"),
+            pytest.param("prequantized", "1x32_pe", TensorOrientation.K_BY_F, id="prequantized"),
+        ],
+    )
+    def test_forward_1x32_div32(
+        self,
+        test_manager: Orchestrator,
+        platform_target: common_dataclasses.Platforms,
+        hidden,
+        intermediate,
+        weight_input,
+        load_path,
+        weight_orientation,
+    ):
+        self._run_forward(
+            test_manager,
+            platform_target,
+            tokens=1024,
+            weight_input=weight_input,
+            load_path=load_path,
+            weight_orientation=weight_orientation,
+            spill_reload=True,
+            scale_packing=True,
+            reuse_spilled_weights=False,
+            hidden=hidden,
+            intermediate=intermediate,
+        )
+
+    @pytest.mark.parametrize(("hidden", "intermediate"), _DIV32_DIMS)
+    @pytest.mark.parametrize(
+        ("weight_input", "layout_path", "transpose_path"),
+        [
+            pytest.param("bf16", "1x32_pe_only", "nc", id="bf16_pe_only"),
+            pytest.param("bf16", "1x32_pe", "nc", id="bf16_pe"),
+            pytest.param("prequantized", "1x32_pe_only", "nc", id="prequantized_pe_only"),
+        ],
+    )
+    def test_backward_1x32_div32(
+        self,
+        test_manager: Orchestrator,
+        platform_target: common_dataclasses.Platforms,
+        hidden,
+        intermediate,
+        weight_input,
+        layout_path,
+        transpose_path,
+    ):
+        self._run_backward(
+            test_manager,
+            platform_target,
+            tokens=1024,
+            weight_input=weight_input,
+            layout_path=layout_path,
+            transpose_path=transpose_path,
+            spill_reload=False,
+            scale_packing=True,
+            hidden=hidden,
+            intermediate=intermediate,
+        )
+
+    # T=768 gives block_size=384, so Phases 3/4 contract a 384 K that the default
+    # tile_k rounds up to one 512 tile (256 + 128 remainder loads).
+    @pytest.mark.parametrize("layout_path", ["1x32_pe_only", "wrapx_pe"])
+    def test_backward_block_size_384(self, test_manager, platform_target, layout_path):
+        self._run_backward(
+            test_manager,
+            platform_target,
+            tokens=768,
+            weight_input="bf16",
+            layout_path=layout_path,
+            transpose_path="nc",
+            spill_reload=False,
+            scale_packing=True,
+        )
+
     @pytest.mark.parametrize("intermediate", [3200, 6400])
     def test_backward_postprocess_shard_tail(self, test_manager, platform_target, intermediate):
         """Cover a padded 768-column matmul tile crossing a 2048-column chunk."""
@@ -622,9 +762,9 @@ class TestMlpMoeBasedMxfp8:
             scale_packing,
         )
 
-    @pytest.mark.fast
-    @pytest.mark.parametrize("ratio", [0.0, 0.5, 1.0])
-    @pytest.mark.parametrize("cache_case", ["miss", "hit"])
+    @pytest.mark.parametrize(
+        ("cache_case", "ratio"), _grid_with_fast_cells(["miss", "hit"], [0.0, 0.5, 1.0], {("miss", 0.5)})
+    )
     def test_backward_feature_ratios(self, test_manager, platform_target, monkeypatch, ratio, cache_case):
         original = _phase_config
 
@@ -676,6 +816,9 @@ class TestMlpDefaultConfigCache:
         reader_name = "get_cached_moe_bwd_config" if backward else "get_cached_moe_fwd_config"
         reader = getattr(module, reader_name)
         expected_hit = cache_case == "hit"
+        table = _best_config_cache._MOE_BWD_CONFIG_CACHE if backward else _best_config_cache._MOE_FWD_CONFIG_CACHE
+        if expected_hit and not table:
+            pytest.skip("The committed cache has no single-block measurements yet")
         if not expected_hit:
             monkeypatch.setattr(_best_config_cache, "_MOE_FWD_CONFIG_CACHE", {})
             monkeypatch.setattr(_best_config_cache, "_MOE_BWD_CONFIG_CACHE", {})

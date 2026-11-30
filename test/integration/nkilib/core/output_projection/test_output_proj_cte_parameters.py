@@ -26,13 +26,13 @@ simulator) to cover branches the device tests can't reach with runnable
 
 import nki.language as nl
 import pytest
-from nkilib_src.nkilib.core.output_projection.output_projection_cte.output_projection_cte_parameters import (
+from nkilib.core.output_projection.output_projection_cte.output_projection_cte_parameters import (
     _calculate_double_row_head_packing,
     _calculate_head_packing,
     _get_dtype_size,
     build_quantization_config,
 )
-from nkilib_src.nkilib.core.utils.common_types import DtypeMode, QuantizationType
+from nkilib.core.utils.common_types import DtypeMode, QuantizationType
 
 P_MAX = 128
 
@@ -91,21 +91,6 @@ def test_calculate_double_row_head_packing_splits_odd_n_even_d():
     assert (n_size, d_size) == (6, 2)
 
 
-class _Float8E4SentinelMeta(type):
-    """Metaclass so the sentinel *class* stringifies to the 'float8e4' label."""
-
-    def __str__(cls):
-        return "float8e4"
-
-
-class _Float8E4Sentinel(metaclass=_Float8E4SentinelMeta):
-    """Opaque weight-dtype label whose str() is the 'float8e4' sentinel.
-
-    Kept a class (not an instance) so it satisfies the ``Optional[type]``
-    parameter annotation while still stringifying to the sentinel label.
-    """
-
-
 @pytest.mark.fast
 def test_build_quantization_config_float8e4_sentinel_resolves_from_dtype_mode():
     """A 'float8e4' sentinel weight dtype is resolved from dtype_mode (covers
@@ -115,7 +100,7 @@ def test_build_quantization_config_float8e4_sentinel_resolves_from_dtype_mode():
         input_scales=None,
         weight_scales=None,
         input_data_type=None,  # unused on the STATIC path; only read in the MX branch
-        weight_data_type=_Float8E4Sentinel,
+        weight_data_type="float8e4",
         dtype_mode=DtypeMode.NON_OCP,
     )
     assert qc.is_enabled

@@ -124,6 +124,12 @@ DISPATCH_KNOWN_FAILURES = frozenset(
         "gdn_block_tkg",
         "gdn_tkg",
         "qkv_cte",
+        # LoRA note: the LoRA-wired kernels (mlp, qkv, attention_block_tkg,
+        # output_projection_tkg) now carry the LoRA params in their torch_refs and pass
+        # signature parity, so none are listed here. mlp_torch_ref / output_projection_tkg_torch_ref
+        # compute the LoRA delta; qkv_torch_ref / attention_block_tkg_torch_ref accept the
+        # params for parity (their kernels' LoRA is validated by dedicated integration tests
+        # test_mlp_lora_* / test_qkv_lora_* + HW), with the in-ref delta compute a tracked follow-up.
     }
 )
 

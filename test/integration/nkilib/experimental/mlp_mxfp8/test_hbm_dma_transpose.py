@@ -23,8 +23,8 @@ import nki
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.mlp_mxfp8._common_utils import hbm_dma_transpose
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._common_utils import (
+from nkilib.experimental.mlp_mxfp8._common_utils import hbm_dma_transpose
+from nkilib.experimental.mxfp_utils.mxfp8_utils._common_utils import (
     create_and_set_active_sbm,
     get_active_sbm,
     with_active_sbm,
@@ -71,7 +71,7 @@ _TEST_SHAPES = [
     # Both partial
     (256, 64),
     (768, 192),
-    (384, 96),
+    pytest.param(384, 96, marks=pytest.mark.fast),
     # Large
     (2048, 512),
     (2048, 384),
@@ -99,7 +99,7 @@ def transpose_src_slice_torch_ref(src_hbm, M: int, N: int, row_offset: int, row_
 # (M, N, row_offset, row_size) for source slice tests
 _SRC_SLICE_SHAPES = [
     (1024, 256, 0, 512),
-    (1024, 256, 512, 512),
+    pytest.param(1024, 256, 512, 512, marks=pytest.mark.fast),
     (2048, 512, 0, 1024),
     (2048, 512, 1024, 1024),
     (1024, 384, 256, 512),
@@ -107,7 +107,7 @@ _SRC_SLICE_SHAPES = [
 
 # (M, N, col_offset, col_size) for destination slice tests
 _DST_SLICE_SHAPES = [
-    (1024, 256, 0, 128),
+    pytest.param(1024, 256, 0, 128, marks=pytest.mark.fast),
     (1024, 256, 128, 128),
     (2048, 512, 0, 256),
     (2048, 512, 256, 256),
@@ -145,7 +145,6 @@ def transpose_dst_slice_torch_ref(src_hbm, M: int, N: int, col_offset: int, col_
 class TestHbmDmaTranspose:
     """Correctness tests for hbm_dma_transpose utility."""
 
-    @pytest.mark.fast
     @pytest.mark.parametrize("M,N", _TEST_SHAPES)
     def test_transpose(self, test_manager, platform_target, M, N):
         """Verify hbm_dma_transpose produces correct transposed output."""
@@ -175,7 +174,6 @@ class TestHbmDmaTranspose:
         )
         framework.run_test(test_config=None, compiler_args=compiler_args)
 
-    @pytest.mark.fast
     @pytest.mark.parametrize("M,N,row_offset,row_size", _SRC_SLICE_SHAPES)
     def test_transpose_src_slice(self, test_manager, platform_target, M, N, row_offset, row_size):
         """Verify hbm_dma_transpose works when source is a row-slice of a larger tensor."""
@@ -207,7 +205,6 @@ class TestHbmDmaTranspose:
         )
         framework.run_test(test_config=None, compiler_args=compiler_args)
 
-    @pytest.mark.fast
     @pytest.mark.parametrize("M,N,col_offset,col_size", _DST_SLICE_SHAPES)
     def test_transpose_dst_slice(self, test_manager, platform_target, M, N, col_offset, col_size):
         """Verify hbm_dma_transpose works when writing to a row-slice of the destination."""

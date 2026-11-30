@@ -14,8 +14,6 @@
 
 """Torch reference implementation for rope_hf kernel (HuggingFace format)."""
 
-from typing import Optional
-
 import torch
 
 
@@ -36,9 +34,9 @@ def rope_hf_torch_ref(
     k: torch.Tensor,
     q_out: torch.Tensor,
     k_out: torch.Tensor,
-    cos: Optional[torch.Tensor] = None,
-    sin: Optional[torch.Tensor] = None,
-    rope_cache: Optional[torch.Tensor] = None,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
+    rope_cache: torch.Tensor | None = None,
     backward: bool = False,
 ) -> dict:
     """Torch reference for rope_hf kernel.

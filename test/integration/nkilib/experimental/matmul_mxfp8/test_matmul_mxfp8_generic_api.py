@@ -30,37 +30,37 @@ import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.matmul_mxfp8._matmul_mxfp8_constants import (
+from nkilib.experimental.matmul_mxfp8._matmul_mxfp8_constants import (
     PRECISION_BFLOAT16,
     PRECISION_FP32,
     PRECISION_MXFP8,
     PRECISION_MXFP8_X4,
 )
-from nkilib_src.nkilib.experimental.matmul_mxfp8._matmul_mxfp8_generic_api import (
+from nkilib.experimental.matmul_mxfp8._matmul_mxfp8_generic_api import (
     generic_matmul_mxfp8_api,
 )
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import (
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import (
     MatmulMxfp8KernelConfig,
     _validate_shapes,
     auto_generate_default,
 )
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import matmul_mxfp8_torch_ref
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils import (
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import matmul_mxfp8_torch_ref
+from nkilib.experimental.mxfp_utils.mxfp8_utils import (
     _load_block,
     _quantize_mxfp8_block,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._common_utils import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils._common_utils import (
     create_and_set_active_sbm,
     get_active_sbm,
     with_active_sbm,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._dense_scales import DATA_ROWS_PER_SCALE
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._quantize_mxfp8_utils import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils._dense_scales import DATA_ROWS_PER_SCALE
+from nkilib.experimental.mxfp_utils.mxfp8_utils._quantize_mxfp8_utils import (
     INTERLEAVE_FACTOR,
     MX_PARTITION_SIZE,
     get_fp8_dtype_x4,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
     LncShardingMode,
     SwizzleMode,
     TensorDescriptor,
@@ -1256,7 +1256,10 @@ class TestGenericMatmulMxfp8Api:
     @pytest.mark.parametrize("spill_reload", [False, True], ids=["no_spill", "spill"])
     @pytest.mark.parametrize(
         "output_to_sbuf",
-        [pytest.param(False, id="to_hbm"), pytest.param(True, id="to_sbuf", marks=pytest.mark.fast)],
+        [
+            pytest.param(False, id="to_hbm"),
+            pytest.param(True, id="to_sbuf", marks=pytest.mark.fast(cases=[{"spill_reload": True}])),
+        ],
     )
     def test_hbm_loop_k(self, test_manager, conf, spill_reload, output_to_sbuf, platform_target):
         self._run(
@@ -1270,15 +1273,30 @@ class TestGenericMatmulMxfp8Api:
     # --- Scale packing with a partial last group (9 K tiles -> groups of 4, 4, 1), for an
     #     in-kernel quantized and a pre-quantized RHS.
     @pytest.mark.fast
-    @pytest.mark.parametrize("conf", GRID_PARTIAL_PACKING_GROUP)
+    @pytest.mark.parametrize(
+        "conf",
+        [
+            pytest.param(
+                c,
+                marks=pytest.mark.keep_fast(
+                    reason="only fast row that loads pre-quantized scales into SBUF packing groups past group 0"
+                ),
+            )
+            if c.rhs_dtype == constants.MatrixPrecision.MXFP8_X4
+            else c
+            for c in GRID_PARTIAL_PACKING_GROUP
+        ],
+    )
     def test_partial_scale_packing_group(self, test_manager, conf, platform_target):
         self._run(test_manager, platform_target, conf, _kernel_hbm_k_loop)
 
     # --- Pre-quantized RHS K-window in the middle of a wider operand: starts at a nonzero
     #     rhs_k_offset and must read neither data nor scales past the window end.
-    @pytest.mark.fast
     @pytest.mark.parametrize("conf", GRID_RHS_K_WINDOW)
-    @pytest.mark.parametrize("use_scale_packing", [True, False], ids=["packed", "unpacked"])
+    @pytest.mark.parametrize(
+        "use_scale_packing",
+        [pytest.param(True, id="packed"), pytest.param(False, id="unpacked", marks=pytest.mark.fast)],
+    )
     def test_rhs_k_window(self, test_manager, conf, use_scale_packing, platform_target):
         conf = copy.deepcopy(conf)
         conf.kernel_config.enable_scale_packing = use_scale_packing

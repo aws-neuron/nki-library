@@ -18,7 +18,7 @@ from typing import final
 
 import nki.language as nl
 import pytest
-from nkilib_src.nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
+from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
 
 from test.integration.nkilib.core.moe.moe_cte.test_moe_cte_common import (
     BWMMFunc,
@@ -36,6 +36,7 @@ from test.utils.common_dataclasses import (
 )
 from test.utils.metrics_collector import IMetricsCollector
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
+from test.utils.simulation_setup import simulate_kernel
 from test.utils.test_orchestrator import Orchestrator
 from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
 
@@ -44,6 +45,8 @@ PARAM_NAMES = \
     "bwmm_func,                            hidden, tokens, expert, block_size, top_k, intermediate, dtype,       skip, bias,  training, quantize, act_fn,          expert_affinities_scaling_mode,     gate_cl_upper, gate_cl_lower, up_cl_upper, up_cl_lower, expert_affinity_multiply_on_I, block_sharding_strategy"
 
 SHARD_ON_BLOCK_V2_CASES = [
+    # Repeated executions must clear the shared accumulation slot even for non-overlapping shards.
+    (BWMMFunc.SHARD_ON_BLOCK_V2,              3072,   1024,   8,      512,        4,     384,          nl.bfloat16, 3,   True,  False,    None,            ActFnType.Swish, ExpertAffinityScaleMode.POST_SCALE, 7,             None,          8,           -9,          False, "HI_LO_NO"),
     (BWMMFunc.SHARD_ON_BLOCK_V2,              3072,   1024,   8,      512,        4,     384,          nl.bfloat16, 1,   True,  False,    None,            ActFnType.Swish, ExpertAffinityScaleMode.POST_SCALE, 7,             None,          8,           -9,          False, None),
     (BWMMFunc.SHARD_ON_BLOCK_V2,              3072,   1024,   8,      512,        4,     384,          nl.bfloat16, 3,   True,  False,    None,            ActFnType.Swish, ExpertAffinityScaleMode.POST_SCALE, 7,             None,          8,           -9,          False, None),
     (BWMMFunc.SHARD_ON_BLOCK_V2,              3072,   10240,   8,      512,        4,     256,          nl.bfloat16, 3,   True,  False,    None,            ActFnType.Swish, ExpertAffinityScaleMode.POST_SCALE, 7,             None,          8,           -9,          False, "HI_LO"),
@@ -72,6 +75,7 @@ SHARD_ON_BLOCK_V2_CASES = [
 # ]
 
 _FULL_ONLY_KEYS = {
+    (3072, 1024, 8, 512, 4, 384),
     (3072, 10240, 8, 256, 4, 384),
     (3072, 10240, 8, 256, 4, 1536),
     (3072, 10240, 8, 256, 4, 3072),
@@ -84,7 +88,9 @@ _FULL_ONLY_KEYS = {
 }
 
 ALL_PARAMS = [
-    pytest.param(*c, marks=pytest.mark.fast) if tuple(c[1:7]) not in _FULL_ONLY_KEYS else c
+    pytest.param(*c, marks=pytest.mark.fast)
+    if tuple(c[1:7]) not in _FULL_ONLY_KEYS or (tuple(c[1:7]) == (3072, 1024, 8, 512, 4, 384) and c[-1] == "HI_LO_NO")
+    else c
     for c in SHARD_ON_BLOCK_V2_CASES
 ]
 # fmt: on
@@ -229,3 +235,30 @@ class TestMoeBwmmV2:
             atol=atol,
             custom_validation_args=custom_validation,
         )
+
+    @pytest.mark.simulation
+    @pytest.mark.platforms(exclude=[Platforms.TRN1])
+    @pytest.mark.parametrize(
+        "bwmm_func",
+        [pytest.param(BWMMFunc.SHARD_ON_BLOCK_V2, marks=pytest.mark.fast), BWMMFunc.SHARD_ON_BLOCK_HW],
+    )
+    def test_moe_bwmm_v2_rejects_fp8_scales(self, platform_target: Platforms, bwmm_func: BWMMFunc):
+        """The v2 kernels do not apply FP8 weight scales, so they must reject them instead of ignoring them."""
+        kernel_input = generate_moe_cte_inputs(
+            bwmm_func_enum=bwmm_func,
+            tokens=1024,
+            hidden=512,
+            intermediate=128,
+            expert=4,
+            block_size=256,
+            top_k=2,
+            dtype=nl.bfloat16,
+            skip=0,
+            bias=False,
+            training=False,
+            quantize=nl.float8_e4m3,
+            activation_function=ActFnType.SiLU,
+            expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+        )
+        with pytest.raises(AssertionError, match="not supported"):
+            simulate_kernel(moe_cte_kernel_wrapper, kernel_input, 2, platform_target)

@@ -24,14 +24,14 @@ import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.core.utils.kernel_helpers import _NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import MatmulMxfp8KernelConfig
-from nkilib_src.nkilib.experimental.mlp_mxfp8.mlp_bwd_mxfp8 import mlp_backward_mxfp8_nki
-from nkilib_src.nkilib.experimental.mlp_mxfp8.mlp_fwd_mxfp8 import mlp_forward_mxfp8_nki
-from nkilib_src.nkilib.experimental.moe_mxfp8.bwd.config import MXFP8MOEBwdConfig
-from nkilib_src.nkilib.experimental.moe_mxfp8.config_helpers import ExecutionMode
-from nkilib_src.nkilib.experimental.moe_mxfp8.fwd.config import MXFP8MOEFwdConfig
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
+from nkilib.core.utils.kernel_helpers import _NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import MatmulMxfp8KernelConfig
+from nkilib.experimental.mlp_mxfp8.mlp_bwd_mxfp8 import mlp_backward_mxfp8_nki
+from nkilib.experimental.mlp_mxfp8.mlp_fwd_mxfp8 import mlp_forward_mxfp8_nki
+from nkilib.experimental.moe_mxfp8.bwd.config import MXFP8MOEBwdConfig
+from nkilib.experimental.moe_mxfp8.config_helpers import ExecutionMode
+from nkilib.experimental.moe_mxfp8.fwd.config import MXFP8MOEFwdConfig, _default_matmul_config
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
     QuantScheme,
     SwizzleMode,
     TensorDescriptor,
@@ -66,6 +66,11 @@ class MlpShape:
     hidden: int
     intermediate: int
     tokens: int = 4096
+    recipe_id: str = ""
+    microbatch: int = 1
+    sequence_length: int = 4096
+    fsdp_degree: int = 16
+    activation_checkpointing: str = "Full AC"
 
 
 def _inputs(tokens, hidden, intermediate):
@@ -161,20 +166,22 @@ def _require_dma_mode(variant: MlpTestVariant) -> None:
 def _forward_config(variant: MlpTestVariant) -> MXFP8MOEFwdConfig:
     wrapx = variant == "wrapx_bf16_inputs_dma_transpose_enabled"
     no_dma = variant == "1x32_prequantized_weights_dma_transpose_disabled"
+    scheme = QuantScheme.WRAPX if wrapx else QuantScheme._1x32
 
     def weight_td():
         return TensorDescriptor(
             orientation=TensorOrientation.F_BY_K if wrapx else TensorOrientation.K_BY_F,
-            quant_scheme=QuantScheme.WRAPX if wrapx else QuantScheme._1x32,
+            quant_scheme=scheme,
             swizzle_mode=SwizzleMode.DGT if wrapx else SwizzleMode.PE,
             disable_dma_transpose=no_dma,
         )
 
     return MXFP8MOEFwdConfig(
+        gate_up_config=_default_matmul_config(scheme),
+        down_config=_default_matmul_config(scheme),
         execution_mode=ExecutionMode.MLP,
         dma_transpose_enabled=not no_dma,
         fast_dma_transpose=not no_dma,
-        use_1x32_pe_swizzle=not wrapx,
         gate_up_weight_td=weight_td(),
         down_weight_td=weight_td(),
     )
@@ -305,6 +312,13 @@ def _run(
             "weight_input": "bf16" if wrapx else "prequantized",
             "disable_dma_transpose": no_dma,
             "operand_loader": "dma_transpose" if wrapx else "pe",
+            "recipe_id": shape.recipe_id,
+            "microbatch": shape.microbatch,
+            "sequence_length": shape.sequence_length,
+            "context_parallel_degree": 1,
+            "effective_tokens": shape.tokens,
+            "fsdp_degree": shape.fsdp_degree,
+            "activation_checkpointing": shape.activation_checkpointing,
         }
     )
     framework = UnitTestFramework(

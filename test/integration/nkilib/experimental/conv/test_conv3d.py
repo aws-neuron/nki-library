@@ -16,17 +16,22 @@
 
 from typing import Optional, final
 
+import nki
 import nki.language as nl
 import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
-from nkilib_src.nkilib.core.utils.common_types import ActFnType
-from nkilib_src.nkilib.experimental.conv.conv3d import BatchNormMode, ResidualAddLoc, conv3d
-from nkilib_src.nkilib.experimental.conv.conv3d_helpers import _build_conv3d_config, _validate_conv3d_inputs
-from nkilib_src.nkilib.experimental.conv.conv3d_kernels import _conv3d_low_chan_compute
-from nkilib_src.nkilib.experimental.conv.conv3d_torch import conv3d_torch_ref
-from nkilib_src.nkilib.experimental.conv.conv_fuser_torch import conv_fuser_torch_ref
+from nkilib.core.utils.common_types import ActFnType
+from nkilib.experimental.conv.conv3d import BatchNormMode, ResidualAddLoc, conv3d
+from nkilib.experimental.conv.conv3d_helpers import _build_conv3d_config, _validate_conv3d_inputs
+from nkilib.experimental.conv.conv3d_kernels import (
+    _banded_wins,
+    _conv3d_banded_compute,
+    _conv3d_low_chan_compute,
+)
+from nkilib.experimental.conv.conv3d_torch import conv3d_torch_ref
+from nkilib.experimental.conv.conv_fuser_torch import conv_fuser_torch_ref
 
 from test.integration.nkilib.utils.tensor_generators import gaussian_tensor_generator
 from test.utils.common_dataclasses import CompilerArgs, Platforms
@@ -68,6 +73,7 @@ def generate_conv3d_inputs(
     residual_add_loc: ResidualAddLoc = ResidualAddLoc.NONE,
     omit_residuals_in: bool = False,
     x_in_mean: float = 0.0,
+    bias_shape: Optional[tuple[int, ...]] = None,
 ):
     """
     Generate inputs for conv3d kernel test.
@@ -103,6 +109,7 @@ def generate_conv3d_inputs(
             to exercise the kernel's input validation
         x_in_mean: Mean of the generated x_in (default 0.0). A non-zero mean makes the conv output's
             per-channel mean large relative to its std, exercising batchnorm-rescale precision
+        bias_shape: Shape of the generated bias (default [C_out]); e.g. [C_out, 1], which conv3d reads the same way
 
     Returns:
         dict: Dictionary of input tensors and parameters for kernel
@@ -119,7 +126,7 @@ def generate_conv3d_inputs(
     filters = generate_tensor(
         name="filters", shape=(filter_d, filter_h, filter_w, in_channels, out_channels), dtype=dtype
     )
-    bias = generate_tensor(name="bias", shape=(out_channels,), dtype=dtype) if use_bias else None
+    bias = generate_tensor(name="bias", shape=bias_shape or (out_channels,), dtype=dtype) if use_bias else None
 
     inputs = {
         "x_in": x_in,
@@ -313,17 +320,23 @@ CONV3D_BASIC_PARAMS = [
     (1, 32, 1024, 21, 7, 3, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, True, nl.bfloat16),
 
     # Kernel size
-    pytest.param(1, 32, 64, 4, 8, 8, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16, marks=pytest.mark.fast),
+    (1, 32, 64, 4, 8, 8, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16),
     (1, 32, 64, 4, 8, 16, 3, 2, 5, 1, 1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16),
     (1, 32, 64, 8, 8, 16, 5, 3, 3, 1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16),
 
     # Stride
     (1, 64, 128, 4, 16, 16, 3, 3, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, False, None, False, nl.bfloat16),
     (1, 64, 128, 4, 16, 16, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, False, None, False, nl.bfloat16),
-    pytest.param(1, 64, 128, 8, 16, 16, 3, 3, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16, marks=pytest.mark.fast),
+    (1, 64, 128, 8, 16, 16, 3, 3, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16),
 
     # Dilation
-    (1, 32, 64, 8, 16, 16, 3, 3, 3, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, False, None, False, nl.bfloat16),
+    pytest.param(
+        1, 32, 64, 8, 16, 16, 3, 3, 3, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, False, None, False, nl.bfloat16,
+        marks=[
+            pytest.mark.fast,
+            pytest.mark.keep_fast(reason="only fast row with dilation; dilation is index arithmetic, not a branch"),
+        ],
+    ),
     (1, 32, 64, 8, 16, 16, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, True, ActFnType.GELU, False, nl.bfloat16),
     (1, 64, 128, 8, 16, 16, 3, 3, 3, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 1, 1, False, ActFnType.SiLU, False, nl.bfloat16),
 
@@ -348,7 +361,7 @@ CONV3D_BASIC_PARAMS = [
     pytest.param(1, 128, 512, 4, 16, 128, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU, False, nl.float32, marks=pytest.mark.fast),
 
     # Activations
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16),
     (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16),
     (1, 64, 128, 4, 16, 16, 3, 3, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.SiLU, False, nl.bfloat16),
 
@@ -377,8 +390,8 @@ CONV3D_LARGE_VISION_PARAMS = [
 # Low-channel replication, tiling, tails, and fallback
 CONV3D_LOW_CHAN_PARAMS = [
     pytest.param(4, 32, 32, 1, 33, 33, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16, marks=pytest.mark.fast),
-    pytest.param(3, 33, 64, 2, 9, 67, 1, 3, 3, 1, 2, 2, 0, 0, 2, 1, 2, 1, 1, 2, 1, True, ActFnType.ReLU, False, nl.bfloat16, marks=pytest.mark.fast),
-    pytest.param(2, 64, 129, 2, 8, 65, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16, marks=pytest.mark.fast),
+    (3, 33, 64, 2, 9, 67, 1, 3, 3, 1, 2, 2, 0, 0, 2, 1, 2, 1, 1, 2, 1, True, ActFnType.ReLU, False, nl.bfloat16),
+    (2, 64, 129, 2, 8, 65, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16),
     pytest.param(
         1, 32, 32, 1, 32, 32, 1, 3, 3, 1, 1, 1, 0, 0, 3, 3, 3, 3, 1, 1, 1,
         False, None, False, nl.bfloat16,
@@ -388,30 +401,27 @@ CONV3D_LOW_CHAN_PARAMS = [
     pytest.param(
         5, 32, 1, 1, 65, 129, 1, 1, 3, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1,
         False, None, False, nl.bfloat16,
-        marks=pytest.mark.fast,
         id="multi_window_rep4_batch_tail",
     ),
     pytest.param(
         3, 64, 1, 1, 65, 257, 1, 1, 3, 1, 1, 2, 0, 0, 0, 0, 2, 2, 1, 1, 2,
         True, ActFnType.ReLU, False, nl.bfloat16,
-        marks=pytest.mark.fast,
+        marks=pytest.mark.fast(cases=[{"platform_target": Platforms.TRN2}]),
         id="multi_window_rep2_stride_dilation_padding",
     ),
     # Exceeds tap-cache capacity
     pytest.param(1, 32, 1, 1, 63, 51, 1, 63, 51, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16, marks=pytest.mark.fast),
-    pytest.param(1, 65, 32, 1, 8, 8, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16, marks=pytest.mark.fast),
+    (1, 65, 32, 1, 8, 8, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16),
     # Partition gap with a single-batch tail
     pytest.param(
         5, 17, 32, 1, 5, 17, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1,
         True, ActFnType.ReLU, False, nl.bfloat16,
-        marks=pytest.mark.fast,
         id="rep4_partition_gap_batch_tail",
     ),
     # Partial batch group with a partition gap
     pytest.param(
         3, 20, 64, 2, 4, 9, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1,
         False, ActFnType.SiLU, False, nl.bfloat16,
-        marks=pytest.mark.fast,
         id="rep4_partition_gap_partial_batch_group",
     ),
 ]
@@ -425,14 +435,12 @@ CONV3D_LOW_CHAN_BATCH_NORM_PARAMS = [
         1, 1, 1, 1, 65, 129, 1, 1, 3, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1,
         True, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1,
         BatchNormMode.EVAL, False, ResidualAddLoc.PRE_ACT,
-        marks=pytest.mark.fast,
         id="multi_window_eval_residual_staging",
     ),
     pytest.param(
         1, 16, 8, 1, 65, 129, 1, 1, 3, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1,
         False, ActFnType.SiLU, False, nl.bfloat16, 1e-3, 0.2,
         BatchNormMode.TRAINING, True, ResidualAddLoc.POST_ACT,
-        marks=pytest.mark.fast,
         id="multi_window_training_residual",
     ),
     # fp32 exposes weighted-pooling errors across unequal batch shards and band layouts
@@ -448,7 +456,6 @@ CONV3D_LOW_CHAN_BATCH_NORM_PARAMS = [
         1, 16, 8, 1, 65, 129, 1, 1, 3, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1,
         False, ActFnType.SiLU, False, nl.float32, 1e-5, 0.2,
         BatchNormMode.TRAINING, True, ResidualAddLoc.POST_ACT,
-        marks=pytest.mark.fast,
         id="multi_window_training_residual_fp32",
     ),
     # Isolate mean and variance reduction
@@ -474,7 +481,7 @@ CONV3D_BATCH_NORM_PARAM_NAMES = (
 
 CONV3D_BATCH_NORM_PARAMS = [
     # Small, no padding, no bias, default eps, default momentum
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE),
     # With bias and padding (exercises padded-output fill-in in the reduction), larger eps
     (2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16, 1e-3, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE),
     # float32, no padding, with bias, default eps
@@ -507,7 +514,7 @@ CONV3D_BATCH_NORM_PARAMS = [
     # D_out*H_out vs C_out-tile balance picks — shard_on_dh=True exchanges triples via nisa.sendrecv
     # (the 8x8 single-tile cases), shard_on_dh=False gives each core a C_out slice (5x5 C_out=256). ---
     # shard_on_dh path: B=1, single C_out tile.
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE),
     # shard_on_dh path: B=2 with bias (rescale sharded on batch).
     (2, 32, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, None, True, nl.bfloat16, 1e-3, 0.2, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE),
     # shard_on_dh path: B=1, float32 (tight tolerance on the cross-core reduced stats).
@@ -515,14 +522,14 @@ CONV3D_BATCH_NORM_PARAMS = [
     # C_out-shard path: C_out=256 -> 2 C_out tiles, B=1 (each core owns one tile).
     (1, 64, 256, 5, 5, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, None, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE),
     # C_out-shard path: C_out=256, B=2 with bias.
-    pytest.param(2, 64, 256, 5, 5, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, None, True, nl.bfloat16, 1e-3, 0.5, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE, marks=pytest.mark.fast),
+    (2, 64, 256, 5, 5, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, None, True, nl.bfloat16, 1e-3, 0.5, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE),
     # shard_on_dh path + low N: verifies the correction-1 update through the cross-core
     # reduction. N=1*2*2*2=8. bfloat16 for the low-N fp32-tolerance reason noted above.
     (1, 16, 32, 4, 4, 4, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, None, True, nl.bfloat16, 1e-5, 0.5, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE),
 
     # --- activation applied after batchnorm ---
     # SiLU after batchnorm, no bias, float32.
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.SiLU, False, nl.float32, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.SiLU, False, nl.float32, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE),
     # GELU after batchnorm, with bias and padding.
     (2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16, 1e-3, 0.2, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE),
     # ReLU after batchnorm, no bias, float32.
@@ -536,9 +543,9 @@ CONV3D_BATCH_NORM_PARAMS = [
     # momentum update. Covers that path with / without bias (folded into the affine) and activation,
     # single and multiple C_out tiles, column tiling, padding, both dtypes, LNC sharding. ---
     # Small, no padding, no bias, float32 (tight tolerance on the eval affine).
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.float32, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.NONE, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.float32, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.NONE),
     # With bias and padding (bias folded into neg_true_beta; padded positions get bn(bias)).
-    pytest.param(2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16, 1e-3, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.NONE, marks=pytest.mark.fast),
+    (2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16, 1e-3, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.NONE),
     # bfloat16, no bias, no padding, larger eps.
     (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16, 1e-1, 0.5, BatchNormMode.EVAL, False, ResidualAddLoc.NONE),
     # ReLU after the eval-mode batchnorm, no bias, float32.
@@ -553,7 +560,7 @@ CONV3D_BATCH_NORM_PARAMS = [
     (1, 32, 64, 1, 16, 16, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, None, False, nl.bfloat16, 1e-2, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.NONE),
     # lnc_shard=True (each core normalizes its own slice; no cross-core reduction is needed in
     # eval mode since no statistics are computed). shard_on_dh-style shape, B=1.
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, True, nl.float32, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.NONE, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, True, nl.float32, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.NONE),
     # lnc_shard=True, C_out=256 (C_out-shard shape), B=2 with bias and ReLU.
     (2, 64, 256, 5, 5, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, ActFnType.ReLU, True, nl.bfloat16, 1e-3, 0.5, BatchNormMode.EVAL, False, ResidualAddLoc.NONE),
 
@@ -561,11 +568,11 @@ CONV3D_BATCH_NORM_PARAMS = [
     # and activation NOT applied, while y_out and the statistics stay correct. Covered: with / without
     # bias and activation, padding, both dtypes, multiple C_out tiles, both LNC strategies. ---
     # Small, no padding, no bias, float32.
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.float32, 1e-5, 0.1, BatchNormMode.TRAINING, True, ResidualAddLoc.NONE, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.float32, 1e-5, 0.1, BatchNormMode.TRAINING, True, ResidualAddLoc.NONE),
     # With bias and padding (padded conv_out positions hold the bias, not garbage).
-    pytest.param(2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16, 1e-3, 0.1, BatchNormMode.TRAINING, True, ResidualAddLoc.NONE, marks=pytest.mark.fast),
+    (2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16, 1e-3, 0.1, BatchNormMode.TRAINING, True, ResidualAddLoc.NONE),
     # With activation: conv_out must be pre-batchnorm AND pre-activation.
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.float32, 1e-5, 0.1, BatchNormMode.TRAINING, True, ResidualAddLoc.NONE, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.float32, 1e-5, 0.1, BatchNormMode.TRAINING, True, ResidualAddLoc.NONE),
     # With bias + SiLU and padding.
     (2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.SiLU, False, nl.bfloat16, 1e-3, 0.2, BatchNormMode.TRAINING, True, ResidualAddLoc.NONE),
     # C_out > P_MAX (multiple C_out tiles) with bias, distinct momentum.
@@ -585,13 +592,13 @@ CONV3D_BATCH_NORM_PARAMS = [
     # fp32 matmul error (~3e-5 rel) by true_gamma, which reaches ~7 at these randomly drawn variances —
     # past the fp32 tolerance though values stay correct to ~1e-4. (residuals_in shifts the random stream,
     # so these draw smaller variances than the residual-free rows.)
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.PRE_ACT, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.PRE_ACT),
     # EVAL, POST_ACT with ReLU, no bias: distinguishes the two locations (ReLU clamps
     # before the add in POST_ACT only).
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.POST_ACT, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.POST_ACT),
     # EVAL, PRE_ACT with bias + SiLU and padding (bias folded into the affine; padded positions
     # must pick the residual up too).
-    pytest.param(2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.SiLU, False, nl.bfloat16, 1e-3, 0.2, BatchNormMode.EVAL, False, ResidualAddLoc.PRE_ACT, marks=pytest.mark.fast),
+    (2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.SiLU, False, nl.bfloat16, 1e-3, 0.2, BatchNormMode.EVAL, False, ResidualAddLoc.PRE_ACT),
     # EVAL, POST_ACT with bias + GELU, stride and padding, C_out > P_MAX.
     (1, 64, 256, 4, 16, 16, 3, 3, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16, 1e-6, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.POST_ACT),
     # EVAL, no activation: PRE_ACT and POST_ACT are equivalent, so both must give the same result.
@@ -600,24 +607,24 @@ CONV3D_BATCH_NORM_PARAMS = [
     # EVAL, lnc_shard=True (each core adds the residual on its own slice), C_out-shard shape, B=2.
     (2, 64, 256, 5, 5, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, ActFnType.ReLU, True, nl.bfloat16, 1e-3, 0.5, BatchNormMode.EVAL, False, ResidualAddLoc.PRE_ACT),
     # EVAL, lnc_shard=True, shard_on_dh shape, B=1.
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.POST_ACT, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.POST_ACT),
     # EVAL, Conv2D-style (D=1, K_d=1) with W tiling and padding.
     (1, 32, 64, 1, 16, 16, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-2, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.PRE_ACT),
     # TRAINING, PRE_ACT with ReLU, no bias: rescale-phase normalize -> add -> activate (the
     # true_beta sign flip).
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT),
     # TRAINING, POST_ACT with ReLU, no bias: activation(scale, bias) + tensor_tensor fold.
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.POST_ACT, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.POST_ACT),
     # TRAINING, no activation: the plain rescale tensor_scalar + one tensor_tensor add; the
     # statistics must still be the raw (residual-free) conv statistics.
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT),
     (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.POST_ACT),
     # TRAINING, PRE_ACT with bias + SiLU and padding.
     (2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.SiLU, False, nl.bfloat16, 1e-3, 0.2, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT),
     # TRAINING, POST_ACT with bias + GELU, C_out > P_MAX (multiple C_out tiles).
-    pytest.param(1, 32, 384, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.POST_ACT, marks=pytest.mark.fast),
+    (1, 32, 384, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.POST_ACT),
     # TRAINING, lnc_shard=True, shard_on_dh path (each core rescales / adds on its own D-H slice).
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT),
     # TRAINING, lnc_shard=True, C_out-shard path (C_out=256 -> 2 tiles), B=2 with bias.
     (2, 64, 256, 5, 5, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, ActFnType.ReLU, True, nl.bfloat16, 1e-3, 0.5, BatchNormMode.TRAINING, False, ResidualAddLoc.POST_ACT),
     # TRAINING + output_pre_norm=True with a residual: conv_out must remain the raw conv output,
@@ -652,12 +659,12 @@ CONV3D_RESIDUAL_LARGE_MEAN_PARAM_NAMES = CONV3D_BATCH_NORM_PARAM_NAMES + ", x_in
 
 CONV3D_RESIDUAL_LARGE_MEAN_PARAMS = [
     # EVAL applies the whole affine in one op on the eviction, so it stays accurate at large mean.
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.PRE_ACT, 4.0, marks=pytest.mark.fast),
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.POST_ACT, 4.0, marks=pytest.mark.fast),
-    pytest.param(2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.PRE_ACT, 4.0, marks=pytest.mark.fast),
+    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.PRE_ACT, 4.0),
+    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.POST_ACT, 4.0),
+    pytest.param(2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.PRE_ACT, 4.0),
     # BatchNormMode.NONE: no statistics at all, so the eviction residual is exercised cleanly.
     pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.NONE, False, ResidualAddLoc.PRE_ACT, 4.0, marks=pytest.mark.fast),
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.NONE, False, ResidualAddLoc.POST_ACT, 4.0, marks=pytest.mark.fast),
+    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.NONE, False, ResidualAddLoc.POST_ACT, 4.0),
 
     # --- TRAINING at large mean: `means` / `variances` are validated fp32 outputs, so these fail loudly if
     # the aggregation regresses. Covered: both residual locations, with / without bias and activation,
@@ -674,13 +681,13 @@ CONV3D_RESIDUAL_LARGE_MEAN_PARAMS = [
 
     # The error in `out` (and only `out`) grows with the conv output's mean/std, so these rows validate
     # `out` at a looser bound scaled by x_in_mean while the statistics stay strict.
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.float32, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT, 10.0, marks=pytest.mark.fast),
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.float32, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.POST_ACT, 10.0, marks=pytest.mark.fast),
+    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.float32, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT, 10.0),
+    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.float32, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.POST_ACT, 10.0),
     # No activation: the plain rescale path, and PRE_ACT / POST_ACT are equivalent.
     pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.float32, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT, 10.0, marks=pytest.mark.fast),
     # With bias and padding: padded positions join the statistics as f(0 + bias). bfloat16 because in
     # float32 this shape measures 0.0020% on `out` against the 0.001% tolerance (statistics ~1e-5%).
-    pytest.param(2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.SiLU, False, nl.bfloat16, 1e-5, 0.2, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT, 10.0, marks=pytest.mark.fast),
+    pytest.param(2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.SiLU, False, nl.bfloat16, 1e-5, 0.2, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT, 10.0),
     # C_out > P_MAX: several C_out tiles aggregated independently. This and the C_out=256 row below are
     # squeezed both ways on trn2 — float32 misses the 1e-5 `out` tolerance regardless (0.0016%, a shape
     # property: it fails identically at x_in_mean=0.0), bfloat16 hits the staging limit on `variances`
@@ -688,7 +695,7 @@ CONV3D_RESIDUAL_LARGE_MEAN_PARAMS = [
     pytest.param(1, 32, 384, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, ActFnType.SiLU, False, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.POST_ACT, 4.0, marks=pytest.mark.fast),
     # lnc_shard, shard_on_dh path: each core covers only its D-H subset, and the two halves are
     # pooled by count — the case a "combine two finished means" reduction would get wrong.
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, True, nl.float32, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT, 10.0, marks=pytest.mark.fast),
+    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, True, nl.float32, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT, 10.0),
     # lnc_shard, C_out-shard path (C_out=256 -> 2 tiles), B=2 with bias. bfloat16 at the lower mean
     # for the same two-sided reason as the C_out=384 case above.
     pytest.param(2, 64, 256, 5, 5, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, ActFnType.ReLU, True, nl.bfloat16, 1e-3, 0.5, BatchNormMode.TRAINING, False, ResidualAddLoc.POST_ACT, 4.0),
@@ -707,20 +714,20 @@ CONV3D_RESIDUAL_NO_BATCH_NORM_PARAMS = [
     pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.float32, ResidualAddLoc.PRE_ACT, marks=pytest.mark.fast),
     (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.float32, ResidualAddLoc.POST_ACT),
     # Activation only, both locations (ReLU distinguishes them).
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.float32, ResidualAddLoc.PRE_ACT, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.float32, ResidualAddLoc.PRE_ACT),
     pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, False, nl.float32, ResidualAddLoc.POST_ACT, marks=pytest.mark.fast),
     # Bias only (tensor_scalar bias + one add).
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, None, False, nl.bfloat16, ResidualAddLoc.POST_ACT, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, None, False, nl.bfloat16, ResidualAddLoc.POST_ACT),
     # Bias + activation, PRE_ACT: splits the fused activation(bias=...) into bias, add, activation.
     pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, ActFnType.SiLU, False, nl.bfloat16, ResidualAddLoc.PRE_ACT, marks=pytest.mark.fast),
     # Bias + activation + padding, PRE_ACT: the padded-position fill must run before the add.
-    pytest.param(2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16, ResidualAddLoc.PRE_ACT, marks=pytest.mark.fast),
+    (2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16, ResidualAddLoc.PRE_ACT),
     # Bias + activation + padding, POST_ACT (fused activation(bias=...) kept, then the add).
     (2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16, ResidualAddLoc.POST_ACT),
     # C_out > P_MAX (multiple C_out tiles), with bias and stride.
     (1, 64, 256, 4, 16, 16, 3, 3, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16, ResidualAddLoc.PRE_ACT),
     # lnc_shard=True (each core adds on its own slice), both sharding shapes.
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, True, nl.float32, ResidualAddLoc.PRE_ACT, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, ActFnType.ReLU, True, nl.float32, ResidualAddLoc.PRE_ACT),
     (2, 64, 256, 5, 5, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, ActFnType.ReLU, True, nl.bfloat16, ResidualAddLoc.POST_ACT),
     # Conv2D-style (D=1, K_d=1) with W tiling and padding.
     (1, 32, 64, 1, 16, 16, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, False, nl.bfloat16, ResidualAddLoc.POST_ACT),
@@ -747,9 +754,9 @@ CONV3D_RESIDUAL_PARAM_NAMES = CONV3D_PARAM_NAMES + ", residual_add_loc"
 # Also confirms the eval-mode mutual-exclusion assertion does not fire in NONE.
 CONV3D_OUTPUT_PRE_NORM_NO_FUSE_PARAMS = [
     # No bias, no activation.
-    pytest.param(1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16, marks=pytest.mark.fast),
+    (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, False, None, False, nl.bfloat16),
     # With bias, activation and padding (the non-batchnorm eviction path is unaffected).
-    pytest.param(2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16, marks=pytest.mark.fast),
+    (2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16),
 ]
 
 # Shape for the input-validation (must-raise) tests: they only need to reach _validate_conv3d_inputs,
@@ -788,7 +795,7 @@ CONV3D_WAN2_2_VAE_DECODER_PARAMS2 = [
     #(1, 96, 3, 3, 720, 1280, 3, 3, 3,  1, 1, 1,  2, 0, 1, 1, 1, 1,  1, 1, 1, True, None, True, nl.bfloat16),
     # 480p
     pytest.param(1, 16, 16, 3, 60, 104, 1, 1, 1,   1, 1, 1,  0, 0, 0, 0, 0, 0,  1, 1, 1, True, None, True, nl.bfloat16, marks=pytest.mark.fast),
-    pytest.param(1, 16, 384, 3, 60, 104, 3, 3, 3,   1, 1, 1,  2, 0, 1, 1, 1, 1,  1, 1, 1, True, None, True, nl.bfloat16, marks=pytest.mark.fast),
+    (1, 16, 384, 3, 60, 104, 3, 3, 3,   1, 1, 1,  2, 0, 1, 1, 1, 1,  1, 1, 1, True, None, True, nl.bfloat16),
     (1, 384, 384, 3, 60, 104, 3, 3, 3,  1, 1, 1,  2, 0, 1, 1, 1, 1,  1, 1, 1, True, None, True, nl.bfloat16),
     (1, 384, 768, 3, 120, 208, 3, 1, 1,  1, 1, 1,  2, 0, 0, 0, 0, 0,  1, 1, 1, True, None, True, nl.bfloat16),
     (1, 192, 384, 3, 120, 208, 3, 1, 1,  1, 1, 1,  2, 0, 0, 0, 0, 0,  1, 1, 1, True, None, True, nl.bfloat16),
@@ -872,7 +879,7 @@ CONV3D_CONV2D_STYLE_PARAMS = [
     (1, 128, 256, 1, 32, 32, 1, 3, 3, 1, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.SiLU, False, nl.bfloat16),
 
     # Conv2D with stride and dilation on H and W
-    pytest.param(1, 32, 64, 1, 32, 32, 1, 3, 3, 1, 2, 2, 0, 0, 2, 2, 2, 2, 1, 2, 2, False, None, False, nl.bfloat16, marks=pytest.mark.fast),
+    (1, 32, 64, 1, 32, 32, 1, 3, 3, 1, 2, 2, 0, 0, 2, 2, 2, 2, 1, 2, 2, False, None, False, nl.bfloat16),
     (1, 64, 128, 1, 32, 32, 1, 3, 3, 1, 2, 2, 0, 0, 2, 2, 2, 2, 1, 2, 2, True, ActFnType.GELU, False, nl.bfloat16),
 
     # Conv2D large
@@ -880,11 +887,72 @@ CONV3D_CONV2D_STYLE_PARAMS = [
     (1, 256, 512, 1, 28, 28, 1, 3, 3, 1, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16),
 ]
 
+# Thin layers with wide rows that conv3d routes to the row-banded path on trn2 (expect_banded, conv3d._banded_wins),
+# and narrow / 128-channel twins that stay on the K-replication path. Both must match the torch reference.
+CONV3D_BANDED_ROUTE_PARAMS = [
+    (1, 16, 16, 1, 64, 640, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16, True),
+    pytest.param(
+        2, 32, 32, 1, 32, 640, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1,
+        True, ActFnType.ReLU, False, nl.bfloat16, True,
+        marks=pytest.mark.fast(cases=[{"platform_target": Platforms.TRN3_A0}]),
+    ),
+    (1, 3, 16, 1, 96, 1536, 1, 3, 3, 1, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16, True),
+    (1, 16, 3, 1, 64, 640, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16, True),
+    (1, 16, 16, 1, 64, 320, 1, 5, 5, 1, 1, 1, 0, 0, 2, 2, 2, 2, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16, True),
+    (1, 16, 16, 1, 64, 640, 1, 3, 3, 1, 1, 1, 0, 0, 2, 0, 0, 1, 1, 1, 1, False, None, False, nl.bfloat16, True),
+    # K_h != K_w, stride_h != stride_w and four different paddings (a swapped pair in the routed wrapper would go unnoticed otherwise)
+    (1, 16, 16, 1, 128, 640, 1, 5, 3, 1, 2, 1, 0, 0, 2, 1, 0, 2, 1, 1, 1, True, ActFnType.ReLU, False, nl.bfloat16, True),
+    (1, 16, 16, 1, 64, 128, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16, False),
+    (1, 128, 128, 1, 16, 640, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.ReLU, False, nl.bfloat16, False),
+]
+# Layers the router keeps on conv3d's K-replication path (small, odd and 128-channel shapes, column windows), run on the
+# row-banded path directly so its tiling corner cases stay covered.
+CONV3D_BANDED_DIRECT_PARAMS = [
+    (1, 3, 16, 1, 24, 40, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16),
+    (2, 16, 16, 1, 20, 36, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.ReLU, False, nl.bfloat16),
+    pytest.param(1, 16, 32, 1, 24, 48, 1, 3, 3, 1, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.SiLU, False, nl.bfloat16, marks=pytest.mark.fast),
+    (1, 3, 64, 1, 40, 64, 1, 7, 7, 1, 2, 2, 0, 0, 3, 3, 3, 3, 1, 1, 1, True, None, False, nl.bfloat16),
+    (1, 64, 64, 1, 12, 40, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16),
+    (1, 32, 16, 1, 20, 30, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, None, False, nl.bfloat16),
+    (1, 16, 16, 1, 17, 33, 1, 3, 3, 1, 2, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU_Tanh_Approx, False, nl.bfloat16),
+    (1, 128, 128, 1, 6, 40, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16),
+    (3, 4, 6, 1, 15, 16, 1, 3, 5, 1, 1, 2, 0, 0, 1, 1, 2, 2, 1, 1, 1, True, None, False, nl.bfloat16),
+    (1, 24, 10, 1, 13, 21, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.Swish, False, nl.bfloat16),
+    (1, 16, 16, 1, 16, 32, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.ReLU, False, nl.float16),
+    (1, 3, 16, 1, 5, 8, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16),
+    (1, 3, 8, 1, 24, 40, 1, 8, 8, 1, 1, 1, 0, 0, 3, 4, 3, 4, 1, 1, 1, True, ActFnType.ReLU, False, nl.bfloat16),
+    # Asymmetric padding: (pad_h_top, pad_h_bottom, pad_w_left, pad_w_right) differ, no padding on one side.
+    pytest.param(1, 16, 16, 1, 20, 24, 1, 3, 3, 1, 1, 1, 0, 0, 2, 0, 0, 1, 1, 1, 1, True, None, False, nl.bfloat16, marks=pytest.mark.fast),
+    (1, 8, 24, 1, 19, 22, 1, 4, 4, 1, 2, 2, 0, 0, 1, 2, 1, 2, 1, 1, 1, True, ActFnType.SiLU, False, nl.bfloat16),
+    (2, 3, 16, 1, 11, 14, 1, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, None, False, nl.bfloat16),
+    (1, 6, 32, 1, 14, 37, 1, 5, 5, 1, 1, 2, 0, 0, 2, 2, 2, 2, 1, 1, 1, True, ActFnType.ReLU, False, nl.bfloat16),
+    # Output width above the SBUF window of one pass: the column windows are walked in turn.
+    (1, 128, 128, 1, 3, 9000, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16),
+    (1, 64, 64, 1, 4, 20000, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16),
+    # Row blocks that read only padding (one zeroed tile), a prime output width (a tail matmul chunk), and one row
+    # block in all, which leaves the second core without work at LNC=2.
+    pytest.param(1, 16, 16, 1, 4, 40, 1, 3, 3, 1, 1, 1, 0, 0, 12, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16, marks=pytest.mark.fast),
+    pytest.param(1, 16, 16, 1, 8, 521, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16, marks=pytest.mark.fast),
+    (1, 16, 16, 1, 6, 40, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16),
+]
+# The layers above whose band plan folds filter columns onto the contraction rows (_tap_fold). The fold is used on one
+# program only (LNC=2 always plans fold 1), so these also run the row-banded path on one core.
+CONV3D_BANDED_FOLD_PARAMS = [
+    (1, 3, 16, 1, 24, 40, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16),
+    pytest.param(1, 3, 64, 1, 40, 64, 1, 7, 7, 1, 2, 2, 0, 0, 3, 3, 3, 3, 1, 1, 1, True, None, False, nl.bfloat16, marks=pytest.mark.fast),
+    (1, 3, 16, 1, 96, 1536, 1, 3, 3, 1, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16),
+    (3, 4, 6, 1, 15, 16, 1, 3, 5, 1, 1, 2, 0, 0, 1, 1, 2, 2, 1, 1, 1, True, None, False, nl.bfloat16),
+    (1, 3, 16, 1, 5, 8, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, True, None, False, nl.bfloat16),
+    (1, 3, 8, 1, 24, 40, 1, 8, 8, 1, 1, 1, 0, 0, 3, 4, 3, 4, 1, 1, 1, True, ActFnType.ReLU, False, nl.bfloat16),
+    (1, 8, 24, 1, 19, 22, 1, 4, 4, 1, 2, 2, 0, 0, 1, 2, 1, 2, 1, 1, 1, True, ActFnType.SiLU, False, nl.bfloat16),
+    (2, 3, 16, 1, 11, 14, 1, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, None, False, nl.bfloat16),
+    (1, 6, 32, 1, 14, 37, 1, 5, 5, 1, 1, 2, 0, 0, 2, 2, 2, 2, 1, 1, 1, True, ActFnType.ReLU, False, nl.bfloat16),
+]
 CONV_FUSER_PARAMS = [
     # Default ConvFuser Config with representative batch sizes
     pytest.param(1, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE),
     pytest.param(2, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE),
-    pytest.param(64, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE, marks=pytest.mark.fast),
+    pytest.param(64, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE),
     # batch=512 is too slow for the fast suite (times out); tag slow so it runs only in the full suite.
     pytest.param(512, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.NONE, marks=pytest.mark.slow),
 
@@ -892,31 +960,120 @@ CONV_FUSER_PARAMS = [
     # running statistics, no momentum update), across the same batch sizes.
     pytest.param(1, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.NONE),
     pytest.param(2, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.NONE),
-    pytest.param(64, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.NONE, marks=pytest.mark.fast),
-    pytest.param(512, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.NONE, marks=pytest.mark.fast),
+    pytest.param(64, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.NONE),
+    pytest.param(512, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.NONE),
 
     # Same ConvFuser configs in training mode with output_pre_norm=True: additionally return the
     # raw pre-batchnorm (and pre-ReLU) convolution output.
     pytest.param(1, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, True, ResidualAddLoc.NONE),
     pytest.param(2, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, True, ResidualAddLoc.NONE),
     pytest.param(64, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, True, ResidualAddLoc.NONE, marks=pytest.mark.fast),
-    pytest.param(512, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, True, ResidualAddLoc.NONE, marks=pytest.mark.fast),
+    pytest.param(512, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, True, ResidualAddLoc.NONE),
 
     # Same ConvFuser configs with a fused residual add, both insertion points (ReLU distinguishes them)
     # in both batchnorm modes. B=64 exercises the store-batch-merge path.
     pytest.param(1, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.PRE_ACT),
     pytest.param(1, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.POST_ACT),
-    pytest.param(64, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.PRE_ACT, marks=pytest.mark.fast),
+    pytest.param(64, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.PRE_ACT),
     pytest.param(64, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.EVAL, False, ResidualAddLoc.POST_ACT, marks=pytest.mark.fast),
     pytest.param(1, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT),
     pytest.param(1, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.POST_ACT),
-    pytest.param(64, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT, marks=pytest.mark.fast),
+    pytest.param(64, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.PRE_ACT),
     pytest.param(64, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, False, ResidualAddLoc.POST_ACT, marks=pytest.mark.fast),
     # Training mode + output_pre_norm with a residual: conv_out must stay residual-free.
     pytest.param(2, 128, 64, 1, 64, 64, 1, 3, 3, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, ActFnType.ReLU, True, nl.bfloat16, 1e-5, 0.1, BatchNormMode.TRAINING, True, ResidualAddLoc.PRE_ACT),
 ]
 
 # fmt: on
+
+
+def _conv3d_banded_kernel(
+    x_in: nl.NkiTensor,
+    filters: nl.NkiTensor,
+    bias: Optional[nl.NkiTensor] = None,
+    stride: tuple[int, int, int] = (1, 1, 1),
+    padding: tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0),
+    dilation: tuple[int, int, int] = (1, 1, 1),
+    activation_fn: Optional[ActFnType] = None,
+    lnc_shard: bool = False,
+    batch_norm_mode: BatchNormMode = BatchNormMode.NONE,
+    output_pre_norm: Optional[bool] = False,
+    batch_norm_eps: Optional[float] = 1e-5,
+    gamma: Optional[nl.NkiTensor] = None,
+    beta: Optional[nl.NkiTensor] = None,
+    momentum: Optional[float] = 0.1,
+    running_means: Optional[nl.NkiTensor] = None,
+    running_variances: Optional[nl.NkiTensor] = None,
+    sbm=None,
+    use_auto_allocation: bool = False,
+    residual_add_loc: ResidualAddLoc = ResidualAddLoc.NONE,
+    residuals_in: Optional[nl.NkiTensor] = None,
+):
+    """conv3d's row-banded path called directly, with conv3d's arguments (the fused options must be off)."""
+    assert batch_norm_mode == BatchNormMode.NONE and residual_add_loc == ResidualAddLoc.NONE and sbm is None  # noqa: S101
+    cfg = _build_conv3d_config(
+        x_in=x_in,
+        filters=filters,
+        bias=bias,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        activation_fn=activation_fn,
+        batch_norm_mode=batch_norm_mode,
+        output_pre_norm=False,
+        residual_add_loc=residual_add_loc,
+        transpose_taps=False,
+    )
+    return _conv3d_banded_compute(x_in, filters, bias, cfg)
+
+
+# The route tests run at the harness's default LNC (2 on trn2), so conv3d's router sees two programs.
+_BANDED_ROUTE_TEST_LNC = 2
+
+
+def _conv3d_routes_to_banded(
+    batch: int,
+    in_channels: int,
+    out_channels: int,
+    depth: int,
+    height: int,
+    width: int,
+    filter_d: int,
+    filter_h: int,
+    filter_w: int,
+    stride: tuple[int, int, int],
+    padding: tuple[int, int, int, int, int, int],
+    dilation: tuple[int, int, int],
+    activation_fn: Optional[ActFnType],
+    dtype,
+    n_prgs: int,
+) -> bool:
+    """Whether conv3d on n_prgs programs sends this layer to the row-banded path on trn2 (conv3d._banded_wins)."""
+
+    result = {}
+
+    def decide(x_in, filters):
+        cfg = _build_conv3d_config(
+            x_in=x_in,
+            filters=filters,
+            bias=None,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            activation_fn=activation_fn,
+            batch_norm_mode=BatchNormMode.NONE,
+            output_pre_norm=False,
+            residual_add_loc=ResidualAddLoc.NONE,
+            transpose_taps=False,
+        )
+        result["routed"] = _banded_wins(cfg, dtype, False, n_prgs)
+        return nl.ndarray(shape=(1, 1), dtype=nl.float32, buffer=nl.shared_hbm)
+
+    nki.simulate(decide)(
+        np.zeros((batch, in_channels, depth, height, width), dtype=dtype),
+        np.zeros((filter_d, filter_h, filter_w, in_channels, out_channels), dtype=dtype),
+    )
+    return result["routed"]
 
 
 @pytest_test_metadata(name="Conv3D")
@@ -2038,6 +2195,274 @@ class TestConv3DKernel:
             dtype=dtype,
         )
 
+    @pytest.mark.parametrize(CONV3D_PARAM_NAMES + ", expect_banded", CONV3D_BANDED_ROUTE_PARAMS)
+    def test_conv3d_banded_route(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        batch: int,
+        in_channels: int,
+        out_channels: int,
+        depth: int,
+        height: int,
+        width: int,
+        filter_d: int,
+        filter_h: int,
+        filter_w: int,
+        stride_d: int,
+        stride_h: int,
+        stride_w: int,
+        pad_d_left: int,
+        pad_d_right: int,
+        pad_h_top: int,
+        pad_h_bottom: int,
+        pad_w_left: int,
+        pad_w_right: int,
+        dilation_d: int,
+        dilation_h: int,
+        dilation_w: int,
+        use_bias: bool,
+        activation_fn: Optional[ActFnType],
+        lnc_shard: bool,
+        dtype,
+        expect_banded: bool,
+    ) -> None:
+        """Thin layers with wide rows (routed to the row-banded path on trn2) and their narrow twins."""
+        routed = _conv3d_routes_to_banded(
+            batch,
+            in_channels,
+            out_channels,
+            depth,
+            height,
+            width,
+            filter_d,
+            filter_h,
+            filter_w,
+            (stride_d, stride_h, stride_w),
+            (pad_d_left, pad_d_right, pad_h_top, pad_h_bottom, pad_w_left, pad_w_right),
+            (dilation_d, dilation_h, dilation_w),
+            activation_fn,
+            dtype,
+            _BANDED_ROUTE_TEST_LNC,
+        )
+        assert routed == expect_banded, f"conv3d._banded_wins returned {routed}, expected {expect_banded}"  # noqa: S101
+        self._run_conv3d_test(
+            test_manager=test_manager,
+            platform_target=platform_target,
+            batch=batch,
+            in_channels=in_channels,
+            out_channels=out_channels,
+            depth=depth,
+            height=height,
+            width=width,
+            filter_d=filter_d,
+            filter_h=filter_h,
+            filter_w=filter_w,
+            stride_d=stride_d,
+            stride_h=stride_h,
+            stride_w=stride_w,
+            pad_d_left=pad_d_left,
+            pad_d_right=pad_d_right,
+            pad_h_top=pad_h_top,
+            pad_h_bottom=pad_h_bottom,
+            pad_w_left=pad_w_left,
+            pad_w_right=pad_w_right,
+            dilation_d=dilation_d,
+            dilation_h=dilation_h,
+            dilation_w=dilation_w,
+            use_bias=use_bias,
+            activation_fn=activation_fn,
+            lnc_shard=lnc_shard,
+            dtype=dtype,
+        )
+
+    @pytest.mark.parametrize(CONV3D_PARAM_NAMES, CONV3D_BANDED_DIRECT_PARAMS)
+    def test_conv3d_banded_direct(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        batch: int,
+        in_channels: int,
+        out_channels: int,
+        depth: int,
+        height: int,
+        width: int,
+        filter_d: int,
+        filter_h: int,
+        filter_w: int,
+        stride_d: int,
+        stride_h: int,
+        stride_w: int,
+        pad_d_left: int,
+        pad_d_right: int,
+        pad_h_top: int,
+        pad_h_bottom: int,
+        pad_w_left: int,
+        pad_w_right: int,
+        dilation_d: int,
+        dilation_h: int,
+        dilation_w: int,
+        use_bias: bool,
+        activation_fn: Optional[ActFnType],
+        lnc_shard: bool,
+        dtype,
+    ) -> None:
+        """The row-banded path on layers the router does not send it (trn2 only, like the routing)."""
+        if platform_target != Platforms.TRN2:
+            pytest.skip("conv3d runs the row-banded path on trn2 only")
+        self._run_conv3d_test(
+            test_manager=test_manager,
+            platform_target=platform_target,
+            batch=batch,
+            in_channels=in_channels,
+            out_channels=out_channels,
+            depth=depth,
+            height=height,
+            width=width,
+            filter_d=filter_d,
+            filter_h=filter_h,
+            filter_w=filter_w,
+            stride_d=stride_d,
+            stride_h=stride_h,
+            stride_w=stride_w,
+            pad_d_left=pad_d_left,
+            pad_d_right=pad_d_right,
+            pad_h_top=pad_h_top,
+            pad_h_bottom=pad_h_bottom,
+            pad_w_left=pad_w_left,
+            pad_w_right=pad_w_right,
+            dilation_d=dilation_d,
+            dilation_h=dilation_h,
+            dilation_w=dilation_w,
+            use_bias=use_bias,
+            activation_fn=activation_fn,
+            lnc_shard=lnc_shard,
+            dtype=dtype,
+            kernel_entry=_conv3d_banded_kernel,
+        )
+
+    @pytest.mark.parametrize(CONV3D_PARAM_NAMES, CONV3D_BANDED_FOLD_PARAMS)
+    def test_conv3d_banded_direct_one_core(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        batch: int,
+        in_channels: int,
+        out_channels: int,
+        depth: int,
+        height: int,
+        width: int,
+        filter_d: int,
+        filter_h: int,
+        filter_w: int,
+        stride_d: int,
+        stride_h: int,
+        stride_w: int,
+        pad_d_left: int,
+        pad_d_right: int,
+        pad_h_top: int,
+        pad_h_bottom: int,
+        pad_w_left: int,
+        pad_w_right: int,
+        dilation_d: int,
+        dilation_h: int,
+        dilation_w: int,
+        use_bias: bool,
+        activation_fn: Optional[ActFnType],
+        lnc_shard: bool,
+        dtype,
+    ) -> None:
+        """The row-banded path at LNC=1, the only place its tap fold is used (trn2 only, like the routing)."""
+        if platform_target != Platforms.TRN2:
+            pytest.skip("conv3d runs the row-banded path on trn2 only")
+        self._run_conv3d_test(
+            test_manager=test_manager,
+            platform_target=platform_target,
+            batch=batch,
+            in_channels=in_channels,
+            out_channels=out_channels,
+            depth=depth,
+            height=height,
+            width=width,
+            filter_d=filter_d,
+            filter_h=filter_h,
+            filter_w=filter_w,
+            stride_d=stride_d,
+            stride_h=stride_h,
+            stride_w=stride_w,
+            pad_d_left=pad_d_left,
+            pad_d_right=pad_d_right,
+            pad_h_top=pad_h_top,
+            pad_h_bottom=pad_h_bottom,
+            pad_w_left=pad_w_left,
+            pad_w_right=pad_w_right,
+            dilation_d=dilation_d,
+            dilation_h=dilation_h,
+            dilation_w=dilation_w,
+            use_bias=use_bias,
+            activation_fn=activation_fn,
+            lnc_shard=lnc_shard,
+            dtype=dtype,
+            kernel_entry=_conv3d_banded_kernel,
+            logical_nc_config=1,
+        )
+
+    @pytest.mark.fast
+    @pytest.mark.parametrize(
+        "bias_shape",
+        [
+            pytest.param(
+                (16, 1),
+                marks=pytest.mark.keep_fast(
+                    reason="only fast row giving conv3d a [C_out, 1] bias, "
+                    "which the routed path slices and reshapes to [C_out]"
+                ),
+            ),
+            pytest.param(
+                (24,),
+                marks=pytest.mark.keep_fast(
+                    reason="only fast row with a bias longer than C_out, "
+                    "of which conv3d must read just the first C_out elements"
+                ),
+            ),
+        ],
+        ids=["column", "longer"],
+    )
+    def test_conv3d_banded_route_bias_shape(
+        self, test_manager: Orchestrator, platform_target: Platforms, bias_shape: tuple[int, ...]
+    ) -> None:
+        """conv3d reads the first C_out elements of the bias without checking its shape; the routed path must too."""
+        self._run_conv3d_test(
+            test_manager=test_manager,
+            platform_target=platform_target,
+            batch=1,
+            in_channels=16,
+            out_channels=16,
+            depth=1,
+            height=64,
+            width=640,
+            filter_d=1,
+            filter_h=3,
+            filter_w=3,
+            stride_d=1,
+            stride_h=1,
+            stride_w=1,
+            pad_d_left=0,
+            pad_d_right=0,
+            pad_h_top=1,
+            pad_h_bottom=1,
+            pad_w_left=1,
+            pad_w_right=1,
+            dilation_d=1,
+            dilation_h=1,
+            dilation_w=1,
+            use_bias=True,
+            activation_fn=None,
+            lnc_shard=False,
+            dtype=nl.bfloat16,
+            bias_shape=bias_shape,
+        )
+
     def _run_conv3d_test(
         self,
         test_manager: Orchestrator,
@@ -2074,8 +2499,10 @@ class TestConv3DKernel:
         residual_add_loc: ResidualAddLoc = ResidualAddLoc.NONE,
         omit_residuals_in: bool = False,
         x_in_mean: float = 0.0,
+        bias_shape: Optional[tuple[int, ...]] = None,
         torch_ref=conv3d_torch_ref,
         kernel_entry=conv3d,
+        logical_nc_config: Optional[int] = None,
     ) -> None:
         """
         Execute a Conv3D kernel test with specified parameters using UnitTestFramework.
@@ -2110,6 +2537,8 @@ class TestConv3DKernel:
             residual_add_loc: Where the fused residual add goes relative to the activation
             omit_residuals_in: Skip generating residuals_in to exercise input validation
             x_in_mean: Mean of the generated x_in; non-zero exercises rescale precision
+            bias_shape: Shape of the generated bias (default [C_out])
+            logical_nc_config: LNC to compile and run with (default: the platform's, 2 on trn2)
         """
         # Calculate output shape
         D_out = (depth + pad_d_left + pad_d_right - dilation_d * (filter_d - 1) - 1) // stride_d + 1
@@ -2150,6 +2579,7 @@ class TestConv3DKernel:
                 residual_add_loc=residual_add_loc,
                 omit_residuals_in=omit_residuals_in,
                 x_in_mean=x_in_mean,
+                bias_shape=bias_shape,
             )
 
         def output_tensors(kernel_input):
@@ -2179,13 +2609,18 @@ class TestConv3DKernel:
             output_tensor_descriptor=output_tensors,
         )
 
-        # Use higher tolerance for bfloat16
-        rtol = 1e-2 if dtype == nl.bfloat16 else 1e-5
-        atol = 1e-2 if dtype == nl.bfloat16 else 1e-5
+        # bfloat16 / float16 results are rounded once from fp32 PSUM sums.
+        tol = 1e-5
+        if dtype == nl.bfloat16:
+            tol = 1e-2
+        elif dtype == nl.float16:
+            tol = 2e-3
+        rtol = tol
+        atol = tol
 
         framework.run_test(
             test_config=None,
-            compiler_args=CompilerArgs(platform_target=platform_target),
+            compiler_args=CompilerArgs(platform_target=platform_target, logical_nc_config=logical_nc_config),
             rtol=rtol,
             atol=atol,
         )

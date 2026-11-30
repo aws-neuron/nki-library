@@ -19,21 +19,31 @@ from typing import Any, NotRequired, TypedDict
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.moe import moe_tkg
-from nkilib_src.nkilib.core.moe.moe_tkg.all_expert_mx_utils import BF16_PER_INT32
-from nkilib_src.nkilib.core.moe.moe_tkg.moe_tkg_torch import moe_tkg_torch_ref
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.moe import moe_tkg
+from nkilib.core.moe.moe_tkg.all_expert_mx_utils import BF16_PER_INT32
+from nkilib.core.moe.moe_tkg.moe_tkg_torch import moe_tkg_torch_ref
+from nkilib.core.utils.common_types import (
     ActFnType,
     DtypeMode,
     ExpertAffinityScaleMode,
     MoEAllToAllVStrategy,
+    MoEBlockIOLayout,
     QuantizationType,
 )
 
 from test.integration.nkilib.core.moe.moe_tkg.test_moe_tkg_utils import build_moe_tkg, get_expert_affinity_dtype
 from test.integration.nkilib.core.moe.moe_tkg.test_moe_tkg_wrapper import moe_tkg_sbuf_io_wrapper
 from test.integration.nkilib.utils.test_kernel_common import resolve_dtype_mode_for_torch_ref
-from test.utils.common_dataclasses import MODEL_TEST_TYPE, TKG_INFERENCE_ARGS, CompilerArgs, Platforms
+from test.utils.common_dataclasses import (
+    MODEL_TEST_TYPE,
+    TKG_INFERENCE_ARGS,
+    CompilerArgs,
+    CustomValidator,
+    CustomValidatorWithOutputTensorData,
+    Platforms,
+)
+from test.utils.comparators import max_all_close_with_accuracy
+from test.utils.negative_test_helpers import assert_negative_test_case
 from test.utils.pytest_parametrize import pytest_parametrize
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
 from test.utils.test_orchestrator import Orchestrator
@@ -123,6 +133,56 @@ class MoeTkgBuildKwargs(TypedDict):
     block_size: NotRequired[int | None]
     all_to_all_v_strategy: NotRequired[MoEAllToAllVStrategy]
     dtype_mode: NotRequired[DtypeMode]
+
+
+def _token_index_comparator(rtol: float, atol: float) -> Callable[..., dict[str, CustomValidatorWithOutputTensorData]]:
+    """Compare an A2A-v output as usual, and also compare its token-index columns exactly.
+
+    The last two columns of each A2A-v output row hold the row's token index, an int32 split
+    across two 16-bit elements. Read as numbers those elements are tiny (index 44 reads as
+    2.6e-6), so the usual comparison, whose tolerance scales with the output's largest value,
+    can't see a wrong index. Compare them as int32 instead.
+    """
+
+    def comparator(golden: dict[str, Any], output_tensors: dict[str, Any]) -> dict[str, Any]:
+        shape, dtype = output_tensors["out"].shape, output_tensors["out"].dtype
+        expected = np.asarray(golden["out"]).reshape(shape)
+        # The golden can come back widened (e.g. to float32). The token indices are small non-negative
+        # integers, so converting their two 16-bit halves back to the output dtype restores their bits.
+        expected_idx = np.ascontiguousarray(expected[:, -BF16_PER_INT32:].astype(dtype)).view(np.int32).ravel()
+
+        class _TokenIndexValidator(CustomValidator):
+            def validate(self, inference_output) -> bool:
+                # The harness hands custom validators the output as flat raw bytes.
+                inference_output = np.asarray(inference_output)
+                if inference_output.dtype != dtype:
+                    inference_output = inference_output.view(dtype)
+                inference_output = inference_output.reshape(shape)
+                values_passed = max_all_close_with_accuracy(
+                    inference_output.astype(np.float32),
+                    expected.astype(np.float32),
+                    rtol,
+                    atol,
+                    verbose=1,
+                    logfile=self.logfile,
+                ).passed
+                actual_idx = np.ascontiguousarray(inference_output[:, -BF16_PER_INT32:]).view(np.int32).ravel()
+                wrong_rows = np.flatnonzero(actual_idx != expected_idx)
+                if wrong_rows.size:
+                    shown = wrong_rows[:8]
+                    self._print_with_log(
+                        f"Token-index columns differ in {wrong_rows.size} of {actual_idx.size} rows; "
+                        f"rows {shown.tolist()} hold {actual_idx[shown].tolist()}, expected {expected_idx[shown].tolist()}"
+                    )
+                return values_passed and wrong_rows.size == 0
+
+        return {
+            "out": CustomValidatorWithOutputTensorData(
+                validator=_TokenIndexValidator, output_ndarray=output_tensors["out"]
+            )
+        }
+
+    return comparator
 
 
 def _run_moe_tkg_test(
@@ -229,13 +289,19 @@ def _run_moe_tkg_test(
         logical_nc_config=vnc,
         platform_target=platform_target,
     )
+    atol = 1e-5
+    # A2Av outputs end with each row's token index: compare those exactly, not within the float tolerance.
+    # PACK_OUTPUT_ROWS only for now: the MX kernel can lose PRESERVE_ROW_ORDER token indices to a race
+    # between its two cores (NKILIB-2571); extend this to PRESERVE_ROW_ORDER with that fix.
+    exact_token_indices = all_to_all_v_strategy == MoEAllToAllVStrategy.PACK_OUTPUT_ROWS and not is_negative
     framework.run_test(
         test_config=None,
         compiler_args=compiler_args,
         rtol=rtol,
-        atol=1e-5,
+        atol=atol,
         is_negative_test=is_negative,
         inference_args=TKG_INFERENCE_ARGS,
+        custom_comparator=_token_index_comparator(rtol, atol) if exact_token_indices else None,
     )
 
 
@@ -360,24 +426,24 @@ MOE_TKG_TEST_PARAMS = [
 ]
 # fmt: on
 
-# (vnc, tokens, hidden, intermediate, expert) keys for fast tests
+# (vnc, tokens, hidden, intermediate, expert, q_type) keys for fast tests
 _FAST_BFLOAT16_KEYS = frozenset(
     {
-        (2, 4, 378, 128, 4),
-        (2, 32, 3072, 192, 4),
-        (2, 300, 256, 128, 2),
-        (2, 4, 512, 64, 4),
-        (2, 2, 5120, 128, 16),
-        (2, 32, 3072, 512, 1),
-        (2, 4, 384, 128, 4),
-        (2, 4, 512, 64, 2),
-        (2, 1024, 256, 128, 2),
-        (2, 256, 5120, 128, 16),
+        (2, 4, 378, 128, 4, QuantizationType.NONE),
+        (2, 32, 3072, 192, 4, QuantizationType.STATIC),
+        (2, 4, 512, 64, 4, QuantizationType.ROW),
+        (2, 4, 512, 64, 4, QuantizationType.STATIC),
+        (2, 2, 5120, 128, 16, QuantizationType.NONE),
+        (2, 32, 3072, 512, 1, QuantizationType.NONE),
+        (2, 4, 384, 128, 4, QuantizationType.NONE),
+        (2, 4, 512, 64, 2, QuantizationType.ROW),
+        (2, 1024, 256, 128, 2, QuantizationType.NONE),
+        (2, 256, 5120, 128, 16, QuantizationType.NONE),
     }
 )
 
 MOE_TKG_ALL_PARAMS = [
-    pytest.param(*c, marks=pytest.mark.fast) if tuple(c[:5]) in _FAST_BFLOAT16_KEYS else pytest.param(*c)
+    pytest.param(*c, marks=pytest.mark.fast) if (*c[:5], c[10]) in _FAST_BFLOAT16_KEYS else pytest.param(*c)
     for c in MOE_TKG_TEST_PARAMS
 ]
 
@@ -425,14 +491,10 @@ MOE_TKG_MX_PARAMS = [
 # (vnc, tokens, hidden, intermediate, expert) keys for MX fast tests
 _FAST_MX_KEYS = frozenset(
     {
-        (2, 128, 3072, 96, 1),
-        (2, 1, 512, 64, 128),
         (2, 128, 3072, 768, 1),
         (2, 1, 3072, 192, 128),
         (2, 2048, 3072, 3072, 1),
         (2, 128, 3072, 180, 1),
-        (2, 4, 3072, 192, 128),
-        (2, 32, 3072, 3072, 2),
     }
 )
 
@@ -610,6 +672,8 @@ MOE_TKG_A2AV_NON_MX_PARAMS = [
     # Non-MX (bf16/fp16) DLoC A2AV — PACK_OUTPUT_ROWS
     (2, 128,  3072, 384,  1,  ActFnType.SiLU,  None, QuantizationType.NONE, nl.float16, True, True,  1.0,      32,  MoEAllToAllVStrategy.PACK_OUTPUT_ROWS),
     (2, 256,  3072, 384,  1,  ActFnType.SiLU,  None, QuantizationType.NONE, nl.float16, True, True,  3.125e-2, 64,  MoEAllToAllVStrategy.PACK_OUTPUT_ROWS),
+    # 76 routed tokens: a full block, then a partial block whose padding rows follow it
+    (2, 256,  3072, 384,  1,  ActFnType.SiLU,  None, QuantizationType.NONE, nl.float16, True, True,  3e-1,     64,  MoEAllToAllVStrategy.PACK_OUTPUT_ROWS),
     (2, 512,  3072, 384,  1,  ActFnType.SiLU,  None, QuantizationType.NONE, nl.float16, True, False, 1.0,      128, MoEAllToAllVStrategy.PACK_OUTPUT_ROWS),
     # More aggressive dimension test
     (2, 8,    8192, 2048, 1,  ActFnType.SiLU,  None, QuantizationType.NONE, nl.float16, True, True,  1.0,      8,   MoEAllToAllVStrategy.PACK_OUTPUT_ROWS),
@@ -654,17 +718,18 @@ MOE_TKG_SBUF_IO_PARAMS = [
 ]
 # fmt: on
 
-# Compile-time-weighted minimum set for SBUF IO. See nki-fast-test-minimum-set skill.
+# (vnc, tokens, hidden, intermediate, expert, act_fn) keys for SBUF IO fast tests
 _FAST_SBUF_IO_KEYS = frozenset(
     {
-        (2, 4, 3072, 128, 2),
-        (2, 4, 3072, 128, 4),
-        (2, 300, 3072, 128, 2),
+        (2, 4, 3072, 128, 2, ActFnType.SiLU),
+        (2, 4, 3072, 128, 4, ActFnType.SiLU),
+        (2, 4, 3072, 128, 4, ActFnType.Swish),
+        (2, 300, 3072, 128, 2, ActFnType.SiLU),
     }
 )
 
 MOE_TKG_SBUF_IO_ALL_PARAMS = [
-    pytest.param(*c, marks=pytest.mark.fast) if tuple(c[:5]) in _FAST_SBUF_IO_KEYS else pytest.param(*c)
+    pytest.param(*c, marks=pytest.mark.fast) if (*c[:5], c[6]) in _FAST_SBUF_IO_KEYS else pytest.param(*c)
     for c in MOE_TKG_SBUF_IO_PARAMS
 ]
 
@@ -1311,8 +1376,15 @@ class TestMoeTkgKernel:
         'dtype': nl.bfloat16,
     }
 
-    @pytest.mark.fast
-    @pytest.mark.parametrize("dtype_mode", [DtypeMode.NON_OCP, DtypeMode.OCP, DtypeMode.AUTO])
+    @pytest.mark.parametrize(
+        "dtype_mode",
+        [
+            # NON_OCP is fast on trn2 only; OCP is fast on every platform and skips outside TRN3.
+            pytest.param(DtypeMode.NON_OCP, marks=pytest.mark.fast(cases=[{"platform_target": Platforms.TRN2}])),
+            pytest.param(DtypeMode.OCP, marks=pytest.mark.fast),
+            DtypeMode.AUTO,
+        ],
+    )
     @pytest.mark.parametrize("q_type", [QuantizationType.STATIC, QuantizationType.ROW])
     @pytest.mark.parametrize("all_expert", [False, True])
     def test_moe_tkg_by_dtype_mode(
@@ -1342,6 +1414,94 @@ class TestMoeTkgKernel:
             dtype_mode=dtype_mode,
             **self._MOE_TKG_BY_DTYPE_MODE_CONFIG,
         )
+
+    @pytest.mark.parametrize("all_expert", [False, True])
+    def test_moe_tkg_transposed_out(self, test_manager: Orchestrator, all_expert: bool, platform_target):
+        """output_layout=_128_Nprgs_Hfree_T writes the output as [128, n_prgs, H // 128 // n_prgs, T]."""
+        _run_moe_tkg_transposed_out_test(
+            test_manager=test_manager,
+            all_expert=all_expert,
+            quant_dtype=None,
+            quant_type=QuantizationType.NONE,
+            platform_target=platform_target,
+        )
+
+    @pytest.mark.fast(cases=[{"all_expert": True}])
+    @pytest_marks(["mx"])
+    @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+    @pytest.mark.parametrize("all_expert", [False, True])
+    def test_moe_tkg_mx_transposed_out_rejected(self, test_manager: Orchestrator, all_expert: bool, platform_target):
+        """The MX implementations write [T, H] only, so MX weights with output_layout=_128_Nprgs_Hfree_T are rejected."""
+        with assert_negative_test_case(True, expected_validation_error="is not supported with MX weights"):
+            _run_moe_tkg_transposed_out_test(
+                test_manager=test_manager,
+                all_expert=all_expert,
+                quant_dtype=nl.float4_e2m1fn_x4,
+                quant_type=QuantizationType.MX,
+                platform_target=platform_target,
+            )
+
+
+def _run_moe_tkg_transposed_out_test(
+    test_manager: Orchestrator,
+    all_expert: bool,
+    quant_dtype,
+    quant_type: QuantizationType,
+    platform_target: Platforms,
+):
+    """Run moe_tkg with output_layout=_128_Nprgs_Hfree_T against the [T, H] reference, transposed."""
+    vnc, tokens, hidden, intermediate = 2, 1, 512, 64
+    expert, top_k = (2, 2) if all_expert else (128, 2)
+    h0 = 128
+    h1_shard = hidden // h0 // vnc
+    build_kw: MoeTkgBuildKwargs = {
+        'tokens': tokens,
+        'hidden': hidden,
+        'intermediate': intermediate,
+        'expert': expert,
+        'top_k': top_k,
+        'act_fn': ActFnType.Swish,
+        'expert_affinities_scaling_mode': ExpertAffinityScaleMode.POST_SCALE,
+        'is_all_expert': all_expert,
+        'expert_affinities_dtype': get_expert_affinity_dtype(all_expert),
+        'in_dtype': _resolve_dtype(nl.bfloat16),
+        'out_dtype': _resolve_dtype(nl.bfloat16),
+        'bias': True,
+        'clamp': True,
+        'quant_type': quant_type,
+    }
+    if quant_dtype is not None:
+        build_kw["quant_dtype"] = _resolve_dtype(quant_dtype)
+
+    def kernel_input_generator(_):
+        kernel_input = build_moe_tkg(**build_kw)
+        kernel_input["output_layout"] = MoEBlockIOLayout._128_Nprgs_Hfree_T
+        return kernel_input
+
+    def output_tensor_descriptor(kernel_input):
+        return {"out": np.zeros((h0, vnc, h1_shard, tokens), dtype=kernel_input["output_dtype"])}
+
+    @functools.wraps(moe_tkg_ref)
+    def transposed_ref(**kwargs):
+        out = np.asarray(moe_tkg_ref(**kwargs)["out"])
+        # [T, H] -> [T, n_prgs, 128, H1_shard] -> [128, n_prgs, H1_shard, T], as in moe_block_tkg_torch
+        out = out.reshape(tokens, vnc, h0, h1_shard).transpose(2, 1, 3, 0)
+        return {"out": np.ascontiguousarray(out)}
+
+    framework = UnitTestFramework(
+        test_manager=test_manager,
+        kernel_entry=moe_tkg,
+        torch_ref=transposed_ref,
+        kernel_input_generator=kernel_input_generator,
+        output_tensor_descriptor=output_tensor_descriptor,
+    )
+    framework.run_test(
+        test_config=None,
+        compiler_args=CompilerArgs(logical_nc_config=vnc, platform_target=platform_target),
+        rtol=5e-2,
+        atol=1e-5,
+        inference_args=TKG_INFERENCE_ARGS,
+    )
 
 
 def _is_negative_test(vnc: int, hidden: int, is_all_expert: bool, tokens: int) -> bool:

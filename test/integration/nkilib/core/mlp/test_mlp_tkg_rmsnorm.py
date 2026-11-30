@@ -34,7 +34,7 @@ import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.core.mlp.mlp_tkg.mlp_tkg_rmsnorm import rmsnorm_tkg
+from nkilib.core.mlp.mlp_tkg.mlp_tkg_rmsnorm import rmsnorm_tkg
 
 from test.utils.common_dataclasses import CompilerArgs, Platforms
 from test.utils.pytest_parametrize import pytest_parametrize
@@ -181,7 +181,7 @@ class TestMlpTkgRmsnorm:
     }
     _CASES = [
         # HBM _th (T>=128), LNC1
-        pytest.param(1, 1, 128, 1024, 3, False, False, False, True, marks=pytest.mark.fast),   # th_lnc1_3d
+        pytest.param(1, 1, 128, 1024, 3, False, False, False, True),                           # th_lnc1_3d
         pytest.param(1, 1, 128, 1024, 2, False, False, False, False, marks=pytest.mark.fast),  # th_lnc1_2d
         pytest.param(1, 1, 128, 1024, 3, False, True, False, True, marks=pytest.mark.fast),    # th_lnc1_tp
         # HBM _ht (T<128), LNC1

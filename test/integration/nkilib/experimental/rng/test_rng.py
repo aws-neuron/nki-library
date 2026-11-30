@@ -16,14 +16,14 @@
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.rng import (
+from nkilib.experimental.rng import (
     generate_random,
     generate_random_fast,
     get_rng_state_gpsimd,
     set_rng_state_gpsimd,
 )
-from nkilib_src.nkilib.experimental.rng.rng import NUM_RNG_SEEDS
-from nkilib_src.nkilib.experimental.rng.rng_torch import (
+from nkilib.experimental.rng.rng import NUM_RNG_SEEDS
+from nkilib.experimental.rng.rng_torch import (
     generate_random_fast_torch_ref,
     generate_random_torch_ref,
     get_rng_state_gpsimd_torch_ref,
@@ -35,6 +35,7 @@ from test.utils.common_dataclasses import (
     CompilerArgs,
     CustomValidator,
     CustomValidatorWithOutputTensorData,
+    InferenceArgs,
     Platforms,
     ValidationArgs,
 )
@@ -77,21 +78,30 @@ def _random_output(kernel_input):
 FAST_RANDOM_PARAMS = "n_elements"
 FAST_RANDOM_VALUES = [
     pytest.param(64,   id="64"),
-    pytest.param(1024, id="1024"),
-    pytest.param(4096, id="4096"),
+    pytest.param(1024, id="1024", marks=pytest.mark.fast),
+    pytest.param(4096, id="4096", marks=pytest.mark.fast),
 ]
 
-FAST_MULTILANE_RANDOM_VALUES = FAST_RANDOM_VALUES + [
+FAST_MULTILANE_RANDOM_VALUES = [
+    pytest.param(64,   id="64", marks=pytest.mark.fast),
+    pytest.param(1024, id="1024"),
+    pytest.param(4096, id="4096", marks=pytest.mark.fast),
     pytest.param(127, id="tail-127"),
-    pytest.param(128, id="multilane-128"),
-    pytest.param(129, id="multilane-128-tail-1"),
+    pytest.param(128, id="multilane-128", marks=pytest.mark.fast),
+    pytest.param(129, id="multilane-128-tail-1", marks=[
+        pytest.mark.fast,
+        pytest.mark.keep_fast(
+            reason="only fast row compiling a multilane remainder plus a lane-0 tail: "
+            "two rng tiles, tail DMA at offset 128"
+        ),
+    ]),
     pytest.param(44_928, id="remainder-44928"),
 ]
 
 STATISTICAL_RANDOM_PARAMS = "n_elements"
 STATISTICAL_RANDOM_VALUES = [
     pytest.param(1024, id="1024"),
-    pytest.param(4096, id="4096"),
+    pytest.param(4096, id="4096", marks=pytest.mark.fast),
 ]
 # fmt: on
 
@@ -207,7 +217,6 @@ class TestRngKernels:
             rtol=0,
         )
 
-    @pytest.mark.fast
     @pytest.mark.parametrize(FAST_RANDOM_PARAMS, FAST_RANDOM_VALUES)
     def test_generate_random_fast(self, test_manager: Orchestrator, platform_target: Platforms, n_elements):
         """Test that generate_random produces output of the correct shape (values are non-deterministic)."""
@@ -227,11 +236,12 @@ class TestRngKernels:
         framework.run_test(
             test_config=None,
             compiler_args=CompilerArgs(platform_target=platform_target),
+            # RNG state advances across executions; different outputs are intentional.
+            inference_args=InferenceArgs(enable_determinism_check=False),
             atol=2**31,
             rtol=1.0,
         )
 
-    @pytest.mark.fast
     @pytest.mark.parametrize(STATISTICAL_RANDOM_PARAMS, STATISTICAL_RANDOM_VALUES)
     def test_generate_random_statistical(self, test_manager: Orchestrator, platform_target: Platforms, n_elements):
         """Validate that generate_random produces uniformly distributed int32 values."""
@@ -258,10 +268,11 @@ class TestRngKernels:
         framework.run_test(
             test_config=None,
             compiler_args=CompilerArgs(platform_target=platform_target),
+            # RNG state advances across executions; different outputs are intentional.
+            inference_args=InferenceArgs(enable_determinism_check=False),
             custom_validation_args=validation_args,
         )
 
-    @pytest.mark.fast
     @pytest.mark.parametrize(FAST_RANDOM_PARAMS, FAST_MULTILANE_RANDOM_VALUES)
     def test_generate_random_fast_multilane_fast(
         self, test_manager: Orchestrator, platform_target: Platforms, n_elements
@@ -283,11 +294,12 @@ class TestRngKernels:
         framework.run_test(
             test_config=None,
             compiler_args=CompilerArgs(platform_target=platform_target),
+            # RNG state advances across executions; different outputs are intentional.
+            inference_args=InferenceArgs(enable_determinism_check=False),
             atol=2**31,
             rtol=1.0,
         )
 
-    @pytest.mark.fast
     @pytest.mark.parametrize(STATISTICAL_RANDOM_PARAMS, STATISTICAL_RANDOM_VALUES)
     def test_generate_random_fast_multilane_statistical(
         self, test_manager: Orchestrator, platform_target: Platforms, n_elements
@@ -321,5 +333,7 @@ class TestRngKernels:
         framework.run_test(
             test_config=None,
             compiler_args=CompilerArgs(platform_target=platform_target),
+            # RNG state advances across executions; different outputs are intentional.
+            inference_args=InferenceArgs(enable_determinism_check=False),
             custom_validation_args=validation_args,
         )

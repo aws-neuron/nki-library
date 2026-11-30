@@ -25,12 +25,16 @@ from ....core.mlp.mlp_parameters import MLPParameters
 # MLP utils
 from ....core.mlp.mlp_tkg.mlp_tkg_constants import MLPTKGConstants
 from ....core.mlp.mlp_tkg.projection_mx_constants import (
+    _Q_HEIGHT as _q_height,
+)
+from ....core.mlp.mlp_tkg.projection_mx_constants import (
+    _Q_WIDTH as _q_width,
+)
+from ....core.mlp.mlp_tkg.projection_mx_constants import (
     SBUF_QUADRANT_SIZE,
     ProjConfig,
     _pmax,
     _psum_fmax,
-    _q_height,
-    _q_width,
 )
 from ....core.moe.moe_tkg.moe_tkg_utils import broadcast_token_affinity, gather_expert_affinities
 from ....core.utils.allocator import SbufManager

@@ -24,7 +24,7 @@ from nki.isa.constants import dge_mode
 from ...core.utils.kernel_assert import kernel_assert
 from ...core.utils.logging import get_logger
 from ..matmul_mxfp8.matmul_mxfp8_constants import QuantScheme
-from ..mxfp_utils.mxfp8_utils import _quantize_mxfp8_block, _quantize_mxfp8_utils
+from ..mxfp_utils.mxfp8_utils import _prequant_logical_layout, _quantize_mxfp8_block, _quantize_mxfp8_utils
 from ..mxfp_utils.mxfp8_utils._common_utils import create_and_set_active_sbm, get_active_sbm, with_active_sbm
 from ..mxfp_utils.mxfp8_utils._dense_scales import (
     get_dense_scale_shape,
@@ -68,6 +68,7 @@ def _process_tile(
     tile_f_alloc=None,
     uniform_dest_height=False,
     use_tensor_copy_swizzle=False,
+    logical_layout=False,
 ):
     """
     Load, quantize, and store the data of a single tile of any MX_PARTITION_SIZE-aligned K size.
@@ -93,6 +94,8 @@ def _process_tile(
             (see the loader-selection comment in quantize_block_mxfp8_kernel).
         use_tensor_copy_swizzle: K-by-F 1x32 only. Swizzle this tile with the DMA +
             tensor_copy loader instead of the PE loader (see load_tile).
+        logical_layout: Store the data in the logical layout of src_td's orientation (see
+            _prequant_logical_layout.py) instead of the swizzled [K // 4, F * 4] layout.
 
     Returns:
         None
@@ -166,6 +169,23 @@ def _process_tile(
         quantized_scales=scales_sbuf,
     )
 
+    if logical_layout:
+        store_logical = (
+            _prequant_logical_layout._store_f_by_k_logical_data
+            if src_td.is_f_by_k
+            else _prequant_logical_layout._store_k_by_f_logical_data
+        )
+        store_logical(
+            quantized_data_hbm,
+            quantized_data_x4,
+            num_rows=tile_k_interleaved,
+            num_f=current_tile_f,
+            k_offset=k_offset,
+            f_offset=f_offset,
+            dma_engine=dma_engine,
+        )
+        return
+
     # Store quantized data. Offset is flat element offset: partition * elements_per_partition.
     # The row pitch is the allocated width tile_f_alloc, while only current_tile_f columns are valid.
     output_k_start = k_offset // INTERLEAVE_FACTOR
@@ -197,6 +217,7 @@ def quantize_block_mxfp8_kernel(
     quant_scheme: str = None,
     use_fast_dma_transpose: bool = False,
     src_orientation: Optional[TensorOrientation] = None,
+    logical_layout: bool = False,
 ) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Kernel for quantizing BF16 tensor to MXFP8 format with block-wise quantization.
@@ -243,10 +264,20 @@ def quantize_block_mxfp8_kernel(
             read as is, so the caller need not materialize its transpose. The outputs are
             identical either way. K_BY_F requires quant_scheme='1x32'; it loads with the
             DMA + tensor_copy 1x32 swizzle.
+        logical_layout (bool): Return the logical layout instead of the swizzled one: data shaped
+            like src_tensor and scales blocked along K in place -- [F, K] input -> data [F, K],
+            scales [F, K // 32]; [K, F] input -> data [K, F], scales [K // 32, F] (see
+            _prequant_logical_layout.py). This is the layout of a generic (data, scale) MX tensor, e.g. what
+            a compiler-lowered MX quantize returns. matmul_mxfp8 and matmul_mxfp8_backward take it
+            as is (as *_scales with the data); the scale shape identifies the layout. Requires
+            quant_scheme='1x32'. The swizzled layout (default) loads into the matmul with no
+            conversion; the logical one costs the matmul a conversion per loaded block.
 
     Returns:
         quantized_scales_hbm (nl.NkiTensor): [K // 32, F], Dense scales in float8_e8m0fnu format on HBM
+            (logical_layout: [F, K // 32] for F-by-K input, [K // 32, F] for K-by-F)
         quantized_data_hbm (nl.NkiTensor): [K // 4, F * INTERLEAVE_FACTOR], Quantized data in FP8 format on HBM
+            (logical_layout: the shape of src_tensor)
 
     Notes:
         - K dimension must be divisible by MX_PARTITION_SIZE (32), the MX quantization block size
@@ -325,6 +356,11 @@ def quantize_block_mxfp8_kernel(
         f"src_orientation=K_BY_F is only supported with quant_scheme='{QUANT_SCHEME_1X32}'; "
         f"wrapX loads F-by-K input only.",
     )
+    kernel_assert(
+        not logical_layout or is_1x32,
+        f"logical_layout is only supported with quant_scheme='{QUANT_SCHEME_1X32}': the logical layout "
+        f"blocks 32 consecutive K, which is the 1x32 grouping.",
+    )
     if not is_1x32:
         logger.warn(
             f"quantize_block_mxfp8_kernel: quant_scheme='{QUANT_SCHEME_WRAPX}' output must NOT be composed along "
@@ -347,14 +383,16 @@ def quantize_block_mxfp8_kernel(
 
     fp8_dtype = _quantize_mxfp8_utils.get_fp8_dtype(return_fp8_dtype)
     INTERLEAVE_FACTOR = _quantize_mxfp8_utils.INTERLEAVE_FACTOR
-    quantized_data_hbm = nl.ndarray(
-        (K // INTERLEAVE_FACTOR, F * INTERLEAVE_FACTOR),
-        dtype=fp8_dtype,
-        buffer=nl.shared_hbm,
-    )
-
-    K_scales, F_scales = get_dense_scale_shape(K, F)
-    quantized_scales_hbm = nl.ndarray((K_scales, F_scales), dtype=nl.float8_e8m0fnu, buffer=nl.shared_hbm)
+    if logical_layout:
+        data_shape = _prequant_logical_layout._logical_data_shape(K, F, is_k_by_f)
+        scale_shape = _prequant_logical_layout._logical_scale_shape(K, F, is_k_by_f)
+    else:
+        data_shape = (K // INTERLEAVE_FACTOR, F * INTERLEAVE_FACTOR)
+        scale_shape = get_dense_scale_shape(K, F)
+    quantized_data_hbm = nl.ndarray(data_shape, dtype=fp8_dtype, buffer=nl.shared_hbm)
+    quantized_scales_hbm = nl.ndarray(scale_shape, dtype=nl.float8_e8m0fnu, buffer=nl.shared_hbm)
+    # F-by-K logical scales are [F, K // 32] and need their own store; K-by-F logical scales are dense.
+    logical_f_by_k_scales = logical_layout and not is_k_by_f
 
     # LNC2 halves F at a SUB_TILE boundary (not at an L_TILE_F tile boundary, which leaves one
     # core idle for a tile whenever F spans an odd number of tiles); each core then tiles its own
@@ -408,10 +446,11 @@ def quantize_block_mxfp8_kernel(
     #                                  (K=1696 -> 1696 % 128 = 32), and set_vector_offset_patterns
     #                                  asserts K % 128 == 0 outright. PE produces the identical
     #                                  layout with no tiling bound.
-    # The fast DMA transpose needs every K tile's load destination to have the same height: with
-    # destinations sized to each tile (64, then 32, then 32 partitions for a multi-tile remainder)
-    # it writes wrong data. So on that path every tile, remainder tiles included, loads into a
-    # P_MAX-partition destination and quantizes from its first p_quant partitions. Only the fast
+    # The fast DMA transpose must write a destination that starts at partition 0 (see
+    # alloc_fast_dgt_dst): destinations sized to each tile (64, then 32, then 32 partitions for a
+    # multi-tile remainder) may be placed at a partition offset, where it writes wrong data. So on
+    # that path every tile, remainder tiles included, loads into a P_MAX-partition destination
+    # and quantizes from its first p_quant partitions. Only the fast
     # path pays for it (a memset on the tiles that need one); the legacy and PE paths are unchanged.
     uniform_dest_height = use_fast_dma_transpose and not is_1x32
 
@@ -490,6 +529,7 @@ def quantize_block_mxfp8_kernel(
                 dma_engine=dma_engine,
                 tile_f_alloc=tile_f_alloc,
                 uniform_dest_height=uniform_dest_height,
+                logical_layout=logical_layout,
             )
             # K-by-F 1x32 tiles take the DMA + tensor_copy swizzle: each partition reads its
             # 4 contiguous K rows and one SBUF copy interleaves them, with no PE transposes
@@ -516,30 +556,43 @@ def quantize_block_mxfp8_kernel(
                 )
                 k_offset += tile_k_size
 
-        # Store the group's scales: the full tiles in one DMA per quadrant, then each remainder tile.
-        if NUM_FULL_K_TILES > 0:
-            store_dense_scales(
+        if logical_f_by_k_scales:
+            # Full tiles, then the remainder tiles: together they cover all of K.
+            scale_tiles = [(full_tile_scales, k_tile_idx * group_cols, P_MAX) for k_tile_idx in range(NUM_FULL_K_TILES)]
+            for rem_idx, tile_k_size in enumerate(K_REMAINDER_TILES):
+                scale_tiles.append((remainder_scales[rem_idx], 0, tile_k_size // INTERLEAVE_FACTOR))
+            _prequant_logical_layout._store_f_by_k_logical_scales(
                 quantized_scales_hbm,
-                hbm_row=0,
+                scale_tiles,
                 hbm_f=group_f_begin,
                 num_f=group_f_end - group_f_begin,
-                num_data_rows=P_MAX,
-                scales_sbuf=full_tile_scales,
-                num_tiles=NUM_FULL_K_TILES,
                 dma_engines=scale_engines,
             )
-        k_offset = NUM_FULL_K_TILES * L_TILE_K
-        for rem_idx, tile_k_size in enumerate(K_REMAINDER_TILES):
-            store_dense_scales(
-                quantized_scales_hbm,
-                hbm_row=k_offset // MX_PARTITION_SIZE,
-                hbm_f=group_f_begin,
-                num_f=group_f_end - group_f_begin,
-                num_data_rows=tile_k_size // INTERLEAVE_FACTOR,
-                scales_sbuf=remainder_scales[rem_idx],
-                dma_engines=scale_engines,
-            )
-            k_offset += tile_k_size
+        else:
+            # The full tiles in one DMA per quadrant, then each remainder tile.
+            if NUM_FULL_K_TILES > 0:
+                store_dense_scales(
+                    quantized_scales_hbm,
+                    hbm_row=0,
+                    hbm_f=group_f_begin,
+                    num_f=group_f_end - group_f_begin,
+                    num_data_rows=P_MAX,
+                    scales_sbuf=full_tile_scales,
+                    num_tiles=NUM_FULL_K_TILES,
+                    dma_engines=scale_engines,
+                )
+            k_offset = NUM_FULL_K_TILES * L_TILE_K
+            for rem_idx, tile_k_size in enumerate(K_REMAINDER_TILES):
+                store_dense_scales(
+                    quantized_scales_hbm,
+                    hbm_row=k_offset // MX_PARTITION_SIZE,
+                    hbm_f=group_f_begin,
+                    num_f=group_f_end - group_f_begin,
+                    num_data_rows=tile_k_size // INTERLEAVE_FACTOR,
+                    scales_sbuf=remainder_scales[rem_idx],
+                    dma_engines=scale_engines,
+                )
+                k_offset += tile_k_size
         sbm.close_scope()
 
     return quantized_scales_hbm, quantized_data_hbm

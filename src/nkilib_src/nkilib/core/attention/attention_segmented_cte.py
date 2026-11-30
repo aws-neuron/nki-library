@@ -19,21 +19,23 @@ This module provides utilities for attention computation with segmented KV cache
 supporting iterative processing of large sequences through multiple segments.
 """
 
+import itertools
 import math
-from typing import Optional
 
 import nki.isa as nisa
 import nki.language as nl
 
+from ..utils.allocator import sizeinbytes
 from ..utils.attention_reduce import _MAX_FREE_TILES, reduce_one_batch
 from ..utils.kernel_assert import kernel_assert
-from ..utils.kernel_helpers import get_verified_program_sharding_info
+from ..utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
+from ..utils.logging import get_logger
 from ..utils.modular_allocator import ModularAllocator
 from .attention_cte import (
-    _D_TILE_SZ,
-    _K_TILE_SZ,
-    _V_D_TILE_SZ,
-    _V_TILE_SZ,
+    _D_TILE_SIZE,
+    _K_TILE_SIZE,
+    _V_D_TILE_SIZE,
+    _V_TILE_SIZE,
     _attention_cte,
 )
 from .fused_segmented_attention import (
@@ -43,8 +45,284 @@ from .fused_segmented_attention import (
     fused_segmented_attention_impl_multihead,
 )
 
+logger = get_logger("attention_segmented_cte")
 
-def _q_head_ap(q, batch_id, num_tokens, tp_q, seq_start=0):
+
+# KV-parallel loads of small bf16 blocks use indirect row gathers instead of load_kv_cache's one DMA
+# per block: V per 32 V tiles, K as one gather-transpose per 32 V tiles in token order.
+
+# V tiles (128 tokens each) per batched gather.
+_KV_GATHER_GROUP = 32
+
+# Block-table entries per staging DMA (the per-block path's MAX_BLOCKS_PER_LOAD).
+_KV_GATHER_BT_CHUNK = 128
+
+# Unique names for the per-call HBM staging tensors (identically shaped unnamed HBM
+# tensors may be aliased by the compiler).
+_kv_gather_seq = itertools.count()
+
+
+def _kv_gather_supported(
+    k_cache: nl.NkiTensor,
+    v_cache: nl.NkiTensor,
+    block_tables: nl.NkiTensor,
+    k_sbuf: list[list[nl.NkiTensor]],
+    v_sbuf: list[list[nl.NkiTensor]],
+    num_blocks: int,
+    k_pre_transposed: bool,
+    fp8_packed: bool,
+):
+    """True when the gather path can serve this load."""
+    if k_pre_transposed or fp8_packed:
+        return False
+    block_size = v_cache.shape[2]
+    head_dim = v_cache.shape[3]
+    k_tile = k_sbuf[0][0]
+    v_tile = v_sbuf[0][0]
+    num_tokens = num_blocks * block_size
+    num_k_tiles, k_tile_rem = divmod(num_tokens, _K_TILE_SIZE)
+    return (
+        tuple(k_cache.shape) == tuple(v_cache.shape)
+        and block_tables.dtype == nl.int32
+        and k_cache.dtype == k_tile.dtype
+        and v_cache.dtype == v_tile.dtype
+        and sizeinbytes(k_cache.dtype) == 2
+        and len(k_sbuf[0]) == 1
+        and len(v_sbuf[0]) == 1
+        and tuple(k_tile.shape) == (head_dim, _K_TILE_SIZE)
+        and tuple(v_tile.shape) == (_V_TILE_SIZE, head_dim)
+        and block_size < _V_TILE_SIZE
+        and (block_size & (block_size - 1)) == 0
+        and num_blocks > 0
+        and k_tile_rem == 0
+        and num_k_tiles <= len(k_sbuf)
+        and num_tokens // _V_TILE_SIZE <= min(len(v_sbuf), 128)
+    )
+
+
+def _block_rows(dst: nl.NkiTensor, block_ids: nl.NkiTensor, num_kv_head: int, block_size: int, h_i: int):
+    """dst = (block_ids * num_kv_head + h_i) * block_size in exact int32 math."""
+    row_mult = num_kv_head * block_size
+    if row_mult & (row_mult - 1) == 0:
+        # Bit ops are exact and run on the Vector engine, off the GpSimd DMA queue.
+        nisa.tensor_scalar(
+            dst=dst,
+            data=block_ids,
+            op0=nl.left_shift,
+            operand0=row_mult.bit_length() - 1,
+            op1=nl.bitwise_or,
+            operand1=h_i * block_size,
+            engine=nisa.engine.vector,
+        )
+    else:
+        # Matched as address arithmetic (TENSOR_SCALAR_ADDR), exact in int32.
+        nisa.tensor_scalar(
+            dst=dst, data=block_ids, op0=nl.multiply, operand0=row_mult, op1=nl.add, operand1=h_i * block_size
+        )
+
+
+def _clamp_block_ids(block_ids: nl.NkiTensor, num_cache_blocks: int):
+    """Clamp block ids to [0, num_cache_blocks) on the Vector engine.
+
+    Entries of a skipped block-table read are stale; clamping keeps every gather row in
+    bounds, so no row (and no batched gather) depends on out-of-bounds skip handling.
+    """
+    nisa.tensor_scalar(
+        dst=block_ids,
+        data=block_ids,
+        op0=nl.maximum,
+        operand0=0,
+        op1=nl.minimum,
+        operand1=num_cache_blocks - 1,
+        engine=nisa.engine.vector,
+    )
+
+
+def _load_kv_cache_gather(
+    k_cache: nl.NkiTensor,
+    v_cache: nl.NkiTensor,
+    block_tables: nl.NkiTensor,
+    k_sbuf: list[list[nl.NkiTensor]],
+    v_sbuf: list[list[nl.NkiTensor]],
+    b_i: int,
+    h_i: int,
+    block_table_offset: nl.NkiTensor,
+    num_blocks: int,
+    allocator: ModularAllocator,
+):
+    """Gather path of _load_kv_cache_kvp.
+
+    Token ``t`` of the segment is row ``(bt[off + t // block_size] * num_kv_head + h_i) * block_size
+    + t % block_size`` of the cache viewed as (rows, head_dim). V tile ``t // 128`` holds it on
+    partition ``t % 128``; K tile ``t // 512`` holds it in column ``t % 512``.
+    """
+    num_kv_head = v_cache.shape[1]
+    block_size = v_cache.shape[2]
+    head_dim = v_cache.shape[3]
+    max_blocks_per_seq = block_tables.shape[1]
+    P = _V_TILE_SIZE
+    blocks_per_v_tile = P // block_size
+    v_tiles_per_k_tile = _K_TILE_SIZE // P
+    num_v_tiles = num_blocks // blocks_per_v_tile
+    num_rows = k_cache.shape[0] * num_kv_head * block_size
+    k_rows = k_cache.reshape((num_rows, head_dim))
+    v_rows = v_cache.reshape((num_rows, head_dim))
+    i32 = nl.int32
+
+    # V tiles per batched gather into a staging buffer (an indirect DMA has a large fixed cost).
+    group = min(_KV_GATHER_GROUP, num_v_tiles)
+    batched = (
+        num_v_tiles % group == 0
+        and (group & (group - 1)) == 0
+        and group * block_size >= P
+        and group % v_tiles_per_k_tile == 0
+    )
+
+    # Stage the block-table entries in the per-block path's 128-block chunks (a read past the end
+    # of the table is skipped whole).
+    bt_seg = nl.ndarray(
+        (num_blocks, 1), dtype=block_tables.dtype, buffer=nl.private_hbm, name=f"kv_gather_bt_{next(_kv_gather_seq)}"
+    )
+    for chunk_start in range(0, num_blocks, _KV_GATHER_BT_CHUNK):
+        chunk_blocks = min(_KV_GATHER_BT_CHUNK, num_blocks - chunk_start)
+        chunk_offset = block_table_offset
+        if chunk_start > 0:
+            chunk_offset = allocator.alloc_sbuf_tensor(shape=(1, 1), dtype=nl.int32)
+            nisa.tensor_scalar(dst=chunk_offset, data=block_table_offset, op0=nl.add, operand0=chunk_start)
+        nisa.dma_copy(
+            dst=bt_seg.ap(pattern=[[num_blocks, 1], [1, chunk_blocks]], offset=chunk_start),
+            src=block_tables.ap(
+                pattern=[[1, 1], [1, chunk_blocks]],
+                offset=b_i * max_blocks_per_seq,
+                scalar_offset=chunk_offset,
+                indirect_dim=1,
+            ),
+            oob_mode=nisa.oob_mode.skip,
+        )
+
+    # Token-order row table: entry (q, c) is token c * P + q (K gathers and unbatched V gathers).
+    win = (num_v_tiles - 1) * blocks_per_v_tile + 1
+    pos = allocator.alloc_sbuf_tensor(shape=(P, 1), dtype=i32)
+    nisa.iota(pos, pattern=[[0, 1]], offset=0, channel_multiplier=1)
+    nisa.tensor_scalar(dst=pos, data=pos, op0=nl.right_shift, operand0=block_size.bit_length() - 1)
+    bt_win = allocator.alloc_sbuf_tensor(shape=(P, win), dtype=i32)
+    nisa.dma_copy(
+        dst=bt_win,
+        src=bt_seg.ap(pattern=[[1, P], [1, win]], offset=0, vector_offset=pos),
+        oob_mode=nisa.oob_mode.skip,
+    )
+    _clamp_block_ids(bt_win, k_cache.shape[0])
+    in_block = allocator.alloc_sbuf_tensor(shape=(P, num_v_tiles), dtype=i32)
+    nisa.iota(in_block, pattern=[[0, num_v_tiles]], offset=0, channel_multiplier=1)
+    nisa.tensor_scalar(dst=in_block, data=in_block, op0=nl.bitwise_and, operand0=block_size - 1)
+    nat = allocator.alloc_sbuf_tensor(shape=(P, num_v_tiles), dtype=i32)
+    _block_rows(
+        dst=nat,
+        block_ids=bt_win[:, ::blocks_per_v_tile],
+        num_kv_head=num_kv_head,
+        block_size=block_size,
+        h_i=h_i,
+    )
+    nisa.tensor_tensor(dst=nat, data1=nat, data2=in_block, op=nl.bitwise_or, engine=nisa.engine.vector)
+
+    if not batched:
+        # Too few V tiles for the batched order: one gather per K tile and per V tile,
+        # straight into the tiles.
+        for t in range(0, num_v_tiles, v_tiles_per_k_tile):
+            nisa.dma_transpose(
+                dst=k_sbuf[t // v_tiles_per_k_tile][0],
+                src=k_rows.ap(
+                    pattern=[[head_dim, _K_TILE_SIZE], [1, head_dim]],
+                    offset=0,
+                    vector_offset=nat[:, nl.ds(t, v_tiles_per_k_tile)].view(nl.uint32),
+                ),
+                axes=(1, 0),
+                oob_mode=nisa.oob_mode.skip,
+            )
+        for t in range(num_v_tiles):
+            nisa.dma_copy(
+                dst=v_sbuf[t][0],
+                src=v_rows.ap(pattern=[[head_dim, P], [1, head_dim]], offset=0, vector_offset=nat[:, nl.ds(t, 1)]),
+                oob_mode=nisa.oob_mode.skip,
+            )
+        return
+
+    # Batched gather order: entry (q, c) of a group is token (q % group) * P + c * a + q // group.
+    a = P // group
+    rep = group * block_size // P
+    snake_r = allocator.alloc_sbuf_tensor(shape=(P, group), dtype=i32)
+    snake_t = allocator.alloc_sbuf_tensor(shape=(P, group), dtype=i32)
+    nisa.iota(snake_r, pattern=[[0, blocks_per_v_tile], [a, rep]], offset=0, channel_multiplier=0)
+    nisa.iota(snake_t, pattern=[[0, group]], offset=0, channel_multiplier=1)
+    nisa.tensor_scalar(dst=snake_t, data=snake_t, op0=nl.right_shift, operand0=group.bit_length() - 1)
+    nisa.tensor_tensor(dst=snake_r, data1=snake_r, data2=snake_t, op=nl.bitwise_or)
+    snake_q = allocator.alloc_sbuf_tensor(shape=(P, 1), dtype=i32)
+    nisa.iota(snake_q, pattern=[[0, 1]], offset=0, channel_multiplier=blocks_per_v_tile)
+    snake_pos = allocator.alloc_sbuf_tensor(shape=(P, 1), dtype=i32)
+    snake_win = allocator.alloc_sbuf_tensor(shape=(P, blocks_per_v_tile), dtype=i32)
+    snake = allocator.alloc_sbuf_tensor(shape=(P, group), dtype=i32)
+    v_stage = allocator.alloc_sbuf_tensor(shape=(P, group * head_dim), dtype=v_cache.dtype, align_to=32)
+    k_stage = allocator.alloc_sbuf_tensor(shape=(head_dim, group * P), dtype=k_cache.dtype, align_to=32)
+
+    copy_engines = (nisa.engine.vector, nisa.engine.scalar)
+    n_copy = 0
+    for t0 in range(0, num_v_tiles, group):
+        nisa.dma_transpose(
+            dst=k_stage,
+            src=k_rows.ap(
+                pattern=[[head_dim, group * P], [1, head_dim]],
+                offset=0,
+                vector_offset=nat[:, nl.ds(t0, group)].view(nl.uint32),
+            ),
+            axes=(1, 0),
+            oob_mode=nisa.oob_mode.skip,
+        )
+        for i in range(group // v_tiles_per_k_tile):
+            nisa.tensor_copy(
+                dst=k_sbuf[t0 // v_tiles_per_k_tile + i][0],
+                src=k_stage[:, nl.ds(i * _K_TILE_SIZE, _K_TILE_SIZE)],
+                engine=copy_engines[n_copy % 2],
+            )
+            n_copy += 1
+
+        # t0 * bpv is a multiple of group * bpv, so OR adds it.
+        nisa.tensor_scalar(
+            dst=snake_pos,
+            data=snake_q,
+            op0=nl.bitwise_and,
+            operand0=group * blocks_per_v_tile - 1,
+            op1=nl.bitwise_or,
+            operand1=t0 * blocks_per_v_tile,
+        )
+        nisa.dma_copy(
+            dst=snake_win,
+            src=bt_seg.ap(pattern=[[1, P], [1, blocks_per_v_tile]], offset=0, vector_offset=snake_pos),
+            oob_mode=nisa.oob_mode.skip,
+        )
+        _clamp_block_ids(snake_win, k_cache.shape[0])
+        _block_rows(
+            dst=snake,
+            block_ids=snake_win.expand_dim(2).broadcast(2, rep),
+            num_kv_head=num_kv_head,
+            block_size=block_size,
+            h_i=h_i,
+        )
+        nisa.tensor_tensor(dst=snake, data1=snake, data2=snake_r, op=nl.bitwise_or, engine=nisa.engine.vector)
+        nisa.dma_copy(
+            dst=v_stage,
+            src=v_rows.ap(pattern=[[head_dim, P * group], [1, head_dim]], offset=0, vector_offset=snake),
+            oob_mode=nisa.oob_mode.skip,
+        )
+        for c in range(group):
+            nisa.tensor_copy(
+                dst=v_sbuf[t0 + c][0],
+                src=v_stage[:, nl.ds(c * head_dim, head_dim)],
+                engine=copy_engines[n_copy % 2],
+            )
+            n_copy += 1
+
+
+def _q_head_ap(q: nl.NkiTensor, batch_id: int, num_tokens: int, tp_q: bool, seq_start: int = 0):
     """One head's Q rows as an access pattern over ``q``, honouring ``q``'s real strides.
 
     ``q``'s declared shape is ``(bs_q, seqlen_q, head_dim)`` when ``tp_q`` and the
@@ -129,7 +407,6 @@ def ceil_nisa_kernel(src_t: nl.NkiTensor, dst_t: nl.NkiTensor, p_size: int, f_si
     """
     orig_addr = allocator.get_current_address()
 
-    # Negate input
     neg_src = allocator.alloc_sbuf_tensor((p_size, f_size), nl.float32, align_to=4)
     nisa.tensor_scalar(dst=neg_src[...], data=src_t[...], op0=nl.multiply, operand0=-1.0)
 
@@ -144,15 +421,15 @@ def ceil_nisa_kernel(src_t: nl.NkiTensor, dst_t: nl.NkiTensor, p_size: int, f_si
 
 
 def load_kv_cache(
-    k_cache,
-    v_cache,
-    block_tables,
-    k_sbuf,
-    v_sbuf,
-    b_i,
-    h_i,
-    block_table_offset,
-    num_blocks,
+    k_cache: nl.NkiTensor,
+    v_cache: nl.NkiTensor,
+    block_tables: nl.NkiTensor,
+    k_sbuf: list[list[nl.NkiTensor]],
+    v_sbuf: list[list[nl.NkiTensor]],
+    b_i: int,
+    h_i: int,
+    block_table_offset: nl.NkiTensor,
+    num_blocks: int,
     allocator: ModularAllocator,
     k_pre_transposed: bool = False,
     fp8_packed: bool = False,
@@ -212,7 +489,7 @@ def load_kv_cache(
     # Chunk the loading into iterations of up to MAX_BLOCKS_PER_LOAD blocks each.
     # This avoids SBUF dimension constraints on block index tensors.
     MAX_BLOCKS_PER_LOAD = 128
-    num_chunks = math.ceil(num_blocks / MAX_BLOCKS_PER_LOAD)
+    num_chunks = div_ceil(num_blocks, MAX_BLOCKS_PER_LOAD)
 
     for chunk_i in range(num_chunks):
         chunk_start = chunk_i * MAX_BLOCKS_PER_LOAD
@@ -321,8 +598,7 @@ def load_kv_cache(
                     )
 
                     for blk_idx in range(chunk_num_blocks):
-                        i = blk_idx // num_blocks_per_k_tile
-                        j = blk_idx % num_blocks_per_k_tile
+                        i, j = divmod(blk_idx, num_blocks_per_k_tile)
                         # Gather one block out of the batched dma_transpose output
                         # (k_tp_bf16 interleaves blocks with stride chunk_num_blocks)
                         # directly into its k_sbuf slot. The fp8 destination is viewed
@@ -367,8 +643,7 @@ def load_kv_cache(
                 )
 
                 for blk_idx in range(chunk_num_blocks):
-                    i = blk_idx // num_blocks_per_k_tile
-                    j = blk_idx % num_blocks_per_k_tile
+                    i, j = divmod(blk_idx, num_blocks_per_k_tile)
 
                     for d_idx in range(num_d_tiles_k):
                         d_offset = d_idx * d_tile_size_k
@@ -403,7 +678,7 @@ def load_kv_cache(
                 op0=nl.multiply,
                 operand0=num_kv_head,
             )
-            if k_needs_cast:
+            if k_needs_cast:  # pragma: no cover - k_sbuf allocated with k_cache.dtype; cast never needed
                 k_tp_tmp = allocator.alloc_sbuf_tensor(
                     shape=(d_tile_size_k, block_size), dtype=k_cache.dtype, align_to=32
                 )
@@ -413,7 +688,7 @@ def load_kv_cache(
 
                     for d_idx in range(num_d_tiles_k):
                         d_offset = d_idx * d_tile_size_k
-                        if k_needs_cast:
+                        if k_needs_cast:  # pragma: no cover - k_sbuf allocated with k_cache.dtype; cast never needed
                             nisa.dma_copy(
                                 dst=k_tp_tmp,
                                 src=k_cache.ap(
@@ -500,8 +775,7 @@ def load_kv_cache(
                     # Any unwritten K-tile tail is handled by the MM1 num_f bound and
                     # the upstream memset that zeroes k_cache_sbuf.
                     for blk_idx in range(chunk_num_blocks):
-                        i = blk_idx // num_blocks_per_k_tile
-                        j = blk_idx % num_blocks_per_k_tile
+                        i, j = divmod(blk_idx, num_blocks_per_k_tile)
                         nisa.tensor_copy(
                             src=k_sbuf_tmp.ap(
                                 pattern=[
@@ -517,7 +791,7 @@ def load_kv_cache(
                         )
             else:
                 if head_dim <= 128:
-                    print(
+                    logger.warn(
                         f"WARNING: chunk_num_blocks={chunk_num_blocks} is not a multiple of 16. "
                         f"Falling back to per-block dma_copy + nc_transpose for K cache loading."
                     )
@@ -529,7 +803,7 @@ def load_kv_cache(
                 # silently dropped partial-tile cases since chunk_num_k_tiles =
                 # chunk_num_blocks // num_blocks_per_k_tile = 0 when chunk_num_blocks
                 # < num_blocks_per_k_tile. The unwritten K-tile tail is handled by
-                # the MM1 `num_f = min(seqlen_k, _K_TILE_SZ)` bound and the
+                # the MM1 `num_f = min(seqlen_k, _K_TILE_SIZE)` bound and the
                 # up-front memset of the K cache (leaves padding zeroed).
                 # For d>128, loads per d-tile chunk and writes to 2D k_sbuf.
                 k_sbuf_no_tp = allocator.alloc_sbuf_tensor(
@@ -542,8 +816,7 @@ def load_kv_cache(
                 )
 
                 for blk_idx in range(chunk_num_blocks):
-                    i = blk_idx // num_blocks_per_k_tile
-                    j = blk_idx % num_blocks_per_k_tile
+                    i, j = divmod(blk_idx, num_blocks_per_k_tile)
 
                     for d_idx in range(num_d_tiles_k):
                         d_offset = d_idx * d_tile_size_k
@@ -568,7 +841,7 @@ def load_kv_cache(
                         )
 
         # Load V cache without transpose
-        if v_needs_cast:
+        if v_needs_cast:  # pragma: no cover - v_sbuf allocated with v_cache.dtype; cast never needed
             v_tmp = allocator.alloc_sbuf_tensor(shape=(V_TILE_SIZE, d_tile_size_v), dtype=v_cache.dtype, align_to=32)
         if block_size >= V_TILE_SIZE:
             # Original path: each block has one or more V tiles
@@ -582,7 +855,7 @@ def load_kv_cache(
                 for j in range(num_v_tiles_per_block):
                     for d_idx in range(num_d_tiles_v):
                         d_offset = d_idx * d_tile_size_v
-                        if v_needs_cast:
+                        if v_needs_cast:  # pragma: no cover - v_sbuf allocated with v_cache.dtype; cast never needed
                             nisa.dma_copy(
                                 dst=v_tmp,
                                 src=v_cache.ap(
@@ -636,7 +909,7 @@ def load_kv_cache(
                     block_idx = v_tile_idx * num_blocks_per_v_tile + blk_in_tile
                     for d_idx in range(num_d_tiles_v):
                         d_offset = d_idx * d_tile_size_v
-                        if v_needs_cast:
+                        if v_needs_cast:  # pragma: no cover - v_sbuf allocated with v_cache.dtype; cast never needed
                             nisa.dma_copy(
                                 dst=v_tmp[:block_size, :d_tile_size_v],
                                 src=v_cache.ap(
@@ -681,6 +954,67 @@ def load_kv_cache(
     allocator.set_current_address(address=orig_sbuf_addr)
 
 
+def _swa_num_prior_blocks(sliding_window: int, block_size: int) -> int:
+    """Prior KV blocks the sliding-window path loads: sliding_window - 1 tokens, at least one K tile."""
+    return max(div_ceil(sliding_window - 1, block_size), _K_TILE_SIZE // block_size)
+
+
+def _load_kv_cache_kvp(
+    k_cache: nl.NkiTensor,
+    v_cache: nl.NkiTensor,
+    block_tables: nl.NkiTensor,
+    k_sbuf: list[list[nl.NkiTensor]],
+    v_sbuf: list[list[nl.NkiTensor]],
+    b_i: int,
+    h_i: int,
+    block_table_offset: nl.NkiTensor,
+    num_blocks: int,
+    allocator: ModularAllocator,
+    k_pre_transposed: bool = False,
+    fp8_packed: bool = False,
+):
+    """load_kv_cache for the KV-parallel caller: the gather path when it can serve the load."""
+    if _kv_gather_supported(
+        k_cache=k_cache,
+        v_cache=v_cache,
+        block_tables=block_tables,
+        k_sbuf=k_sbuf,
+        v_sbuf=v_sbuf,
+        num_blocks=num_blocks,
+        k_pre_transposed=k_pre_transposed,
+        fp8_packed=fp8_packed,
+    ):
+        orig_sbuf_addr = allocator.get_current_address()
+        _load_kv_cache_gather(
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_tables=block_tables,
+            k_sbuf=k_sbuf,
+            v_sbuf=v_sbuf,
+            b_i=b_i,
+            h_i=h_i,
+            block_table_offset=block_table_offset,
+            num_blocks=num_blocks,
+            allocator=allocator,
+        )
+        allocator.set_current_address(address=orig_sbuf_addr)
+        return
+    load_kv_cache(
+        k_cache=k_cache,
+        v_cache=v_cache,
+        block_tables=block_tables,
+        k_sbuf=k_sbuf,
+        v_sbuf=v_sbuf,
+        b_i=b_i,
+        h_i=h_i,
+        block_table_offset=block_table_offset,
+        num_blocks=num_blocks,
+        allocator=allocator,
+        k_pre_transposed=k_pre_transposed,
+        fp8_packed=fp8_packed,
+    )
+
+
 def _attention_segmented_cte_swa_impl(
     q: nl.NkiTensor,
     k_cache: nl.NkiTensor,
@@ -693,12 +1027,12 @@ def _attention_segmented_cte_swa_impl(
     tp_q: bool,
     tp_out: bool,
     sliding_window: int,
-    sink: Optional[nl.NkiTensor],
+    sink: nl.NkiTensor | None,
     num_q_heads: int = 1,
     k_pre_transposed: bool = False,
     fp8_packed: bool = False,
-    k_scale: Optional[nl.NkiTensor] = None,
-    v_scale: Optional[nl.NkiTensor] = None,
+    k_scale: nl.NkiTensor | None = None,
+    v_scale: nl.NkiTensor | None = None,
     allow_vector_exp: bool = True,
 ):
     """
@@ -741,10 +1075,10 @@ def _attention_segmented_cte_swa_impl(
     kernel_assert(seqlen_q % 128 == 0, f"Query seqlen {seqlen_q} must be a multiple of 128")
 
     # D-tile parameters for 2D K/V SBUF layout
-    num_d_tiles = math.ceil(head_dim / _D_TILE_SZ)
-    d_tile_size_par_dim = min(head_dim, _D_TILE_SZ)
-    num_d_tiles_free_dim = math.ceil(head_dim / (_V_D_TILE_SZ))
-    d_tile_size_free_dim = min(head_dim, _V_D_TILE_SZ)
+    num_d_tiles = div_ceil(head_dim, _D_TILE_SIZE)
+    d_tile_size_par_dim = min(head_dim, _D_TILE_SIZE)
+    num_d_tiles_free_dim = div_ceil(head_dim, _V_D_TILE_SIZE)
+    d_tile_size_free_dim = min(head_dim, _V_D_TILE_SIZE)
 
     # Derive num_kv_heads from v_cache shape for GQA mapping (v_cache's
     # layout is independent of k_pre_transposed).
@@ -790,12 +1124,15 @@ def _attention_segmented_cte_swa_impl(
         operand0=block_size_shift,
     )
 
-    # Prior loading: load ceil((sw-1)/block_size) blocks right before active
+    # Prior loading: load ceil((sw-1)/block_size) blocks right before active, and at least
+    # _K_TILE_SIZE/block_size blocks so load_kv_cache can fill K tiles.
     # num_prior_blocks_to_load is compile-time since sliding_window is compile-time
-    effective_prior_size = sliding_window - 1  # Max prior tokens
-    # Must load at least _K_TILE_SZ/block_size blocks so load_kv_cache can fill K tiles
-    min_blocks_per_k_tile = _K_TILE_SZ // block_size
-    num_prior_blocks_to_load = max(math.ceil(effective_prior_size / block_size), min_blocks_per_k_tile)
+    num_prior_blocks_to_load = _swa_num_prior_blocks(sliding_window, block_size)
+    kernel_assert(
+        num_prior_blocks_to_load <= block_tables.shape[1],
+        f"sliding_window {sliding_window} loads {num_prior_blocks_to_load} prior KV blocks, "
+        f"more than the {block_tables.shape[1]} block table entries",
+    )
 
     # Calculate effective_prior_len = min(num_prior_blocks_to_load * block_size, prior_tokens)
     # We use the loaded block count (not sw-1) because attention_cte's SWA mask
@@ -825,7 +1162,7 @@ def _attention_segmented_cte_swa_impl(
         sink_reload_sbuf = allocator.alloc_sbuf_tensor(shape=sink.shape, dtype=sink.dtype, align_to=4)
         nisa.dma_copy(dst=sink_reload_sbuf, src=sink)
 
-        def _mask_sink_prior(_):
+        def _mask_sink_prior(_: nisa.VirtualRegister):
             nisa.dma_copy(dst=sink_masked, src=sink_reload_sbuf)
 
         nl.fori_loop(0, no_prior_reg, _mask_sink_prior)
@@ -844,21 +1181,21 @@ def _attention_segmented_cte_swa_impl(
     )
     # Allocate K/V sbuf for active segment (sized by seqlen_q, not prior_seg_size)
     num_active_blocks_swa = seqlen_q // block_size
-    num_k_tiles_active_swa = math.ceil(seqlen_q / _K_TILE_SZ)
-    num_v_tiles_active_swa = num_k_tiles_active_swa * (_K_TILE_SZ // _V_TILE_SZ)
-    num_grps = math.ceil(seqlen_q / 128)
+    num_k_tiles_active_swa = div_ceil(seqlen_q, _K_TILE_SIZE)
+    num_v_tiles_active_swa = num_k_tiles_active_swa * (_K_TILE_SIZE // _V_TILE_SIZE)
+    num_groups = div_ceil(seqlen_q, 128)
 
     k_sbuf_dtype = k_cache.dtype
     v_sbuf_dtype = v_cache.dtype
     k_cache_sbuf = allocator.alloc_sbuf_tensor(
-        shape=(d_tile_size_par_dim, _K_TILE_SZ),
+        shape=(d_tile_size_par_dim, _K_TILE_SIZE),
         dtype=k_sbuf_dtype,
         block_dim=[num_k_tiles_active_swa, num_d_tiles],
         num_free_tiles=[num_k_tiles_active_swa, num_d_tiles],
         align_to=32,
     )
     v_cache_sbuf = allocator.alloc_sbuf_tensor(
-        shape=(_V_TILE_SZ, d_tile_size_free_dim),
+        shape=(_V_TILE_SIZE, d_tile_size_free_dim),
         dtype=v_sbuf_dtype,
         block_dim=[num_v_tiles_active_swa, num_d_tiles_free_dim],
         num_free_tiles=[num_v_tiles_active_swa, num_d_tiles_free_dim],
@@ -869,7 +1206,7 @@ def _attention_segmented_cte_swa_impl(
     # 128-element partition vector) works correctly. When tp_out=True, nc_transpose at
     # final write. This constraint comes from tensor_scalar requiring the correction
     # vector to match the tile's partition dimension (128 Q positions, not head_dim).
-    softmax_shape_swa = (1, 128, num_grps)
+    softmax_shape_swa = (1, 128, num_groups)
     out_o_hbm_swa = nl.ndarray(shape=(1, seqlen_q, head_dim), dtype=q.dtype, buffer=nl.private_hbm)
     out_neg_max_hbm_swa = nl.ndarray(shape=softmax_shape_swa, dtype=nl.float32, buffer=nl.private_hbm)
     out_sum_hbm_swa = nl.ndarray(shape=softmax_shape_swa, dtype=nl.float32, buffer=nl.private_hbm)
@@ -888,21 +1225,21 @@ def _attention_segmented_cte_swa_impl(
         q_internal = nl.ndarray(shape=(1, head_dim, seqlen_q), dtype=q.dtype, buffer=nl.private_hbm)
 
     # Prior KV tile counts (compile-time, used by both primary and remainder paths)
-    # attention_cte derives seqlen_k_prior = len(k_prior_sbuf) * _K_TILE_SZ
-    # V tiles must be consistent: num_v_tiles = num_k_tiles * (_K_TILE_SZ // _V_TILE_SZ)
-    num_prior_k_tiles = math.ceil(num_prior_blocks_to_load * block_size / _K_TILE_SZ)
-    num_prior_v_tiles = num_prior_k_tiles * (_K_TILE_SZ // _V_TILE_SZ)
+    # attention_cte derives seqlen_k_prior = len(k_prior_sbuf) * _K_TILE_SIZE
+    # V tiles must be consistent: num_v_tiles = num_k_tiles * (_K_TILE_SIZE // _V_TILE_SIZE)
+    num_prior_k_tiles = div_ceil(num_prior_blocks_to_load * block_size, _K_TILE_SIZE)
+    num_prior_v_tiles = num_prior_k_tiles * (_K_TILE_SIZE // _V_TILE_SIZE)
 
     # Allocate prior KV SBUF once outside the loop (reused across iterations)
     k_prior_sbuf_swa = allocator.alloc_sbuf_tensor(
-        shape=(d_tile_size_par_dim, _K_TILE_SZ),
+        shape=(d_tile_size_par_dim, _K_TILE_SIZE),
         dtype=nl.bfloat16,
         block_dim=[num_prior_k_tiles, num_d_tiles],
         num_free_tiles=[num_prior_k_tiles, num_d_tiles],
         align_to=32,
     )
     v_prior_sbuf_swa = allocator.alloc_sbuf_tensor(
-        shape=(_V_TILE_SZ, d_tile_size_free_dim),
+        shape=(_V_TILE_SIZE, d_tile_size_free_dim),
         dtype=nl.bfloat16,
         block_dim=[num_prior_v_tiles, num_d_tiles_free_dim],
         num_free_tiles=[num_prior_v_tiles, num_d_tiles_free_dim],
@@ -913,27 +1250,27 @@ def _attention_segmented_cte_swa_impl(
         batch_id = b + bs_offset  # Global bs_q index
 
         # Derive batch index and KV head index from batch_id for GQA
-        b_i = batch_id // num_q_heads
-        h_i = (batch_id % num_q_heads) * num_kv_heads // num_q_heads
+        b_i, q_h_i = divmod(batch_id, num_q_heads)
+        h_i = q_h_i * num_kv_heads // num_q_heads
 
         # Copy this batch's query data (layout matches tp_q)
         nisa.dma_copy(
             dst=q_internal[0, :, :],
-            src=_q_head_ap(q, batch_id, seqlen_q, tp_q),
+            src=_q_head_ap(q=q, batch_id=batch_id, num_tokens=seqlen_q, tp_q=tp_q),
         )
 
         # Load active KV cache
         load_kv_cache(
-            k_cache,
-            v_cache,
-            block_tables,
-            k_cache_sbuf,
-            v_cache_sbuf,
-            b_i,
-            h_i,
-            active_block_offset_swa,
-            num_active_blocks_swa,
-            allocator,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_tables=block_tables,
+            k_sbuf=k_cache_sbuf,
+            v_sbuf=v_cache_sbuf,
+            b_i=b_i,
+            h_i=h_i,
+            block_table_offset=active_block_offset_swa,
+            num_blocks=num_active_blocks_swa,
+            allocator=allocator,
             k_pre_transposed=k_pre_transposed,
             fp8_packed=fp8_packed,
         )
@@ -941,16 +1278,16 @@ def _attention_segmented_cte_swa_impl(
         # Load at most window-sized prior KV; prior_used_len dynamically masks
         # (0 when no prior tokens, clamped to actual prior otherwise).
         load_kv_cache(
-            k_cache,
-            v_cache,
-            block_tables,
-            k_prior_sbuf_swa,
-            v_prior_sbuf_swa,
-            b_i,
-            h_i,
-            prior_block_offset_swa,
-            num_prior_blocks_to_load,
-            allocator,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_tables=block_tables,
+            k_sbuf=k_prior_sbuf_swa,
+            v_sbuf=v_prior_sbuf_swa,
+            b_i=b_i,
+            h_i=h_i,
+            block_table_offset=prior_block_offset_swa,
+            num_blocks=num_prior_blocks_to_load,
+            allocator=allocator,
             k_pre_transposed=k_pre_transposed,
             fp8_packed=fp8_packed,
         )
@@ -958,9 +1295,9 @@ def _attention_segmented_cte_swa_impl(
         init_sbuf_addr = allocator.get_current_address()
 
         _attention_cte(
-            q_internal,
-            None,
-            None,
+            q=q_internal,
+            k=None,
+            v=None,
             scale=scale,
             causal_mask=True,
             tp_q=tp_q,
@@ -985,38 +1322,39 @@ def _attention_segmented_cte_swa_impl(
         allocator.set_current_address(init_sbuf_addr)
 
         # Normalize (divide by S) and write to result
-        sb_p = nl.tile_size.pmax
-        sm_pat = [[num_grps, sb_p], [1, num_grps]]
-        o_tile_pat = [[head_dim, sb_p], [1, head_dim]]
+        sbuf_partition_count = nl.tile_size.pmax
+        softmax_pattern = [[num_groups, sbuf_partition_count], [1, num_groups]]
+        o_tile_pattern = [[head_dim, sbuf_partition_count], [1, head_dim]]
 
         norm_addr = allocator.get_current_address()
-        sum_sb = allocator.alloc_sbuf_tensor(shape=(sb_p, num_grps), dtype=nl.float32)
-        nisa.dma_copy(dst=sum_sb, src=out_sum_hbm_swa.ap(pattern=sm_pat, offset=0))
-        sum_recip_sb = allocator.alloc_sbuf_tensor(shape=(sb_p, num_grps), dtype=nl.float32)
+        sum_sb = allocator.alloc_sbuf_tensor(shape=(sbuf_partition_count, num_groups), dtype=nl.float32)
+        nisa.dma_copy(dst=sum_sb, src=out_sum_hbm_swa.ap(pattern=softmax_pattern, offset=0))
+        sum_recip_sb = allocator.alloc_sbuf_tensor(shape=(sbuf_partition_count, num_groups), dtype=nl.float32)
         nisa.reciprocal(sum_recip_sb, sum_sb)
 
-        num_free = min(num_grps, _MAX_FREE_TILES)
-        # Batched output load: load up to num_free contiguous Q-groups per DMA into a
-        # contiguous (sb_p, num_free, head_dim) ring buffer (see primary multihead path
+        num_free_group_tiles = min(num_groups, _MAX_FREE_TILES)
+        # Batched output load: load up to num_free_group_tiles contiguous Q-groups per DMA into a
+        # contiguous (sbuf_partition_count, num_free_group_tiles, head_dim) ring buffer (see primary multihead path
         # for details). Preserves the fp32->bf16 downcast, byte-identical to per-group loads.
         o_batch = allocator.alloc_sbuf_tensor(
-            shape=(sb_p, num_free, head_dim),
+            shape=(sbuf_partition_count, num_free_group_tiles, head_dim),
             dtype=nl.bfloat16,
         )
         if tp_out:
-            o_tp_psum = nl.ndarray((d_tile_size_par_dim, sb_p), dtype=nl.bfloat16, buffer=nl.psum, address=(0, 0))
-            o_tp_sb = allocator.alloc_sbuf_tensor(shape=(d_tile_size_par_dim, sb_p), dtype=nl.bfloat16)
-        for chunk_base in range(0, num_grps, num_free):
-            cur_chunk = min(num_free, num_grps - chunk_base)
+            o_tp_psum = nl.ndarray(
+                (d_tile_size_par_dim, sbuf_partition_count), dtype=nl.bfloat16, buffer=nl.psum, address=(0, 0)
+            )
+            o_tp_sb = allocator.alloc_sbuf_tensor(shape=(d_tile_size_par_dim, sbuf_partition_count), dtype=nl.bfloat16)
+        for chunk_base in range(0, num_groups, num_free_group_tiles):
+            cur_chunk = min(num_free_group_tiles, num_groups - chunk_base)
             nisa.dma_copy(
                 dst=o_batch[:, 0:cur_chunk, :],
-                src=out_o_hbm_swa.ap(
-                    pattern=[[head_dim, sb_p], [sb_p * head_dim, cur_chunk], [1, head_dim]],
-                    offset=chunk_base * sb_p * head_dim,
-                ),
+                src=out_o_hbm_swa.reshape((num_groups, sbuf_partition_count, head_dim)).permute((1, 0, 2))[
+                    :, chunk_base : chunk_base + cur_chunk, :
+                ],
             )
             for k in range(cur_chunk):
-                grp_i = chunk_base + k
+                group_i = chunk_base + k
                 for d_idx in range(num_d_tiles):
                     d_offset = d_idx * d_tile_size_par_dim
                     o_tile = o_batch[:, k, d_offset : d_offset + d_tile_size_par_dim]
@@ -1026,7 +1364,7 @@ def _attention_segmented_cte_swa_impl(
                             dst=o_tile,
                             data=o_tile,
                             op0=nl.multiply,
-                            operand0=sum_recip_sb[:, grp_i],
+                            operand0=sum_recip_sb[:, group_i],
                             op1=nl.multiply,
                             operand1=v_scale_sb,
                         )
@@ -1035,58 +1373,60 @@ def _attention_segmented_cte_swa_impl(
                             dst=o_tile,
                             data=o_tile,
                             op0=nl.multiply,
-                            operand0=sum_recip_sb[:, grp_i],
+                            operand0=sum_recip_sb[:, group_i],
                         )
                     if tp_out:
                         nisa.nc_transpose(dst=o_tp_psum, data=o_tile)
                         nisa.tensor_copy(dst=o_tp_sb, src=o_tp_psum)
                         nisa.dma_copy(
-                            dst=result.ap(
-                                pattern=[[seqlen_q, d_tile_size_par_dim], [1, sb_p]],
-                                offset=batch_id * head_dim * seqlen_q + d_offset * seqlen_q + grp_i * sb_p,
-                            ),
+                            dst=result[
+                                batch_id,
+                                d_offset : d_offset + d_tile_size_par_dim,
+                                group_i * sbuf_partition_count : (group_i + 1) * sbuf_partition_count,
+                            ],
                             src=o_tp_sb,
                         )
                     else:
                         nisa.dma_copy(
-                            dst=result.ap(
-                                pattern=[[head_dim, sb_p], [1, d_tile_size_par_dim]],
-                                offset=batch_id * num_grps * sb_p * head_dim + grp_i * sb_p * head_dim + d_offset,
-                            ),
+                            dst=result[
+                                batch_id,
+                                group_i * sbuf_partition_count : (group_i + 1) * sbuf_partition_count,
+                                d_offset : d_offset + d_tile_size_par_dim,
+                            ],
                             src=o_tile,
                         )
         allocator.set_current_address(norm_addr)
 
     # Handle remainder batch (if bs_q is odd) with asymmetric sequence sharding.
     #
-    # Core 0 handles Q[0 : ceil(num_grps/2)*128], Core 1 handles Q[ceil(num_grps/2)*128 :
-    # num_grps*128]. For num_grps == 1 the split is degenerate — Core 0 does the full
+    # Core 0 handles Q[0 : ceil(num_groups/2)*128], Core 1 handles Q[ceil(num_groups/2)*128 :
+    # num_groups*128]. For num_groups == 1 the split is degenerate — Core 0 does the full
     # remainder and Core 1 short-circuits.
-    core0_grp_length = (num_grps + 1) // 2
-    core1_grp_length = num_grps // 2
+    core0_group_length = div_ceil(num_groups, 2)
+    core1_group_length = num_groups // 2
     if shard_id == 0:
-        grp_length = core0_grp_length
-        grp_start = 0
+        group_length = core0_group_length
+        group_start = 0
     else:
-        grp_length = core1_grp_length
-        grp_start = core0_grp_length
+        group_length = core1_group_length
+        group_start = core0_group_length
 
-    run_remainder = has_remainder and grp_length > 0
+    run_remainder = has_remainder and group_length > 0
 
     if run_remainder:
         # Per-shard active-segment sizing (Core 0's sizing also used by Core 1's
         # active-offset math to step past Core 0's active region).
-        effective_q_tokens = grp_length * 128
+        effective_q_tokens = group_length * 128
         num_blocks_per_effective_seg = effective_q_tokens // block_size
-        num_k_tiles_per_effective_seg = math.ceil(effective_q_tokens / _K_TILE_SZ)
-        num_v_tiles_per_effective_seg = math.ceil(effective_q_tokens / _V_TILE_SZ)
-        num_grps_effective = math.ceil(effective_q_tokens / 128)
+        num_k_tiles_per_effective_seg = div_ceil(effective_q_tokens, _K_TILE_SIZE)
+        num_v_tiles_per_effective_seg = div_ceil(effective_q_tokens, _V_TILE_SIZE)
+        num_groups_effective = div_ceil(effective_q_tokens, 128)
 
-        core0_q_tokens = core0_grp_length * 128
+        core0_q_tokens = core0_group_length * 128
         core0_num_blocks_per_effective_seg = core0_q_tokens // block_size
 
         # Calculate sequence start position for this core's Q slice
-        seq_start = grp_start * 128
+        seq_start = group_start * 128
 
         # Copy only this core's portion of Q to q_internal_remainder
         if tp_q:
@@ -1099,25 +1439,25 @@ def _attention_segmented_cte_swa_impl(
             )
         nisa.dma_copy(
             dst=q_internal_remainder[0, :, :],
-            src=_q_head_ap(q, last_batch, effective_q_tokens, tp_q, seq_start=seq_start),
+            src=_q_head_ap(q=q, batch_id=last_batch, num_tokens=effective_q_tokens, tp_q=tp_q, seq_start=seq_start),
         )
 
         # Allocate K/V sbuf for effective segment
         k_cache_sbuf_rem = allocator.alloc_sbuf_tensor(
-            shape=(d_tile_size_par_dim, _K_TILE_SZ),
+            shape=(d_tile_size_par_dim, _K_TILE_SIZE),
             dtype=k_sbuf_dtype,
             block_dim=[num_k_tiles_per_effective_seg, num_d_tiles],
             num_free_tiles=[num_k_tiles_per_effective_seg, num_d_tiles],
             align_to=32,
         )
         v_cache_sbuf_rem = allocator.alloc_sbuf_tensor(
-            shape=(_V_TILE_SZ, d_tile_size_free_dim),
+            shape=(_V_TILE_SIZE, d_tile_size_free_dim),
             dtype=v_sbuf_dtype,
             block_dim=[num_v_tiles_per_effective_seg, num_d_tiles_free_dim],
             num_free_tiles=[num_v_tiles_per_effective_seg, num_d_tiles_free_dim],
         )
         # Allocate HBM buffers for remainder batch (per-shard Q length)
-        rem_softmax_shape_swa = (1, 128, num_grps_effective)
+        rem_softmax_shape_swa = (1, 128, num_groups_effective)
         out_o_hbm_rem = nl.ndarray(shape=(1, effective_q_tokens, head_dim), dtype=q.dtype, buffer=nl.private_hbm)
         out_neg_max_hbm_rem = nl.ndarray(shape=rem_softmax_shape_swa, dtype=nl.float32, buffer=nl.private_hbm)
         out_sum_hbm_rem = nl.ndarray(shape=rem_softmax_shape_swa, dtype=nl.float32, buffer=nl.private_hbm)
@@ -1166,21 +1506,21 @@ def _attention_segmented_cte_swa_impl(
                 operand1=num_prior_blocks_to_load * block_size,
             )
         # Derive batch/head indices for the remainder batch
-        rem_b_i = last_batch // num_q_heads
-        rem_h_i = (last_batch % num_q_heads) * num_kv_heads // num_q_heads
+        rem_b_i, rem_q_h_i = divmod(last_batch, num_q_heads)
+        rem_h_i = rem_q_h_i * num_kv_heads // num_q_heads
 
         # Load active KV cache for this core's portion
         load_kv_cache(
-            k_cache,
-            v_cache,
-            block_tables,
-            k_cache_sbuf_rem,
-            v_cache_sbuf_rem,
-            rem_b_i,
-            rem_h_i,
-            active_block_offset_rem,
-            num_blocks_per_effective_seg,
-            allocator,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_tables=block_tables,
+            k_sbuf=k_cache_sbuf_rem,
+            v_sbuf=v_cache_sbuf_rem,
+            b_i=rem_b_i,
+            h_i=rem_h_i,
+            block_table_offset=active_block_offset_rem,
+            num_blocks=num_blocks_per_effective_seg,
+            allocator=allocator,
             k_pre_transposed=k_pre_transposed,
             fp8_packed=fp8_packed,
         )
@@ -1188,29 +1528,29 @@ def _attention_segmented_cte_swa_impl(
         # Load at most window-sized prior KV for remainder; prior_used_len dynamically masks
         # (0 when no prior tokens, clamped to actual prior otherwise).
         k_prior_sbuf_rem = allocator.alloc_sbuf_tensor(
-            shape=(d_tile_size_par_dim, _K_TILE_SZ),
+            shape=(d_tile_size_par_dim, _K_TILE_SIZE),
             dtype=nl.bfloat16,
             block_dim=[num_prior_k_tiles, num_d_tiles],
             num_free_tiles=[num_prior_k_tiles, num_d_tiles],
             align_to=32,
         )
         v_prior_sbuf_rem = allocator.alloc_sbuf_tensor(
-            shape=(_V_TILE_SZ, d_tile_size_free_dim),
+            shape=(_V_TILE_SIZE, d_tile_size_free_dim),
             dtype=nl.bfloat16,
             block_dim=[num_prior_v_tiles, num_d_tiles_free_dim],
             num_free_tiles=[num_prior_v_tiles, num_d_tiles_free_dim],
         )
         load_kv_cache(
-            k_cache,
-            v_cache,
-            block_tables,
-            k_prior_sbuf_rem,
-            v_prior_sbuf_rem,
-            rem_b_i,
-            rem_h_i,
-            prior_block_offset_rem,
-            num_prior_blocks_to_load,
-            allocator,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_tables=block_tables,
+            k_sbuf=k_prior_sbuf_rem,
+            v_sbuf=v_prior_sbuf_rem,
+            b_i=rem_b_i,
+            h_i=rem_h_i,
+            block_table_offset=prior_block_offset_rem,
+            num_blocks=num_prior_blocks_to_load,
+            allocator=allocator,
             k_pre_transposed=k_pre_transposed,
             fp8_packed=fp8_packed,
         )
@@ -1218,9 +1558,9 @@ def _attention_segmented_cte_swa_impl(
         init_sbuf_addr = allocator.get_current_address()
 
         _attention_cte(
-            q_internal_remainder,
-            None,
-            None,
+            q=q_internal_remainder,
+            k=None,
+            v=None,
             scale=scale,
             causal_mask=True,
             tp_q=tp_q,
@@ -1245,43 +1585,48 @@ def _attention_segmented_cte_swa_impl(
         allocator.set_current_address(init_sbuf_addr)
 
         # Normalize and write results to HBM for remainder batch
-        rem_sb_p = nl.tile_size.pmax
-        rem_sm_pat = [[num_grps_effective, rem_sb_p], [1, num_grps_effective]]
-        rem_o_tile_pat = [[head_dim, rem_sb_p], [1, head_dim]]
+        rem_sbuf_partition_count = nl.tile_size.pmax
+        rem_softmax_pattern = [[num_groups_effective, rem_sbuf_partition_count], [1, num_groups_effective]]
+        rem_o_tile_pattern = [[head_dim, rem_sbuf_partition_count], [1, head_dim]]
 
         rem_norm_addr = allocator.get_current_address()
-        rem_sum_sb = allocator.alloc_sbuf_tensor(shape=(rem_sb_p, num_grps_effective), dtype=nl.float32)
-        nisa.dma_copy(dst=rem_sum_sb, src=out_sum_hbm_rem.ap(pattern=rem_sm_pat, offset=0))
-        rem_sum_recip_sb = allocator.alloc_sbuf_tensor(shape=(rem_sb_p, num_grps_effective), dtype=nl.float32)
+        rem_sum_sb = allocator.alloc_sbuf_tensor(
+            shape=(rem_sbuf_partition_count, num_groups_effective), dtype=nl.float32
+        )
+        nisa.dma_copy(dst=rem_sum_sb, src=out_sum_hbm_rem.ap(pattern=rem_softmax_pattern, offset=0))
+        rem_sum_recip_sb = allocator.alloc_sbuf_tensor(
+            shape=(rem_sbuf_partition_count, num_groups_effective), dtype=nl.float32
+        )
         nisa.reciprocal(rem_sum_recip_sb, rem_sum_sb)
 
-        rem_num_free = min(num_grps_effective, _MAX_FREE_TILES)
+        rem_num_free = min(num_groups_effective, _MAX_FREE_TILES)
         # Batched output load: load up to rem_num_free contiguous groups per DMA into a
-        # contiguous (rem_sb_p, rem_num_free, head_dim) ring buffer (see primary multihead
-        # path). HBM source is indexed by local_grp_i (contiguous from 0). Preserves the
+        # contiguous (rem_sbuf_partition_count, rem_num_free, head_dim) ring buffer (see primary multihead
+        # path). HBM source is indexed by local_group_i (contiguous from 0). Preserves the
         # fp32->bf16 downcast, byte-identical to per-group loads.
         rem_o_batch = allocator.alloc_sbuf_tensor(
-            shape=(rem_sb_p, rem_num_free, head_dim),
+            shape=(rem_sbuf_partition_count, rem_num_free, head_dim),
             dtype=nl.bfloat16,
         )
         if tp_out:
             rem_o_tp_psum = nl.ndarray(
-                (d_tile_size_par_dim, rem_sb_p), dtype=nl.bfloat16, buffer=nl.psum, address=(0, 0)
+                (d_tile_size_par_dim, rem_sbuf_partition_count), dtype=nl.bfloat16, buffer=nl.psum, address=(0, 0)
             )
-            rem_o_tp_sb = allocator.alloc_sbuf_tensor(shape=(d_tile_size_par_dim, rem_sb_p), dtype=nl.bfloat16)
-        for chunk_base in range(0, num_grps_effective, rem_num_free):
-            cur_chunk = min(rem_num_free, num_grps_effective - chunk_base)
+            rem_o_tp_sb = allocator.alloc_sbuf_tensor(
+                shape=(d_tile_size_par_dim, rem_sbuf_partition_count), dtype=nl.bfloat16
+            )
+        for chunk_base in range(0, num_groups_effective, rem_num_free):
+            cur_chunk = min(rem_num_free, num_groups_effective - chunk_base)
             nisa.dma_copy(
                 dst=rem_o_batch[:, 0:cur_chunk, :],
-                src=out_o_hbm_rem.ap(
-                    pattern=[[head_dim, rem_sb_p], [rem_sb_p * head_dim, cur_chunk], [1, head_dim]],
-                    offset=chunk_base * rem_sb_p * head_dim,
-                ),
+                src=out_o_hbm_rem.reshape((num_groups_effective, rem_sbuf_partition_count, head_dim)).permute(
+                    (1, 0, 2)
+                )[:, chunk_base : chunk_base + cur_chunk, :],
             )
             for k in range(cur_chunk):
-                local_grp_i = chunk_base + k
-                global_grp_i = grp_start + local_grp_i
-                grp_start_pos = global_grp_i * 128
+                local_group_i = chunk_base + k
+                global_group_i = group_start + local_group_i
+                group_start_pos = global_group_i * 128
 
                 for d_idx in range(num_d_tiles):
                     d_offset = d_idx * d_tile_size_par_dim
@@ -1292,7 +1637,7 @@ def _attention_segmented_cte_swa_impl(
                             dst=rem_o_tile,
                             data=rem_o_tile,
                             op0=nl.multiply,
-                            operand0=rem_sum_recip_sb[:, local_grp_i],
+                            operand0=rem_sum_recip_sb[:, local_group_i],
                             op1=nl.multiply,
                             operand1=v_scale_sb,
                         )
@@ -1301,31 +1646,55 @@ def _attention_segmented_cte_swa_impl(
                             dst=rem_o_tile,
                             data=rem_o_tile,
                             op0=nl.multiply,
-                            operand0=rem_sum_recip_sb[:, local_grp_i],
+                            operand0=rem_sum_recip_sb[:, local_group_i],
                         )
                     if tp_out:
                         nisa.nc_transpose(dst=rem_o_tp_psum, data=rem_o_tile)
                         nisa.tensor_copy(dst=rem_o_tp_sb, src=rem_o_tp_psum)
                         nisa.dma_copy(
-                            dst=result.ap(
-                                pattern=[[seqlen_q, d_tile_size_par_dim], [1, rem_sb_p]],
-                                offset=last_batch * head_dim * seqlen_q + d_offset * seqlen_q + grp_start_pos,
-                            ),
+                            dst=result[
+                                last_batch,
+                                d_offset : d_offset + d_tile_size_par_dim,
+                                group_start_pos : group_start_pos + rem_sbuf_partition_count,
+                            ],
                             src=rem_o_tp_sb,
                         )
                     else:
                         nisa.dma_copy(
-                            dst=result.ap(
-                                pattern=[[head_dim, rem_sb_p], [1, d_tile_size_par_dim]],
-                                offset=last_batch * num_grps * rem_sb_p * head_dim
-                                + global_grp_i * rem_sb_p * head_dim
-                                + d_offset,
-                            ),
+                            dst=result[
+                                last_batch,
+                                global_group_i * rem_sbuf_partition_count : (global_group_i + 1)
+                                * rem_sbuf_partition_count,
+                                d_offset : d_offset + d_tile_size_par_dim,
+                            ],
                             src=rem_o_tile,
                         )
         allocator.set_current_address(rem_norm_addr)
 
     return result
+
+
+def _pad_block_tables(block_tables: nl.NkiTensor, num_blocks_per_seg: int, allocator: ModularAllocator):
+    """Copy block_tables to a private HBM table, zero-padded to one segment past its last whole segment.
+
+    Keeps the fused partial-prior helper's compile-time-traced one-past read at
+    (num_full_prior_segments + 1) * num_blocks_per_seg in bounds. Unconditional: the NKI compiler's
+    pessimistic bound check on dynamic scalar_offset into block_tables makes any conditional predicate
+    incomplete.
+    """
+    bs, max_blocks_per_seq = block_tables.shape
+    padded_width = (max_blocks_per_seq // num_blocks_per_seg + 1) * num_blocks_per_seg
+    block_tables_internal = nl.ndarray(shape=(bs, padded_width), dtype=block_tables.dtype, buffer=nl.private_hbm)
+    pad_addr = allocator.get_current_address()
+    pad_scratch = allocator.alloc_sbuf_tensor(shape=(bs, padded_width), dtype=block_tables.dtype)
+    nisa.memset(pad_scratch[...], value=0)
+    nisa.dma_copy(dst=block_tables_internal, src=pad_scratch)
+    nisa.dma_copy(
+        dst=block_tables_internal[:, 0:max_blocks_per_seq],
+        src=block_tables,
+    )
+    allocator.set_current_address(pad_addr)
+    return block_tables_internal
 
 
 def attention_segmented_cte(
@@ -1339,24 +1708,29 @@ def attention_segmented_cte(
     scale: float = 1.0,
     tp_q: bool = True,
     tp_out: bool = False,
-    sliding_window: Optional[int] = None,
-    sink: Optional[nl.NkiTensor] = None,
+    sliding_window: int | None = None,
+    sink: nl.NkiTensor | None = None,
     num_q_heads: int = 1,
     k_pre_transposed: bool = False,
     fp8_packed: bool = False,
-    k_scale: Optional[nl.NkiTensor] = None,
-    v_scale: Optional[nl.NkiTensor] = None,
-    kvp_q_offset: Optional[nl.NkiTensor] = None,
-    kvp_rank_id: Optional[nl.NkiTensor] = None,
+    k_scale: nl.NkiTensor | None = None,
+    v_scale: nl.NkiTensor | None = None,
+    kvp_q_offset: nl.NkiTensor | None = None,
+    kvp_rank_id: nl.NkiTensor | None = None,
     kvp_group_size: int = 0,
     kvp_cp_offset_int: int = 0,
     kvp_seg_block_offset_int: int = 0,
     kvp_prior_load_blocks: int = 0,
     kvp_prior_fully_visible: bool = False,
     allow_vector_exp: bool = True,
+    kvp_fast_paths: bool = False,
 ):
     """
     Segmented attention computation with block-based KV cache and prefix caching.
+
+    Intended for context encoding (prefill) with seqlen_q a multiple of 128 and of block_size,
+    prior_seg_size a multiple of block_size, and head_dim up to 512 (at most 128, or a multiple
+    of 128; at most 256 when prior_seg_size > 2048).
 
     SEGMENTED ATTENTION OVERVIEW:
     ================================
@@ -1383,31 +1757,6 @@ def attention_segmented_cte(
          offset=0                            offset=4                              offset=8
 
     Iteration: Active(causal) → Prior1(no causal) → Prior0(no causal)
-
-    Pseudo-code algorithm:
-        num_full_prior_segments = floor(prior_tokens / prior_seg_size)
-        partial_prior_tokens = prior_tokens - num_full_prior_segments * prior_seg_size
-
-        # Load active segment KV
-        k_active, v_active = load_kv_cache(block_tables, offset=prior_tokens // block_size)
-
-        # First iteration: Process active segment with causal mask
-        if partial_prior_tokens > 0:
-            # Partial segment prior exists
-            k_prior, v_prior = load_kv_cache(block_tables, offset=num_full_prior_segments * num_blocks_per_seg)
-            output = _attention_cte(q, k_prior, v_prior, k_active, v_active,
-                                  causal_mask=True, prior_used_len=partial_prior_tokens)
-        else:
-            # Full segment prior or no prior
-            output = _attention_cte(q, k_active, v_active, causal_mask=True)
-
-        # Remaining iterations: Process full prior segments without causal mask
-        for i in range(num_full_prior_segments):
-            k_seg, v_seg = load_kv_cache(block_tables, offset=decremented_offset)
-            seg_output = _attention_cte(q, k_seg, v_seg, causal_mask=False)
-            output = reduce_one_batch(output, seg_output)  # Online softmax rescaling
-
-        return output
 
     LNC2 SHARDING STRATEGY:
     ======================
@@ -1470,43 +1819,71 @@ def attention_segmented_cte(
         - Core 1 does +1 extra iteration at block_offset=0 to process Seg 0
 
 
+    Dimensions:
+        batch_size: Number of sequences, one block table row each (= block_tables.shape[0])
+        num_q_heads: Query heads per sequence (the num_q_heads argument)
+        bs_q: Query heads of all sequences, batch_size * num_q_heads (= q.shape[0]). Row i is
+            query head i % num_q_heads of sequence i // num_q_heads.
+        seqlen_q: Query (active) tokens per sequence
+        head_dim: Head dimension of Q, K and V
+        num_blocks: Number of blocks in the KV cache (= v_cache.shape[0])
+        num_kv_head: KV heads in the cache (= v_cache.shape[1]). Query head h reads KV head
+            h * num_kv_head // num_q_heads.
+        block_size: Tokens per KV cache block (the block_size argument)
+        max_blocks_per_seq: Block table entries per sequence (= block_tables.shape[1])
+
     Args:
-        q: Query tensor with shape (batch_size, seqlen_q, d) when tp_q=True
-        k_cache: K cache in HBM with shape (num_blocks, block_size, num_kv_head, head_dim)
-        v_cache: V cache in HBM with shape (num_blocks, block_size, num_kv_head, head_dim)
-        block_tables: Block table tensor with shape (batch_size, max_blocks_per_seq).
-                     max_blocks_per_seq only needs to cover
-                     ceil((prior_tokens + seqlen_q) / block_size); the kernel pads
-                     internally when seqlen_q < prior_seg_size so the traced
-                     partial-prior speculative read stays in-bounds.
-        prior_tokens: Total number of prior (cached) tokens, shape (1, 1). Must be multiple of block_size.
-        block_size: Size of each block in the KV cache
-        prior_seg_size: Size of each KV segment to process iteratively
-        scale: Scaling factor for attention scores (default 1.0)
-        tp_q: Query tensor transpose flag (default True)
-        tp_out: Output tensor transpose flag (default False)
-        k_pre_transposed: If True, K cache is already stored in transposed layout
+        q (nl.NkiTensor): [bs_q, seqlen_q, head_dim] when tp_q=True, else [bs_q, head_dim, seqlen_q],
+            where bs_q = batch_size * num_q_heads. Query tensor.
+        k_cache (nl.NkiTensor): K cache in HBM. [num_blocks, num_kv_head, block_size, head_dim] by default;
+            [num_blocks * num_kv_head, head_dim, block_size] when k_pre_transposed=True;
+            [num_blocks, num_kv_head, block_size // 2, head_dim, 2] fp8 when fp8_packed=True.
+        v_cache (nl.NkiTensor): [num_blocks, num_kv_head, block_size, head_dim], V cache in HBM.
+        block_tables (nl.NkiTensor): [batch_size, max_blocks_per_seq] int32, block table.
+            max_blocks_per_seq only needs to cover
+            ceil((prior_tokens + seqlen_q) / block_size); the kernel pads
+            internally when seqlen_q < prior_seg_size so the traced
+            partial-prior speculative read stays in-bounds.
+        prior_tokens (nl.NkiTensor): [1, 1] int32, total number of prior (cached) tokens.
+            Must be multiple of block_size.
+        block_size (int): Size of each block in the KV cache.
+        prior_seg_size (int): Size of each KV segment to process iteratively.
+        scale (float): Scaling factor for attention scores (default 1.0).
+        tp_q (bool): Query tensor transpose flag (default True).
+        tp_out (bool): Output tensor transpose flag (default False).
+        sliding_window (int | None): Optional sliding window size for attention (default None = disabled).
+            A window whose prior KV does not fit in the block table masks nothing and is
+            computed as full attention.
+        sink (nl.NkiTensor | None): [bs_q, 1], optional sink token tensor (default None).
+        num_q_heads (int): Number of query heads per batch item (default 1).
+        k_pre_transposed (bool): If True, K cache is already stored in transposed layout
             (head_dim, block_size) per block, written by _quantize_and_store_k_transposed in qkv_cte.
-        k_scale: Optional per-head-dim dequantization scale for K cache, shape (128, 1).
+        fp8_packed (bool): If True, K cache uses the packed FP8 layout, where 2 consecutive
+            sequence positions are packed into one bf16-width element (default False).
+        k_scale (nl.NkiTensor | None): [128, 1] float32, optional per-head-dim dequantization scale for K cache.
             When provided, Q is scaled by k_scale before QK^T matmul (delayed dequant).
-        v_scale: Optional replicated-scalar dequantization scale for V cache,
-            shape (128, 1). All entries must be identical because the output
+        v_scale (nl.NkiTensor | None): [128, 1] float32, optional replicated-scalar dequantization
+            scale for V cache. All entries must be identical because the output
             scale is applied along the query partition after PV normalization,
             not along the head dimension.
-        sliding_window: Optional sliding window size for attention (default None = disabled).
-        sink: Optional sink token tensor (default None).
-        num_q_heads: Number of query heads per batch item (default 1).
-        kvp_q_offset: Optional [1, 1] int32, causal mask offset for KV-parallel mode.
+        kvp_q_offset (nl.NkiTensor | None): [1, 1] int32, optional causal mask offset for KV-parallel mode.
             When set, enables KV-parallel mode and returns softmax stats for merging.
-        kvp_rank_id: Optional [1, 1] int32, this rank's index within the KV-parallel group.
-            Required when kvp_group_size > 0 for interleaved KV distribution.
-        kvp_group_size: Number of ranks sharing KV cache in round-robin fashion (0 = disabled).
+        kvp_rank_id (nl.NkiTensor | None): [1, 1] int32, optional index of this rank within the
+            KV-parallel group. Required when kvp_group_size > 0 for interleaved KV distribution.
+        kvp_group_size (int): Number of ranks sharing KV cache in round-robin fashion (0 = disabled).
             When > 0, enables interleaved mode where rank r holds global blocks r, r+R, r+2R, ...
-        kvp_cp_offset_int: Compile-time Q global offset for tile visibility checks (default 0).
-        kvp_seg_block_offset_int: Compile-time segment block offset for tile visibility checks (default 0).
-        kvp_prior_load_blocks: Number of blocks to load for partial prior in boundary-aligned mode (default 0).
-        kvp_prior_fully_visible: If True, prior segments are fully visible and skip causal masking (default False).
-        allow_vector_exp: Allow the Vector Engine exp on trn3. False uses the Scalar Engine (default True).
+        kvp_cp_offset_int (int): Compile-time Q global offset for tile visibility checks (default 0).
+        kvp_seg_block_offset_int (int): Compile-time segment block offset for tile visibility checks
+            (default 0).
+        kvp_prior_load_blocks (int): Number of blocks to load for partial prior in boundary-aligned mode
+            (default 0).
+        kvp_prior_fully_visible (bool): If True, prior segments are fully visible and skip causal masking
+            (default False).
+        allow_vector_exp (bool): Allow the Vector Engine exp on trn3. False uses the Scalar Engine
+            (default True).
+        kvp_fast_paths: KV-parallel only. Load paged K/V with indirect gathers where the shape allows,
+            mask interleaved KV with range_select, and spread the per-head Q copies and the stats
+            writes over more DMA queues (default False).
 
     Returns:
         If kvp_q_offset is None: output tensor with attention results. Shape depends on tp_out parameter.
@@ -1517,6 +1894,31 @@ def attention_segmented_cte(
         prior_tokens=0:    prior_last_segment_tokens=0,   iterations=1
         prior_tokens=640:  prior_last_segment_tokens=128, iterations=2 (prior_seg_size=512)
         prior_tokens=1024: prior_last_segment_tokens=512, iterations=2 (prior_seg_size=512)
+
+    Pseudocode:
+        num_full_prior_segments = floor(prior_tokens / prior_seg_size)
+        partial_prior_tokens = prior_tokens - num_full_prior_segments * prior_seg_size
+
+        # Load active segment KV
+        k_active, v_active = load_kv_cache(block_tables, offset=prior_tokens // block_size)
+
+        # First iteration: Process active segment with causal mask
+        if partial_prior_tokens > 0:
+            # Partial segment prior exists
+            k_prior, v_prior = load_kv_cache(block_tables, offset=num_full_prior_segments * num_blocks_per_segment)
+            output = _attention_cte(q, k_prior, v_prior, k_active, v_active,
+                                  causal_mask=True, prior_used_len=partial_prior_tokens)
+        else:
+            # Full segment prior or no prior
+            output = _attention_cte(q, k_active, v_active, causal_mask=True)
+
+        # Remaining iterations: Process full prior segments without causal mask
+        for i in range(num_full_prior_segments):
+            k_seg, v_seg = load_kv_cache(block_tables, offset=decremented_offset)
+            seg_output = _attention_cte(q, k_seg, v_seg, causal_mask=False)
+            output = reduce_one_batch(output, seg_output)  # Online softmax rescaling
+
+        return output
     """
     # Extract dimensions
     if tp_q:
@@ -1531,10 +1933,10 @@ def attention_segmented_cte(
     bs, max_blocks_per_seq = block_tables.shape
 
     # D-tile parameters for 2D K/V SBUF layout
-    num_d_tiles = math.ceil(head_dim / _D_TILE_SZ)
-    d_tile_size_par_dim = min(head_dim, _D_TILE_SZ)
-    num_d_tiles_free_dim = math.ceil(head_dim / (_V_D_TILE_SZ))
-    d_tile_size_free_dim = min(head_dim, _V_D_TILE_SZ)
+    num_d_tiles = div_ceil(head_dim, _D_TILE_SIZE)
+    d_tile_size_par_dim = min(head_dim, _D_TILE_SIZE)
+    num_d_tiles_free_dim = div_ceil(head_dim, _V_D_TILE_SIZE)
+    d_tile_size_free_dim = min(head_dim, _V_D_TILE_SIZE)
 
     # Get sharding info for multi-core parallelization
     grid_ndim, num_shard, shard_id = get_verified_program_sharding_info("attention_segmented_cte", max_sharding=2)
@@ -1564,6 +1966,11 @@ def attention_segmented_cte(
         f"prior_seg_size {prior_seg_size} must be divisible by block_size {block_size}",
     )
     kernel_assert(head_dim <= 512, f"head_dim must be <= 512 (got {head_dim}). Larger head_dim not yet supported.")
+    kernel_assert(
+        head_dim <= _D_TILE_SIZE or head_dim % _D_TILE_SIZE == 0,
+        f"head_dim must be <= {_D_TILE_SIZE} or a multiple of {_D_TILE_SIZE}, because it is processed in whole tiles of "
+        f"{_D_TILE_SIZE}. Got head_dim={head_dim}.",
+    )
     # TODO: Fix d>256 + large prior_seg_size
     kernel_assert(
         not (head_dim > 256 and prior_seg_size > 2048),
@@ -1571,32 +1978,16 @@ def attention_segmented_cte(
         f"Got head_dim={head_dim}, prior_seg_size={prior_seg_size}.",
     )
 
-    num_blocks_per_seg = prior_seg_size // block_size
+    num_blocks_per_segment = prior_seg_size // block_size
+    # Caller's table width; the padding below widens max_blocks_per_seq.
+    num_table_blocks = max_blocks_per_seq
 
-    # Initialize allocator
     allocator = ModularAllocator(initial_address=0)
 
-    # Pad block_tables internally so the fused partial-prior helper's
-    # compile-time-traced one-past read at
-    # (num_full_prior_segments + 1) * num_blocks_per_seg stays in-bounds.
-    # Unconditional: the NKI compiler's pessimistic bound check on dynamic
-    # scalar_offset into block_tables makes any conditional predicate
-    # incomplete. Done before the SWA dispatch so both paths benefit.
-    padded_width = (max_blocks_per_seq // num_blocks_per_seg + 1) * num_blocks_per_seg
-
-    if padded_width > max_blocks_per_seq:  # pragma: no branch - padded_width always > max_blocks_per_seq
-        block_tables_internal = nl.ndarray(shape=(bs, padded_width), dtype=block_tables.dtype, buffer=nl.private_hbm)
-        pad_addr = allocator.get_current_address()
-        pad_scratch = allocator.alloc_sbuf_tensor(shape=(bs, padded_width), dtype=block_tables.dtype)
-        nisa.memset(pad_scratch[...], value=0)
-        nisa.dma_copy(dst=block_tables_internal, src=pad_scratch)
-        nisa.dma_copy(
-            dst=block_tables_internal.ap(pattern=[[padded_width, bs], [1, max_blocks_per_seq]], offset=0),
-            src=block_tables,
-        )
-        allocator.set_current_address(pad_addr)
-        block_tables = block_tables_internal
-        max_blocks_per_seq = padded_width
+    # Done before the SWA dispatch so both paths read the padded table.
+    block_tables = _pad_block_tables(
+        block_tables=block_tables, num_blocks_per_seg=num_blocks_per_segment, allocator=allocator
+    )
 
     # Sliding window attention: use simplified single-iteration path (contiguous only).
     # For round-robin KV distribution, the normal segmented path with bound conversion handles SWA.
@@ -1605,35 +1996,52 @@ def attention_segmented_cte(
             sliding_window % block_size == 0,
             f"sliding_window {sliding_window} must be divisible by block_size {block_size}",
         )
-        return _attention_segmented_cte_swa_impl(
-            q=q,
-            k_cache=k_cache,
-            v_cache=v_cache,
-            block_tables=block_tables,
-            prior_tokens=prior_tokens,
-            block_size=block_size,
-            prior_seg_size=prior_seg_size,
-            scale=scale,
-            tp_q=tp_q,
-            tp_out=tp_out,
-            sliding_window=sliding_window,
-            sink=sink,
-            num_q_heads=num_q_heads,
-            k_pre_transposed=k_pre_transposed,
-            fp8_packed=fp8_packed,
-            k_scale=k_scale,
-            v_scale=v_scale,
-            allow_vector_exp=allow_vector_exp,
+        swa_prior_blocks = _swa_num_prior_blocks(sliding_window, block_size)
+        padded_table_blocks = block_tables.shape[1]
+        # KV-parallel mode (kvp_q_offset set) is left on this path: its queries sit at
+        # kvp_q_offset, so the distance bound below does not hold.
+        if swa_prior_blocks <= padded_table_blocks or kvp_q_offset is not None:
+            return _attention_segmented_cte_swa_impl(
+                q=q,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                block_tables=block_tables,
+                prior_tokens=prior_tokens,
+                block_size=block_size,
+                prior_seg_size=prior_seg_size,
+                scale=scale,
+                tp_q=tp_q,
+                tp_out=tp_out,
+                sliding_window=sliding_window,
+                sink=sink,
+                num_q_heads=num_q_heads,
+                k_pre_transposed=k_pre_transposed,
+                fp8_packed=fp8_packed,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                allow_vector_exp=allow_vector_exp,
+            )
+        # The window's prior KV load would read past the padded block table. Queries follow
+        # the prior tokens of the caller's table, so every query-key distance is below
+        # num_table_blocks * block_size: a window at least that wide masks nothing, and
+        # full attention gives the same result.
+        kernel_assert(
+            sliding_window >= num_table_blocks * block_size,
+            f"sliding_window {sliding_window} needs {swa_prior_blocks} prior KV blocks (at least one "
+            f"{_K_TILE_SIZE}-token K tile), but the block table holds {padded_table_blocks} after padding. "
+            f"Use a block table of at least {_K_TILE_SIZE // block_size} blocks or a prior_seg_size of at "
+            f"least {_K_TILE_SIZE}.",
         )
+        sliding_window = None
 
-    num_k_tiles_per_seg = math.ceil(prior_seg_size / _K_TILE_SZ)
-    num_v_tiles_per_seg = num_k_tiles_per_seg * (_K_TILE_SZ // _V_TILE_SZ)
-    num_grps = math.ceil(seqlen_q / 128)
+    num_k_tiles_per_seg = div_ceil(prior_seg_size, _K_TILE_SIZE)
+    num_v_tiles_per_seg = num_k_tiles_per_seg * (_K_TILE_SIZE // _V_TILE_SIZE)
+    num_groups = div_ceil(seqlen_q, 128)
 
     # Active segment tile/block counts (may differ from prior when seqlen_q != prior_seg_size)
     num_active_blocks = seqlen_q // block_size
-    num_k_tiles_active = math.ceil(seqlen_q / _K_TILE_SZ)
-    num_v_tiles_active = num_k_tiles_active * (_K_TILE_SZ // _V_TILE_SZ)
+    num_k_tiles_active = div_ceil(seqlen_q, _K_TILE_SIZE)
+    num_v_tiles_active = num_k_tiles_active * (_K_TILE_SIZE // _V_TILE_SIZE)
 
     # K/V sbuf must be large enough for both active and prior segments
     num_k_tiles_sbuf = max(num_k_tiles_per_seg, num_k_tiles_active)
@@ -1694,11 +2102,11 @@ def attention_segmented_cte(
     # opt5 (peel-the-last-segment): region C trip-count sources for the two fixed
     # fori_loop loops in the multihead impl. Barrier-free integer math on the
     # existing SBUF scalar num_full_prior_segments_i32.
-    #   num_full_minus1 = max(num_full_prior_segments - 1, 0)  -> accumulate-only loop
+    #   num_full_minus_one = max(num_full_prior_segments - 1, 0)  -> accumulate-only loop
     #   has_full_prior  = (num_full_prior_segments >= 1) ? 1 : 0 -> final (normalize) loop
-    num_full_minus1_i32 = allocator.alloc_sbuf_tensor(shape=(1, 1), dtype=nl.int32)
+    num_full_prior_segments_minus_one_i32 = allocator.alloc_sbuf_tensor(shape=(1, 1), dtype=nl.int32)
     nisa.tensor_scalar(
-        dst=num_full_minus1_i32,
+        dst=num_full_prior_segments_minus_one_i32,
         data=num_full_prior_segments_i32,
         op0=nl.subtract,
         operand0=1,
@@ -1717,14 +2125,14 @@ def attention_segmented_cte(
     k_sbuf_dtype = k_cache.dtype
     v_sbuf_dtype = v_cache.dtype
     k_cache_sbuf = allocator.alloc_sbuf_tensor(
-        shape=(d_tile_size_par_dim, _K_TILE_SZ),
+        shape=(d_tile_size_par_dim, _K_TILE_SIZE),
         dtype=k_sbuf_dtype,
         block_dim=[num_k_tiles_sbuf, num_d_tiles],
         num_free_tiles=[num_k_tiles_sbuf, num_d_tiles],
         align_to=32,
     )
     v_cache_sbuf = allocator.alloc_sbuf_tensor(
-        shape=(_V_TILE_SZ, d_tile_size_free_dim),
+        shape=(_V_TILE_SIZE, d_tile_size_free_dim),
         dtype=v_sbuf_dtype,
         block_dim=[num_v_tiles_sbuf, num_d_tiles_free_dim],
         num_free_tiles=[num_v_tiles_sbuf, num_d_tiles_free_dim],
@@ -1743,7 +2151,7 @@ def attention_segmented_cte(
     # (num_bs_per_shard==0, all work happens in the remainder path). Intermediates
     # use tp_out=False to match the reduce_one_batch layout.
     n_hbm_slots = max(num_bs_per_shard, 1)
-    softmax_shape = (n_hbm_slots, 128, num_grps)
+    softmax_shape = (n_hbm_slots, 128, num_groups)
     o_prev_hbm = nl.ndarray(shape=(n_hbm_slots, seqlen_q, head_dim), dtype=nl.float32, buffer=internal_buffer)
     neg_max_prev_hbm = nl.ndarray(shape=softmax_shape, dtype=nl.float32, buffer=internal_buffer)
     sum_prev_hbm = nl.ndarray(shape=softmax_shape, dtype=nl.float32, buffer=internal_buffer)
@@ -1792,17 +2200,28 @@ def attention_segmented_cte(
         sink_list = [] if sink is not None else None
         for b_idx in range(num_bs_per_shard):
             batch_id = b_idx + bs_offset
-            batch_b_i = batch_id // num_q_heads
-            batch_h_i = (batch_id % num_q_heads) * num_kv_head // num_q_heads
+            batch_b_i, batch_q_h_i = divmod(batch_id, num_q_heads)
+            batch_h_i = batch_q_h_i * num_kv_head // num_q_heads
             b_i_list.append(batch_b_i)
             h_i_list.append(batch_h_i)
+            # KVP: alternate the issuing engine so the per-head copies use two queues.
+            q_copy_engine = {}
+            if kvp_q_offset is not None and kvp_fast_paths:
+                q_copy_engine["dge_mode"] = nisa.dge_mode.hwdge
+                q_copy_engine["engine"] = nisa.engine.sync if b_idx % 2 == 0 else nisa.engine.scalar
             nisa.dma_copy(
                 dst=q_internal[b_idx, :, :],
-                src=_q_head_ap(q, batch_id, seqlen_q, tp_q),
+                src=_q_head_ap(q=q, batch_id=batch_id, num_tokens=seqlen_q, tp_q=tp_q),
+                **q_copy_engine,
             )
-            pbo = allocator.alloc_sbuf_tensor(shape=(1, 1), dtype=nl.uint32)
-            nisa.tensor_scalar(dst=pbo, data=num_full_prior_segments_i32, op0=nl.multiply, operand0=num_blocks_per_seg)
-            prior_block_offset_list.append(pbo)
+            prior_block_offset = allocator.alloc_sbuf_tensor(shape=(1, 1), dtype=nl.uint32)
+            nisa.tensor_scalar(
+                dst=prior_block_offset,
+                data=num_full_prior_segments_i32,
+                op0=nl.multiply,
+                operand0=num_blocks_per_segment,
+            )
+            prior_block_offset_list.append(prior_block_offset)
             if sink is not None:
                 sink_list.append(sink[batch_id : batch_id + 1])
 
@@ -1822,7 +2241,7 @@ def attention_segmented_cte(
             neg_max_curr_hbm=neg_max_curr_hbm,
             sum_curr_hbm=sum_curr_hbm,
             num_full_prior_segments_i32=num_full_prior_segments_i32,
-            num_full_minus1_i32=num_full_minus1_i32,
+            num_full_minus1_i32=num_full_prior_segments_minus_one_i32,
             has_full_prior_i32=has_full_prior_i32,
             partial_prior_tokens=partial_prior_tokens,
             is_partial_prior_segment=is_partial_prior_segment,
@@ -1836,16 +2255,16 @@ def attention_segmented_cte(
             block_size=block_size,
             scale=scale,
             head_dim=head_dim,
-            num_grps=num_grps,
+            num_grps=num_groups,
             num_active_blocks=num_active_blocks,
             num_k_tiles_active=num_k_tiles_active,
             num_v_tiles_active=num_v_tiles_active,
-            num_blocks_per_seg=num_blocks_per_seg,
+            num_blocks_per_seg=num_blocks_per_segment,
             num_k_tiles_per_seg=num_k_tiles_per_seg,
             num_v_tiles_per_seg=num_v_tiles_per_seg,
             prior_tokens_sbuf=prior_tokens_sbuf,
             tp_q=tp_q,
-            load_kv_cache_fn=load_kv_cache,
+            load_kv_cache_fn=_load_kv_cache_kvp if kvp_q_offset is not None and kvp_fast_paths else load_kv_cache,
             attention_cte_fn=_attention_cte,
             sink_list=sink_list,
             k_pre_transposed=k_pre_transposed,
@@ -1869,6 +2288,7 @@ def attention_segmented_cte(
             tp_out=tp_out,
             bs_offset=bs_offset,
             allow_vector_exp=allow_vector_exp,
+            kvp_range_mask=kvp_fast_paths,
         )
 
         # Normalize each head's output by its softmax sum and write to result.
@@ -1878,7 +2298,7 @@ def attention_segmented_cte(
         # num_full/partial combination:
         #   - num_full==0, partial==0 -> region "active no-partial" writes the final
         #                                result (region 1011). Region C is a no-op
-        #                                (num_full_minus1==0 AND has_full_prior==0).
+        #                                (num_full_minus_one==0 AND has_full_prior==0).
         #   - num_full==0, partial>0  -> region A (active + partial prior) writes the
         #                                final result. Region C is a no-op.
         #   - num_full>=1             -> region C's peeled FINAL loop (has_full_prior
@@ -1892,16 +2312,16 @@ def attention_segmented_cte(
         # (do_interleaved_normalize=False), so it still runs its post-pass below,
         # which also writes the token-ordered softmax stats.
         sb_p = nl.tile_size.pmax
-        sm_pat = [[num_grps, sb_p], [1, num_grps]]
-        num_free_pp = min(num_grps, _MAX_FREE_TILES)
+        softmax_pattern = [[num_groups, sb_p], [1, num_groups]]
+        num_free_post_pass = min(num_groups, _MAX_FREE_TILES)
         is_kvp = kvp_q_offset is not None
 
         if is_kvp:
             for b_idx in range(num_bs_per_shard):
                 _pp_addr = allocator.get_current_address()
-                _pp_sum_sb = allocator.alloc_sbuf_tensor(shape=(sb_p, num_grps), dtype=nl.float32)
-                nisa.dma_copy(dst=_pp_sum_sb, src=sum_prev_hbm[b_idx : b_idx + 1].ap(pattern=sm_pat, offset=0))
-                _pp_sum_recip_sb = allocator.alloc_sbuf_tensor(shape=(sb_p, num_grps), dtype=nl.float32)
+                _pp_sum_sb = allocator.alloc_sbuf_tensor(shape=(sb_p, num_groups), dtype=nl.float32)
+                nisa.dma_copy(dst=_pp_sum_sb, src=sum_prev_hbm[b_idx : b_idx + 1].ap(pattern=softmax_pattern, offset=0))
+                _pp_sum_recip_sb = allocator.alloc_sbuf_tensor(shape=(sb_p, num_groups), dtype=nl.float32)
                 nisa.reciprocal(_pp_sum_recip_sb, _pp_sum_sb)
                 # Both shapes are dictated by _normalize_and_write_head, which stages
                 # _NORM_TP_CHUNK_STAGES chunks so chunk n+1's o-load DMA does not wait on
@@ -1911,7 +2331,7 @@ def attention_segmented_cte(
                 # "dma_copy requires src and dst to have the same number of elements,
                 # got src=65536, dst=512" on every KV-parallel param.
                 _pp_o_batch = allocator.alloc_sbuf_tensor(
-                    shape=(sb_p, _NORM_TP_CHUNK_STAGES, num_free_pp, head_dim),
+                    shape=(sb_p, _NORM_TP_CHUNK_STAGES, num_free_post_pass, head_dim),
                     dtype=nl.bfloat16,
                     # Source of the callee's DMA XBar transpose, which needs a 32B-aligned base.
                     align_to=32,
@@ -1919,7 +2339,7 @@ def attention_segmented_cte(
                 _pp_o_tp_sb = None
                 if tp_out:
                     _pp_o_tp_sb = allocator.alloc_sbuf_tensor(
-                        shape=(d_tile_size_par_dim, num_d_tiles, _NORM_TP_CHUNK_STAGES, num_free_pp * sb_p),
+                        shape=(d_tile_size_par_dim, num_d_tiles, _NORM_TP_CHUNK_STAGES, num_free_post_pass * sb_p),
                         dtype=nl.bfloat16,
                         # dma_transpose requires a 32B-aligned destination offset.
                         align_to=32,
@@ -1935,11 +2355,11 @@ def attention_segmented_cte(
                     tp_out=tp_out,
                     head_dim=head_dim,
                     sb_p=sb_p,
-                    num_grps=num_grps,
+                    num_groups=num_groups,
                     seqlen_q=seqlen_q,
                     num_d_tiles=num_d_tiles,
                     d_tile_size_par_dim=d_tile_size_par_dim,
-                    num_free=num_free_pp,
+                    num_free=num_free_post_pass,
                 )
                 allocator.set_current_address(_pp_addr)
 
@@ -1947,79 +2367,90 @@ def attention_segmented_cte(
                 # the per-head impl's kvp_q_offset branch).
                 batch_id = b_idx + bs_offset
                 stats_addr = allocator.get_current_address()
-                neg_max_sb_kvp = allocator.alloc_sbuf_tensor(shape=(sb_p, num_grps), dtype=nl.float32)
-                sum_sb_kvp = allocator.alloc_sbuf_tensor(shape=(sb_p, num_grps), dtype=nl.float32)
-                sum_recip_sb_kvp = allocator.alloc_sbuf_tensor(shape=(sb_p, num_grps), dtype=nl.float32)
-                nisa.dma_copy(dst=neg_max_sb_kvp, src=neg_max_prev_hbm[b_idx : b_idx + 1].ap(pattern=sm_pat, offset=0))
-                nisa.dma_copy(dst=sum_sb_kvp, src=sum_prev_hbm[b_idx : b_idx + 1].ap(pattern=sm_pat, offset=0))
+                neg_max_sb_kvp = allocator.alloc_sbuf_tensor(shape=(sb_p, num_groups), dtype=nl.float32)
+                sum_sb_kvp = allocator.alloc_sbuf_tensor(shape=(sb_p, num_groups), dtype=nl.float32)
+                sum_recip_sb_kvp = allocator.alloc_sbuf_tensor(shape=(sb_p, num_groups), dtype=nl.float32)
+                nisa.dma_copy(
+                    dst=neg_max_sb_kvp, src=neg_max_prev_hbm[b_idx : b_idx + 1].ap(pattern=softmax_pattern, offset=0)
+                )
+                nisa.dma_copy(dst=sum_sb_kvp, src=sum_prev_hbm[b_idx : b_idx + 1].ap(pattern=softmax_pattern, offset=0))
                 nisa.reciprocal(sum_recip_sb_kvp, sum_sb_kvp)
-                tok_pat = [[1, sb_p], [sb_p, num_grps]]
-                nisa.dma_copy(
-                    dst=out_neg_max_hbm.ap(pattern=tok_pat, offset=batch_id * sb_p * num_grps), src=neg_max_sb_kvp
-                )
-                nisa.dma_copy(
-                    dst=out_sum_recip_hbm.ap(pattern=tok_pat, offset=batch_id * sb_p * num_grps), src=sum_recip_sb_kvp
-                )
+                if kvp_fast_paths and num_groups <= sb_p:
+                    # Token order is the transpose of the (sb_p, num_groups) layout: write contiguous rows.
+                    for stat_sb, stat_hbm in ((neg_max_sb_kvp, out_neg_max_hbm), (sum_recip_sb_kvp, out_sum_recip_hbm)):
+                        stat_t_psum = nl.ndarray((num_groups, sb_p), dtype=nl.float32, buffer=nl.psum)
+                        nisa.nc_transpose(stat_t_psum, stat_sb)
+                        stat_t_sb = allocator.alloc_sbuf_tensor(shape=(num_groups, sb_p), dtype=nl.float32)
+                        nisa.tensor_copy(dst=stat_t_sb, src=stat_t_psum)
+                        nisa.dma_copy(dst=stat_hbm[batch_id].reshape((num_groups, sb_p)), src=stat_t_sb)
+                else:
+                    nisa.dma_copy(
+                        dst=out_neg_max_hbm[batch_id].reshape((num_groups, sb_p)).permute((1, 0)), src=neg_max_sb_kvp
+                    )
+                    nisa.dma_copy(
+                        dst=out_sum_recip_hbm[batch_id].reshape((num_groups, sb_p)).permute((1, 0)),
+                        src=sum_recip_sb_kvp,
+                    )
                 allocator.set_current_address(stats_addr)
 
     # Secondary sharding: handle remainder bs_q item with asymmetric sequence sharding.
     #
-    # Core 0 handles Q[0 : ceil(num_grps/2)*128], Core 1 handles Q[ceil(num_grps/2)*128 :
-    # num_grps*128]. For num_grps == 1 the split is degenerate — Core 0 does the full
+    # Core 0 handles Q[0 : ceil(num_groups/2)*128], Core 1 handles Q[ceil(num_groups/2)*128 :
+    # num_groups*128]. For num_groups == 1 the split is degenerate — Core 0 does the full
     # remainder and Core 1 short-circuits.
     #
     # Prior-segment chunking reuses the top-level prior_seg_size on both cores so
     # num_full_prior_segments_i32 is identical across cores; this keeps the 3
-    # nl.dynamic_range loops inside fused_segmented_attention_impl iterating the
+    # nl.fori_loop loops inside fused_segmented_attention_impl iterating the
     # same number of times (LNC2 sync requirement).
-    core0_grp_length = (num_grps + 1) // 2
-    core1_grp_length = num_grps // 2
+    core0_group_length = div_ceil(num_groups, 2)
+    core1_group_length = num_groups // 2
     if shard_id == 0:
-        grp_length = core0_grp_length
-        grp_start = 0
+        group_length = core0_group_length
+        group_start = 0
     else:
-        grp_length = core1_grp_length
-        grp_start = core0_grp_length
+        group_length = core1_group_length
+        group_start = core0_group_length
 
-    # Both cores must enter the remainder block with matching dynamic_range
+    # Both cores must enter the remainder block with matching fori_loop
     # iteration counts to satisfy LNC2 basic-block symmetry (NCC_IXGM002).
-    # When num_grps == 1, Core 1's grp_length == 0 — instead of short-
+    # When num_groups == 1, Core 1's group_length == 0 — instead of short-
     # circuiting (which would leave Core 1's IR with fewer basic blocks
-    # than Core 0's), we use effective_grp_length = max(grp_length, 1) for
+    # than Core 0's), we use effective_group_length = max(group_length, 1) for
     # sizing and have Core 1 trace the same code paths against private_hbm
     # scratch. Its final result-write is redirected away from the shared
     # `result` at the HBM normalization step below.
     run_remainder = has_remainder
     # Static-Python predicate: Core 0 always has real work; Core 1 has real
-    # work only when core1_grp_length > 0.
-    run_work = grp_length > 0
-    effective_grp_length = max(grp_length, 1)
-    # Core 1's dummy path needs grp_start=0 so its (discarded) DMA writes
+    # work only when core1_group_length > 0.
+    run_work = group_length > 0
+    effective_group_length = max(group_length, 1)
+    # Core 1's dummy path needs group_start=0 so its (discarded) DMA writes
     # target a valid in-bounds offset of its scratch buffer.
-    effective_grp_start = grp_start if run_work else 0
+    effective_group_start = group_start if run_work else 0
 
     if run_remainder:
         # Per-shard active-segment token/tile counts (drive load_kv_cache + fused_impl's
         # active processing; NOT the dynamic prior-segment loops).
-        # Uses effective_grp_length so Core 1's dummy path still has valid
-        # (non-zero) sizing for the allocations and dynamic_range parameters.
-        effective_q_tokens = effective_grp_length * 128
+        # Uses effective_group_length so Core 1's dummy path still has valid
+        # (non-zero) sizing for the allocations and fori_loop parameters.
+        effective_q_tokens = effective_group_length * 128
         num_blocks_per_effective_seg = effective_q_tokens // block_size
-        num_k_tiles_per_effective_seg = math.ceil(effective_q_tokens / _K_TILE_SZ)
-        num_v_tiles_per_effective_seg = num_k_tiles_per_effective_seg * (_K_TILE_SZ // _V_TILE_SZ)
+        num_k_tiles_per_effective_seg = div_ceil(effective_q_tokens, _K_TILE_SIZE)
+        num_v_tiles_per_effective_seg = num_k_tiles_per_effective_seg * (_K_TILE_SIZE // _V_TILE_SIZE)
 
         # Core 0's active-segment sizing — used by Core 1's "+1 extra iteration" to
         # attend over Core 0's active KV region, and as the shared effective
         # segment size below (ceil so it's >= core1's).
-        core0_q_tokens = core0_grp_length * 128
+        core0_q_tokens = core0_group_length * 128
         core0_num_blocks_per_effective_seg = core0_q_tokens // block_size
-        core0_num_k_tiles_per_effective_seg = math.ceil(core0_q_tokens / _K_TILE_SZ)
-        core0_num_v_tiles_per_effective_seg = core0_num_k_tiles_per_effective_seg * (_K_TILE_SZ // _V_TILE_SZ)
+        core0_num_k_tiles_per_effective_seg = div_ceil(core0_q_tokens, _K_TILE_SIZE)
+        core0_num_v_tiles_per_effective_seg = core0_num_k_tiles_per_effective_seg * (_K_TILE_SIZE // _V_TILE_SIZE)
 
         # Shared effective prior-segment size for the remainder's fused_impl call.
         # Both cores pass the same value so num_full_prior_segments (computed from
         # prior_tokens / effective_prior_seg_size_shared) is identical across
-        # cores and the 3 inner nl.dynamic_range loops iterate in lockstep
+        # cores and the 3 inner nl.fori_loop loops iterate in lockstep
         # (LNC2 sync requirement).
         #
         # Use the top-level prior_seg_size so the remainder path iterates the
@@ -2033,14 +2464,14 @@ def attention_segmented_cte(
         # using prior_seg_size fits.
         effective_prior_seg_size_shared = prior_seg_size
         num_blocks_per_effective_seg_shared = effective_prior_seg_size_shared // block_size
-        num_k_tiles_per_effective_seg_shared = math.ceil(effective_prior_seg_size_shared / _K_TILE_SZ)
-        num_v_tiles_per_effective_seg_shared = num_k_tiles_per_effective_seg_shared * (_K_TILE_SZ // _V_TILE_SZ)
+        num_k_tiles_per_effective_seg_shared = div_ceil(effective_prior_seg_size_shared, _K_TILE_SIZE)
+        num_v_tiles_per_effective_seg_shared = num_k_tiles_per_effective_seg_shared * (_K_TILE_SIZE // _V_TILE_SIZE)
 
         # Sequence start position for this core's Q slice. Core 1's dummy
         # path (run_work=False) clamps to 0 so the DMA source offset
         # below stays in-bounds (reads bytes overlapping Core 0's Q slice;
         # result is discarded downstream).
-        seq_start = grp_start * 128 if run_work else 0
+        seq_start = group_start * 128 if run_work else 0
 
         # Copy only this core's portion of Q to q_internal_remainder.
         if tp_q:
@@ -2053,11 +2484,11 @@ def attention_segmented_cte(
             )
         nisa.dma_copy(
             dst=q_internal_remainder[0, :, :],
-            src=_q_head_ap(q, last_batch, effective_q_tokens, tp_q, seq_start=seq_start),
+            src=_q_head_ap(q=q, batch_id=last_batch, num_tokens=effective_q_tokens, tp_q=tp_q, seq_start=seq_start),
         )
 
         # Allocate HBM buffers for remainder (per-shard Q length).
-        # Use effective_grp_length so Core 1's dummy path gets valid
+        # Use effective_group_length so Core 1's dummy path gets valid
         # non-zero shapes; its writes are isolated in private_hbm.
         #
         # Intermediate unnormalized output buffers are f32 to match the
@@ -2066,7 +2497,7 @@ def attention_segmented_cte(
         # segments (num_full >= 128), accumulated bf16 quantization error
         # on each segment's o_rem_prev_hbm round-trip causes systematic
         # drift (observed 7–22% rel diff for num_full >= 128).
-        rem_softmax_shape = (1, 128, effective_grp_length)
+        rem_softmax_shape = (1, 128, effective_group_length)
         o_rem_prev_hbm = nl.ndarray(shape=(1, effective_q_tokens, head_dim), dtype=nl.float32, buffer=nl.private_hbm)
         neg_max_rem_prev_hbm = nl.ndarray(shape=rem_softmax_shape, dtype=nl.float32, buffer=nl.private_hbm)
         sum_rem_prev_hbm = nl.ndarray(shape=rem_softmax_shape, dtype=nl.float32, buffer=nl.private_hbm)
@@ -2137,7 +2568,7 @@ def attention_segmented_cte(
 
         # Adjust active_block_offset per core: Core 0 uses the primary offset,
         # Core 1 steps past Core 0's active region (size = core0_num_blocks_per_effective_seg).
-        # When run_work=False (Core 1's dummy path at num_grps=1), use the
+        # When run_work=False (Core 1's dummy path at num_groups=1), use the
         # primary offset so the KV cache read stays in-bounds; Core 1's
         # output is discarded via the private_hbm scratch redirect below.
         active_block_offset_remainder = allocator.alloc_sbuf_tensor(shape=(1, 1), dtype=nl.int32)
@@ -2152,8 +2583,8 @@ def attention_segmented_cte(
             )
 
         # Derive batch/head indices for remainder batch
-        rem_b_i = last_batch // num_q_heads
-        rem_h_i = (last_batch % num_q_heads) * num_kv_head // num_q_heads
+        rem_b_i, rem_q_h_i = divmod(last_batch, num_q_heads)
+        rem_h_i = rem_q_h_i * num_kv_head // num_q_heads
 
         # Process this core's portion. The remainder is a single Q item with
         # LNC2 secondary-sharding scaffolding (50/50 sequence split, dummy-core
@@ -2192,7 +2623,7 @@ def attention_segmented_cte(
             block_size=block_size,
             scale=scale,
             head_dim=head_dim,
-            num_grps=effective_grp_length,
+            num_grps=effective_group_length,
             # Active-driven params use per-shard Q length.
             num_active_blocks=num_blocks_per_effective_seg,
             num_k_tiles_active=num_k_tiles_per_effective_seg,
@@ -2220,6 +2651,7 @@ def attention_segmented_cte(
             kvp_prior_load_blocks=kvp_prior_load_blocks,
             kvp_prior_fully_visible=kvp_prior_fully_visible,
             allow_vector_exp=allow_vector_exp,
+            kvp_range_mask=kvp_fast_paths,
         )
 
         # Core 1 does one extra iteration to process Core 0's active segment.
@@ -2252,16 +2684,16 @@ def attention_segmented_cte(
 
             # Load Core 0's active KV segment.
             load_kv_cache(
-                k_cache,
-                v_cache,
-                block_tables,
-                k_cache_sbuf,
-                v_cache_sbuf,
-                rem_b_i,
-                rem_h_i,
-                extra_offset,
-                core0_num_blocks_per_effective_seg,
-                allocator,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                block_tables=block_tables,
+                k_sbuf=k_cache_sbuf,
+                v_sbuf=v_cache_sbuf,
+                b_i=rem_b_i,
+                h_i=rem_h_i,
+                block_table_offset=extra_offset,
+                num_blocks=core0_num_blocks_per_effective_seg,
+                allocator=allocator,
                 k_pre_transposed=k_pre_transposed,
                 fp8_packed=fp8_packed,
             )
@@ -2273,9 +2705,9 @@ def attention_segmented_cte(
 
             # Compute attention for this extra segment
             _attention_cte(
-                q_internal_remainder,
-                None,
-                None,
+                q=q_internal_remainder,
+                k=None,
+                v=None,
                 scale=scale,
                 causal_mask=False,
                 tp_q=tp_q,
@@ -2296,33 +2728,37 @@ def attention_segmented_cte(
             allocator.set_current_address(init_sbuf_addr)
 
             # HBM-based reduction: combine extra segment into accumulated results.
-            # Uses effective_grp_length so Core 1's dummy path (num_grps=1) has
+            # Uses effective_group_length so Core 1's dummy path (num_groups=1) has
             # valid non-zero shapes/iteration counts.
             rem_sb_p = nl.tile_size.pmax
-            rem_softmax_pat = [[effective_grp_length, rem_sb_p], [1, effective_grp_length]]
+            rem_softmax_pat = [[effective_group_length, rem_sb_p], [1, effective_group_length]]
             rem_o_pat = [[head_dim, rem_sb_p], [1, head_dim]]
-            rem_num_free = min(effective_grp_length, _MAX_FREE_TILES)
+            rem_num_free = min(effective_group_length, _MAX_FREE_TILES)
 
-            rem_neg_max_prev_sb = allocator.alloc_sbuf_tensor(shape=(rem_sb_p, effective_grp_length), dtype=nl.float32)
-            rem_sum_prev_sb = allocator.alloc_sbuf_tensor(shape=(rem_sb_p, effective_grp_length), dtype=nl.float32)
-            rem_neg_max_curr_sb = allocator.alloc_sbuf_tensor(shape=(rem_sb_p, effective_grp_length), dtype=nl.float32)
-            rem_sum_curr_sb = allocator.alloc_sbuf_tensor(shape=(rem_sb_p, effective_grp_length), dtype=nl.float32)
+            rem_neg_max_prev_sb = allocator.alloc_sbuf_tensor(
+                shape=(rem_sb_p, effective_group_length), dtype=nl.float32
+            )
+            rem_sum_prev_sb = allocator.alloc_sbuf_tensor(shape=(rem_sb_p, effective_group_length), dtype=nl.float32)
+            rem_neg_max_curr_sb = allocator.alloc_sbuf_tensor(
+                shape=(rem_sb_p, effective_group_length), dtype=nl.float32
+            )
+            rem_sum_curr_sb = allocator.alloc_sbuf_tensor(shape=(rem_sb_p, effective_group_length), dtype=nl.float32)
             rem_o_prev_sb = allocator.alloc_sbuf_tensor(
                 shape=(rem_sb_p, head_dim),
                 dtype=nl.float32,
-                block_dim=[effective_grp_length],
+                block_dim=[effective_group_length],
                 num_free_tiles=[rem_num_free],
             )
             rem_o_curr_sb = allocator.alloc_sbuf_tensor(
                 shape=(rem_sb_p, head_dim),
                 dtype=nl.float32,
-                block_dim=[effective_grp_length],
+                block_dim=[effective_group_length],
                 num_free_tiles=[rem_num_free],
             )
             rem_o_new_sb = allocator.alloc_sbuf_tensor(
                 shape=(rem_sb_p, head_dim),
                 dtype=nl.float32,
-                block_dim=[effective_grp_length],
+                block_dim=[effective_group_length],
                 num_free_tiles=[rem_num_free],
             )
             rem_batch_loop_addr = allocator.get_current_address()
@@ -2336,9 +2772,9 @@ def attention_segmented_cte(
                 sum_rem_curr_hbm,
                 0,
                 0,
-                effective_grp_length,
+                effective_group_length,
                 head_dim,
-                effective_grp_length,
+                effective_group_length,
                 rem_sb_p,
                 rem_softmax_pat,
                 rem_o_pat,
@@ -2360,13 +2796,13 @@ def attention_segmented_cte(
             nisa.set_rng_seed(rng_seeds_sb)
 
         # Normalize and write each core's portion to result[last_batch].
-        # Core 1's dummy path (run_work=False, i.e. num_grps=1) redirects
+        # Core 1's dummy path (run_work=False, i.e. num_groups=1) redirects
         # the result write to a private_hbm scratch tensor so it doesn't
         # corrupt the shared `result`. Both cores trace the same static
         # Python for-loop so the IR stays symmetric for LNC2.
         rem_norm_addr = allocator.get_current_address()
         rem_sb_p2 = nl.tile_size.pmax
-        rem_sm_pat = [[effective_grp_length, rem_sb_p2], [1, effective_grp_length]]
+        rem_sm_pat = [[effective_group_length, rem_sb_p2], [1, effective_group_length]]
         rem_o_tile_pat = [[head_dim, rem_sb_p2], [1, head_dim]]
 
         # Scratch result buffer for Core 1's dummy path. Core 0 points to
@@ -2377,82 +2813,83 @@ def attention_segmented_cte(
         else:
             result_write_target = nl.ndarray(shape=result.shape, dtype=result.dtype, buffer=nl.private_hbm)
 
-        rem_sum_sb2 = allocator.alloc_sbuf_tensor(shape=(rem_sb_p2, effective_grp_length), dtype=nl.float32)
-        nisa.dma_copy(dst=rem_sum_sb2, src=sum_rem_prev_hbm.ap(pattern=rem_sm_pat, offset=0))
-        rem_sum_recip_sb2 = allocator.alloc_sbuf_tensor(shape=(rem_sb_p2, effective_grp_length), dtype=nl.float32)
-        nisa.reciprocal(rem_sum_recip_sb2, rem_sum_sb2)
+        rem_sum_sb_final = allocator.alloc_sbuf_tensor(shape=(rem_sb_p2, effective_group_length), dtype=nl.float32)
+        nisa.dma_copy(dst=rem_sum_sb_final, src=sum_rem_prev_hbm.ap(pattern=rem_sm_pat, offset=0))
+        rem_sum_recip_sb_final = allocator.alloc_sbuf_tensor(
+            shape=(rem_sb_p2, effective_group_length), dtype=nl.float32
+        )
+        nisa.reciprocal(rem_sum_recip_sb_final, rem_sum_sb_final)
 
-        rem_num_free2 = min(effective_grp_length, _MAX_FREE_TILES)
-        # Batched output load: load up to rem_num_free2 contiguous groups per DMA into a
-        # contiguous (rem_sb_p2, rem_num_free2, head_dim) ring buffer (see primary multihead
-        # path). HBM source is indexed by local_grp_i (contiguous from 0). Preserves the
+        rem_num_free_final = min(effective_group_length, _MAX_FREE_TILES)
+        # Batched output load: load up to rem_num_free_final contiguous groups per DMA into a
+        # contiguous (rem_sb_p2, rem_num_free_final, head_dim) ring buffer (see primary multihead
+        # path). HBM source is indexed by local_group_i (contiguous from 0). Preserves the
         # fp32->bf16 downcast, byte-identical to per-group loads.
-        rem_o_batch2 = allocator.alloc_sbuf_tensor(
-            shape=(rem_sb_p2, rem_num_free2, head_dim),
+        rem_o_batch_final = allocator.alloc_sbuf_tensor(
+            shape=(rem_sb_p2, rem_num_free_final, head_dim),
             dtype=nl.bfloat16,
         )
         if tp_out:
-            rem_o_tp_psum2 = nl.ndarray(
+            rem_o_tp_psum_final = nl.ndarray(
                 (d_tile_size_par_dim, rem_sb_p2), dtype=nl.bfloat16, buffer=nl.psum, address=(0, 0)
             )
-            rem_o_tp_sb2 = allocator.alloc_sbuf_tensor(shape=(d_tile_size_par_dim, rem_sb_p2), dtype=nl.bfloat16)
-        for chunk_base in range(0, effective_grp_length, rem_num_free2):
-            cur_chunk = min(rem_num_free2, effective_grp_length - chunk_base)
+            rem_o_tp_sb_final = allocator.alloc_sbuf_tensor(shape=(d_tile_size_par_dim, rem_sb_p2), dtype=nl.bfloat16)
+        for chunk_base in range(0, effective_group_length, rem_num_free_final):
+            cur_chunk = min(rem_num_free_final, effective_group_length - chunk_base)
             nisa.dma_copy(
-                dst=rem_o_batch2[:, 0:cur_chunk, :],
-                src=o_rem_prev_hbm.ap(
-                    pattern=[[head_dim, rem_sb_p2], [rem_sb_p2 * head_dim, cur_chunk], [1, head_dim]],
-                    offset=chunk_base * rem_sb_p2 * head_dim,
-                ),
+                dst=rem_o_batch_final[:, 0:cur_chunk, :],
+                src=o_rem_prev_hbm.reshape((effective_group_length, rem_sb_p2, head_dim)).permute((1, 0, 2))[
+                    :, chunk_base : chunk_base + cur_chunk, :
+                ],
             )
-            for k in range(cur_chunk):
-                local_grp_i = chunk_base + k
-                global_grp_i = effective_grp_start + local_grp_i
-                grp_start_pos = global_grp_i * 128
+            for i_group_in_chunk in range(cur_chunk):
+                local_group_i = chunk_base + i_group_in_chunk
+                global_group_i = effective_group_start + local_group_i
+                group_start_pos = global_group_i * 128
 
                 for d_idx in range(num_d_tiles):
                     d_offset = d_idx * d_tile_size_par_dim
-                    rem_o_tile2 = rem_o_batch2[:, k, d_offset : d_offset + d_tile_size_par_dim]
+                    rem_o_tile_final = rem_o_batch_final[:, i_group_in_chunk, d_offset : d_offset + d_tile_size_par_dim]
                     # Delayed V dequant: fold v_scale multiply into normalization tensor_scalar
                     if v_scale_sb is not None:
                         nisa.tensor_scalar(
-                            dst=rem_o_tile2,
-                            data=rem_o_tile2,
+                            dst=rem_o_tile_final,
+                            data=rem_o_tile_final,
                             op0=nl.multiply,
-                            operand0=rem_sum_recip_sb2[:, local_grp_i],
+                            operand0=rem_sum_recip_sb_final[:, local_group_i],
                             op1=nl.multiply,
                             operand1=v_scale_sb,
                         )
                     else:
                         nisa.tensor_scalar(
-                            dst=rem_o_tile2,
-                            data=rem_o_tile2,
+                            dst=rem_o_tile_final,
+                            data=rem_o_tile_final,
                             op0=nl.multiply,
-                            operand0=rem_sum_recip_sb2[:, local_grp_i],
+                            operand0=rem_sum_recip_sb_final[:, local_group_i],
                         )
                     # Write to result[last_batch] at global group position (or scratch
-                    # on Core 1's dummy path). For Core 1's dummy path, grp_start=0
-                    # and local_grp_i=0, so grp_start_pos=0 — writes to the scratch
+                    # on Core 1's dummy path). For Core 1's dummy path, group_start=0
+                    # and local_group_i=0, so group_start_pos=0 — writes to the scratch
                     # buffer's beginning, which is safe.
                     if tp_out:
-                        nisa.nc_transpose(dst=rem_o_tp_psum2, data=rem_o_tile2)
-                        nisa.tensor_copy(dst=rem_o_tp_sb2, src=rem_o_tp_psum2)
+                        nisa.nc_transpose(dst=rem_o_tp_psum_final, data=rem_o_tile_final)
+                        nisa.tensor_copy(dst=rem_o_tp_sb_final, src=rem_o_tp_psum_final)
                         nisa.dma_copy(
-                            dst=result_write_target.ap(
-                                pattern=[[seqlen_q, d_tile_size_par_dim], [1, rem_sb_p2]],
-                                offset=last_batch * head_dim * seqlen_q + d_offset * seqlen_q + grp_start_pos,
-                            ),
-                            src=rem_o_tp_sb2,
+                            dst=result_write_target[
+                                last_batch,
+                                d_offset : d_offset + d_tile_size_par_dim,
+                                group_start_pos : group_start_pos + rem_sb_p2,
+                            ],
+                            src=rem_o_tp_sb_final,
                         )
                     else:
                         nisa.dma_copy(
-                            dst=result_write_target.ap(
-                                pattern=[[head_dim, rem_sb_p2], [1, d_tile_size_par_dim]],
-                                offset=last_batch * num_grps * rem_sb_p2 * head_dim
-                                + global_grp_i * rem_sb_p2 * head_dim
-                                + d_offset,
-                            ),
-                            src=rem_o_tile2,
+                            dst=result_write_target[
+                                last_batch,
+                                global_group_i * rem_sb_p2 : (global_group_i + 1) * rem_sb_p2,
+                                d_offset : d_offset + d_tile_size_par_dim,
+                            ],
+                            src=rem_o_tile_final,
                         )
         allocator.set_current_address(rem_norm_addr)
 

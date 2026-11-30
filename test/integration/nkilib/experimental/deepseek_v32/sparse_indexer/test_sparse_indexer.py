@@ -20,7 +20,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.deepseek_v32.sparse_indexer import (
+from nkilib.experimental.deepseek_v32.sparse_indexer import (
     deepseek_v32_sparse_indexer,
     deepseek_v32_sparse_indexer_torch_ref,
     get_deepseek_v32_sparse_indexer_shape,

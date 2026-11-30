@@ -27,6 +27,7 @@ import nki.isa as nisa
 import nki.language as nl
 
 from ..utils.allocator import BufferManager
+from ..utils.dma_names import inst_name
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import get_max_positive_value_for_dtype
 from ..utils.stream_shuffle_broadcast import stream_shuffle_broadcast
@@ -40,6 +41,7 @@ def static_quantization(
     dtype=nl.float8_e4m3fn,
     sbm: Optional[BufferManager] = None,
     quantized=None,
+    name_tag: str | None = None,
 ):
     """
     Tensor-wise static FP8 quantization.
@@ -71,7 +73,11 @@ def static_quantization(
     # quant_scale = 1 / input_dequant_scale  →  fp32[P, 1]
     if quant_scale == None:
         quant_scale = _alloc(input_dequant_scale.shape, dtype=nl.float32, buffer=nl.sbuf)  # fp32[P, 1]
-        nisa.reciprocal(dst=quant_scale, data=input_dequant_scale)
+        nisa.reciprocal(
+            dst=quant_scale,
+            data=input_dequant_scale,
+            name=inst_name(f"{name_tag}_recip") if name_tag is not None else None,
+        )
 
     # input_scaled = hidden_state * quant_scale  →  bf16[P, F]
     # quant_scale [P, 1] broadcasts over F
@@ -80,6 +86,7 @@ def static_quantization(
         op=nl.copy,
         data=hidden_state,  # bf16[P, F]
         scale=quant_scale,  # fp32[P, 1]  (broadcasts over F)
+        name=inst_name(f"{name_tag}_scale") if name_tag is not None else None,
     )
 
     # quantized = clip(input_scaled, -MAXVAL, MAXVAL)
@@ -92,6 +99,7 @@ def static_quantization(
         operand0=max_pos_val,
         op1=nl.maximum,
         operand1=-max_pos_val,
+        name=inst_name(f"{name_tag}_clip") if name_tag is not None else None,
     )
 
     return quantized, input_dequant_scale
@@ -104,6 +112,7 @@ def row_quantization(
     output_dtype=None,
     quantized=None,
     dequant_scale=None,
+    name_tag: str | None = None,
 ):
     """
     Row-wise dynamic FP8 quantization.
@@ -183,12 +192,12 @@ def row_quantization(
     rank = len(hidden_state.shape)
     kernel_assert(rank in (2, 3), f"row_quantization expects rank-2 [P, F] or rank-3 [P0, BxS, F0], got rank {rank}")
     if rank == 2:
-        return _row_quantization_2d(hidden_state, dtype, sbm, quantized, dequant_scale)
+        return _row_quantization_2d(hidden_state, dtype, sbm, quantized, dequant_scale, name_tag)
     else:
-        return _row_quantization_3d(hidden_state, dtype, sbm, output_dtype, quantized, dequant_scale)
+        return _row_quantization_3d(hidden_state, dtype, sbm, output_dtype, quantized, dequant_scale, name_tag)
 
 
-def _row_quantization_2d(hidden_state, dtype, sbm, quantized=None, dequant_scale=None):
+def _row_quantization_2d(hidden_state, dtype, sbm, quantized=None, dequant_scale=None, name_tag=None):
     """Rank-2 path: hidden_state is [P, F]. Reduces across F only."""
     _alloc = sbm.alloc_stack if sbm else nl.ndarray
     max_pos_val = get_max_positive_value_for_dtype(dtype)
@@ -209,6 +218,7 @@ def _row_quantization_2d(hidden_state, dtype, sbm, quantized=None, dequant_scale
         operand0=0.0,
         reduce_op=nl.maximum,
         reduce_res=dequant_scale,  # fp32[P, 1]  (per-row absmax)
+        name=inst_name(f"{name_tag}_absmax") if name_tag is not None else None,
     )
 
     # dequant_scale = max(absmax / MAXVAL, MINVAL)  →  fp32[P, 1]
@@ -219,11 +229,16 @@ def _row_quantization_2d(hidden_state, dtype, sbm, quantized=None, dequant_scale
         operand0=1.0 / max_pos_val,
         op1=nl.maximum,
         operand1=MINVAL,
+        name=inst_name(f"{name_tag}_dequant_scale") if name_tag is not None else None,
     )
 
     # quant_scale = 1 / dequant_scale  →  fp32[P, 1]
     quant_scale = _alloc(dequant_scale.shape, dtype=nl.float32, buffer=nl.sbuf)  # fp32[P, 1]
-    nisa.reciprocal(dst=quant_scale, data=dequant_scale)
+    nisa.reciprocal(
+        dst=quant_scale,
+        data=dequant_scale,
+        name=inst_name(f"{name_tag}_recip") if name_tag is not None else None,
+    )
 
     # quantized = hidden_state * quant_scale  →  bf16[P, F]
     # quant_scale [P, 1] broadcasts over F
@@ -234,12 +249,15 @@ def _row_quantization_2d(hidden_state, dtype, sbm, quantized=None, dequant_scale
         op=nl.copy,
         data=hidden_state,  # bf16[P, F]
         scale=quant_scale,  # fp32[P, 1]  (broadcasts over F)
+        name=inst_name(f"{name_tag}_quant") if name_tag is not None else None,
     )
 
     return quantized, dequant_scale
 
 
-def _row_quantization_3d(hidden_state, dtype, sbm, output_dtype=None, quantized=None, dequant_scale=None):
+def _row_quantization_3d(
+    hidden_state, dtype, sbm, output_dtype=None, quantized=None, dequant_scale=None, name_tag=None
+):
     """Rank-3 path: hidden_state is [P0, BxS, F0]. Per-token quantization with cross-partition reduction.
 
     The full token vector spans both the partition dim (P0) and free dim (F0),
@@ -282,6 +300,7 @@ def _row_quantization_3d(hidden_state, dtype, sbm, output_dtype=None, quantized=
         data=hidden_state,
         op0=nl.abs,
         operand0=0.0,
+        name=inst_name(f"{name_tag}_abs") if name_tag is not None else None,
     )
 
     # Per-token reduce across F0: [P0, BxS, F0] → [P0, BxS]
@@ -292,11 +311,17 @@ def _row_quantization_3d(hidden_state, dtype, sbm, output_dtype=None, quantized=
         op=nl.maximum,
         data=abs_3d,
         axis=[2],
+        name=inst_name(f"{name_tag}_reduce_f0") if name_tag is not None else None,
     )
 
     # Step 3: Vectorized cross-partition max on [P0, BxS] → [P0, BxS] (p0 only)
     # Reuse partial_max_all buffer (in-place is safe for tensor_partition_reduce).
-    nisa.tensor_partition_reduce(partial_max_all, nl.max, partial_max_all)
+    nisa.tensor_partition_reduce(
+        partial_max_all,
+        nl.max,
+        partial_max_all,
+        name=inst_name(f"{name_tag}_part_reduce") if name_tag is not None else None,
+    )
 
     # Step 4: Vectorized scale computation on [P0, BxS]
     # dequant_scale = max(reduced_max / MAXVAL, MINVAL)
@@ -309,6 +334,7 @@ def _row_quantization_3d(hidden_state, dtype, sbm, output_dtype=None, quantized=
         operand0=1.0 / max_pos_val,
         op1=nl.maximum,
         operand1=MINVAL,
+        name=inst_name(f"{name_tag}_dequant_scale") if name_tag is not None else None,
     )
 
     # ── Phase 2: Broadcast reduced scales from partition 0 → all partitions ──
@@ -321,7 +347,11 @@ def _row_quantization_3d(hidden_state, dtype, sbm, output_dtype=None, quantized=
 
     # ── Phase 2.5: Vectorized reciprocal for all tokens at once ──
     quant_scale_all = _alloc((P0, BxS), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.reciprocal(dst=quant_scale_all, data=dequant_scale)
+    nisa.reciprocal(
+        dst=quant_scale_all,
+        data=dequant_scale,
+        name=inst_name(f"{name_tag}_recip") if name_tag is not None else None,
+    )
 
     # ── Phase 3: Vectorized quantize via broadcast scale ──
     """
@@ -340,6 +370,7 @@ def _row_quantization_3d(hidden_state, dtype, sbm, output_dtype=None, quantized=
             data1=input_3d,
             data2=quant_scale_3d,
             op=nl.multiply,
+            name=inst_name(f"{name_tag}_mul_fp8") if name_tag is not None else None,
         )
         if quantized == None:
             quantized = _alloc((P0, BxS, F0), dtype=output_dtype, buffer=nl.sbuf)
@@ -350,6 +381,7 @@ def _row_quantization_3d(hidden_state, dtype, sbm, output_dtype=None, quantized=
             operand0=out_max_pos_val,
             op1=nl.maximum,
             operand1=-out_max_pos_val,
+            name=inst_name(f"{name_tag}_clip_fp8") if name_tag is not None else None,
         )
     else:
         if quantized == None:
@@ -359,6 +391,7 @@ def _row_quantization_3d(hidden_state, dtype, sbm, output_dtype=None, quantized=
             data1=input_3d,
             data2=quant_scale_3d,
             op=nl.multiply,
+            name=inst_name(f"{name_tag}_mul_bf16") if name_tag is not None else None,
         )
 
     # quantized is already 3D [P0, BxS, F0]
@@ -366,7 +399,9 @@ def _row_quantization_3d(hidden_state, dtype, sbm, output_dtype=None, quantized=
     return quantized, dequant_scale_3d
 
 
-def pre_combine_dequant_scales(input_dequant_scale, weight_dequant_scale, sbm: Optional[BufferManager] = None):
+def pre_combine_dequant_scales(
+    input_dequant_scale, weight_dequant_scale, sbm: Optional[BufferManager] = None, name_tag: str | None = None
+):
     """
     Pre-combine input and weight dequant scales: combined = w_dequant * in_dequant.
 
@@ -392,5 +427,6 @@ def pre_combine_dequant_scales(input_dequant_scale, weight_dequant_scale, sbm: O
         op=nl.copy,
         data=weight_dequant_scale,  # fp32[P, F_w]  (data to scale)
         scale=input_dequant_scale,  # fp32[P, 1]    (broadcasts over F_w)
+        name=inst_name(f"{name_tag}_combine") if name_tag is not None else None,
     )
     return combined

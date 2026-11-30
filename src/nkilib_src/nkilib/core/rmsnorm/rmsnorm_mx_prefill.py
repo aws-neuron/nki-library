@@ -54,8 +54,8 @@ from ..utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
 from ..utils.logging import get_logger
 from ..utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 
-_H0 = 128  # SBUF partition dim (nl.tile_size.pmax)
-_1B_XPOSE_PSUM_STEP = 2  # 1-byte (fp8) transpose requires PSUM output element-step 2 (HW constraint)
+_H0 = nl.tile_size.pmax  # SBUF partition dim
+_ONE_BYTE_TRANSPOSE_PSUM_STEP = 2  # 1-byte (fp8) transpose requires PSUM output element-step 2 (HW constraint)
 _K_BLOCK = 512  # bf16 elements per MX block (-> 128 partitions after swizzle)
 _SWIZZLE_STRIDE = 2  # stride-2 interleave in the FP32-packed transpose
 _TRANSPOSED_FREE = 256  # _K_BLOCK // _BF16_TO_FP32_PACK
@@ -63,11 +63,12 @@ _QUANT_FREE = 512  # _K_BLOCK (bf16 lanes for quantize_mx)
 _Q_WIDTH = 4  # MX 4-wide lane (_q_width)
 _SCALES_PER_BLOCK = 4  # H512 tiles foldable into one 128-partition scale block
 _QUADRANT = 32  # MX scale quadrant size (HW quadrant layout: 4 valid scales per 32 partitions)
-_F_MAX = 512  # gemm moving free-dim max (router E <= 512)
+_F_MAX = nl.tile_size.gemm_moving_fmax  # router E <= 512
 _SBUF_SCRATCH_RESERVE = 1024  # bytes reserved below the SbufManager upper bound
 _NEG_FLT_MAX = -3.4028235e38  # most negative finite fp32; fills top-K padding so it never wins
 _NOAUX_NEG_SENTINEL = 30000.0  # finite "-inf" for noaux_tc group/expert masking (fp32-safe, far below any score)
 _MAX_TILE_INTERLEAVE = 4  # Maximum x Buffering Degree
+_L1_NORM_EPSILON = 1e-20  # added to the sum of selected scores before the reciprocal in the L1 normalization
 
 
 @nki.jit
@@ -82,7 +83,7 @@ def rmsnorm_mx_prefill(
     n_group: int = 1,
     topk_group: int = 1,
     routed_scaling_factor: float = 1.0,
-    qmx_output_dtype=nl.float8_e4m3fn_x4,
+    qmx_output_dtype: nl.DType = nl.float8_e4m3fn_x4,
     pack_scales: bool = True,
     pack_affinities: bool = False,
     unpadded_hidden_size: int = None,
@@ -91,6 +92,8 @@ def rmsnorm_mx_prefill(
     hidden_interleaved: bool = False,
 ):
     """Fused RMSNorm [T,H] + MX quantization (+ optional router top-K) for prefill.
+
+    Supports H a multiple of 512, and with the router enabled E <= 512 experts and top_k <= 8.
 
     Dimensions:
         B: batch, S: sequence, T = B*S tokens
@@ -216,8 +219,8 @@ def rmsnorm_mx_prefill(
     kernel_assert(0 < unpadded_hidden_size <= H, f"unpadded_hidden_size ({unpadded_hidden_size}) must be in (0, H={H}]")
 
     num_H512 = H // _K_BLOCK
-    n_packed = div_ceil(num_H512, _SCALES_PER_BLOCK) if pack_scales else num_H512
-    scale_region = n_packed * _H0
+    n_scale_blocks = div_ceil(num_H512, _SCALES_PER_BLOCK) if pack_scales else num_H512
+    scale_region = n_scale_blocks * _H0
 
     in_dtype = hidden_states.dtype
     has_router = router_weights != None
@@ -309,8 +312,8 @@ def rmsnorm_mx_prefill(
     sbm.open_scope(name="invariants")
 
     # gamma broadcast [1,H] -> [128,H], plus rsqrt bias constant (all loop-invariant).
-    gamma_bc = sbm.alloc_stack((_H0, H), dtype=gamma.dtype, name="gamma_bc")
-    _broadcast_gamma_once(sbm, gamma_view, gamma_bc, H, gamma.dtype)
+    gamma_broadcast = sbm.alloc_stack((_H0, H), dtype=gamma.dtype, name="gamma_bc")
+    _broadcast_gamma_once(sbm=sbm, gamma_view=gamma_view, gamma_bc=gamma_broadcast, H=H, gamma_dtype=gamma.dtype)
     eps_bias = sbm.alloc_stack((_H0, 1), dtype=nl.float32, name="eps_bias")
     nisa.memset(eps_bias, value=eps)
     # Loop-invariant identity[128,128] for the inv_rms single-matmul transpose-broadcast
@@ -351,7 +354,14 @@ def rmsnorm_mx_prefill(
     # footprint to find how many buffer sets fit.
 
     per_tile_bytes = _tile_section_bytes(
-        H, num_H512, E, top_k, compute_dtype, qmx_output_dtype, in_dtype, emit_norm_bf16=emit_norm_bf16
+        H=H,
+        num_H512=num_H512,
+        E=E,
+        top_k=top_k,
+        compute_dtype=compute_dtype,
+        qmx_output_dtype=qmx_output_dtype,
+        in_dtype=in_dtype,
+        emit_norm_bf16=emit_norm_bf16,
     )
     tile_interleave = max(1, min(_MAX_TILE_INTERLEAVE, sbm.get_free_space() // per_tile_bytes))
 
@@ -366,7 +376,7 @@ def rmsnorm_mx_prefill(
 
         Under hidden_interleaved the de-interleave happens HERE, once per tile, so every later stage sees
         natural H and reads contiguously."""
-        num_p = H // _Q_WIDTH
+        num_h_quads = H // _Q_WIDTH
         in_tile = sbm.alloc_stack((_H0, H), dtype=in_dtype, name=f"in_tile_t{tile_idx}")
         # Interleaved input: load into a staging tile in the input's order so the DMA stays one wide
         # contiguous transfer, then de-interleave SBUF->SBUF below.
@@ -392,9 +402,9 @@ def rmsnorm_mx_prefill(
             )
         if hidden_interleaved:
             # src slot q*(H/4)+p -> dst slot 4p+q, in two halves of the p range across Vector and Scalar.
-            p_half = num_p // 2
-            nat_pat = [[H, _H0], [_Q_WIDTH, num_p], [1, _Q_WIDTH]]
-            int_pat = [[H, _H0], [1, num_p], [num_p, _Q_WIDTH]]
+            p_half = num_h_quads // 2
+            nat_pat = [[H, _H0], [_Q_WIDTH, num_h_quads], [1, _Q_WIDTH]]
+            int_pat = [[H, _H0], [1, num_h_quads], [num_h_quads, _Q_WIDTH]]
             nisa.tensor_copy(
                 dst=in_tile.ap(pattern=nat_pat)[0:n_tok, 0:p_half, 0:_Q_WIDTH],
                 src=raw_tile.ap(pattern=int_pat)[0:n_tok, 0:p_half, 0:_Q_WIDTH],
@@ -409,35 +419,37 @@ def rmsnorm_mx_prefill(
         """Stages 2-4: fused RMSNorm + swizzle-transpose + router, split so the transpose/router path
         does not wait on the full-H sum-of-squares. PASS 1 (per H512 block): accumulate squares,
         apply gamma only, transpose, copy to a persistent swizzled buffer, router matmul. Then rsqrt
-        + build inv_rms_swz via a PE transpose-broadcast. PASS 2: scale by inv_rms and quantize_mx."""
+        + build inv_rms_swizzled via a PE transpose-broadcast. PASS 2: scale by inv_rms and quantize_mx."""
         swizzled_all = sbm.alloc_stack(
             (_H0, num_H512, _TRANSPOSED_FREE), dtype=nl.float32, name=f"swizzled_all_t{tile_idx}"
         )
         inv_rms = sbm.alloc_stack(
             (_H0, 2), dtype=nl.float32, name=f"inv_rms_t{tile_idx}"
         )  # col0 = accumulated SS, col1 = rsqrt
-        quant_swz_sb = sbm.alloc_stack((_H0, num_H512, _H0), dtype=qmx_output_dtype, name=f"quant_swz_sb_t{tile_idx}")
-        scale_swz_sb = sbm.alloc_stack(
+        quant_swizzled_sb = sbm.alloc_stack(
+            (_H0, num_H512, _H0), dtype=qmx_output_dtype, name=f"quant_swz_sb_t{tile_idx}"
+        )
+        scale_swizzled_sb = sbm.alloc_stack(
             (_H0, num_H512, _H0), dtype=nl.uint8, name=f"scale_swz_sb_t{tile_idx}"
         )  # packed when spilling
         logits_psum = nl.ndarray((_H0, E), dtype=nl.float32, buffer=nl.psum) if has_router else None
 
         _fused_norm_router_transpose_quantize(
-            sbm,
-            in_tile,
-            gamma_bc,
-            eps_bias,
-            identity_f32,
-            inv_rms,
-            swizzled_all,
-            quant_swz_sb,
-            scale_swz_sb,
-            n_tok,
-            H,
-            num_H512,
-            unpadded_hidden_size,
-            compute_dtype,
-            tile_idx,
+            sbm=sbm,
+            in_tile=in_tile,
+            gamma_bc=gamma_broadcast,
+            eps_bias=eps_bias,
+            identity=identity_f32,
+            inv_rms=inv_rms,
+            swizzled_all=swizzled_all,
+            quant_swz_sb=quant_swizzled_sb,
+            scale_swz_sb=scale_swizzled_sb,
+            n_tok=n_tok,
+            H=H,
+            num_H512=num_H512,
+            unpadded_hidden_size=unpadded_hidden_size,
+            compute_dtype=compute_dtype,
+            tile_idx=tile_idx,
             router_weights_sb=router_weights_sb if has_router else None,
             router_logits_psum=logits_psum,
         )
@@ -447,40 +459,40 @@ def rmsnorm_mx_prefill(
             # Group-limited noaux_tc router. Emits dense fp32 affinities (standalone tensor, or the
             # packed row tail when pack_affinities).
             _router_noaux_tc_from_logits(
-                sbm,
-                logits_psum,
-                bias_bcast,
-                expert_affinities,
-                tok_off,
-                n_tok,
-                E,
-                top_k,
-                n_group,
-                topk_group,
-                E // n_group,
-                routed_scaling_factor,
-                expert_ids,
-                inv_rms,
-                tile_idx,
+                sbm=sbm,
+                logits_psum=logits_psum,
+                bias_bcast=bias_bcast,
+                expert_affinities=expert_affinities,
+                tok_off=tok_off,
+                n_tok=n_tok,
+                E=E,
+                top_k=top_k,
+                n_group=n_group,
+                topk_group=topk_group,
+                experts_per_group=E // n_group,
+                routed_scaling_factor=routed_scaling_factor,
+                expert_ids=expert_ids,
+                inv_rms=inv_rms,
+                tile_idx=tile_idx,
                 out_packed=out_packed if pack_affinities else None,
                 affin_off=affin_off,
                 row_region=row_region,
             )
         elif has_router:
             _router_topk_from_logits(
-                sbm,
-                logits_psum,
-                bias_bcast,
-                expert_index,
-                expert_affinities,
-                tok_off,
-                n_tok,
-                E,
-                top_k,
-                router_act_fn,
-                expert_ids,
-                inv_rms,
-                tile_idx,
+                sbm=sbm,
+                logits_psum=logits_psum,
+                bias_bcast=bias_bcast,
+                expert_index=expert_index,
+                expert_affinities=expert_affinities,
+                tok_off=tok_off,
+                n_tok=n_tok,
+                E=E,
+                top_k=top_k,
+                act_fn=router_act_fn,
+                expert_ids=expert_ids,
+                inv_rms=inv_rms,
+                tile_idx=tile_idx,
                 out_packed=out_packed if pack_affinities else None,
                 affin_off=affin_off,
                 row_region=row_region,
@@ -488,7 +500,7 @@ def rmsnorm_mx_prefill(
 
         # Stage 5c: optional bf16 RMSNorm output, token-major natural H. inv_rms[:,1] is finalized by
         # the fused call above; recompute the norm directly from the live token-major tiles (in_tile is
-        # hidden [+ residual], gamma_bc is gamma) instead of deswizzling swizzled_all. One fused
+        # hidden [+ residual], gamma_broadcast is gamma) instead of deswizzling swizzled_all. One fused
         # scalar_tensor_tensor: (in_tile * inv_rms[t]) * gamma -> bf16, then one wide DMA out.
         if emit_norm_bf16:
             norm_out_tile = sbm.alloc_stack((_H0, H), dtype=nl.bfloat16, name=f"norm_out_t{tile_idx}")
@@ -498,7 +510,7 @@ def rmsnorm_mx_prefill(
                 op0=nl.multiply,
                 operand0=inv_rms[0:n_tok, 1:2],
                 op1=nl.multiply,
-                operand1=gamma_bc[0:n_tok, 0:H],
+                operand1=gamma_broadcast[0:n_tok, 0:H],
             )
             nisa.dma_copy(
                 dst=norm_bf16[tok_off : tok_off + n_tok, 0:H],
@@ -508,7 +520,17 @@ def rmsnorm_mx_prefill(
 
         # Stage 6: transpose quant + scales back to token-major and spill packed row.
         _spill_packed(
-            sbm, quant_swz_sb, scale_swz_sb, out_packed, tok_off, n_tok, H, num_H512, n_packed, pack_scales, tile_idx
+            sbm=sbm,
+            quant_swz_sb=quant_swizzled_sb,
+            scale_swz_sb=scale_swizzled_sb,
+            out_packed=out_packed,
+            tok_off=tok_off,
+            n_tok=n_tok,
+            H=H,
+            num_H512=num_H512,
+            n_packed=n_scale_blocks,
+            pack_scales=pack_scales,
+            tile_idx=tile_idx,
         )
 
         sbm.increment_section()  # rotate to the other buffer set for the next tile
@@ -535,7 +557,7 @@ def rmsnorm_mx_prefill(
 
 
 def _broadcast_gamma_once(
-    sbm: SbufManager, gamma_view: nl.NkiTensor, gamma_bc: nl.NkiTensor, H: int, gamma_dtype
+    sbm: SbufManager, gamma_view: nl.NkiTensor, gamma_bc: nl.NkiTensor, H: int, gamma_dtype: nl.DType
 ) -> None:
     """Broadcast gamma [1, H] across all 128 token partitions, once.
 
@@ -552,14 +574,16 @@ def _broadcast_gamma_once(
     nisa.memset(ones, value=1.0)
     for chunk_idx in nl.range(div_ceil(H, _K_BLOCK)):
         chunk_off = chunk_idx * _K_BLOCK
-        chunk_sz = min(_K_BLOCK, H - chunk_off)
+        chunk_size = min(_K_BLOCK, H - chunk_off)
         broadcast_psum = nl.ndarray((_H0, _K_BLOCK), dtype=nl.float32, buffer=nl.psum)
         nisa.nc_matmul(
-            dst=broadcast_psum[0:_H0, 0:chunk_sz],
+            dst=broadcast_psum[0:_H0, 0:chunk_size],
             stationary=ones[0:1, 0:_H0],
-            moving=gamma_loaded[0:1, chunk_off : chunk_off + chunk_sz],
+            moving=gamma_loaded[0:1, chunk_off : chunk_off + chunk_size],
         )
-        nisa.tensor_copy(dst=gamma_bc[0:_H0, chunk_off : chunk_off + chunk_sz], src=broadcast_psum[0:_H0, 0:chunk_sz])
+        nisa.tensor_copy(
+            dst=gamma_bc[0:_H0, chunk_off : chunk_off + chunk_size], src=broadcast_psum[0:_H0, 0:chunk_size]
+        )
 
 
 def _fused_norm_router_transpose_quantize(
@@ -576,7 +600,7 @@ def _fused_norm_router_transpose_quantize(
     H: int,
     num_H512: int,
     unpadded_hidden_size: int,
-    compute_dtype,
+    compute_dtype: nl.DType,
     tile_idx: int,
     router_weights_sb: nl.NkiTensor = None,
     router_logits_psum: nl.NkiTensor = None,
@@ -685,7 +709,7 @@ def _fused_norm_router_transpose_quantize(
                     moving=router_weights_sb[0:_H0, block_idx * _Q_WIDTH + q_lane, 0:E],
                 )
 
-    # ---- Between passes: rsqrt finalize + build inv_rms_swz via PE transpose-broadcast ----
+    # ---- Between passes: rsqrt finalize + build inv_rms_swizzled via PE transpose-broadcast ----
     nisa.activation(
         dst=inv_rms[0:n_tok, 1:2],  # stored in slot index 1
         op=nl.rsqrt,
@@ -696,9 +720,8 @@ def _fused_norm_router_transpose_quantize(
 
     # Single-matmul transpose-broadcast: stationary = inv_rms[:128_t,1] free-stride-0 broadcast [n_tok,128],
     # moving = identity[n_tok,n_tok] -> broadcast_psum[h,t] = inv_rms[t].
-    inv_rms_stationary = inv_rms.ap(pattern=[[2, _H0], [0, _H0]], offset=1)  # [n_tok,128], free replicated
+    inv_rms_stationary = inv_rms[0:_H0, 1:2].broadcast(1, _H0)  # [n_tok,128], free replicated
     broadcast_psum = nl.ndarray((_H0, _H0), dtype=nl.float32, buffer=nl.psum)
-    # transpose + broadcast
     nisa.nc_matmul(
         dst=broadcast_psum[0:_H0, 0:n_tok],
         stationary=inv_rms_stationary[0:n_tok, 0:_H0],
@@ -707,17 +730,17 @@ def _fused_norm_router_transpose_quantize(
     )
 
     # Materialize the 4*t+q free interleave straight out of PSUM (one copy: evict + cast + interleave):
-    # inv_rms_swz[h, 4*t+q] = broadcast_psum[h,t] (q stride-0 read replicates across the 4 lanes).
-    inv_rms_swz = sbm.alloc_stack(
+    # inv_rms_swizzled[h, 4*t+q] = broadcast_psum[h,t] (q stride-0 read replicates across the 4 lanes).
+    inv_rms_swizzled = sbm.alloc_stack(
         (_H0, _QUANT_FREE), dtype=compute_dtype, name=f"inv_rms_swz_t{tile_idx}"
     )  # (128, 512)
     src_ap = broadcast_psum.ap(
         pattern=[[_H0, _H0], [1, n_tok], [0, _Q_WIDTH]]
     )  # reads the same [H, T] value 4x times (every T has same scale across H)
-    dst_ap = inv_rms_swz.ap(pattern=[[_QUANT_FREE, _H0], [_Q_WIDTH, n_tok], [1, _Q_WIDTH]])
+    dst_ap = inv_rms_swizzled.ap(pattern=[[_QUANT_FREE, _H0], [_Q_WIDTH, n_tok], [1, _Q_WIDTH]])
     nisa.tensor_copy(dst=dst_ap, src=src_ap)
 
-    # ---- PASS 2: scale each block by inv_rms_swz (16-bit-view multiply), then quantize_mx ----
+    # ---- PASS 2: scale each block by inv_rms_swizzled (16-bit-view multiply), then quantize_mx ----
     for block_idx in nl.range(num_H512):
         # 16-bit view of swizzled_all block: [128_H, 512]
         block_16b = swizzled_all.ap(
@@ -725,11 +748,11 @@ def _fused_norm_router_transpose_quantize(
             offset=block_idx * _QUANT_FREE,
             dtype=compute_dtype,
         )
-        # [128, 512] * [128, 512] -> [128, 512] in place (inv_rms_swz[h, 4*t+q] = inv_rms[t]).
+        # [128, 512] * [128, 512] -> [128, 512] in place (inv_rms_swizzled[h, 4*t+q] = inv_rms[t]).
         nisa.tensor_tensor(
             dst=block_16b[0:_H0, 0:_QUANT_FREE],
             data1=block_16b[0:_H0, 0:_QUANT_FREE],
-            data2=inv_rms_swz[0:_H0, 0:_QUANT_FREE],
+            data2=inv_rms_swizzled[0:_H0, 0:_QUANT_FREE],
             op=nl.multiply,
         )
     for block_idx in nl.range(num_H512):
@@ -752,22 +775,22 @@ def _fused_norm_router_transpose_quantize(
 
 
 def _router_topk_from_logits(
-    sbm,
-    logits_psum,
-    bias_bcast,
-    expert_index,
-    expert_affinities,
-    tok_off,
-    n_tok,
-    E,
-    top_k,
-    act_fn,
-    expert_ids,
-    inv_rms,
-    tile_idx,
-    out_packed=None,
-    affin_off=0,
-    row_region=0,
+    sbm: SbufManager,
+    logits_psum: nl.NkiTensor,
+    bias_bcast: nl.NkiTensor | None,
+    expert_index: nl.NkiTensor,
+    expert_affinities: nl.NkiTensor | None,
+    tok_off: int,
+    n_tok: int,
+    E: int,
+    top_k: int,
+    act_fn: RouterActFnType,
+    expert_ids: nl.NkiTensor,
+    inv_rms: nl.NkiTensor,
+    tile_idx: int,
+    out_packed: nl.NkiTensor | None = None,
+    affin_off: int = 0,
+    row_region: int = 0,
 ):
     """Top-K + activation + one-hot scatter from accumulated router logits; store this tile's rows.
 
@@ -830,14 +853,14 @@ def _router_topk_from_logits(
     act_exp_sum = sbm.alloc_stack((_H0, 1), dtype=nl.float32, name=f"act_exp_sum_t{tile_idx}")
     act_negmax = sbm.alloc_stack((_H0, 1), dtype=nl.float32, name=f"act_negmax_t{tile_idx}")
     _apply_activation_single_tile(
-        act_fn,
-        affin_topk,
-        top8[0:_H0, :top_k].reshape((_H0, 1, top_k)),
-        _H0,
-        top_k,
-        act_exp_v,
-        act_exp_sum,
-        act_negmax,
+        act_fn=act_fn,
+        dst_3d=affin_topk,
+        src_3d=top8[0:_H0, :top_k].reshape((_H0, 1, top_k)),
+        T=_H0,
+        k=top_k,
+        exp_v=act_exp_v,
+        exp_sum=act_exp_sum,
+        negmax=act_negmax,
     )
 
     # affin_full holds the dense [128, E] scatter result. Affinities are always bf16
@@ -851,7 +874,15 @@ def _router_topk_from_logits(
             sbm.alloc_stack((_H0, E), dtype=nl.bfloat16, name=f"scatter_contrib_t{tile_idx}_k{kk}")
         )
     _scatter_one_hot(
-        affin_full, affin_topk, idx_topk, _H0, E, top_k, scatter_idx_fp32, scatter_contrib_bufs, expert_ids
+        expert_affinities=affin_full,
+        affin_topk=affin_topk,
+        idx_topk=idx_topk,
+        T=_H0,
+        E=E,
+        k=top_k,
+        idx_fp32=scatter_idx_fp32,
+        contrib_bufs=scatter_contrib_bufs,
+        expert_ids=expert_ids,
     )
     if out_packed != None:
         """Packed: write affinities into the bf16-viewed tail of the fp8 row. The row stride is
@@ -878,24 +909,24 @@ def _router_topk_from_logits(
 
 
 def _router_noaux_tc_from_logits(
-    sbm,
-    logits_psum,
-    bias_bcast,
-    expert_affinities,
-    tok_off,
-    n_tok,
-    E,
-    top_k,
-    n_group,
-    topk_group,
-    experts_per_group,
-    routed_scaling_factor,
-    expert_ids,
-    inv_rms,
-    tile_idx,
-    out_packed=None,
-    affin_off=0,
-    row_region=0,
+    sbm: SbufManager,
+    logits_psum: nl.NkiTensor,
+    bias_bcast: nl.NkiTensor,
+    expert_affinities: nl.NkiTensor | None,
+    tok_off: int,
+    n_tok: int,
+    E: int,
+    top_k: int,
+    n_group: int,
+    topk_group: int,
+    experts_per_group: int,
+    routed_scaling_factor: float,
+    expert_ids: nl.NkiTensor,
+    inv_rms: nl.NkiTensor,
+    tile_idx: int,
+    out_packed: nl.NkiTensor | None = None,
+    affin_off: int = 0,
+    row_region: int = 0,
 ):
     """Group-limited noaux_tc router from accumulated logits; store this tile's affinities.
 
@@ -940,26 +971,26 @@ def _router_noaux_tc_from_logits(
 
     # group_score[t, g] = sum of top-2 scores_for_choice within group g. Pad the group axis to >= 8
     # columns (max8/find_index8 need >= 8); the pad columns are -SENTINEL so they never win.
-    grp_pad = max(experts_per_group, 8)
+    group_pad = max(experts_per_group, 8)
     n_group_pad = max(n_group, 8)
     group_score_sb = sbm.alloc_stack((P, n_group_pad), dtype=nl.float32, name=f"noaux_grpscore_t{tile_idx}")
     if n_group_pad > n_group:
         nisa.memset(dst=group_score_sb, value=-_NOAUX_NEG_SENTINEL)
     for g in range(n_group):
-        grp_top8 = sbm.alloc_stack((P, 8), dtype=nl.float32, name=f"noaux_grptop8_t{tile_idx}_g{g}")
+        group_top8 = sbm.alloc_stack((P, 8), dtype=nl.float32, name=f"noaux_grptop8_t{tile_idx}_g{g}")
         if experts_per_group >= 8:
-            grp_src = scores_for_choice_sb[0:P, g * experts_per_group : (g + 1) * experts_per_group]
+            group_src = scores_for_choice_sb[0:P, g * experts_per_group : (g + 1) * experts_per_group]
         else:
-            grp_buf = sbm.alloc_stack((P, grp_pad), dtype=nl.float32, name=f"noaux_grpbuf_t{tile_idx}_g{g}")
-            nisa.memset(dst=grp_buf, value=-_NOAUX_NEG_SENTINEL)
+            group_buf = sbm.alloc_stack((P, group_pad), dtype=nl.float32, name=f"noaux_grpbuf_t{tile_idx}_g{g}")
+            nisa.memset(dst=group_buf, value=-_NOAUX_NEG_SENTINEL)
             nisa.tensor_copy(
-                dst=grp_buf[0:P, 0:experts_per_group],
+                dst=group_buf[0:P, 0:experts_per_group],
                 src=scores_for_choice_sb[0:P, g * experts_per_group : (g + 1) * experts_per_group],
             )
-            grp_src = grp_buf
-        nisa.max8(dst=grp_top8, src=grp_src)
+            group_src = group_buf
+        nisa.max8(dst=group_top8, src=group_src)
         nisa.tensor_reduce(
-            dst=group_score_sb[0:P, g : g + 1], op=nl.add, data=grp_top8[0:P, 0:2], axis=1, keepdims=True
+            dst=group_score_sb[0:P, g : g + 1], op=nl.add, data=group_top8[0:P, 0:2], axis=1, keepdims=True
         )
 
     # top-`topk_group` groups: max8 + nc_find_index8 -> group indices (descending).
@@ -976,14 +1007,14 @@ def _router_noaux_tc_from_logits(
     nisa.iota(dst=expert_group_idx_sb, pattern=[[1, n_group], [0, experts_per_group]], offset=0, channel_multiplier=0)
     score_mask_sb = sbm.alloc_stack((P, E), dtype=nl.float32, name=f"noaux_smask_t{tile_idx}")
     nisa.memset(dst=score_mask_sb, value=0.0)
-    for k in range(topk_group):
+    for rank_idx in range(topk_group):
         # Fuse the equality test and the running accumulate into ONE Vector op:
-        # score_mask = (expert_group_idx == group_idx[k]) + score_mask.
+        # score_mask = (expert_group_idx == group_idx[rank_idx]) + score_mask.
         nisa.scalar_tensor_tensor(
             dst=score_mask_sb,
             data=expert_group_idx_sb,
             op0=nl.equal,
-            operand0=group_idx_fp32[0:P, k : k + 1],
+            operand0=group_idx_fp32[0:P, rank_idx : rank_idx + 1],
             op1=nl.add,
             operand1=score_mask_sb,
         )
@@ -1013,13 +1044,13 @@ def _router_noaux_tc_from_logits(
     # one-hot over E for the selected top_k experts, then gather PRE-bias scores.
     onehot_sb = sbm.alloc_stack((P, E), dtype=nl.float32, name=f"noaux_onehot_t{tile_idx}")
     nisa.memset(dst=onehot_sb, value=0.0)
-    for k in range(top_k):
-        # Fuse equality + accumulate into ONE Vector op: onehot = (expert_ids == topk_idx[k]) + onehot.
+    for rank_idx in range(top_k):
+        # Fuse equality + accumulate into ONE Vector op: onehot = (expert_ids == topk_idx[rank_idx]) + onehot.
         nisa.scalar_tensor_tensor(
             dst=onehot_sb,
             data=expert_ids[0:P, 0:E],
             op0=nl.equal,
-            operand0=topk_idx_fp32[0:P, k : k + 1],
+            operand0=topk_idx_fp32[0:P, rank_idx : rank_idx + 1],
             op1=nl.add,
             operand1=onehot_sb,
         )
@@ -1032,7 +1063,7 @@ def _router_noaux_tc_from_logits(
     # can run on the Scalar engine (a two-op mult,mult tensor_scalar is Vector-only, NCC_IBIR444).
     sum_w_sb = sbm.alloc_stack((P, 1), dtype=nl.float32, name=f"noaux_sumw_t{tile_idx}")
     nisa.tensor_reduce(dst=sum_w_sb, op=nl.add, data=gathered_sb[0:P, 0:E], axis=1, keepdims=True)
-    nisa.tensor_scalar(dst=sum_w_sb, data=sum_w_sb, op0=nl.add, operand0=1e-20, engine=nisa.scalar_engine)
+    nisa.tensor_scalar(dst=sum_w_sb, data=sum_w_sb, op0=nl.add, operand0=_L1_NORM_EPSILON, engine=nisa.scalar_engine)
     nisa.reciprocal(dst=sum_w_sb, data=sum_w_sb)
     # recip *= routed_scaling_factor  ([P,1], negligible) -> affinity multiply carries the full scale.
     nisa.tensor_scalar(
@@ -1137,7 +1168,7 @@ def _spill_packed(
         # block / unwritten column is an OOB sentinel (all-0xFF bytes) for skip indices.
         nisa.memset(scale_tok_major_i32, value=0xFFFFFFFF)
         for block_idx in nl.range(num_H512):
-            scale_t_psum = nl.ndarray((_H0, _H0, _1B_XPOSE_PSUM_STEP), dtype=nl.float8_e5m2, buffer=nl.psum)
+            scale_t_psum = nl.ndarray((_H0, _H0, _ONE_BYTE_TRANSPOSE_PSUM_STEP), dtype=nl.float8_e5m2, buffer=nl.psum)
             nisa.nc_transpose(dst=scale_t_psum[0:n_tok, 0:_H0, 0], data=scale_swz_f8[0:_H0, block_idx, 0:n_tok])
             dst_ap = scale_tok_major_i32.ap(
                 pattern=[[scale_region, n_tok], [1, _H0]],
@@ -1151,13 +1182,15 @@ def _spill_packed(
             n_tiles_here = min(_SCALES_PER_BLOCK, num_H512 - pack_idx * _SCALES_PER_BLOCK)
             for tile_in_block in nl.range(n_tiles_here):
                 block_idx = pack_idx * _SCALES_PER_BLOCK + tile_in_block
-                scale_t_psum = nl.ndarray((_H0, _H0, _1B_XPOSE_PSUM_STEP), dtype=nl.float8_e5m2, buffer=nl.psum)
+                scale_t_psum = nl.ndarray(
+                    (_H0, _H0, _ONE_BYTE_TRANSPOSE_PSUM_STEP), dtype=nl.float8_e5m2, buffer=nl.psum
+                )
                 nisa.nc_transpose(dst=scale_t_psum[0:n_tok, 0:_H0, 0], data=scale_swz_f8[0:_H0, block_idx, 0:n_tok])
                 src_ap = scale_t_psum.ap(
                     pattern=[
-                        [_H0 * _1B_XPOSE_PSUM_STEP, n_tok],
-                        [_QUADRANT * _1B_XPOSE_PSUM_STEP, n_quadrants],
-                        [_1B_XPOSE_PSUM_STEP, _Q_WIDTH],
+                        [_H0 * _ONE_BYTE_TRANSPOSE_PSUM_STEP, n_tok],
+                        [_QUADRANT * _ONE_BYTE_TRANSPOSE_PSUM_STEP, n_quadrants],
+                        [_ONE_BYTE_TRANSPOSE_PSUM_STEP, _Q_WIDTH],
                     ],
                     offset=0,
                 )
@@ -1177,7 +1210,16 @@ def _spill_packed(
     )
 
 
-def _apply_activation_single_tile(act_fn, dst_3d, src_3d, T, k, exp_v, exp_sum, negmax):
+def _apply_activation_single_tile(
+    act_fn: RouterActFnType,
+    dst_3d: nl.NkiTensor,
+    src_3d: nl.NkiTensor,
+    T: int,
+    k: int,
+    exp_v: nl.NkiTensor,
+    exp_sum: nl.NkiTensor,
+    negmax: nl.NkiTensor,
+):
     """Apply sigmoid/softmax to the [T, 1, k] top-K values.
 
     On Trn3 B0+ the SOFTMAX path uses nisa.exponential (Vector/DVE engine), which fuses
@@ -1219,7 +1261,17 @@ def _apply_activation_single_tile(act_fn, dst_3d, src_3d, T, k, exp_v, exp_sum, 
         nisa.tensor_scalar(dst=dst_3d[0:T, 0, 0:k], data=exp_v[0:T, :], op0=nl.multiply, operand0=exp_sum[0:T, :])
 
 
-def _scatter_one_hot(expert_affinities, affin_topk, idx_topk, T, E, k, idx_fp32, contrib_bufs, expert_ids):
+def _scatter_one_hot(
+    expert_affinities: nl.NkiTensor,
+    affin_topk: nl.NkiTensor,
+    idx_topk: nl.NkiTensor,
+    T: int,
+    E: int,
+    k: int,
+    idx_fp32: nl.NkiTensor,
+    contrib_bufs: list[nl.NkiTensor],
+    expert_ids: nl.NkiTensor,
+):
     """Scatter the compact top-K result into the dense [T, E] affinity table (zero elsewhere).
 
     Turns the per-token top-K (which expert + what score) into the dense output: each token's k
@@ -1270,7 +1322,14 @@ def _scatter_one_hot(expert_affinities, affin_topk, idx_topk, T, E, k, idx_fp32,
 
 
 def _tile_section_bytes(
-    H: int, num_H512: int, E: int, top_k: int, compute_dtype, qmx_output_dtype, in_dtype, emit_norm_bf16=False
+    H: int,
+    num_H512: int,
+    E: int,
+    top_k: int,
+    compute_dtype: nl.DType,
+    qmx_output_dtype: nl.DType,
+    in_dtype: nl.DType,
+    emit_norm_bf16: bool = False,
 ) -> int:
     """Per-partition SBUF bytes one per-tile section consumes (one buffer set the interleave rotates).
 
@@ -1294,7 +1353,7 @@ def _tile_section_bytes(
     total += num_H512 * _H0  # scale_swz_sb (uint8)
     total += fp32 * _QUANT_FREE * num_H512  # squared (one per block, all live)
     total += fp32 * _TRANSPOSED_FREE * num_H512  # norm_block (one per block, all live)
-    total += cd * _QUANT_FREE  # inv_rms_swz
+    total += cd * _QUANT_FREE  # inv_rms_swizzled
     # router top-K + scatter scratch
     total += fp32 * E_pad  # logits_sb
     total += fp32 * 8 + fp32 * 8  # top8 + idx8_i32

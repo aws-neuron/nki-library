@@ -19,7 +19,7 @@ import random
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 import numpy as np
 from allpairspy import AllPairs
@@ -251,11 +251,16 @@ def _wrap_with_bounded_range(params: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
+def _iter_all_pairs(param_values: List[Any], filter_func=None) -> Iterator[Any]:
+    """Yield AllPairs combinations one at a time, handling None filter_func."""
+    if filter_func is None:
+        return iter(AllPairs(param_values))
+    return iter(AllPairs(param_values, filter_func=filter_func))
+
+
 def _create_all_pairs(param_values: List[Any], filter_func=None) -> List[tuple]:
     """Create AllPairs combinations, handling None filter_func."""
-    if filter_func is None:
-        return list(AllPairs(param_values))
-    return list(AllPairs(param_values, filter_func=filter_func))
+    return list(_iter_all_pairs(param_values, filter_func))
 
 
 def generate_singles(params: Dict[str, Any], filter_func=None):
@@ -278,12 +283,10 @@ def generate_singles(params: Dict[str, Any], filter_func=None):
     all_requirements = {(k, v) for k, values in params.items() for v in values}
     missing = all_requirements - covered
 
-    # 4. If gaps exist, fill from AllPairs
+    # 4. If gaps exist, fill from AllPairs rows, generated one at a time so that the pairwise
+    # pool is only built as far as it takes to cover the missing values.
     if missing:
-        # Generate all valid pairs
-        pairwise_pool = _create_all_pairs(param_values, filter_func)
-
-        for row in pairwise_pool:
+        for row in _iter_all_pairs(param_values, filter_func):
             row_coverage = set(zip(param_names, row, strict=True))
             # Does this row cover any of our missing 1-way requirements?
             if row_coverage.intersection(missing):

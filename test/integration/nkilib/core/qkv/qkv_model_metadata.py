@@ -35,4 +35,5 @@ MODELS: dict[str, QkvModelSpec] = {
     "qwen3_235b": {"n_q_heads": 64, "n_kv_heads": 4, "d_head": 128, "hidden": 4096, "bias": False, "use_gamma": True},
     "gemma3_27b": {"n_q_heads": 32, "n_kv_heads": 16, "d_head": 128, "hidden": 5376, "bias": False},
     "gptoss_120b": {"n_q_heads": 64, "n_kv_heads": 8, "d_head": 64, "hidden": 3072, "bias": True},
+    "wan2_2_14b": {"n_q_heads": 40, "n_kv_heads": 40, "d_head": 128, "hidden": 5120, "bias": True},
 }

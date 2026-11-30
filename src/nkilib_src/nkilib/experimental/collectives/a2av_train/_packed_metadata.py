@@ -52,6 +52,9 @@ from ....core.utils.kernel_helpers import div_ceil
 
 _P_MAX = 128
 _FLOAT32_EXACT_INT_LIMIT = 1 << 24
+# Largest S * E: _write_regroup_indices holds four [128, S * E + 1] float32 tiles in SBUF
+# (64 KiB per partition at this limit) next to its [128, 2048] row chunks.
+_MAX_SEGMENTS = 4096
 
 
 def _build_packed_regroup_indices(
@@ -59,6 +62,7 @@ def _build_packed_regroup_indices(
     recv_capacity: int,
     num_programs: int,
     program_id: int,
+    name_prefix: str = "",
 ) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """Build packed-row layout metadata for multiple local experts.
 
@@ -69,7 +73,8 @@ def _build_packed_regroup_indices(
     Dimensions:
         S: Number of source ranks.
         E: Number of local experts.
-        C: Static receive capacity, with 0 < C < 2**24.
+        C: Static receive capacity, with 0 < C <= 2**23.
+        S * E: At most 4096 segments (for example EP128 with 32 local experts).
 
     Args:
         recv_expert_counts (nl.NkiTensor): int32/uint32 [S, E] in HBM;
@@ -78,6 +83,7 @@ def _build_packed_regroup_indices(
         recv_capacity (int): C, including unused trailing rows.
         num_programs (int): Number of NKI programs sharing the output rows.
         program_id (int): This program's index in ``[0, num_programs)``.
+        name_prefix (str): Prefix for the names of the returned buffers.
 
     Returns:
         regroup_indices (nl.NkiTensor): int32 [C] in shared HBM. Each
@@ -92,16 +98,17 @@ def _build_packed_regroup_indices(
         Source-major storage orders segments by [source, expert]; grouped
         matrix multiplication uses [expert, source]. Unused tail indices are
         an identity mapping, so the output is a full-capacity permutation.
-        Segment starts are scanned in float32, requiring C < 2**24. SBUF
+        Segment starts and row mappings are computed in float32, requiring C <= 2**23. SBUF
         allocations depend on S * E + 1 segment boundaries and 128-row tiles,
-        not on C; the full-capacity output remains in shared HBM.
+        not on C; the full-capacity output remains in shared HBM. Larger S * E
+        would not fit SBUF, so it is rejected.
 
     Pseudocode:
         Compute source-major segment starts from counts.
         Transpose metadata and scan expert-major segment starts.
         Append the identity tail segment and assign its rows to the last expert.
-        For each output tile, locate each row's segment and map its offset
-        onto the corresponding source-major segment start.
+        Map every output row r to r + (input start - output start) of its
+        segment, as a sum of per-segment step functions (_write_regroup_indices).
     """
     num_sources, num_local_experts = recv_expert_counts.shape
     num_segments = num_sources * num_local_experts
@@ -115,10 +122,15 @@ def _build_packed_regroup_indices(
         1 < num_local_experts <= _P_MAX,
         f"num_local_experts must be in [2, {_P_MAX}], got {num_local_experts}",
     )
-    kernel_assert(recv_capacity > 0, f"recv_capacity must be positive, got {recv_capacity}")
     kernel_assert(
-        recv_capacity < _FLOAT32_EXACT_INT_LIMIT,
-        f"recv_capacity must be < {_FLOAT32_EXACT_INT_LIMIT}, got {recv_capacity}",
+        num_segments <= _MAX_SEGMENTS,
+        f"num_sources * num_local_experts must be <= {_MAX_SEGMENTS}, got {num_segments}",
+    )
+    kernel_assert(recv_capacity > 0, f"recv_capacity must be positive, got {recv_capacity}")
+    # Row arithmetic reaches r + delta < 2 * C, so C itself is held to half the limit.
+    kernel_assert(
+        recv_capacity <= _FLOAT32_EXACT_INT_LIMIT // 2,
+        f"recv_capacity must be <= {_FLOAT32_EXACT_INT_LIMIT // 2}, got {recv_capacity}",
     )
 
     counts_raw = nl.ndarray(
@@ -367,7 +379,9 @@ def _build_packed_regroup_indices(
     )
 
     # CoreBarrier uses the allocation shape, so retain a physical 2D allocation.
-    bwmm_counts_2d = nl.ndarray((num_local_experts, 1), dtype=nl.int32, buffer=nl.shared_hbm)
+    bwmm_counts_2d = nl.ndarray(
+        (num_local_experts, 1), dtype=nl.int32, buffer=nl.shared_hbm, name=f"{name_prefix}packed_bwmm_counts"
+    )
     bwmm_counts_sb = nl.ndarray((num_local_experts, 1), dtype=nl.int32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=bwmm_counts_sb, src=bwmm_counts_f)
     if program_id == 0:
@@ -376,112 +390,121 @@ def _build_packed_regroup_indices(
             src=bwmm_counts_sb,
         )
 
-    regroup_indices_2d = nl.ndarray((recv_capacity, 1), dtype=nl.int32, buffer=nl.shared_hbm)
-    input_starts_lookup = input_starts_hbm
-    output_starts_lookup = output_starts_hbm
-    output_starts_matrix = nl.ndarray(
-        (_P_MAX, num_segments + 1),
-        dtype=nl.float32,
-        buffer=nl.sbuf,
+    regroup_indices_2d = nl.ndarray(
+        (recv_capacity, 1), dtype=nl.int32, buffer=nl.shared_hbm, name=f"{name_prefix}packed_regroup_indices"
     )
-    nisa.dma_copy(
-        dst=output_starts_matrix,
-        src=output_starts_hbm.reshape((1, num_segments + 1)).broadcast(0, _P_MAX),
+    _write_regroup_indices(
+        regroup_indices_2d,
+        input_starts_hbm,
+        output_starts_hbm,
+        num_segments + 1,
+        num_programs,
+        program_id,
     )
-
-    num_tiles = div_ceil(recv_capacity, _P_MAX)
-    tiles_per_program = div_ceil(num_tiles, num_programs)
-    first_tile = program_id * tiles_per_program
-    for tile_offset in nl.sequential_range(tiles_per_program):
-        tile_index = min(first_tile + tile_offset, num_tiles - 1)
-        if first_tile + tile_offset < num_tiles:
-            tile_start = tile_index * _P_MAX
-            tile_rows = min(_P_MAX, recv_capacity - tile_start)
-
-            output_rows_matrix = nl.ndarray(
-                (_P_MAX, num_segments + 1),
-                dtype=nl.float32,
-                buffer=nl.sbuf,
-            )
-            nisa.iota(
-                dst=output_rows_matrix,
-                pattern=[[0, num_segments + 1]],
-                offset=tile_start,
-                channel_multiplier=1,
-            )
-            starts_before_or_at_row = nl.ndarray(
-                (_P_MAX, num_segments + 1),
-                dtype=nl.float32,
-                buffer=nl.sbuf,
-            )
-            nisa.tensor_tensor(
-                dst=starts_before_or_at_row,
-                data1=output_rows_matrix,
-                data2=output_starts_matrix,
-                op=nl.greater_equal,
-            )
-            segment_ids_f = nl.ndarray((_P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_reduce(
-                dst=segment_ids_f,
-                data=starts_before_or_at_row,
-                op=nl.add,
-                axis=1,
-            )
-            nisa.tensor_scalar(
-                dst=segment_ids_f,
-                data=segment_ids_f,
-                op0=nl.subtract,
-                operand0=1.0,
-            )
-            segment_ids = nl.ndarray((_P_MAX, 1), dtype=nl.uint32, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=segment_ids, src=segment_ids_f)
-
-            input_starts = nl.ndarray((_P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.dma_copy(
-                dst=input_starts,
-                src=input_starts_lookup.ap(
-                    pattern=[[1, _P_MAX], [1, 1]],
-                    offset=0,
-                    vector_offset=segment_ids,
-                    indirect_dim=0,
-                ),
-            )
-            output_starts = nl.ndarray((_P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.dma_copy(
-                dst=output_starts,
-                src=output_starts_lookup.ap(
-                    pattern=[[1, _P_MAX], [1, 1]],
-                    offset=0,
-                    vector_offset=segment_ids,
-                    indirect_dim=0,
-                ),
-            )
-            output_rows = nl.ndarray((_P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.iota(
-                dst=output_rows,
-                pattern=[[0, 1]],
-                offset=tile_start,
-                channel_multiplier=1,
-            )
-            segment_offsets = nl.ndarray((_P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_tensor(
-                dst=segment_offsets,
-                data1=output_rows,
-                data2=output_starts,
-                op=nl.subtract,
-            )
-            mapped_rows_f = nl.ndarray((_P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_tensor(
-                dst=mapped_rows_f,
-                data1=input_starts,
-                data2=segment_offsets,
-                op=nl.add,
-            )
-            mapped_rows = nl.ndarray((_P_MAX, 1), dtype=nl.int32, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=mapped_rows, src=mapped_rows_f)
-            nisa.dma_copy(
-                dst=regroup_indices_2d[tile_start : tile_start + tile_rows, 0:1],
-                src=mapped_rows[0:tile_rows, 0:1],
-            )
 
     return regroup_indices_2d.reshape((recv_capacity,)), bwmm_counts_2d.reshape((num_local_experts,))
+
+
+# Columns of the [128, columns] row block that one pass of _write_regroup_indices holds.
+_REGROUP_CHUNK_COLUMNS = 2048
+
+
+def _write_regroup_indices(
+    regroup_indices: nl.NkiTensor,
+    input_starts_hbm: nl.NkiTensor,
+    output_starts_hbm: nl.NkiTensor,
+    num_boundaries: int,
+    num_programs: int,
+    program_id: int,
+) -> None:
+    """Write ``regroup_indices[r] = r + delta[segment(r)]`` for every row of the capacity.
+
+    ``delta[j] = input_start[j] - output_start[j]``, over the expert-major segments with
+    nondecreasing output starts; the last segment is the identity tail, with delta 0.
+    The row's segment is the last one starting at or before it, so
+
+        regroup_indices[r] = r + sum_j [output_start[j] <= r] * (delta[j] - delta[j - 1])
+
+    with ``delta[-1] = 0``: the steps of empty segments cancel. Every partial sum is an
+    integer of magnitude below ``2 * C <= 2**24``, so the float32 arithmetic is exact. No indirect DMA is needed, and the
+    rows are laid out ``row = p * K + k`` on partition ``p``, so each partition stores
+    contiguous rows; the programs split the ``K`` columns, and program 0 writes the
+    final ``C - 128 * K`` rows.
+
+    Args:
+        regroup_indices (nl.NkiTensor): int32 [C, 1] output in shared HBM.
+        input_starts_hbm, output_starts_hbm (nl.NkiTensor): float32 [num_boundaries, 1]
+            segment starts in expert-major order, the identity tail last.
+        num_boundaries (int): Number of segments including the tail.
+        num_programs (int): Number of NKI programs sharing the rows.
+        program_id (int): This program's index in ``[0, num_programs)``.
+    """
+    capacity = regroup_indices.shape[0]
+    output_starts = nl.ndarray((_P_MAX, num_boundaries), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(
+        dst=output_starts,
+        src=output_starts_hbm.reshape((1, num_boundaries)).broadcast(0, _P_MAX),
+    )
+    input_starts = nl.ndarray((_P_MAX, num_boundaries), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(
+        dst=input_starts,
+        src=input_starts_hbm.reshape((1, num_boundaries)).broadcast(0, _P_MAX),
+    )
+    deltas = nl.ndarray((_P_MAX, num_boundaries), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=deltas, data1=input_starts, data2=output_starts, op=nl.subtract)
+    steps = nl.ndarray((_P_MAX, num_boundaries), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=steps[:, 0:1], src=deltas[:, 0:1])
+    if num_boundaries > 1:
+        nisa.tensor_tensor(
+            dst=steps[:, 1:num_boundaries],
+            data1=deltas[:, 1:num_boundaries],
+            data2=deltas[:, 0 : num_boundaries - 1],
+            op=nl.subtract,
+        )
+
+    def _map_rows(rows, num_rows, columns):
+        """Mapped rows of the float32 row ids in ``rows[0:num_rows, 0:columns]``, as int32."""
+        mapped = nl.ndarray((_P_MAX, columns), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=mapped[0:num_rows, :], src=rows[0:num_rows, :])
+        for boundary in range(num_boundaries):
+            step = nl.ndarray((_P_MAX, columns), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(
+                dst=step[0:num_rows, :],
+                data=rows[0:num_rows, :],
+                op0=nl.greater_equal,
+                operand0=output_starts[0:num_rows, boundary : boundary + 1],
+                op1=nl.multiply,
+                operand1=steps[0:num_rows, boundary : boundary + 1],
+            )
+            nisa.tensor_tensor(
+                dst=mapped[0:num_rows, :], data1=mapped[0:num_rows, :], data2=step[0:num_rows, :], op=nl.add
+            )
+        mapped_i32 = nl.ndarray((_P_MAX, columns), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=mapped_i32[0:num_rows, :], src=mapped[0:num_rows, :])
+        return mapped_i32
+
+    # Rows [0, 128 * K): partition p holds rows [p * K, (p + 1) * K).
+    columns_total = capacity // _P_MAX
+    columns_per_program = div_ceil(columns_total, num_programs)
+    first_column = program_id * columns_per_program
+    last_column = min(first_column + columns_per_program, columns_total)
+    for chunk_start in range(first_column, last_column, _REGROUP_CHUNK_COLUMNS):
+        columns = min(_REGROUP_CHUNK_COLUMNS, last_column - chunk_start)
+        rows = nl.ndarray((_P_MAX, columns), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.iota(dst=rows, pattern=[[1, columns]], offset=chunk_start, channel_multiplier=columns_total)
+        mapped = _map_rows(rows, _P_MAX, columns)
+        nisa.dma_copy(
+            dst=regroup_indices.ap(pattern=[[columns_total, _P_MAX], [1, columns]], offset=chunk_start),
+            src=mapped,
+        )
+
+    # The final C - 128 * K rows, one per partition.
+    fragment_rows = capacity - columns_total * _P_MAX
+    if fragment_rows and program_id == 0:
+        rows = nl.ndarray((_P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.iota(dst=rows, pattern=[[0, 1]], offset=columns_total * _P_MAX, channel_multiplier=1)
+        mapped = _map_rows(rows, fragment_rows, 1)
+        nisa.dma_copy(
+            dst=regroup_indices[columns_total * _P_MAX : capacity, 0:1],
+            src=mapped[0:fragment_rows, 0:1],
+        )

@@ -20,6 +20,7 @@ import nki.language as nl
 # common utils
 from ...utils.allocator import SbufManager
 from ...utils.common_types import ExpertAffinityScaleMode, GateUpDim, QuantizationType
+from ...utils.dma_names import dma_name, inst_name
 from ...utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
 from ...utils.logging import get_logger
 from ...utils.stream_shuffle_broadcast import stream_shuffle_broadcast
@@ -187,7 +188,9 @@ def _selective_expert_moe_tkg(
             name=f"expert_idx_sbuf",
             buffer=nl.sbuf,
         )
-        nisa.dma_copy(dst=expert_idx, src=expert_index_input[0 : dims.T, 0 : dims.K])  # indices have to be in SBUF
+        nisa.dma_copy(
+            dst=expert_idx, src=expert_index_input[0 : dims.T, 0 : dims.K], name=dma_name("sel_expert_idx_load")
+        )  # indices have to be in SBUF
 
     expert_affinities_sb = sbm.alloc_stack(
         (dims._pmax, dims.E),
@@ -197,14 +200,19 @@ def _selective_expert_moe_tkg(
     )
     # Load expert affinity
     if expert_affinities.buffer == nl.sbuf:
-        nisa.memset(expert_affinities_sb, value=0.0)
-        nisa.tensor_copy(dst=expert_affinities_sb[0 : dims.T, 0 : dims.E], src=expert_affinities)
+        nisa.memset(expert_affinities_sb, value=0.0, name=inst_name("sel_expert_affinities_memset"))
+        nisa.tensor_copy(
+            dst=expert_affinities_sb[0 : dims.T, 0 : dims.E],
+            src=expert_affinities,
+            name=inst_name("sel_expert_affinities_copy"),
+        )
     else:
         # Prefetch expertIndices (Up to 128 tokens input)
-        nisa.memset(expert_affinities_sb, value=0.0)
+        nisa.memset(expert_affinities_sb, value=0.0, name=inst_name("sel_expert_affinities_memset"))
         nisa.dma_copy(
             dst=expert_affinities_sb[0 : dims.T, 0 : dims.E],
             src=expert_affinities[0 : dims.T, 0 : dims.E],
+            name=dma_name("sel_expert_affinities_load"),
         )
 
     # Gather expert affinities using utility function
@@ -301,16 +309,19 @@ def _selective_expert_moe_tkg(
                 nisa.dma_copy(
                     dst=gate_w_dequant_sb[0:1, 0:1],
                     src=params.quant_params.gate_w_scale.slice(dim=0, start=0, end=1),
+                    name=dma_name(f"{sbm.get_name_prefix()}sel_gate_w_scale_load"),
                 )
                 stream_shuffle_broadcast(gate_w_dequant_sb, gate_w_dequant_sb)
                 nisa.dma_copy(
                     dst=up_w_dequant_sb[0:1, 0:1],
                     src=params.quant_params.up_w_scale.slice(dim=0, start=0, end=1),
+                    name=dma_name(f"{sbm.get_name_prefix()}sel_up_w_scale_load"),
                 )
                 stream_shuffle_broadcast(up_w_dequant_sb, up_w_dequant_sb)
                 nisa.dma_copy(
                     dst=down_w_dequant_sb[0:1, 0:1],
                     src=params.quant_params.down_w_scale.slice(dim=0, start=0, end=1),
+                    name=dma_name(f"{sbm.get_name_prefix()}sel_down_w_scale_load"),
                 )
                 stream_shuffle_broadcast(down_w_dequant_sb, down_w_dequant_sb)
                 params.quant_params = MLPQuantizationParameters(
@@ -350,15 +361,21 @@ def _selective_expert_moe_tkg(
                     data=down_sb,
                     op0=nl.multiply,
                     operand0=expert_affinity_sb[:, expert_k_idx],
+                    name=inst_name(f"{sbm.get_name_prefix()}sel_affinity_mul"),
                 )
             if expert_k_idx == 0:
-                nisa.tensor_copy(dst=output_temp[0 : dims.H0, 0 : dims.H1_shard, local_token_idx], src=down_sb)
+                nisa.tensor_copy(
+                    dst=output_temp[0 : dims.H0, 0 : dims.H1_shard, local_token_idx],
+                    src=down_sb,
+                    name=inst_name(f"{sbm.get_name_prefix()}sel_out_accum_init"),
+                )
             else:
                 nisa.tensor_tensor(
                     dst=output_temp[0 : dims.H0, 0 : dims.H1_shard, local_token_idx],
                     data1=output_temp[0 : dims.H0, 0 : dims.H1_shard, local_token_idx],
                     data2=down_sb,
                     op=nl.add,
+                    name=inst_name(f"{sbm.get_name_prefix()}sel_out_accum_add"),
                 )
 
             sbm.increment_section()
@@ -374,7 +391,11 @@ def _selective_expert_moe_tkg(
     if output_is_sbuf:
         # Transpose output_temp [H0, H1_shard, T_per_shard] -> [H0, T, H1_shard] for SBUF output
         for h1_idx in range(dims.H1_shard):
-            nisa.tensor_copy(dst=output[:, T_offset : T_offset + T_per_shard, h1_idx], src=output_temp[:, h1_idx, :])
+            nisa.tensor_copy(
+                dst=output[:, T_offset : T_offset + T_per_shard, h1_idx],
+                src=output_temp[:, h1_idx, :],
+                name=inst_name(f"sel_out_transpose_copy_h1_{h1_idx}"),
+            )
     elif params.transposed_out:
         # Store [H0, H1_shard, T_per_shard] to [H0, n_prgs, H1_shard_out, T]
         H1_shard_out = output.shape[2]
@@ -385,6 +406,7 @@ def _selective_expert_moe_tkg(
                 nisa.dma_copy(
                     dst=output[:, dims.shard_id, h1_idx, T_offset : T_offset + T_per_shard],
                     src=output_temp[:, h1_offset + h1_idx, :T_per_shard],
+                    name=dma_name(f"sel_out_store_h1_{h1_idx}"),
                 )
         else:
             # shard_on_h enabled or H1_shard matches: direct per-h1 store
@@ -392,6 +414,7 @@ def _selective_expert_moe_tkg(
                 nisa.dma_copy(
                     dst=output[:, dims.shard_id, h1_idx, T_offset : T_offset + T_per_shard],
                     src=output_temp[:, h1_idx, :T_per_shard],
+                    name=dma_name(f"sel_out_store_h1_{h1_idx}"),
                 )
     else:
         transpose_store(output_temp, output, dims, params.output_dtype, sbm, T_offset)

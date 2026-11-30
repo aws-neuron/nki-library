@@ -17,13 +17,15 @@
 import nki.isa as nisa
 import nki.language as nl
 
+from ...utils.allocator import SbufManager
 from ...utils.kernel_helpers import div_ceil
+from ...utils.tiled_range import TiledRangeIterator
 
 # Dummy MX scale value: uint32 representation of 4 × uint8(127) = 0x7F7F7F7F
 _DUMMY_SCALE_U32 = 2139062143
 
 
-def alloc_dummy_scale(sbm, p_dim, d1, d2):
+def alloc_dummy_scale(sbm: SbufManager, p_dim: int, d1: int, d2: int):
     """
     Allocate a dummy MX scale buffer via sbm, memset to all-127, and return a uint8 view.
 
@@ -42,7 +44,7 @@ def alloc_dummy_scale(sbm, p_dim, d1, d2):
     return u32_buf.view(nl.uint8)
 
 
-def alloc_dummy_scale_tile(sbm, _pmax=128):
+def alloc_dummy_scale_tile(sbm: SbufManager, _pmax: int = 128):
     """
     Allocate a single dummy MX scale tile (all-127) for reuse across all matmul calls.
 
@@ -62,7 +64,15 @@ def alloc_dummy_scale_tile(sbm, _pmax=128):
     return u32_buf.view(nl.uint8)
 
 
-def load_gate_up_weight(sbm, w_hbm, i_tile, n_H512_tile_sharded, num_shards, shard_id, _pmax):
+def load_gate_up_weight(
+    sbm: SbufManager,
+    w_hbm: nl.NkiTensor,
+    i_tile: TiledRangeIterator,
+    n_H512_tile_sharded: int,
+    num_shards: int,
+    shard_id: int,
+    _pmax: int,
+):
     """
     Allocate SBUF and load one gate or up weight slice for an I-tile.
 
@@ -116,7 +126,17 @@ def load_gate_up_weight(sbm, w_hbm, i_tile, n_H512_tile_sharded, num_shards, sha
         return w_sb
 
 
-def load_down_weight(sbm, down_w_hbm, i_tile, H_sharded, num_shards, shard_id, original_I, _pmax, _q_width):
+def load_down_weight(
+    sbm: SbufManager,
+    down_w_hbm: nl.NkiTensor,
+    i_tile: TiledRangeIterator,
+    H_sharded: int,
+    num_shards: int,
+    shard_id: int,
+    original_I: int,
+    _pmax: int,
+    _q_width: int,
+):
     """
     Allocate SBUF and load down weight slice for an I-tile, handling partial last I512 tile.
 
@@ -202,7 +222,7 @@ def load_down_weight(sbm, down_w_hbm, i_tile, H_sharded, num_shards, shard_id, o
     return down_w_sb  # pragma: no cover
 
 
-def load_gate_up_bias_mx(bias_hbm, I, _pmax, n_I512_tile, _q_width):
+def load_gate_up_bias_mx(bias_hbm: nl.NkiTensor | None, I: int, _pmax: int, n_I512_tile: int, _q_width: int):
     """
     Allocate SBUF buffer and load gate or up projection bias from HBM.
 
@@ -229,7 +249,7 @@ def load_gate_up_bias_mx(bias_hbm, I, _pmax, n_I512_tile, _q_width):
     return bias_sb
 
 
-def load_down_bias_mx(bias_hbm, num_shards, H1_shard, H0, shard_id):
+def load_down_bias_mx(bias_hbm: nl.NkiTensor | None, num_shards: int, H1_shard: int, H0: int, shard_id: int):
     """
     Allocate SBUF buffer and load down projection bias from HBM via ``dma_transpose``.
 

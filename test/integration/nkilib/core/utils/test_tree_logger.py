@@ -21,8 +21,8 @@ no device kernel or marker.
 """
 
 import pytest
-from nkilib_src.nkilib.core.utils.logging import Logger, LogLevel
-from nkilib_src.nkilib.core.utils.tree_logger import LogEntry, TreeLogger
+from nkilib.core.utils.logging import Logger, LogLevel
+from nkilib.core.utils.tree_logger import LogEntry, TreeLogger
 
 
 def _debug_logger():

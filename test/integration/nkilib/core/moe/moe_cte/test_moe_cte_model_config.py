@@ -47,7 +47,7 @@ Test params tuple (matches MOE_CTE_MODEL_PARAMS in test_moe_cte.py):
 
 import nki.language as nl
 
-from nkilib_src.nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
+from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
 from test.integration.nkilib.core.moe.moe_cte.test_moe_cte_common import BWMMFunc
 from test.utils.common_dataclasses import ModelTestType
 

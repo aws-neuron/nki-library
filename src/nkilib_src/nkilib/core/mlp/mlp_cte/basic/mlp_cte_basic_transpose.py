@@ -14,8 +14,6 @@
 
 """MLP CTE basic transpose operations for non-MX quantization types."""
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -35,11 +33,33 @@ def transpose_source_tensor_tile(
     constants: MLPCTEConstants,
     indices: MlpBxsIndices,
     source_tile_sbuf_list: list[nl.NkiTensor],
-    scale_sbuf: Optional[nl.NkiTensor],
-    bias_sbuf: Optional[nl.NkiTensor],
+    scale_sbuf: nl.NkiTensor | None,
+    bias_sbuf: nl.NkiTensor | None,
     output_tile_sbuf_list: list[nl.NkiTensor],
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
+    """
+    Transpose one BxS tile of the source tensor from [BxS, H] to [H, BxS] through PSUM.
+
+    Scale and bias are applied while copying the result out of PSUM when they are provided.
+
+    Args:
+        mlp_params (MLPParameters): MLP configuration parameters.
+        tile_info (MLPCTEBasicTileInfo): Tiling information for the computation.
+        constants (MLPCTEConstants): MLP CTE constants configuration.
+        indices (MlpBxsIndices): Batch, program and BxS tile indices of the current tile.
+        source_tile_sbuf_list (list[nl.NkiTensor]): Source tiles in SBUF, one per BxS subtile, with BxS on the partition dimension and hidden_size in dim 1.
+        scale_sbuf (nl.NkiTensor | None): Optional per-hidden-element scale in SBUF. When given, the transposed values are multiplied by it.
+        bias_sbuf (nl.NkiTensor | None): Optional per-hidden-element bias in SBUF. When given, it is added to the transposed values.
+        output_tile_sbuf_list (list[nl.NkiTensor]): Destination tiles in SBUF, one per BxS subtile, with the hidden dimension on the partition dimension.
+        sbm (SbufManager | None): SBUF manager. When given, the PSUM bank tensors are allocated at fixed bank addresses. Defaults to None.
+
+    Returns:
+        None. The transposed tile is written into output_tile_sbuf_list.
+
+    Notes:
+        When scale_sbuf or bias_sbuf is given, its shape[0] and the hidden subtile size must both equal nl.tile_size.pmax (kernel_assert).
+    """
     apply_scale = scale_sbuf != None
     apply_bias = bias_sbuf != None
 
@@ -48,7 +68,7 @@ def transpose_source_tensor_tile(
     BXS_SUBTILE_COUNT = bxs_dim_tile.subtile_dim_info.tile_count
     H_SUBTILE_SIZE = hidden_dim_tile.subtile_dim_info.tile_size
 
-    psum_tile_info = TiledDimInfo.build(nl.tile_size.psum_fmax, H_SUBTILE_SIZE)
+    psum_tile_info = TiledDimInfo.build(nl.tile_size.psum_bank_fmax, H_SUBTILE_SIZE)
 
     # 1-byte dtype PE transpose requires a step size of 2
     psum_step_size = 2 if mlpp_has_quantized_weights(mlp_params) else 1
@@ -59,12 +79,12 @@ def transpose_source_tensor_tile(
         if apply_scale:  # pragma: no branch - apply_bias implies apply_scale (LayerNorm weights), false arc dead
             kernel_assert(
                 (scale_sbuf.shape[0] == nl.tile_size.pmax) and (H_SUBTILE_SIZE == nl.tile_size.pmax),
-                "Scale tile must equal the hidden dimension subtile size and they must equal PMAX",
+                f"Scale tile must equal the hidden dimension subtile size and they must equal PMAX ({scale_sbuf.shape[0]=}, {H_SUBTILE_SIZE=})",
             )
         if apply_bias:
             kernel_assert(
                 (bias_sbuf.shape[0] == nl.tile_size.pmax) and (H_SUBTILE_SIZE == nl.tile_size.pmax),
-                "Bias tile must equal the hidden dimension subtile size and they must equal PMAX",
+                f"Bias tile must equal the hidden dimension subtile size and they must equal PMAX ({bias_sbuf.shape[0]=}, {H_SUBTILE_SIZE=})",
             )
 
     res_psum_list = []
@@ -97,33 +117,33 @@ def transpose_source_tensor_tile(
                 psum_bank = (bxs_subtile_idx * hidden_dim_tile.tile_count + hidden_tile_idx) % NUM_HW_PSUM_BANKS
 
                 _perform_hidden_transpose(
-                    mlp_params,
-                    tile_info,
-                    constants,
-                    tensor_bxs_size,
-                    indices.bxs_tile_idx,
-                    bxs_subtile_idx,
-                    hidden_tile_idx,
-                    psum_step_size,
-                    source_tile_sbuf_list[bxs_subtile_idx],
-                    res_psum_list[psum_bank],
-                    psum_tile_info,
+                    mlp_params=mlp_params,
+                    tile_info=tile_info,
+                    constants=constants,
+                    tensor_bxs_size=tensor_bxs_size,
+                    bxs_tile_idx=indices.bxs_tile_idx,
+                    bxs_subtile_idx=bxs_subtile_idx,
+                    hidden_tile_idx=hidden_tile_idx,
+                    psum_step_size=psum_step_size,
+                    source_tile_sbuf=source_tile_sbuf_list[bxs_subtile_idx],
+                    res_psum_tensor=res_psum_list[psum_bank],
+                    psum_tile_info=psum_tile_info,
                 )
 
                 _apply_scale_bias_if_necessary(
-                    apply_scale,
-                    apply_bias,
-                    tile_info,
-                    tensor_bxs_size,
-                    indices.bxs_tile_idx,
-                    bxs_subtile_idx,
-                    hidden_tile_idx,
-                    hidden_tile_rest,
-                    psum_step_size,
-                    res_psum_list[psum_bank],
-                    output_tile_sbuf_list[bxs_subtile_idx],
-                    scale_sbuf,
-                    bias_sbuf,
+                    apply_scale=apply_scale,
+                    apply_bias=apply_bias,
+                    tile_info=tile_info,
+                    tensor_bxs_size=tensor_bxs_size,
+                    bxs_tile_idx=indices.bxs_tile_idx,
+                    bxs_subtile_idx=bxs_subtile_idx,
+                    hidden_tile_idx=hidden_tile_idx,
+                    hidden_tile_rest=hidden_tile_rest,
+                    psum_step_size=psum_step_size,
+                    res_psum_tensor=res_psum_list[psum_bank],
+                    output_tile_sbuf=output_tile_sbuf_list[bxs_subtile_idx],
+                    scale_sbuf=scale_sbuf,
+                    bias_sbuf=bias_sbuf,
                 )
 
 
@@ -136,12 +156,30 @@ def transpose_intermediate_tensor_tile(
     output_tile_sbuf_list: list[nl.NkiTensor],
     sbm: SbufManager,
 ):
-    bxs_dim_tile = tile_info.bxs_dim_tile
-    int_dim_tile = tile_info.xpose_intermediate_dim_tile
-    BXS_SUBTILE_COUNT = bxs_dim_tile.subtile_dim_info.tile_count
-    I_SUBTILE_SIZE = int_dim_tile.subtile_dim_info.tile_size
+    """
+    Transpose one BxS tile of the intermediate tensor from [BxS, I] to [I, BxS] through PSUM.
 
-    psum_tile_info = TiledDimInfo.build(nl.tile_size.psum_fmax, I_SUBTILE_SIZE)
+    Args:
+        mlp_params (MLPParameters): MLP configuration parameters.
+        tile_info (MLPCTEBasicTileInfo): Tiling information for the computation.
+        constants (MLPCTEConstants): MLP CTE constants configuration.
+        indices (MlpBxsIndices): Batch, program and BxS tile indices of the current tile.
+        int_tile_sbuf_list (list[nl.NkiTensor]): Intermediate tiles in SBUF, one per BxS subtile, with BxS on the partition dimension and intermediate_size in dim 1.
+        output_tile_sbuf_list (list[nl.NkiTensor]): Destination tiles in SBUF, one per BxS subtile. Dim 1 is viewed as [int_dim_tile.tile_count, I_SUBTILE_COUNT, BXS_SUBTILE_SIZE].
+        sbm (SbufManager): SBUF manager. When truthy, the PSUM bank tensors are allocated at fixed bank addresses.
+
+    Returns:
+        None. The transposed tile is written into output_tile_sbuf_list.
+
+    Notes:
+        With row or static quantization, each group of more than I_SUBTILE_SIZE intermediate rows (groups are up to 2*I_SUBTILE_SIZE rows) must have an even size (kernel_assert in the helper).
+    """
+    bxs_dim_tile = tile_info.bxs_dim_tile
+    intermediate_dim_tile = tile_info.xpose_intermediate_dim_tile
+    BXS_SUBTILE_COUNT = bxs_dim_tile.subtile_dim_info.tile_count
+    I_SUBTILE_SIZE = intermediate_dim_tile.subtile_dim_info.tile_size
+
+    psum_tile_info = TiledDimInfo.build(nl.tile_size.psum_bank_fmax, I_SUBTILE_SIZE)
 
     # 1-byte dtype PE transpose requires a step size of 2
     psum_step_size = 2 if mlpp_has_quantized_weights(mlp_params) else 1
@@ -169,35 +207,41 @@ def transpose_intermediate_tensor_tile(
         bxs_subtile_rest = tensor_bxs_size - bxs_start
 
         if bxs_subtile_rest > 0:
-            for int_tile_idx in range(int_dim_tile.tile_count):
-                int_tile_rest = mlp_params.intermediate_size - (int_tile_idx * int_dim_tile.tile_size)
+            for intermediate_tile_idx in range(intermediate_dim_tile.tile_count):
+                intermediate_tile_rest = mlp_params.intermediate_size - (
+                    intermediate_tile_idx * intermediate_dim_tile.tile_size
+                )
 
-                if int_tile_rest > 0:  # pragma: no branch - tile index < tile_count implies remainder>0, false arc dead
-                    psum_bank = (bxs_subtile_idx * int_dim_tile.tile_count + int_tile_idx) % NUM_HW_PSUM_BANKS
+                if (
+                    intermediate_tile_rest > 0
+                ):  # pragma: no branch - tile index < tile_count implies remainder>0, false arc dead
+                    psum_bank = (
+                        bxs_subtile_idx * intermediate_dim_tile.tile_count + intermediate_tile_idx
+                    ) % NUM_HW_PSUM_BANKS
 
                     _perform_intermediate_transpose(
-                        mlp_params,
-                        tile_info,
-                        constants,
-                        int_tile_idx,
-                        int_tile_rest,
-                        bxs_subtile_rest,
-                        psum_step_size,
-                        int_tile_sbuf_list[bxs_subtile_idx],
-                        res_psum_list[psum_bank],
-                        psum_tile_info,
+                        mlp_params=mlp_params,
+                        tile_info=tile_info,
+                        constants=constants,
+                        int_tile_idx=intermediate_tile_idx,
+                        int_tile_rest=intermediate_tile_rest,
+                        bxs_subtile_rest=bxs_subtile_rest,
+                        psum_step_size=psum_step_size,
+                        intermediate_tile_sbuf=int_tile_sbuf_list[bxs_subtile_idx],
+                        res_psum_tensor=res_psum_list[psum_bank],
+                        psum_tile_info=psum_tile_info,
                     )
 
                     _copy_intermediate_transpose_result(
-                        tile_info,
-                        tensor_bxs_size,
-                        indices.bxs_tile_idx,
-                        bxs_subtile_idx,
-                        int_tile_idx,
-                        int_tile_rest,
-                        psum_step_size,
-                        res_psum_list[psum_bank],
-                        output_tile_sbuf_list[bxs_subtile_idx],
+                        tile_info=tile_info,
+                        tensor_bxs_size=tensor_bxs_size,
+                        bxs_tile_idx=indices.bxs_tile_idx,
+                        bxs_subtile_idx=bxs_subtile_idx,
+                        int_tile_idx=intermediate_tile_idx,
+                        int_tile_rest=intermediate_tile_rest,
+                        psum_step_size=psum_step_size,
+                        res_psum_tensor=res_psum_list[psum_bank],
+                        output_tile_sbuf=output_tile_sbuf_list[bxs_subtile_idx],
                     )
 
 
@@ -212,7 +256,7 @@ def _perform_hidden_transpose(
     psum_step_size: int,
     source_tile_sbuf: nl.NkiTensor,
     res_psum_tensor: nl.NkiTensor,
-    psum_tile_info,
+    psum_tile_info: TiledDimInfo,
 ):
     bxs_dim_tile = tile_info.bxs_dim_tile
     hidden_dim_tile = tile_info.xpose_hidden_dim_tile
@@ -256,8 +300,8 @@ def _apply_scale_bias_if_necessary(
     psum_step_size: int,
     res_psum_tensor: nl.NkiTensor,
     output_tile_sbuf: nl.NkiTensor,
-    scale_sbuf: Optional[nl.NkiTensor],
-    bias_sbuf: Optional[nl.NkiTensor],
+    scale_sbuf: nl.NkiTensor | None,
+    bias_sbuf: nl.NkiTensor | None,
 ):
     bxs_dim_tile = tile_info.bxs_dim_tile
     hidden_dim_tile = tile_info.xpose_hidden_dim_tile
@@ -301,7 +345,7 @@ def _apply_scale_bias_if_necessary(
                 )
     else:
         hidden_subtile_bound = min(hidden_tile_rest, hidden_dim_tile.tile_size)
-        res_psum_view = res_psum_tensor.reshape((nl.tile_size.pmax, nl.tile_size.psum_fmax, psum_step_size))
+        res_psum_view = res_psum_tensor.reshape((nl.tile_size.pmax, nl.tile_size.psum_bank_fmax, psum_step_size))
 
         nisa.tensor_copy(
             dst=output_tile_sbuf.ap(
@@ -324,9 +368,9 @@ def _perform_intermediate_transpose(
     int_tile_rest: int,
     bxs_subtile_rest: int,
     psum_step_size: int,
-    int_tile_sbuf: nl.NkiTensor,
+    intermediate_tile_sbuf: nl.NkiTensor,
     res_psum_tensor: nl.NkiTensor,
-    psum_tile_info,
+    psum_tile_info: TiledDimInfo,
 ):
     bxs_dim_tile = tile_info.bxs_dim_tile
     int_dim_tile = tile_info.xpose_intermediate_dim_tile
@@ -354,7 +398,8 @@ def _perform_intermediate_transpose(
             int_blocks += [(int_group.start_offset + i * block_size, block_size) for i in range(block_count)]
     else:
         int_blocks = [
-            (int_subtile.start_offset, int_subtile.size) for int_subtile in TiledRange(int_tile_bound, I_SUBTILE_SIZE)
+            (intermediate_subtile.start_offset, intermediate_subtile.size)
+            for intermediate_subtile in TiledRange(int_tile_bound, I_SUBTILE_SIZE)
         ]
 
     for block_idx, (block_start, block_size) in enumerate(int_blocks):
@@ -367,7 +412,7 @@ def _perform_intermediate_transpose(
                 ],
                 offset=block_idx * I_SUBTILE_SIZE * psum_step_size,
             ),
-            data=int_tile_sbuf[
+            data=intermediate_tile_sbuf[
                 :bxs_subtile_bound,
                 nl.ds(int_tile_idx * int_dim_tile.tile_size + block_start, block_size),
             ],
@@ -399,24 +444,17 @@ def _copy_intermediate_transpose_result(
     res_psum_view = res_psum_tensor.reshape((BXS_SUBTILE_SIZE, I_SUBTILE_COUNT * I_SUBTILE_SIZE, psum_step_size))
 
     nisa.tensor_copy(
-        dst=output_tile_sbuf.ap(
-            [
-                [
-                    int_dim_tile.tile_count * I_SUBTILE_COUNT * I_SUBTILE_SIZE,
-                    int_subtile_bound,
-                ],
-                [BXS_SUBTILE_SIZE, actual_int_tiles],
-                [1, bxs_subtile_bound],
-            ],
-            offset=int_tile_idx * I_SUBTILE_COUNT * I_SUBTILE_SIZE,
-        ),
-        src=res_psum_view.ap(
-            [
-                [nl.tile_size.psum_fmax * psum_step_size, int_subtile_bound],
-                [BXS_SUBTILE_SIZE * psum_step_size, actual_int_tiles],
-                [psum_step_size, bxs_subtile_bound],
-            ],
-            offset=0,
-        ),
+        dst=output_tile_sbuf.reshape_dim(1, (int_dim_tile.tile_count, I_SUBTILE_COUNT, BXS_SUBTILE_SIZE))[
+            0:int_subtile_bound,
+            int_tile_idx,
+            0:actual_int_tiles,
+            0:bxs_subtile_bound,
+        ],
+        src=res_psum_view.reshape_dim(1, (I_SUBTILE_COUNT, BXS_SUBTILE_SIZE))[
+            0:int_subtile_bound,
+            0:actual_int_tiles,
+            0:bxs_subtile_bound,
+            0,
+        ],
         engine=nisa.vector_engine,
     )

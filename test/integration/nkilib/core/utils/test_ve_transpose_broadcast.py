@@ -26,7 +26,7 @@ import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils.ve_transpose_broadcast import ve_transpose_broadcast
+from nkilib.core.utils.ve_transpose_broadcast import ve_transpose_broadcast
 
 from test.utils.common_dataclasses import CompilerArgs
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata

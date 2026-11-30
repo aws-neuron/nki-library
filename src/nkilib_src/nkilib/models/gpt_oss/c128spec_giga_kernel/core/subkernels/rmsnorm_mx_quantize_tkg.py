@@ -661,10 +661,11 @@ def _transpose_qmx_output(dims, cfg, src_sb, dst_sb):
                 if is_1byte
                 else transposed_psum[0:tile_tokens, 0:psum_tile_H]
             )
+            # Scalar engine for every copy: the router chain runs on the Vector engine at the same time.
             nisa.tensor_copy(
                 dst=dst_sb[0:tile_tokens, bxs_tile_idx, nl.ds(dst_H_offset, psum_tile_H)],
                 src=src_tile,
-                engine=nisa.vector_engine if H_group_idx % 2 == 0 else nisa.scalar_engine,
+                engine=nisa.scalar_engine,
             )
 
 

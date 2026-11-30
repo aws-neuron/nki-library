@@ -17,7 +17,9 @@
 import nki.isa as nisa
 import nki.language as nl
 
-from ...utils.allocator import SbufManager
+from ...lora.lora_parameters import LoRAParameters, LoRAProjection
+from ...lora.lora_routing import _lora_per_token_delta
+from ...utils.allocator import SbufManager, sizeinbytes
 from ...utils.interleave_copy import interleave_copy
 from ...utils.kernel_helpers import div_ceil, resolve_fp8_e4m3_dtype
 from ...utils.tiled_range import TiledRange
@@ -33,6 +35,9 @@ from .mlp_tkg_utils import adaptive_dge_mode, prepare_down_bias_and_scale
 
 _DGE_MODE_UNKNOWN = 0  # Compiler decides best DMA mode internally
 _DGE_MODE_NONE = 3  # Use STATIC DMA mode
+
+# Bytes per PSUM element (fp32). _psum_fmax counts fp32 elements per bank, so bank byte addresses scale by this.
+_PSUM_ELEMENT_SIZE_BYTES = sizeinbytes(nl.float32)
 
 
 def down_projection(
@@ -108,7 +113,6 @@ def down_projection(
     for hidden_tiles in TiledRange(H, tiles.HTile):
         h_offset = hidden_tiles.start_offset
 
-        # Allocate PSUM
         psum_offset = (hidden_tiles.index % num_available_psum_group) * num_required_psum_after_column_tiling
         result_psums = []
         for psum_idx in range(num_required_psum_after_column_tiling):
@@ -117,7 +121,9 @@ def down_projection(
                 dtype=nl.float32,
                 name=f"down_psum_{sbm.get_name_prefix()}_{hidden_tiles.index}_{psum_offset + psum_idx}",
                 buffer=nl.psum,
-                address=None if sbm.is_auto_alloc() else (0, (psum_offset + psum_idx) * dims._psum_fmax * 4),
+                address=None
+                if sbm.is_auto_alloc()
+                else (0, (psum_offset + psum_idx) * dims._psum_fmax * _PSUM_ELEMENT_SIZE_BYTES),
             )
             result_psums.append(result_psum)
 
@@ -145,8 +151,7 @@ def down_projection(
 
             # Matmul with column tiling: distribute tiles across columns and PSUM banks
             for compute_tile in TiledRange(hidden_tiles.size, dims._psum_fmax):
-                column_tile_index = compute_tile.index % dims.column_tiling_factor
-                psum_bank_index = compute_tile.index // dims.column_tiling_factor
+                psum_bank_index, column_tile_index = divmod(compute_tile.index, dims.column_tiling_factor)
                 nisa.nc_matmul(
                     dst=result_psums[psum_bank_index][
                         nl.ds(dims.column_tiling_dim * column_tile_index, T),
@@ -162,8 +167,7 @@ def down_projection(
 
         # ---------- Copy PSUM output to SBUF, optionally applying dequant scale ----------
         for compute_tile in TiledRange(hidden_tiles.size, dims._psum_fmax):
-            column_tile_index = compute_tile.index % dims.column_tiling_factor
-            psum_bank_index = compute_tile.index // dims.column_tiling_factor
+            psum_bank_index, column_tile_index = divmod(compute_tile.index, dims.column_tiling_factor)
             dst_offset = h_offset + compute_tile.index * dims._psum_fmax
             interleave_copy(
                 index=column_tile_index,
@@ -196,6 +200,7 @@ def process_down_projection(
     dims: MLPTKGConstantsDimensionSizes,
     gate_tile_info: MLPTKGConstantsGateUpTileCounts,
     sbm: SbufManager,
+    lora: LoRAParameters | None = None,
 ):
     """
     Performs the Down projection for MLP (T = BxS).
@@ -227,10 +232,27 @@ def process_down_projection(
     The MLP TKG implementation therefore uses Static DMA for tensor loads.
     If HBM out-of-memory (OOM) issues arise, we can fall back to DGE mode.
 
+    LoRA:
+    ---------
+    When ``lora`` (Optional[LoRAParameters], default None) has down weights (A [num_slots, I, rank],
+    B [num_slots, rank, H]) and this tile's [T, 1] adapter ids, each token's delta
+    hidden_t @ down_A[a_t] @ down_B[a_t] is added to its output row.
+
     Note:
     ---------
     Caller will have the flexibility to manage sbm:sbufManager's scope and interleave degree.
 
+    Args:
+        hidden (nl.NkiTensor): Intermediate activations in SBUF, see the expected shape above.
+        output (nl.NkiTensor): Tensor that receives the Down projection result.
+        params (MLPParameters): MLP parameters. Provide the Down weights, bias, quantization and tiling options.
+        dims (MLPTKGConstantsDimensionSizes): Dimension sizes of the MLP.
+        gate_tile_info (MLPTKGConstantsGateUpTileCounts): Gate and Up tile counts used to size the Down tiles.
+        sbm (SbufManager): SBUF manager used to allocate the bias, scale and weight tiles.
+        lora (LoRAParameters | None): Optional LoRA parameters. When they have down weights, the per-token delta is added to output.
+
+    Returns:
+        tuple[nl.NkiTensor, MLPTKGConstantsDownTileCounts]: output and the Down tile counts used.
     """
     down_w = params.down_proj_weights_tensor
     down_b, down_w_scale = prepare_down_bias_and_scale(params, dims)
@@ -309,5 +331,49 @@ def process_down_projection(
             params=params,
             sbm=sbm,
         )
+
+    # LoRA down delta (decode, per-token adapter): hidden [I0, n_i_tiles, T] is already X^T in SBUF, so
+    # its tiles are the routing source. down_B is full-H; each LNC program reads its own H slice.
+    if lora != None and lora.has("down"):
+        down_w = lora.weights("down")
+        num_tokens = dims.T
+        int_size = down_w.A.shape[1]
+        hidden_size = min(down_w.B.shape[2], output.shape[1])  # Bound by actual output width
+        P_MAX = nl.tile_size.pmax
+        int_tile_count = div_ceil(int_size, P_MAX)
+        hidden_tile_count = div_ceil(hidden_size, P_MAX)
+        down_delta = nl.ndarray((num_tokens, hidden_size), dtype=nl.float32, buffer=nl.sbuf)
+        _lora_per_token_delta(
+            num_tokens=num_tokens,
+            source=[
+                hidden[0 : min(P_MAX, int_size - int_tile_idx * P_MAX), int_tile_idx, 0:num_tokens]
+                for int_tile_idx in range(int_tile_count)
+            ],
+            feat_in=int_size,
+            projections=[LoRAProjection(down_w, down_delta, hidden_size, dims.H1_offset * dims.H0)],
+            hidden_dtype=hidden.dtype,
+            adapter_ids=lora.adapter_ids,
+        )
+        if output.buffer == nl.sbuf:
+            nisa.tensor_tensor(
+                dst=output[0:num_tokens, 0:hidden_size],
+                data1=output[0:num_tokens, 0:hidden_size],
+                data2=down_delta[0:num_tokens, 0:hidden_size],
+                op=nl.add,
+            )
+        else:
+            for h_tile_idx in range(hidden_tile_count):
+                h_start = h_tile_idx * P_MAX
+                h_size = min(P_MAX, hidden_size - h_start)
+                out_tile = nl.ndarray((num_tokens, h_size), dtype=output.dtype, buffer=nl.sbuf)
+                nisa.dma_copy(dst=out_tile, src=output[0:num_tokens, h_start : h_start + h_size])
+                out_sum = nl.ndarray((num_tokens, h_size), dtype=out_tile.dtype, buffer=nl.sbuf)
+                nisa.tensor_tensor(
+                    dst=out_sum,
+                    data1=out_tile,
+                    data2=down_delta[0:num_tokens, h_start : h_start + h_size],
+                    op=nl.add,
+                )
+                nisa.dma_copy(dst=output[0:num_tokens, h_start : h_start + h_size], src=out_sum)
 
     return output, tiles

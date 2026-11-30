@@ -22,10 +22,10 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.core.subkernels.norm_tkg_utils import _RMSNORM_QMX_SHARDING_THRESHOLD
-from nkilib_src.nkilib.core.subkernels.rmsnorm_mx_quantize_tkg import rmsnorm_mx_quantize_tkg
-from nkilib_src.nkilib.core.subkernels.rmsnorm_mx_quantize_tkg_torch import rmsnorm_mx_quantize_tkg_wrapper_torch_ref
-from nkilib_src.nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info, kernel_assert
+from nkilib.core.subkernels.norm_tkg_utils import _RMSNORM_QMX_SHARDING_THRESHOLD
+from nkilib.core.subkernels.rmsnorm_mx_quantize_tkg import rmsnorm_mx_quantize_tkg
+from nkilib.core.subkernels.rmsnorm_mx_quantize_tkg_torch import rmsnorm_mx_quantize_tkg_wrapper_torch_ref
+from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info, kernel_assert
 
 from test.utils.common_dataclasses import (
     TKG_INFERENCE_ARGS,
@@ -339,7 +339,7 @@ RMSNORM_MX_QUANTIZE_TKG_PERMS = [
     pytest.param(64, 1, 3072, 2880, np.float16, nl.float8_e4m3fn, False, True),
     pytest.param(128, 1, 3072, 2880, np.float16, nl.float8_e4m3fn, False, True),
     pytest.param(256, 1, 3072, 2880, np.float16, nl.float8_e4m3fn, False, True),
-    pytest.param(384, 1, 3072, 2880, np.float16, nl.float8_e4m3fn, False, True, marks=pytest.mark.fast),
+    pytest.param(384, 1, 3072, 2880, np.float16, nl.float8_e4m3fn, False, True),
     pytest.param(512, 1, 3072, 2880, np.float16, nl.float8_e5m2, False, True),
 ]
 

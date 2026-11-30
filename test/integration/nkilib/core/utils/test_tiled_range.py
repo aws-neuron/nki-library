@@ -20,7 +20,7 @@ or marker.
 """
 
 import pytest
-from nkilib_src.nkilib.core.utils.tiled_range import TiledRange, TiledRangeIterator
+from nkilib.core.utils.tiled_range import TiledRange, TiledRangeIterator
 
 
 @pytest.mark.fast

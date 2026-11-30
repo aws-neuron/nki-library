@@ -14,9 +14,6 @@
 
 """All-expert MoE token generation implementation with MX (microscaling) quantization support."""
 
-from typing import Optional, Union
-
-import nki
 import nki.isa as nisa
 import nki.language as nl
 
@@ -63,8 +60,10 @@ from .projection_mx_constants import (
     _q_width,
 )
 
+# Partition stride between the per-expert results of a group of 4 experts (experts 0-3 at partitions 0, 32, 64, 96).
+_EXPERT_PARTITION_STRIDE = 32
 
-@nki.jit
+
 def _all_expert_moe_tkg_mx(
     mlp_params: MLPParameters,
     output: nl.NkiTensor,
@@ -74,6 +73,7 @@ def _all_expert_moe_tkg_mx(
     Perform all-expert MoE MLP on input using microscaling format (MX) weights.
 
     Shards compute on intermediate dimension when run with LNC=2.
+    Not limited to T <= 128, unlike the selective-expert paths.
 
     Dimensions:
         B: Batch size
@@ -86,6 +86,7 @@ def _all_expert_moe_tkg_mx(
     Args:
         mlp_params (MLPParameters): MLPParameters containing all input tensors and configuration, including:
         output (nl.NkiTensor): [min(T, 128), ⌈T/128⌉, H] in SBUF or [T, H] in HBM output tensor.
+        output_t_offset (int): T offset for HBM output writes in the static-MX and MX/row-MX paths. Ignored by the dynamic all-expert path (default: 0).
 
     Returns:
         output (nl.NkiTensor): [T, H] in HBM or [min(T, 128), ⌈T/128⌉, H] in SBUF, Output tensor with MoE results.
@@ -138,7 +139,9 @@ def _all_expert_moe_tkg_mx(
         mlp_params=mlp_params,
         output=output,
     )
-    validate_all_expert_mx_inputs(input_tensors, kernel_cfg, dims, dynamism_cfg)
+    validate_all_expert_mx_inputs(
+        input_tensors=input_tensors, kernel_cfg=kernel_cfg, dims=dims, dynamism_cfg=dynamism_cfg
+    )
 
     # Dispatch to expert MLP implementation
     if dynamism_cfg.is_all_expert_dynamic:
@@ -186,12 +189,12 @@ def _all_expert_moe_tkg_mx(
 
         # If T is too large for SHARD_I, force SHARD_T.
         needs_shard_on_T = _static_mx_needs_shard_t(
-            dims.T,
-            dims.H,
-            dims.E_L,
-            dims.I,
-            input_tensors.gate_up_weights.dtype,
-            input_tensors.hidden_input.dtype,
+            T=dims.T,
+            H=dims.H,
+            E_L=dims.E_L,
+            I=dims.I,
+            weight_dtype=input_tensors.gate_up_weights.dtype,
+            input_dtype=input_tensors.hidden_input.dtype,
         )
         if dims.sharding_strategy == MoELNCShardingStrategy.SHARD_I and needs_shard_on_T:
             input_tensors, kernel_cfg, dims, _ = init_all_expert_mx_configs(
@@ -303,7 +306,7 @@ def _all_expert_mx_and_row_mx(
     # instead of allocating per-expert 3D scale buffers [P, n_tiles, F]
     scale_sb = None
     if kernel_cfg.is_row_quant:
-        scale_sb = alloc_dummy_scale_tile(free_dim=nl.tile_size.psum_fmax * 2)
+        scale_sb = alloc_dummy_scale_tile(free_dim=nl.tile_size.psum_bank_fmax * 2)
 
     # Step 1.2: View expert_affinities_masked and output_hbm based on sharding decision
     # When output_t_offset > 0 (tiling), pass the full output tensor and let down_projection_mx
@@ -455,7 +458,7 @@ def _all_expert_static_mx(
                 nisa.memset(dst=input_bf16_sb[:, dims.T_physical :, :], value=0)
 
     # Hoist a single 2D dummy scale tile [128, free_dim] outside the expert loop
-    scale_sb = alloc_dummy_scale_tile(free_dim=nl.tile_size.psum_fmax * 2)
+    scale_sb = alloc_dummy_scale_tile(free_dim=nl.tile_size.psum_bank_fmax * 2)
 
     # Step 1.2: View expert_affinities_masked and output_hbm based on sharding decision
     hbm_t_offset_for_down_proj = output_t_offset
@@ -638,8 +641,8 @@ def _all_expert_mx_dynamic_shard_on_I(
             nisa.dma_copy(
                 src=zero_sb[:tile_T_actual, :],
                 dst=input_tensors.output.ap(
-                    [[dims.H // 2, tile_T_actual], [1, dims.H // 2]],
-                    offset=t_tile * dims.tile_T * (dims.H // 2),
+                    [[dims.H // BF16_PER_INT32, tile_T_actual], [1, dims.H // BF16_PER_INT32]],
+                    offset=t_tile * dims.tile_T * (dims.H // BF16_PER_INT32),
                     dtype=nl.uint32,
                 ),
                 dge_mode=nisa.dge_mode.none,
@@ -655,7 +658,7 @@ def _all_expert_mx_dynamic_shard_on_I(
     # Step 1.3: When using A2A-v, copy token indices from input buffer to output buffer
     if dynamism_cfg.all_to_all_v_strategy == MoEAllToAllVStrategy.PACK_OUTPUT_ROWS:
         # When packing output rows, indices are copied with indirection, during index mapping
-        output_indices_hbm = _build_output_indices(input_tensors, dims, dynamism_cfg)
+        output_indices_hbm = _build_output_indices(input_tensors=input_tensors, dims=dims, dynamism_cfg=dynamism_cfg)
     elif dynamism_cfg.all_to_all_v_strategy == MoEAllToAllVStrategy.PRESERVE_ROW_ORDER:
         # When preserving row order, direct copy with sharding on T
         T_local = dims.T // dims.n_prgs
@@ -679,7 +682,7 @@ def _all_expert_mx_dynamic_shard_on_I(
         output_indices_hbm = None
 
     # Process experts in groups of 4 to vectorize the _find_expert_routed_tokens
-    for expert_grp in range(div_ceil(dims.E_L, 4)):
+    for expert_group in range(div_ceil(dims.E_L, 4)):
         # Step 2.2: (Vectorized) Find indices of tokens routed to current expert group
         # partition 0, 32, 64, 96 contains the results for experts 0-3 respectively.
         routed_token_indices_with_count_sb, dynamic_decision_sb = _find_expert_routed_tokens(
@@ -687,12 +690,12 @@ def _all_expert_mx_dynamic_shard_on_I(
             kernel_cfg=kernel_cfg,
             dims=dims,
             dynamism_cfg=dynamism_cfg,
-            expert_4_tile_idx=expert_grp,
+            expert_group_idx=expert_group,
         )
 
         # Step 2: Compute expert MLPs sequentially
-        for expert_idx_local in nl.sequential_range(min(4, dims.E_L - 4 * expert_grp)):
-            expert_idx = 4 * expert_grp + expert_idx_local
+        for expert_idx_local in nl.sequential_range(min(4, dims.E_L - 4 * expert_group)):
+            expert_idx = 4 * expert_group + expert_idx_local
             # Step 2.1: Load weights for current expert
             weights = _load_expert(input_tensors=input_tensors, kernel_cfg=kernel_cfg, dims=dims, expert_idx=expert_idx)
             local_routed_token_indices_with_count_sb = nl.ndarray(
@@ -746,7 +749,7 @@ def _all_expert_mx_dynamic_shard_on_I(
             nisa.memset(dynamic_block_idx, 0)
 
             # Step 2.4.3: Dynamic loop over dynamic blocks
-            def _dynamic_block_body(compute_next_dynamic_block):
+            def _dynamic_block_body(compute_next_dynamic_block: nisa.VirtualRegister):
                 _compute_block(
                     input_tensors=input_tensors,
                     kernel_cfg=kernel_cfg,
@@ -813,10 +816,10 @@ def _all_expert_mx_dynamic_shard_on_E(
     Returns:
         nl.NkiTensor: Output tensor with MoE computation results.
     """
-    kernel_assert(dims.E_L % 2 == 0, "DLoC shard-on-E requires even number of experts")
+    kernel_assert(dims.E_L % 2 == 0, f"DLoC shard-on-E requires even number of experts ({dims.E_L=})")
     kernel_assert(
         dims.sharding_strategy == MoELNCShardingStrategy.SHARD_E,
-        "LOGIC FAULT: sharding config is not set to shard_E while shard_on_E is invoked",
+        f"LOGIC FAULT: sharding config is not set to shard_E while shard_on_E is invoked ({dims.sharding_strategy=})",
     )
 
     # Step 1: Prepare buffers shared across all experts
@@ -832,8 +835,8 @@ def _all_expert_mx_dynamic_shard_on_E(
             nisa.dma_copy(
                 src=zero_sb[:tile_T_actual, :],
                 dst=input_tensors.output.ap(
-                    [[dims.H // 2, tile_T_actual], [1, dims.H // 2]],
-                    offset=t_tile * dims.tile_T * (dims.H // 2),
+                    [[dims.H // BF16_PER_INT32, tile_T_actual], [1, dims.H // BF16_PER_INT32]],
+                    offset=t_tile * dims.tile_T * (dims.H // BF16_PER_INT32),
                     dtype=nl.uint32,
                 ),
                 dge_mode=nisa.dge_mode.none,
@@ -853,7 +856,7 @@ def _all_expert_mx_dynamic_shard_on_E(
     # Step 1.3: When using A2A-v, copy token indices from input buffer to output buffer
     if dynamism_cfg.all_to_all_v_strategy == MoEAllToAllVStrategy.PACK_OUTPUT_ROWS:
         # When packing output rows, indices are copied with indirection, during index mapping
-        output_indices_hbm = _build_output_indices(input_tensors, dims, dynamism_cfg)
+        output_indices_hbm = _build_output_indices(input_tensors=input_tensors, dims=dims, dynamism_cfg=dynamism_cfg)
     elif dynamism_cfg.all_to_all_v_strategy == MoEAllToAllVStrategy.PRESERVE_ROW_ORDER:
         # When preserving row order, direct copy with sharding on T
         T_local = dims.T // dims.n_prgs
@@ -876,9 +879,11 @@ def _all_expert_mx_dynamic_shard_on_E(
     else:
         output_indices_hbm = None
 
-    kernel_assert(dims.E_L % n_prgs == 0, "Shard on E DLoC MoE must have E divisible by core count")
+    kernel_assert(
+        dims.E_L % n_prgs == 0, f"Shard on E DLoC MoE must have E divisible by core count ({dims.E_L=}, {n_prgs=})"
+    )
     # Process experts in groups of 4 to vectorize the _find_expert_routed_tokens
-    for expert_grp in range(div_ceil(dims.E_L, 4)):
+    for expert_group in range(div_ceil(dims.E_L, 4)):
         # Step 2.2: (Vectorized) Find indices of tokens routed to current expert group
         # partition 0, 32, 64, 96 contains the results for experts 0-3 respectively.
         routed_token_indices_with_count_sb, dynamic_decision_sb = _find_expert_routed_tokens(
@@ -886,7 +891,7 @@ def _all_expert_mx_dynamic_shard_on_E(
             kernel_cfg=kernel_cfg,
             dims=dims,
             dynamism_cfg=dynamism_cfg,
-            expert_4_tile_idx=expert_grp,
+            expert_group_idx=expert_group,
         )
 
         # Compute the number of dynamic iterations
@@ -900,15 +905,21 @@ def _all_expert_mx_dynamic_shard_on_E(
         # 2. In addition: tensor_tensor requires the start partiton of operand to align. It is not possible to vectorize the following
         # unless we do split the dynamic_decision_sb into 2 tensors.
         # 3. tensor_scalar does not support Int32
-        nisa.tensor_partition_reduce(dynamic_iteration_count_sb[0, 0], nl.max, dynamic_iteration_count_sb[0:33, 0])
-        nisa.tensor_partition_reduce(dynamic_iteration_count_sb[64, 0], nl.max, dynamic_iteration_count_sb[0:97, 0])
+        nisa.tensor_partition_reduce(
+            dynamic_iteration_count_sb[0, 0], nl.max, dynamic_iteration_count_sb[0 : _EXPERT_PARTITION_STRIDE + 1, 0]
+        )
+        nisa.tensor_partition_reduce(
+            dynamic_iteration_count_sb[2 * _EXPERT_PARTITION_STRIDE, 0],
+            nl.max,
+            dynamic_iteration_count_sb[0 : 3 * _EXPERT_PARTITION_STRIDE + 1, 0],
+        )
 
         # Step 2: Compute expert MLPs sequentially.
         # We are sharding on E, in LNC=2, PNC core would take consecutive experts
-        current_expert_grp_LNC2_total_count = min(4, dims.E_L - 4 * expert_grp)
-        for expert_lnc_grp in nl.sequential_range(current_expert_grp_LNC2_total_count // 2):
-            expert_idx = expert_lnc_grp * 2 + prg_id
-            global_expert_idx = expert_grp * 4 + expert_idx
+        current_expert_group_LNC2_total_count = min(4, dims.E_L - 4 * expert_group)
+        for expert_lnc_group in nl.sequential_range(current_expert_group_LNC2_total_count // 2):
+            expert_idx = expert_lnc_group * 2 + prg_id
+            global_expert_idx = expert_group * 4 + expert_idx
 
             # Step 2.1: Load weights for current expert
             weights = _load_expert(
@@ -919,7 +930,7 @@ def _all_expert_mx_dynamic_shard_on_E(
             )
             nisa.tensor_copy(
                 local_routed_token_indices_with_count_sb[0, :],
-                routed_token_indices_with_count_sb[expert_idx * 32, :],
+                routed_token_indices_with_count_sb[expert_idx * _EXPERT_PARTITION_STRIDE, :],
             )
 
             # Step 2.3: Compute static blocks
@@ -961,10 +972,13 @@ def _all_expert_mx_dynamic_shard_on_E(
             )
 
             dynamic_iteration_count_reg = nisa.register_alloc()
-            nisa.register_load(src=dynamic_iteration_count_sb[expert_lnc_grp * 64, 0], dst=dynamic_iteration_count_reg)
+            nisa.register_load(
+                src=dynamic_iteration_count_sb[expert_lnc_group * 2 * _EXPERT_PARTITION_STRIDE, 0],
+                dst=dynamic_iteration_count_reg,
+            )
 
             # Step 2.4.3: Dynamic loop over dynamic blocks
-            def _dynamic_block_body(dynamic_block_idx):
+            def _dynamic_block_body(dynamic_block_idx: nisa.VirtualRegister):
                 _compute_block(
                     input_tensors=input_tensors,
                     kernel_cfg=kernel_cfg,
@@ -986,7 +1000,9 @@ def _all_expert_mx_dynamic_shard_on_E(
     return input_tensors.output
 
 
-def _build_output_indices(input_tensors, dims, dynamism_cfg):
+def _build_output_indices(
+    input_tensors: AllExpertMXInputTensors, dims: AllExpertMXDimensions, dynamism_cfg: AllExpertMXDynamismConfig
+):
     """
     Build unpermute index mapping and gather sparse input token ids into packed rows in output buffer.
 
@@ -1105,17 +1121,23 @@ def _build_output_indices(input_tensors, dims, dynamism_cfg):
     return output_indices_hbm
 
 
-def _find_expert_routed_tokens(input_tensors, kernel_cfg, dims, dynamism_cfg, expert_4_tile_idx):
+def _find_expert_routed_tokens(
+    input_tensors: AllExpertMXInputTensors,
+    kernel_cfg: AllExpertMXKernelConfig,
+    dims: AllExpertMXDimensions,
+    dynamism_cfg: AllExpertMXDynamismConfig,
+    expert_group_idx: int,
+):
     """
     Find indices of tokens routed to a specific expert and build dynamic block decision vector,
-    in 4 expert increment, i.e. find expert expert_4_tile_idx*4:min(dims.E_L, expert_4_tile_idx+4)
+    in 4 expert increment, i.e. find expert expert_group_idx*4:min(dims.E_L, expert_group_idx+4)
 
     Args:
         input_tensors (AllExpertMXInputTensors): Tensor parameters.
         kernel_cfg (AllExpertMXKernelConfig): Scalar parameters.
         dims (AllExpertMXDimensions): Dimension parameters.
         dynamism_cfg (AllExpertMXDynamismConfig): Dynamism parameters.
-        expert_4_tile_idx (int): Index of the tile of the expert to find routed tokens for.
+        expert_group_idx (int): Index of the tile of the expert to find routed tokens for.
 
     Returns:
         routed_token_indices_with_count_sb (nl.NkiTensor): [pmax, T+1], Output from nonzero_with_count in SBUF.
@@ -1141,13 +1163,13 @@ def _find_expert_routed_tokens(input_tensors, kernel_cfg, dims, dynamism_cfg, ex
     )
     count_nonzero_f32 = nl.ndarray((dims.pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
 
-    actual_iteration = min(4, dims.E_L - expert_4_tile_idx * 4)
+    actual_iteration = min(4, dims.E_L - expert_group_idx * 4)
 
     # Load expert affinities from [T, E_L] -> [1, T] with cast to fp32
     if dynamism_cfg.all_to_all_v_strategy == MoEAllToAllVStrategy.DISABLED:
         for e_id in range(actual_iteration):
             affinity_view = input_tensors.expert_affinities_masked.slice(
-                dim=1, start=expert_4_tile_idx * 4 + e_id, end=expert_4_tile_idx * 4 + e_id + 1
+                dim=1, start=expert_group_idx * 4 + e_id, end=expert_group_idx * 4 + e_id + 1
             ).reshape((1, dims.T))
             # Load with cast to fp32
             nisa.dma_copy(src=affinity_view, dst=expert_affinities_masked_T_f32_sb[nl.ds(e_id * 32, 1), :])
@@ -1155,7 +1177,7 @@ def _find_expert_routed_tokens(input_tensors, kernel_cfg, dims, dynamism_cfg, ex
         # A2A-v: expert affinities are bitcast as fp8 and located at col offset H + H/4
         # performance note: it is not faster to write a strided access pattern in this case because the stride is too large.
         for e_id in range(actual_iteration):
-            affinities_col_offset_bf16 = (dims.H + dims.H // _q_width) // FP8_PER_BF16 + expert_4_tile_idx * 4 + e_id
+            affinities_col_offset_bf16 = (dims.H + dims.H // _q_width) // FP8_PER_BF16 + expert_group_idx * 4 + e_id
             affinity_view = (
                 input_tensors.hidden_input.view(kernel_cfg.expert_affinities_dtype)
                 .slice(dim=1, start=affinities_col_offset_bf16, end=affinities_col_offset_bf16 + 1)
@@ -1197,11 +1219,11 @@ def _find_expert_routed_tokens(input_tensors, kernel_cfg, dims, dynamism_cfg, ex
 
 
 def _get_block_token_position_to_id(
-    dynamism_cfg,
-    routed_token_indices,
-    arange_4H,
-    block_idx,
-    is_dynamic_block,
+    dynamism_cfg: AllExpertMXDynamismConfig,
+    routed_token_indices: nl.NkiTensor,
+    arange_4H: nl.NkiTensor,
+    block_idx: nl.NkiTensor | nisa.VirtualRegister | int,
+    is_dynamic_block: bool,
 ):
     """
     Build token position-to-ID mapping vectors for a specific block.
@@ -1328,10 +1350,10 @@ def _get_block_token_position_to_id(
 
 
 def _get_block_token_position_to_id_a2av(
-    dynamism_cfg,
-    routed_token_indices,
-    block_idx,
-    is_dynamic_block,
+    dynamism_cfg: AllExpertMXDynamismConfig,
+    routed_token_indices: nl.NkiTensor,
+    block_idx: nl.NkiTensor | nisa.VirtualRegister | int,
+    is_dynamic_block: bool,
 ):
     """
     Build token position-to-ID mapping vector for a specific block (A2A-v variant).
@@ -1396,7 +1418,7 @@ def _layout_adapter_qmx_hbm(
     dims: AllExpertMXDimensions,
     dynamism_cfg: AllExpertMXDynamismConfig = None,
     input_indices_T_sb: nl.NkiTensor = None,
-    output_dtype: nki.dtype = nl.float8_e4m3fn_x4,
+    output_dtype: nl.DType = nl.float8_e4m3fn_x4,
 ) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Load input from HBM, transform tensor into swizzled layout, and perform quantization to MXFP8.
@@ -1407,7 +1429,7 @@ def _layout_adapter_qmx_hbm(
             otherwise uses per-block tiling. Uses dims.t32_tile_offset for T-sharding.
         dynamism_cfg (AllExpertMXDynamismConfig): Dynamism parameters. Required when input_indices_T_sb is provided.
         input_indices_T_sb (nl.NkiTensor): [32_T * 4_H, T/32] Optional indices for indirect load from HBM.
-        output_dtype (nki.dtype): MXFP8 dtype to quantize to.
+        output_dtype (nl.DType): MXFP8 dtype to quantize to.
 
     Returns:
         output_quant_sb (nl.NkiTensor): [16_H * 8_H, H/512, T], Quantized output in SBUF
@@ -1494,7 +1516,7 @@ def _layout_adapter_a2av_hbm(
     dims: AllExpertMXDimensions,
     dynamism_cfg: AllExpertMXDynamismConfig,
     input_indices_T_sb: nl.NkiTensor,
-    expert_idx: Optional[Union[int, nl.NkiTensor]],
+    expert_idx: int | nl.NkiTensor | None,
 ):
     """
     Load concatenated A2A-v input from HBM, unpack into separate SBUF tensors for expert MLP.
@@ -1564,7 +1586,7 @@ def _layout_adapter_a2av_hbm(
 
         # Step 2.2: Transpose input_quant from [T, H/512 * 128_H * 4_H] to [128_H, H/512, T] with 4_H packed in dtype
         # Reinterpret f8 -> f32 to preserve 4_H as innermost dim. We reinterpret to f32 since PE transpose does not allow f8x4.
-        n_H512_fp32_tiles_per_group = nl.tile_size.psum_fmax // dims.tile_H
+        n_H512_fp32_tiles_per_group = nl.tile_size.psum_bank_fmax // dims.tile_H
         n_H512_fp32_groups = div_ceil(dims.n_H512_tiles, n_H512_fp32_tiles_per_group)
         for H512_group_idx in range(n_H512_fp32_groups):
             n_H512_tiles_actual = min(
@@ -1595,7 +1617,7 @@ def _layout_adapter_a2av_hbm(
         # Step 2.3: Transpose input_scale from [T, H/512 * 128_H] to [128_H, H/512, T]
         # Reinterpret u8 -> f8_e5 since PE transpose does not allow u8.
         fp8_transpose_interleave = FP8_PER_BF16
-        n_H512_fp8_tiles_per_group = nl.tile_size.psum_fmax * BF16_PER_FP32 // dims.tile_H
+        n_H512_fp8_tiles_per_group = nl.tile_size.psum_bank_fmax * BF16_PER_FP32 // dims.tile_H
         n_H512_fp8_groups = div_ceil(dims.n_H512_tiles, n_H512_fp8_tiles_per_group)
         for H512_group_idx in range(n_H512_fp8_groups):
             n_H512_tiles_actual = min(
@@ -1645,7 +1667,13 @@ def _layout_adapter_a2av_hbm(
     return input_quant_sb, input_scale_sb, expert_affinities_masked_sb
 
 
-def _load_block_expert_affinities(input_tensors, dims, dynamism_cfg, token_position_to_id_T_sb, expert_idx):
+def _load_block_expert_affinities(
+    input_tensors: AllExpertMXInputTensors,
+    dims: AllExpertMXDimensions,
+    dynamism_cfg: AllExpertMXDynamismConfig,
+    token_position_to_id_T_sb: nl.NkiTensor,
+    expert_idx: int,
+):
     """
     Load expert affinities for tokens in a block using indirect DMA.
 
@@ -2004,20 +2032,20 @@ def _compute_expert_mlp(
 
 
 def _compute_block(
-    input_tensors,
-    kernel_cfg,
-    dims,
-    dynamism_cfg,
-    output_local,
-    weights,
-    routed_token_indices,
-    arange_4H,
-    expert_idx,
-    block_idx,
-    is_dynamic_block,
-    output_indices_hbm=None,
-    is_first_expert=None,
-    is_last_expert=None,
+    input_tensors: AllExpertMXInputTensors,
+    kernel_cfg: AllExpertMXKernelConfig,
+    dims: AllExpertMXDimensions,
+    dynamism_cfg: AllExpertMXDynamismConfig,
+    output_local: nl.NkiTensor,
+    weights: ExpertWeightsSBUF,
+    routed_token_indices: nl.NkiTensor,
+    arange_4H: nl.NkiTensor,
+    expert_idx: int,
+    block_idx: nl.NkiTensor | nisa.VirtualRegister | int,
+    is_dynamic_block: bool,
+    output_indices_hbm: nl.NkiTensor | None = None,
+    is_first_expert: bool | None = None,
+    is_last_expert: bool | None = None,
 ):
     """
     Compute expert MLP for a single block of tokens.
@@ -2148,9 +2176,7 @@ def _compute_block(
     )
 
 
-def _static_mx_needs_shard_t(
-    T: int, H: int, E_L: int, I: int, weight_dtype: "nki.dtype", input_dtype: "nki.dtype"
-) -> bool:
+def _static_mx_needs_shard_t(T: int, H: int, E_L: int, I: int, weight_dtype: nl.DType, input_dtype: nl.DType) -> bool:
     """Check if STATIC_MX all-expert bf16 input exceeds SBUF capacity with SHARD_I.
 
     STATIC_MX keeps bf16 input in SBUF for per-expert quantization. When T is large,

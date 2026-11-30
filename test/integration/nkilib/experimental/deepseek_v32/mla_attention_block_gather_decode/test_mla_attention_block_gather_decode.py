@@ -20,7 +20,7 @@ import ml_dtypes
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.experimental.deepseek_v32.mla_attention_block_gather_decode import (
+from nkilib.experimental.deepseek_v32.mla_attention_block_gather_decode import (
     mla_attention_block_gather_decode,
     mla_attention_block_gather_decode_torch_ref,
 )
@@ -69,7 +69,6 @@ TEST_PARAMS = [
         32,
         ml_dtypes.bfloat16,
         id="ds32_mla_block_t4_nh2_k256_bf16",
-        marks=pytest.mark.fast,
     ),
     # n_prior is ragged, so the current token's key shares the last key tile with prior keys.
     pytest.param(
@@ -85,7 +84,6 @@ TEST_PARAMS = [
         16,
         ml_dtypes.bfloat16,
         id="ds32_mla_block_t2_k96_ragged_bf16",
-        marks=pytest.mark.fast,
     ),
     # fp32 has no indirect dma_transpose, so every latent chunk transposes on the PE.
     pytest.param(

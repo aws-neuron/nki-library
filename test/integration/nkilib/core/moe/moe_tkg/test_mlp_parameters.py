@@ -25,8 +25,8 @@ from typing import cast
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.moe.moe_tkg import mlp_parameters as mp
-from nkilib_src.nkilib.core.moe.moe_tkg.mlp_parameters import (
+from nkilib.core.moe.moe_tkg import mlp_parameters as mp
+from nkilib.core.moe.moe_tkg.mlp_parameters import (
     MLPBiasParameters,
     MLPFusedAddParameters,
     MLPNormalizationParameters,
@@ -36,7 +36,7 @@ from nkilib_src.nkilib.core.moe.moe_tkg.mlp_parameters import (
     _validate_mlp_arguments_shapes,
     get_T_from_hidden_input,
 )
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.utils.common_types import (
     ComputationMode,
     NormType,
     QuantizationType,

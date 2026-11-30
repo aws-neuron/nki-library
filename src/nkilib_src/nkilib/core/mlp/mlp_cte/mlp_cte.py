@@ -40,6 +40,14 @@ def mlp_cte(
             fused addition results (optional, can be None)
     """
     if mlp_params.quant_params.is_dtype_mx():
-        mlp_cte_mx(mlp_params, output_tensor_hbm, output_stored_add_tensor_hbm)
+        mlp_cte_mx(
+            mlp_params=mlp_params,
+            output_tensor_hbm=output_tensor_hbm,
+            output_stored_add_tensor_hbm=output_stored_add_tensor_hbm,
+        )
     else:
-        mlp_cte_basic(mlp_params, output_tensor_hbm, output_stored_add_tensor_hbm)
+        mlp_cte_basic(
+            mlp_params=mlp_params,
+            output_tensor_hbm=output_tensor_hbm,
+            output_stored_add_tensor_hbm=output_stored_add_tensor_hbm,
+        )

@@ -22,7 +22,7 @@ import numpy as np
 import numpy.typing as npt
 
 # Unpack functions for packed x4 MX dtypes → float32 numpy arrays for histogram visualization
-from nkilib_src.nkilib.core.utils.mx_torch_common import (
+from nkilib.core.utils.mx_torch_common import (
     unpack_float4_x4,
     unpack_float8_e4m3fn_x4,
     unpack_float8_e5m2_x4,
@@ -71,7 +71,13 @@ class OutputValidator:
         self.LOGGER: logging.Logger = logging.getLogger(__name__)
 
     def validate(self, logfile_path: str | None = None, enable_histograms: bool = False):
-        """Validate outputs for all ranks."""
+        """Validate the outputs against the golden output: every rank against a per-rank golden, rank 0 only against
+        a golden every rank shares. Missing validation arguments or golden output skip validation and record it as
+        skipped.
+
+        Raises:
+            AssertionError: An output is missing or does not match its golden.
+        """
         assert self.kernels_args.collector
         metrics_collector: IMetricsCollector = self.kernels_args.collector
 
@@ -89,7 +95,7 @@ class OutputValidator:
         collective_ranks = self.kernels_args.inference_args.collective_ranks
         is_per_rank_golden = isinstance(params.golden_output, PerRankLazyGoldenGenerator)
 
-        # For single golden with collectives, only validate rank 0
+        # A per-rank golden is compared on every rank; a shared golden on rank 0 only.
         ranks_to_validate = range(collective_ranks) if is_per_rank_golden else range(1)
 
         all_failed_keys: list[str] = []
@@ -156,7 +162,9 @@ class OutputValidator:
         elif isinstance(params.golden_output, LazyGoldenGenerator):
             golden = params.golden_output.golden
             assert golden
-            if params.golden_output.computation_time is not None:
+            # The shared golden is generated once, so its acquisition time is recorded once, with rank 0, however many
+            # ranks it is compared on.
+            if params.golden_output.computation_time is not None and rank_id == 0:
                 metrics_collector.record_timer(
                     MetricName.GOLDEN_ACQUISITION_TIME, params.golden_output.computation_time
                 )

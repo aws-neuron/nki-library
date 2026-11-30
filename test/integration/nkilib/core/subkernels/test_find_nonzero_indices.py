@@ -17,10 +17,11 @@
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.core.subkernels.find_nonzero_indices import find_nonzero_indices
-from nkilib_src.nkilib.core.subkernels.find_nonzero_indices_torch import find_nonzero_indices_torch_ref
+from nkilib.core.subkernels.find_nonzero_indices import find_nonzero_indices
+from nkilib.core.subkernels.find_nonzero_indices_torch import find_nonzero_indices_torch_ref
 
 from test.utils.common_dataclasses import CompilerArgs, Platforms
+from test.utils.coverage_parametrized_tests import assert_negative_test_case
 from test.utils.pytest_parametrize import pytest_parametrize
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
 from test.utils.test_orchestrator import Orchestrator
@@ -68,6 +69,13 @@ FULL_TEST_PARAMS = [
     (10240, 128, 4, 10240, "float32"),
     pytest.param(65536, 128, 4, 16384, "int32", marks=pytest.mark.fast),
     (65536, 128, 4, 16384, "float32"),
+    # Default chunk_size where one chunk of T does not fit in SBUF. At T = 30720 one chunk fits a trn3
+    # SBUF partition but not the share the compiler leaves to the kernel by default.
+    pytest.param(30720, 128, 4, None,  "float32", marks=pytest.mark.fast),
+    (32768, 128, 4, None,  "int32"),
+    pytest.param(32768, 128, 4, None,  "float32", marks=pytest.mark.fast),
+    (65536, 128, 4, None,  "int32"),
+    (65536, 128, 4, None,  "float32"),
 ]
 
 SUBSET_PARAM_NAMES = \
@@ -121,6 +129,36 @@ class TestFindNonzeroIndicesKernel:
             atol=0,
             rtol=0,
         )
+
+    @pytest.mark.fast
+    def test_find_nonzero_indices_chunk_size_too_large(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+    ):
+        """A chunk_size whose chunk and int32 indices exceed an SBUF partition fails kernel validation."""
+        T, E, top_k, chunk_size = 32768, 128, 4, 32768
+
+        def input_generator(test_config):
+            return {
+                "input_tensor": generate_sparse_input(T, E, top_k=top_k, dtype=np.float32),
+                "chunk_size": chunk_size,
+            }
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=find_nonzero_indices,
+            torch_ref=torch_ref_wrapper(find_nonzero_indices_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=_output_tensor_descriptor,
+        )
+        with assert_negative_test_case(True, expected_validation_error=f"chunk_size ({chunk_size}) needs"):
+            framework.run_test(
+                test_config=None,
+                compiler_args=CompilerArgs(logical_nc_config=2, platform_target=platform_target),
+                atol=0,
+                rtol=0,
+            )
 
     @pytest_parametrize(SUBSET_PARAM_NAMES, SUBSET_TEST_PARAMS)
     def test_find_nonzero_indices_with_col_start_fast(

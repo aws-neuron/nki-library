@@ -14,8 +14,6 @@
 
 """Float (non-quantized) bf16/fp16/fp32 projection for output projection CTE kernel."""
 
-from typing import List, Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -33,15 +31,18 @@ from .output_projection_cte_tensor_io import (
 def perform_float_projection(
     attention_hbm: nl.NkiTensor,
     weight_hbm: nl.NkiTensor,
-    bias_hbm: Optional[nl.NkiTensor],
+    bias_hbm: nl.NkiTensor | None,
     out_hbm: nl.NkiTensor,
     cfg: TilingConfig,
     prg_id: int,
     attention_layout: OProjAttentionLayout,
     out_s_offset: int = 0,
+    out_gate_hbm: nl.NkiTensor | None = None,
 ) -> None:
     """
     Perform float (non-quantized) output projection: out = attention @ weight + bias.
+
+    With ``out_gate_hbm``, compute out = out_gate * (attention @ weight + bias).
 
     Handles standard bf16/fp16/fp32 matmul path without quantization.
 
@@ -69,6 +70,9 @@ def perform_float_projection(
         out_s_offset (int): Row offset into ``out_hbm``'s S dimension. Lets a caller
             project one S chunk of a longer sequence into the right slice of a shared
             result tensor; ``out_hbm``'s S dimension may be larger than ``cfg.s_size``.
+        out_gate_hbm (Optional[nl.NkiTensor]): [1, H], Optional per-output-channel gate.
+            The weight and bias tiles of each h_block are multiplied by the gate before
+            the matmul, because out_gate * (a @ w + b) = a @ (w * out_gate) + b * out_gate.
 
     Returns:
         None: Writes results to out tensor.
@@ -76,36 +80,38 @@ def perform_float_projection(
     Notes:
         - Iterates h_blocks in outer loop to limit SBUF usage for weights.
         - Reloads attention scores for each h_block.
+        - With out_gate, each h_block adds n_size + 1 tensor_tensor ops. Every batch
+          and S tile of the h_block reuses the gated weight and bias tiles.
     """
     weight_hbm = weight_hbm.reshape((cfg.n_size, cfg.d_size, cfg.h_size))
 
-    attn_tp = attention_layout == OProjAttentionLayout.BNdS
+    attention_transposed = attention_layout == OProjAttentionLayout.BNdS
     heads_outer = attention_layout == OProjAttentionLayout.BNSd
 
     # Head packing is a pure reshape when N and D are adjacent: [N, D, S] folds N into D
     # directly, and [S, N, D] keeps them adjacent so the trailing N*D split is free. In
     # [N, S, D] they are separated by S, so the packed tiles are assembled on load instead.
     if cfg.group_size > 1 and not heads_outer:
-        if attn_tp:
+        if attention_transposed:
             attention_hbm = attention_hbm.reshape((cfg.b_size, cfg.n_size, cfg.d_size, cfg.s_size))
         else:
             attention_hbm = attention_hbm.reshape((cfg.b_size, cfg.s_size, cfg.n_size, cfg.d_size))
 
-    if attn_tp:
+    if attention_transposed:
         s_dim = 2
     elif heads_outer:
         s_dim = 1
     else:
         s_dim = 0
 
-    if attn_tp:
+    if attention_transposed:
         load_attention = load_input_tensor_float
     elif heads_outer:
         load_attention = load_input_tensor_float_heads_outer
     else:
         load_attention = load_input_tensor_float_transposed
 
-    tiles = [
+    batch_s_tiles = [
         (batch_idx, s_block_idx) for batch_idx in range(cfg.b_size) for s_block_idx in range(cfg.s_tile.tile_count)
     ]
 
@@ -116,12 +122,32 @@ def perform_float_projection(
         weight_view = weight_hbm.slice(dim=2, start=h_start, end=h_start + curr_h_block_size)
         w_sbuf = load_float_weights(weight_view=weight_view, cfg=cfg, weight_dtype=weight_hbm.dtype)
 
+        out_gate_sbuf = None
+        if out_gate_hbm != None:
+            out_gate_view = out_gate_hbm.slice(dim=1, start=h_start, end=h_start + curr_h_block_size)
+            # The gate is a [1, H] row like the bias, so load_bias gives the same [P_MAX, h_block] broadcast.
+            out_gate_sbuf = load_bias(bias_view=out_gate_view, cfg=cfg)
+            for head_idx in range(cfg.n_size):
+                nisa.tensor_tensor(
+                    w_sbuf[head_idx][: cfg.d_size, :curr_h_block_size],
+                    w_sbuf[head_idx][: cfg.d_size, :curr_h_block_size],
+                    out_gate_sbuf[: cfg.d_size, :curr_h_block_size],
+                    nl.multiply,
+                )
+
         bias_sbuf = None
         if bias_hbm != None:
             bias_view = bias_hbm.slice(dim=1, start=h_start, end=h_start + curr_h_block_size)
             bias_sbuf = load_bias(bias_view=bias_view, cfg=cfg)
+            if out_gate_sbuf != None:
+                nisa.tensor_tensor(
+                    bias_sbuf[:P_MAX, :curr_h_block_size],
+                    bias_sbuf[:P_MAX, :curr_h_block_size],
+                    out_gate_sbuf[:P_MAX, :curr_h_block_size],
+                    nl.multiply,
+                )
 
-        for batch_idx, s_block_idx in tiles:
+        for batch_idx, s_block_idx in batch_s_tiles:
             s_start = s_block_idx * cfg.s_tile.tile_size
             curr_s_tile_size = cfg.s_tile.get_tile_bound(s_block_idx)
             attention_view = attention_hbm.select(dim=0, index=batch_idx).slice(
@@ -154,14 +180,14 @@ def perform_float_projection(
 
 
 def _process_batch_tile(
-    attention_sb: List[nl.NkiTensor],
+    attention_sb: list[nl.NkiTensor],
     output_view: nl.NkiTensor,
-    w_sbuf: List[nl.NkiTensor],
-    bias_sbuf: Optional[nl.NkiTensor],
+    w_sbuf: list[nl.NkiTensor],
+    bias_sbuf: nl.NkiTensor | None,
     s_block_idx: int,
     h_block_idx: int,
     cfg: TilingConfig,
-    attention_dtype,
+    attention_dtype: nl.DType,
 ) -> None:
     """
     Process a single batch tile for one h_block: computes attention @ weight + bias.
@@ -182,7 +208,6 @@ def _process_batch_tile(
     curr_h_block_size = cfg.h_tile.get_tile_bound(h_block_idx)
     s_start = s_block_idx * cfg.s_tile.tile_size
 
-    # Step 1: Compute matmul and add bias
     result_sb = _compute_matmul_add_bias(
         attention_sb=attention_sb,
         w_sbuf=w_sbuf,
@@ -194,7 +219,6 @@ def _process_batch_tile(
         cfg=cfg,
     )
 
-    # Step 2: Write results to output
     _write_results_to_output(
         result_sb=result_sb,
         output_view=output_view,
@@ -206,15 +230,15 @@ def _process_batch_tile(
 
 
 def _compute_matmul_add_bias(
-    attention_sb: List[nl.NkiTensor],
-    w_sbuf: List[nl.NkiTensor],
-    bias_sbuf: Optional[nl.NkiTensor],
+    attention_sb: list[nl.NkiTensor],
+    w_sbuf: list[nl.NkiTensor],
+    bias_sbuf: nl.NkiTensor | None,
     s_block_idx: int,
     h_block_idx: int,
     curr_h_block_size: int,
-    attention_dtype,
+    attention_dtype: nl.DType,
     cfg: TilingConfig,
-) -> List[nl.NkiTensor]:
+) -> list[nl.NkiTensor]:
     """
     Compute matmul across heads and add bias.
 
@@ -271,7 +295,6 @@ def _compute_matmul_add_bias(
                     weight_slice,
                 )
 
-            # Add bias or copy result
             h_indices = h_subtile_idx * cfg.h_tile.subtile_dim_info.tile_size
             if bias_sbuf != None:
                 nisa.tensor_tensor(
@@ -291,7 +314,7 @@ def _compute_matmul_add_bias(
 
 
 def _write_results_to_output(
-    result_sb: List[nl.NkiTensor],
+    result_sb: list[nl.NkiTensor],
     output_view: nl.NkiTensor,
     s_start: int,
     s_block_idx: int,

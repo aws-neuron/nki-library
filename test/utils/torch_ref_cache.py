@@ -28,23 +28,30 @@ reader uses (np.fromfile with an explicit dtype) — so ml_dtypes extension dtyp
 (bfloat16, float8_*) round-trip losslessly, which np.savez/np.load cannot do
 (they reload as opaque void).
 
-  - version_hash fingerprints third-party deps whose change alters golden
-              numerics (neuron_dtypes C-extension .so bytes + ml_dtypes/numpy/
-              torch versions) — a dep bump or C-ext rebuild namespaces the whole
-              cache afresh (clean miss), the way NEFF encodes neuronxcc version.
+  - version_hash fingerprints the environment whose change alters golden
+              numerics (Python minor version, neuron_dtypes C-extension .so
+              bytes + ml_dtypes/numpy/torch/scipy/nki versions) — a dep bump or
+              C-ext rebuild namespaces the whole cache afresh (clean miss), the
+              way the NEFF cache encodes the neuronxcc version. The compiler
+              version is NOT in it, so goldens survive compiler builds; no
+              reference may use neuronxcc (see torch_ref_invalidation).
 
-  - dep_hash  invalidates on ANY edit to the reference's transitive in-package
-              import graph (see torch_ref_invalidation.ref_dependency_hash) —
-              so a helper-function change never serves a stale golden.
+  - dep_hash  invalidates on ANY edit to the transitive in-package import graphs
+              of the modules that define the reference's code (see
+              torch_ref_invalidation.ref_dependency_hash) — so a helper-function
+              change never serves a stale golden.
   - input_hash content-hashes the kwargs (numpy arrays by raw bytes — safe for
-              custom MX x4 dtypes, which np.array_equal cannot compare).
+              custom MX x4 dtypes, which np.array_equal cannot compare), plus a
+              wrapper's golden-affecting options and the arguments a
+              functools.partial binds (see golden_provider).
 
 Correctness contract:
   - A cached reference MUST be a pure function of (kwargs, in-package source,
     pinned third-party deps). No external data-file reads, no RNG, no env/time
-    dependence, no first-party imports outside the hashed prefixes — any of these
-    silently serves a stale golden. See torch_ref_invalidation's "REFERENCE
-    PURITY CONTRACT" for the full enumeration and the current-reference audit.
+    dependence, no first-party imports outside the hashed prefixes, no use of
+    neuronxcc — any of these silently serves a stale golden. See
+    torch_ref_invalidation's "REFERENCE PURITY CONTRACT" for the full enumeration
+    and the current-reference audit.
 
 Safety:
   - Fail-open: any S3/serialization error, or any error building the cache key
@@ -164,6 +171,14 @@ def _hash_value(h: "hashlib._Hash", value: Any) -> bool:
     return False
 
 
+def fingerprintable(value: Any) -> bool:
+    """Whether the cache key can fingerprint value, the way it fingerprints a reference's kwargs."""
+    try:
+        return _hash_value(hashlib.sha256(), value)
+    except Exception:  # e.g. an object-dtype array, which has no raw-byte view
+        return False
+
+
 def _input_hash(kwargs: dict[str, Any]) -> str | None:
     h = hashlib.sha256()
     for key in sorted(kwargs):
@@ -262,7 +277,8 @@ def _deserialize_golden(body: bytes) -> dict[str, npt.NDArray[Any]]:
 def _s3_key(prefix: str, version_hash: str, ref_name: str, dep_hash: str, input_hash: str) -> str:
     safe = ref_name.replace("/", "_")
     # version_hash namespaces the whole cache by third-party dep versions/C-ext
-    # bytes (mirrors NEFF's neuronxcc-version-in-path), so a dep bump = clean miss.
+    # bytes (like the NEFF cache's version-in-path, but without the compiler
+    # version), so a dep bump = clean miss.
     base = f"{version_hash}/{safe}/{dep_hash}/{input_hash}/golden.bin"
     return f"{prefix}/{base}" if prefix else base
 

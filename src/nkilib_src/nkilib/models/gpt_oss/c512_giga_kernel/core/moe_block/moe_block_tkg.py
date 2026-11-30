@@ -27,6 +27,7 @@ from ..subkernels.rmsnorm_mx_quantize_tkg import rmsnorm_mx_quantize_tkg as _rms
 from ..subkernels.rmsnorm_tkg import _rmsnorm_tkg_dloc
 from ..subkernels.rmsnorm_tkg import rmsnorm_tkg as _rmsnorm_tkg
 from ..utils.common_types import ActFnType, ExpertAffinityScaleMode, MoEBlockIOLayout, RouterActFnType
+from ..utils.dma_names import dma_name, inst_name
 from ..utils.kernel_assert import kernel_assert
 from .moe_block_tkg_utils import (
     ExpertConfig,
@@ -339,7 +340,11 @@ def moe_block_tkg(
         inp_tile_buf = nl.ndarray((cur_tile_T, 1, dims.H), dtype=inp.dtype, buffer=nl.shared_hbm)
 
         # Copy input tile to separate buffer (nl.ds() slices have stride issues in downstream)
-        nisa.dma_copy(dst=inp_tile_buf, src=inp_2d[nl.ds(t_start, cur_tile_T), :, :])
+        nisa.dma_copy(
+            dst=inp_tile_buf,
+            src=inp_2d[nl.ds(t_start, cur_tile_T), :, :],
+            name=dma_name(f"moe_inp_tile_load_t{tile_idx}"),
+        )
 
         # Re-parse config per tile to get correct tile_dims.T for remainder tile.
         # All other derived values (H_free, K, hidden_actual) are T-independent.
@@ -386,6 +391,7 @@ def moe_block_tkg(
                     offset=t_start * dims.H,
                 ),
                 src=rmsnorm_out,
+                name=dma_name(f"moe_rmsnorm_bf16_spill_t{tile_idx}"),
             )
         else:
             # fused RMSNorm + quantize, spill fp8_x4 to HBM
@@ -412,14 +418,22 @@ def moe_block_tkg(
             )
 
             # Spill quantized output + scales to HBM at correct T offset
-            nisa.dma_copy(dst=rmsnorm_quant_hbm[:, :, nl.ds(t_start, cur_tile_T)], src=rmsnorm_out_quant)
-            nisa.dma_copy(dst=rmsnorm_scale_hbm[:, :, nl.ds(t_start, cur_tile_T)], src=rmsnorm_out_scale)
+            nisa.dma_copy(
+                dst=rmsnorm_quant_hbm[:, :, nl.ds(t_start, cur_tile_T)],
+                src=rmsnorm_out_quant,
+                name=dma_name(f"moe_rmsnorm_quant_spill_t{tile_idx}"),
+            )
+            nisa.dma_copy(
+                dst=rmsnorm_scale_hbm[:, :, nl.ds(t_start, cur_tile_T)],
+                src=rmsnorm_out_scale,
+                name=dma_name(f"moe_rmsnorm_scale_spill_t{tile_idx}"),
+            )
 
         # Router per tile
         router_in = rmsnorm_out
         if rmsnorm_out.dtype != router_mm_dtype:
             router_in = nl.ndarray((_pmax, cur_tile_T, tile_dims.H_free), dtype=router_mm_dtype, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=router_in, src=rmsnorm_out)
+            nisa.tensor_copy(dst=router_in, src=rmsnorm_out, name=inst_name(f"moe_router_in_cast_t{tile_idx}"))
 
         skip_store_expert_index = expert_config.is_all_expert and not router_pre_norm
         expert_index_tile = expert_index_hbm[nl.ds(t_start, cur_tile_T), :]
@@ -651,7 +665,7 @@ def _moe_block_tkg_no_t_tiling(
     router_in = rmsnorm_out
     if not _prerouted and rmsnorm_out.dtype != router_mm_dtype:
         router_in = nl.ndarray((_pmax, dims.T, dims.H_free), dtype=router_mm_dtype, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=router_in, src=rmsnorm_out)
+        nisa.tensor_copy(dst=router_in, src=rmsnorm_out, name=inst_name("moe_router_in_cast"))
 
     # Step 2: compute router & topK
     router_logits = None if skip_router_logits else nl.ndarray((dims.T, dims.E), dtype=inp.dtype, buffer=nl.shared_hbm)
@@ -749,7 +763,11 @@ def _moe_block_tkg_no_t_tiling(
         # Non-MXFP mode without shard_on_T: shard the hidden dimension
         _h_free_shard_offset = dims.prg_id * (dims.H_free // dims.n_prgs)
         expert_mlp_in = nl.ndarray((_pmax, dims.T, dims.H_free_shard), dtype=inp.dtype, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=expert_mlp_in, src=rmsnorm_out[:, :, nl.ds(_h_free_shard_offset, dims.H_free_shard)])
+        nisa.tensor_copy(
+            dst=expert_mlp_in,
+            src=rmsnorm_out[:, :, nl.ds(_h_free_shard_offset, dims.H_free_shard)],
+            name=inst_name("moe_hidden_shard_copy"),
+        )
 
     result = _moe_tkg(
         hidden_input=expert_mlp_in,

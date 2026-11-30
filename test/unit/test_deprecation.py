@@ -14,8 +14,7 @@
 """Unit tests for the nkilib @deprecated / @deprecated_unshipped markers.
 
 The markers warn at import / decoration time (not on use) and return the decorated
-object unchanged, so an @nki.jit kernel stays compilable by both the tracer and the
-parser frontends.
+object unchanged, so an @nki.jit kernel stays compilable by the tracer frontend.
 """
 
 import tempfile
@@ -123,9 +122,9 @@ class TestDeprecatedUnshipped:
 
 # --- @nki.jit compatibility -------------------------------------------------
 # Regression guard: applying either decorator to an @nki.jit kernel must not break
-# compilation under EITHER frontend. Because the decorators return the kernel
-# unchanged, both the parser and the tracer compile the real kernel. The import-time
-# DeprecationWarning is suppressed here so it doesn't pollute test output.
+# compilation. Because the decorators return the kernel unchanged, the tracer
+# compiles the real kernel. The import-time DeprecationWarning is suppressed here
+# so it doesn't pollute test output.
 
 with warnings.catch_warnings():
     warnings.simplefilter("ignore", DeprecationWarning)
@@ -146,9 +145,8 @@ with warnings.catch_warnings():
 
 
 class TestDecoratedNkiKernelCompiles:
-    @pytest.mark.parametrize("frontend", [NKICompilationMode.parser, NKICompilationMode.tracer])
     @pytest.mark.parametrize("kernel_func", [_shipped_noop, _unshipped_noop])
-    def test_decorated_kernel_traces(self, kernel_func, frontend):
+    def test_decorated_kernel_traces(self, kernel_func):
         input_a = np.zeros((1, 8), dtype=np.float32)
         with tempfile.TemporaryDirectory() as tmpdir:
             trace_kernel(
@@ -159,6 +157,6 @@ class TestDecoratedNkiKernelCompiles:
                 ),
                 mode=TraceMode.TraceOnly,
                 output_directory=tmpdir,
-                frontendMode=frontend,
+                frontendMode=NKICompilationMode.tracer,
                 collector=NoopMetricsCollector(),
             )

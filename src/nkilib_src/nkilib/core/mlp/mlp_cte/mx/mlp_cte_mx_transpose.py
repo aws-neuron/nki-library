@@ -14,8 +14,6 @@
 
 """MLP CTE MX transpose operations for MX quantization types."""
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -34,8 +32,27 @@ def transpose_source_tensor_tile(
     indices: MlpBxsIndices,
     source_tile_sbuf_list: list[nl.NkiTensor],
     output_tile_sbuf_list: list[nl.NkiTensor],
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
+    """Transpose one BxS tile of the source tensor from token-on-partition to hidden-on-partition layout.
+
+    Uses PE transposes into PSUM followed by copies back to SBUF that permute the last two dimensions.
+
+    Args:
+        mlp_params (MLPParameters): MLP parameters. Provides hidden_size and whether the input is quantized.
+        tile_info (MLPCTEMXTileInfo): Tiling information for the BxS and hidden dimensions.
+        constants (MLPCTEConstants): CTE constants. Provide the BxS size of the current shard.
+        indices (MlpBxsIndices): Indices of the current program, shard, batch and BxS tile.
+        source_tile_sbuf_list (list[nl.NkiTensor]): SBUF source tiles, one per 256-token BxS subtile. Each is viewed as (128_T, H/512, 2_T, 4_H, 128_H).
+        output_tile_sbuf_list (list[nl.NkiTensor]): SBUF destination tiles, one per 256-token BxS subtile. Each is viewed as (128_H, H/512, 2_T, 128_T, 4_H).
+        sbm (SbufManager | None): SBUF manager. When provided, the PSUM buffers are placed at fixed bank addresses.
+
+    Returns:
+        None. The transposed tile is written into output_tile_sbuf_list.
+
+    Notes:
+        - The PSUM step size is 2 when the input is quantized (1-byte dtype PE transpose) and 1 otherwise.
+    """
     bxs_dim_tile = tile_info.down_proj_bxs_dim_tile
     hidden_dim_tile = tile_info.src_proj_hidden_dim_tile
     BXS_SUBTILE_SIZE = bxs_dim_tile.subtile_dim_info.tile_size  # 128
@@ -118,17 +135,13 @@ def transpose_source_tensor_tile(
                     # Evict half of the PSUM buffer (everything after the 2_T dim)
                     # [128_H, 2_T, 4_H, 128_T] -> [128_H, 2_T, 128_T, 4_H]
                     nisa.tensor_copy(
-                        src=res_psum_list[h_tile.index].ap(
-                            [
-                                [
-                                    BXS_BUFFER_COUNT * H_SUBTILE_SIZE * nl.tile_size.pmax * psum_step_size,
-                                    h_row_tile.size,
-                                ],
-                                [psum_step_size, bxs_subtile.size],
-                                [nl.tile_size.pmax * psum_step_size, H_SUBTILE_SIZE],
-                            ],
-                            offset=(bxs_subtile.index * H_SUBTILE_SIZE * nl.tile_size.pmax * psum_step_size),
-                        ),
+                        src=res_psum_list[h_tile.index][
+                            : h_row_tile.size,
+                            bxs_subtile.index,
+                            :H_SUBTILE_SIZE,
+                            : bxs_subtile.size,
+                            0,
+                        ].permute((0, 2, 1)),
                         dst=output_tile_sbuf_view[
                             : h_row_tile.size,
                             h_psum_tile.index * max_h_tiles_in_psum + h_tile.index,

@@ -19,12 +19,12 @@ from typing import final
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.utils.common_types import (
     ActFnType,
     ExpertAffinityScaleMode,
     QuantizationType,
 )
-from nkilib_src.nkilib.experimental.kimi_k3.latent_moe_mx_prefill import (
+from nkilib.experimental.kimi_k3.latent_moe_mx_prefill import (
     latent_moe_mx_prefill,
     latent_moe_mx_prefill_torch_ref,
 )

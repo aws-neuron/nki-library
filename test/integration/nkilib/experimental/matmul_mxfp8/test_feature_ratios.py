@@ -19,26 +19,26 @@ import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_config
-from nkilib_src.nkilib.experimental.matmul_mxfp8._matmul_mxfp8_constants import (
+from nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_config
+from nkilib.experimental.matmul_mxfp8._matmul_mxfp8_constants import (
     PRECISION_BFLOAT16,
     PRECISION_FP32,
     PRECISION_MXFP8_X4,
 )
-from nkilib_src.nkilib.experimental.matmul_mxfp8._matmul_mxfp8_generic_api import generic_matmul_mxfp8_api
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import _validate_shapes, auto_generate_default
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import matmul_mxfp8_torch_ref
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils import _load_apis
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._common_utils import (
+from nkilib.experimental.matmul_mxfp8._matmul_mxfp8_generic_api import generic_matmul_mxfp8_api
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import _validate_shapes, auto_generate_default
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import matmul_mxfp8_torch_ref
+from nkilib.experimental.mxfp_utils.mxfp8_utils import _load_apis
+from nkilib.experimental.mxfp_utils.mxfp8_utils._common_utils import (
     create_and_set_active_sbm,
     get_active_sbm,
     with_active_sbm,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._load_apis import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils._load_apis import (
     load_tile_PE_Swizzle_1x32,
     load_tile_tensor_copy_1x32,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
     LncShardingMode,
     QuantScheme,
     SwizzleMode,
@@ -56,8 +56,6 @@ from test.integration.nkilib.experimental.matmul_mxfp8.test_matmul_mxfp8_generic
 )
 from test.utils import common_dataclasses
 from test.utils.unit_test_framework import UnitTestFramework
-
-pytestmark = pytest.mark.fast
 
 
 @nki.jit
@@ -140,6 +138,7 @@ def _load_ref(
     return {"out": out}
 
 
+@pytest.mark.fast
 @pytest.mark.parametrize("dtype", [nl.bfloat16, nl.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize(
     "shape,tile,k_offset,f_offset,store_rank,store_k_offset,effective_f_dim",
@@ -185,6 +184,7 @@ def test_general_loader(
     )
 
 
+@pytest.mark.fast
 @pytest.mark.parametrize("dtype", [nl.bfloat16, nl.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize(
     "tile_k,tile_f,store_rank,effective_f_dim",
@@ -309,6 +309,19 @@ def _ratio_matmul_ref(
     )
 
 
+@pytest.mark.fast(
+    cases=[
+        {"case": "prequantized", "ratio": 0.0},
+        {"case": "k_tail_32", "ratio": 0.0},
+        {"case": "wide", "ratio": 0.25},
+        {"case": "lnc2", "ratio": 1.0},
+        {"case": "nmk", "ratio": 1.0},
+    ]
+)
+@pytest.mark.keep_fast(
+    reason="only fast row running the K-by-F PE 1x32 loader on a 32-aligned K tail that ends in a 32-row strip",
+    cases=[{"case": "k_tail_32", "ratio": 0.0, "platform_target": common_dataclasses.Platforms.TRN3_A0}],
+)
 @pytest.mark.parametrize("ratio", [0.0, 0.25, 0.5, 1.0], ids=["off", "quarter", "half", "all"])
 @pytest.mark.parametrize(
     "case", ['small', 'partial', 'packed', 'prequantized', 'k_tail', 'k_tail_32', 'wide', 'lnc2', 'nmk']
@@ -414,6 +427,7 @@ def _schedule_ref(ratio):
     return {"out": np.diff(np.floor(np.arange(13) * ratio)).astype(np.int32).reshape(1, 12)}
 
 
+@pytest.mark.fast
 @pytest.mark.parametrize("ratio", [0.0, 0.25, 0.5, 0.75, 1.0])
 def test_compiled_schedule(test_manager, platform_target, ratio):
     golden = _schedule_ref(ratio)
@@ -432,6 +446,7 @@ def test_compiled_schedule(test_manager, platform_target, ratio):
     )
 
 
+@pytest.mark.fast
 def test_cached_ratios_reach_auto_generated_configs(monkeypatch):
     """A K-by-F 1x32 cache hit carries both cached ratios; an explicit ratio wins."""
     cached = {

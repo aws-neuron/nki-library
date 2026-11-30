@@ -29,10 +29,10 @@ the tile budget. A lookup misses unless every field matches an entry exactly.
 from typing import NamedTuple
 
 import nki.language as nl
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import MatmulMxfp8KernelConfig
-from nkilib_src.nkilib.experimental.mlp_mxfp8._common_utils import TILE_M
-from nkilib_src.nkilib.experimental.moe.bwd.moe_bwd_parameters import AffinityOption, ShardOption
-from nkilib_src.nkilib.experimental.moe_mxfp8.bwd.config import MXFP8MOEBwdConfig, QuantScheme, TransposeMode
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import MatmulMxfp8KernelConfig
+from nkilib.experimental.mlp_mxfp8._common_utils import TILE_M
+from nkilib.experimental.moe.bwd.moe_bwd_parameters import AffinityOption, ShardOption
+from nkilib.experimental.moe_mxfp8.bwd.config import MXFP8MOEBwdConfig, QuantScheme, TransposeMode
 
 from test.integration.nkilib.experimental.matmul_mxfp8.qwen3_moe_bwd_pe_configs import (
     QWEN3_235B_TP1_MOE_BWD_1X32_PE_CONFIGS,

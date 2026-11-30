@@ -17,8 +17,8 @@ import neuron_dtypes as dt
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.gdn.gdn_block_tkg import gdn_block_tkg
-from nkilib_src.nkilib.experimental.gdn.gdn_block_tkg_torch import gdn_block_decode_fused_torch_ref
+from nkilib.experimental.gdn.gdn_block_tkg import gdn_block_tkg
+from nkilib.experimental.gdn.gdn_block_tkg_torch import gdn_block_decode_fused_torch_ref
 
 from test.utils.common_dataclasses import CompilerArgs, Platforms
 from test.utils.pytest_parametrize import pytest_parametrize

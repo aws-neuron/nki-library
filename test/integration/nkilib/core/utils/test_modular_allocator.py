@@ -32,7 +32,7 @@ import nki
 import nki.isa as nisa
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils.modular_allocator import ModularAllocator
+from nkilib.core.utils.modular_allocator import ModularAllocator
 
 from test.utils.common_dataclasses import CompilerArgs
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata

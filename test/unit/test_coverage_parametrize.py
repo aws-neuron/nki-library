@@ -20,6 +20,7 @@ import ml_dtypes
 import numpy as np
 import pytest
 
+from test.utils import coverage_parametrized_tests
 from test.utils.common_dataclasses import MAX_PATH_COMPONENT_LENGTH
 from test.utils.coverage_parametrized_tests import (
     BoundedRange,
@@ -28,6 +29,7 @@ from test.utils.coverage_parametrized_tests import (
     extract_parametrize_args,
     format_param_value,
     generate_parametrized_test_case,
+    generate_singles,
 )
 
 
@@ -355,3 +357,43 @@ if __name__ == "__main__":
     print("✓ test_test_ids_length_ok_with_abbrev")
 
     print("\nAll tests passed!")
+
+
+def test_generate_singles_fills_gaps_left_by_the_filter():
+    """Values the filter drops from the initial rows are covered from AllPairs rows."""
+
+    def row_filter(row):
+        # AllPairs also filters partial rows: decide once both values are set.
+        return not (len(row) >= 2 and row[0] == 1 and row[1] is True)
+
+    params = {"a": [1, 2, 3, 4], "b": [True, False], "c": ["x", "y"]}
+    rows = generate_singles(params, filter_func=row_filter)
+
+    assert all(row_filter(row) for row in rows)
+    for index, values in enumerate(params.values()):
+        assert {row[index] for row in rows} == set(values)
+
+
+def test_generate_singles_builds_only_the_rows_it_needs(monkeypatch):
+    """The gap fill stops generating AllPairs rows once every value is covered."""
+
+    def row_filter(row):
+        return not (len(row) >= 2 and row[0] == 1 and row[1] is True)
+
+    params = {"a": [1, 2, 3, 4], "b": [True, False], "c": list(range(10))}
+    real_all_pairs = coverage_parametrized_tests.AllPairs
+    pool_size = len(list(real_all_pairs(list(params.values()), filter_func=row_filter)))
+    pulled = []
+
+    def counting_all_pairs(*args, **kwargs):
+        for row in real_all_pairs(*args, **kwargs):
+            pulled.append(row)
+            yield row
+
+    monkeypatch.setattr(coverage_parametrized_tests, "AllPairs", counting_all_pairs)
+    rows = generate_singles(params, filter_func=row_filter)
+
+    assert all(row_filter(row) for row in rows)
+    for index, values in enumerate(params.values()):
+        assert {row[index] for row in rows} == set(values)
+    assert len(pulled) < pool_size

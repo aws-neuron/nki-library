@@ -38,10 +38,10 @@ validated end-to-end on ``trn3pds-pdx10-1``.
 
 import pytest
 from nki.collectives import ReplicaGroup
-from nkilib_src.nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.attention_block_tp import (
+from nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.attention_block_tp import (
     attention_block_tp_kernel,
 )
-from nkilib_src.nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.attention_block_tp_torch import (
+from nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.attention_block_tp_torch import (
     attention_block_tp_torch_ref,
 )
 
@@ -105,7 +105,6 @@ _KERNEL_KEYS = (
 @pytest_test_metadata(name="GPT-OSS Attention TP - collectives")
 @pytest_marks(["collectives"])
 @pytest.mark.high_rank
-@pytest.mark.skip_simulation
 class TestAttentionBlockTpGptOss:
     """TP8 attention decode block with AllGather/ReduceScatter collectives (LNC=1)."""
 

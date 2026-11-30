@@ -227,7 +227,13 @@ def _slice_affinities_hbm_expert_major(expert_affinities, expert_offset_sbuf, T,
         "packed affinity slice: bad shape",
     )
     off = expert_offset_sbuf
-    nisa.tensor_scalar(dst=off, data=off, op0=nl.multiply, operand0=T_shard, name=inst_name("moe_aff_pk_off"))
+    nisa.tensor_scalar(
+        dst=off,
+        data=off,
+        op0=nl.multiply,
+        operand0=T_shard,
+        name=inst_name("moe_aff_pk_off"),
+    )
     expert_affinities_masked = nl.ndarray((T, 1), dtype=io_dtype, buffer=nl.shared_hbm)
     nisa.dma_copy(
         src=expert_affinities.ap(

@@ -18,9 +18,9 @@ from typing import final
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, RouterActFnType
-from nkilib_src.nkilib.experimental.moe_block.mx_moe_block_tkg_wrapper import mx_moe_block_tkg_wrapper
-from nkilib_src.nkilib.experimental.moe_block.mx_moe_block_tkg_wrapper_torch import mx_moe_block_tkg_wrapper_torch_ref
+from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, RouterActFnType
+from nkilib.experimental.moe_block.mx_moe_block_tkg_wrapper import mx_moe_block_tkg_wrapper
+from nkilib.experimental.moe_block.mx_moe_block_tkg_wrapper_torch import mx_moe_block_tkg_wrapper_torch_ref
 
 from test.integration.nkilib.core.moe_block.test_moe_block_tkg import generate_inputs
 from test.integration.nkilib.utils.test_kernel_common import (

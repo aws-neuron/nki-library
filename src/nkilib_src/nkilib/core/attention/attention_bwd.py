@@ -27,7 +27,7 @@ The implementation uses tiled computation to handle long sequences efficiently.
 """
 
 from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple
+from typing import Any
 
 import nki
 import nki.isa as nisa
@@ -47,16 +47,16 @@ def attention_bwd(
     o_ref: nl.NkiTensor,
     dy_ref: nl.NkiTensor,
     lse_ref: nl.NkiTensor,
-    sinks_ref: Optional[nl.NkiTensor] = None,
-    bound_min: Optional[nl.NkiTensor] = None,
-    bound_max: Optional[nl.NkiTensor] = None,
+    sinks_ref: nl.NkiTensor | None = None,
+    bound_min: nl.NkiTensor | None = None,
+    bound_max: nl.NkiTensor | None = None,
     use_causal_mask: bool = False,
     mixed_precision: bool = False,
-    softmax_scale: Optional[float] = None,
-    sliding_window: Optional[int] = None,
+    softmax_scale: float | None = None,
+    sliding_window: int | None = None,
     transpose_dv: bool = False,
     cp_offset: int = 0,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]:
     """
     Flash Attention backward pass kernel.
 
@@ -66,6 +66,10 @@ def attention_bwd(
 
     Supports asymmetric head dimensions: Q/K may use d_head_qk while V/O/dY
     use d_head_v (e.g., DeepSeek V3 MLA with d_head_qk=192, d_head_v=128).
+
+    Requires seq_len_q to be a multiple of nl.tile_size.pmax (128), and seq_len_q == seq_len_k
+    for causal masking unless cp_offset > 0.
+    TODO: Specify intended usage range
 
     Dimensions:
         bs: Batch size
@@ -80,7 +84,10 @@ def attention_bwd(
         q_ref (nl.NkiTensor): [bs, nheads, d_head_qk, seq_len_q], Query tensor in HBM
         k_ref (nl.NkiTensor): [bs, nheads_kv, d_head_qk, seq_len_k], Key tensor in HBM
         v_ref (nl.NkiTensor): [bs, nheads_kv, d_head_v, seq_len_k], Value tensor in HBM
-        o_ref (nl.NkiTensor): [bs, nheads, d_head_v, seq_len_q], Forward pass output in HBM
+        o_ref (nl.NkiTensor): [bs, nheads, d_head_v, seq_len_q], Forward pass output in HBM.
+            Same dtype as q_ref, or float32. D = rowsum(dy * o) is formed from this tensor; with a
+            bf16 O its rounding dominates dP - D for the argmax key of any row whose top attention
+            probability exceeds ~0.998, so a float32 O is recommended for training.
         dy_ref (nl.NkiTensor): [bs, nheads, d_head_v, seq_len_q], Upstream gradient in HBM
         lse_ref (nl.NkiTensor): [bs, nheads, tile_size, seq_len_q // tile_size],
             Log-sum-exp from forward pass in HBM
@@ -161,18 +168,18 @@ def attention_bwd(
     sliding_window = sliding_window or 0
 
     validate_inputs(
-        q_ref,
-        k_ref,
-        v_ref,
-        o_ref,
-        dy_ref,
-        lse_ref,
-        sinks_ref,
-        bound_min,
-        bound_max,
-        use_causal_mask,
-        sliding_window,
-        cp_offset,
+        q_ref=q_ref,
+        k_ref=k_ref,
+        v_ref=v_ref,
+        o_ref=o_ref,
+        dy_ref=dy_ref,
+        lse_ref=lse_ref,
+        sinks_ref=sinks_ref,
+        bound_min=bound_min,
+        bound_max=bound_max,
+        use_causal_mask=use_causal_mask,
+        sliding_window=sliding_window,
+        cp_offset=cp_offset,
     )
 
     # Softmax scaling factor, applied to QK scores in exp
@@ -191,25 +198,25 @@ def attention_bwd(
         out_dsinks_ref = nl.ndarray(tuple(sinks_ref.shape), dtype=sinks_ref.dtype, buffer=nl.shared_hbm)
 
     flash_attn_bwd(
-        out_dq_ref,
-        out_dk_ref,
-        out_dv_ref,
-        out_dsinks_ref,
-        q_ref,
-        k_ref,
-        v_ref,
-        o_ref,
-        dy_ref,
-        lse_ref,
-        sinks_ref,
-        bound_min,
-        bound_max,
-        use_causal_mask,
-        mixed_precision,
-        softmax_scale,
-        sliding_window,
-        transpose_dv,
-        cp_offset,
+        out_dq_ref=out_dq_ref,
+        out_dk_ref=out_dk_ref,
+        out_dv_ref=out_dv_ref,
+        out_dsinks_ref=out_dsinks_ref,
+        q_ref=q_ref,
+        k_ref=k_ref,
+        v_ref=v_ref,
+        o_ref=o_ref,
+        dy_ref=dy_ref,
+        lse_ref=lse_ref,
+        sinks_ref=sinks_ref,
+        bound_min=bound_min,
+        bound_max=bound_max,
+        use_causal_mask=use_causal_mask,
+        mixed_precision=mixed_precision,
+        softmax_scale=softmax_scale,
+        sliding_window=sliding_window,
+        transpose_dv=transpose_dv,
+        cp_offset=cp_offset,
     )
 
     if sinks_ref is not None:
@@ -224,9 +231,9 @@ def validate_inputs(
     o_ref: nl.NkiTensor,
     dy_ref: nl.NkiTensor,
     lse_ref: nl.NkiTensor,
-    sinks_ref: Optional[nl.NkiTensor],
-    bound_min: Optional[nl.NkiTensor],
-    bound_max: Optional[nl.NkiTensor],
+    sinks_ref: nl.NkiTensor | None,
+    bound_min: nl.NkiTensor | None,
+    bound_max: nl.NkiTensor | None,
     use_causal_mask: bool,
     sliding_window: int,
     cp_offset: int = 0,
@@ -239,6 +246,7 @@ def validate_inputs(
         k_ref (nl.NkiTensor): Key tensor, shape (bs, nheads_kv, d_head_qk, seqlen_k).
         v_ref (nl.NkiTensor): Value tensor, shape (bs, nheads_kv, d_head_v, seqlen_k).
         o_ref (nl.NkiTensor): Forward output tensor, shape (bs, nheads, d_head_v, seqlen_q).
+            Same dtype as q_ref, or float32.
         dy_ref (nl.NkiTensor): Gradient tensor, shape (bs, nheads, d_head_v, seqlen_q).
         lse_ref (nl.NkiTensor): Log-sum-exp tensor, shape (bs, nheads, pmax, seqlen_q // pmax).
         sinks_ref (Optional[nl.NkiTensor]): Attention sinks, shape (bs, nheads) or (bs, nheads, num_sinks).
@@ -287,8 +295,12 @@ def validate_inputs(
         (f"Causal attention assumes same sequence length for query and key, got {seqlen_q} and {seqlen_k}"),
     )
     kernel_assert(
-        q_ref.dtype == k_ref.dtype == v_ref.dtype == o_ref.dtype == dy_ref.dtype,
-        f"Got multiple input dtypes {q_ref.dtype} {k_ref.dtype} {v_ref.dtype} {o_ref.dtype} {dy_ref.dtype}",
+        q_ref.dtype == k_ref.dtype == v_ref.dtype == dy_ref.dtype,
+        f"Got multiple input dtypes {q_ref.dtype} {k_ref.dtype} {v_ref.dtype} {dy_ref.dtype}",
+    )
+    kernel_assert(
+        o_ref.dtype in (q_ref.dtype, nl.float32),
+        f"o_ref dtype must be {q_ref.dtype} or float32, got {o_ref.dtype}",
     )
     if sinks_ref is not None:
         sinks_shape = (bs, nheads, sinks_ref.shape[-1]) if len(sinks_ref.shape) == 3 else (bs, nheads)
@@ -296,7 +308,10 @@ def validate_inputs(
             tuple(sinks_ref.shape) == sinks_shape,
             f"Attention sinks may need to be replicated along batch dim, required shape {sinks_shape}, got {sinks_ref.shape}",
         )
-    kernel_assert(sliding_window <= 0 or use_causal_mask, "Sliding window is supported for causal attention only")
+    kernel_assert(
+        sliding_window <= 0 or use_causal_mask,
+        f"Sliding window is supported for causal attention only ({sliding_window=})",
+    )
     kernel_assert(
         (bound_min is None) == (bound_max is None),
         "bound_min and bound_max must both be provided (for sequence packing) or both be None",
@@ -412,7 +427,7 @@ def setup_config(
     q_ref: nl.NkiTensor,
     k_ref: nl.NkiTensor,
     v_ref: nl.NkiTensor,
-    sinks_ref: Optional[nl.NkiTensor],
+    sinks_ref: nl.NkiTensor | None,
     mixed_precision: bool,
     softmax_scale: float,
     use_sequence_packing: bool = False,
@@ -437,7 +452,8 @@ def setup_config(
         sinks_ref: Attention sinks, shape (bs, nheads) or (bs, nheads, num_sinks).
         mixed_precision: If True, use float32 for intermediate accumulations.
         q_seq_tile_size: Tile size for query sequence dimension.
-        k_seq_tile_size: Tile size for key sequence dimension.
+        k_seq_tile_size: Max tile size for key sequence dimension. Halved until it divides
+            seqlen_k, down to k_seq_tile_size_backward.
         k_seq_tile_size_backward: Transposed tile size for key sequence dimension.
         d_head_tile_size: Tile size for head dimension.
         q_tile_group_size: Number of Q tiles to process together.
@@ -464,6 +480,9 @@ def setup_config(
     required_v_tiles = div_ceil(d_head_v, d_head_tile_size)
     d_head_v_tile_size = div_ceil(d_head_v, required_v_tiles)
     k_seq_tile_size = min(k_seq_tile_size, seqlen_k)
+    # Halve the K tile until it divides seqlen_k, e.g. 512 -> 256 for seqlen_k=768.
+    while k_seq_tile_size > k_seq_tile_size_backward and seqlen_k % k_seq_tile_size != 0:
+        k_seq_tile_size //= 2
 
     # Max section length based on buffers allocated for k_loaded, v_loaded, dk and dv
     max_d_head_n_tiles = max(div_ceil(d_head_qk, d_head_qk_tile_size), div_ceil(d_head_v, d_head_v_tile_size))
@@ -576,12 +595,12 @@ def power_of_2(n: int) -> int:
 
 
 def ndarray(
-    block_dim: Tuple[int, ...],
-    tile_shape: Tuple[int, int],
+    block_dim: tuple[int, ...],
+    tile_shape: tuple[int, int],
     dtype: Any,
-    value: Optional[float] = None,
+    value: float | None = None,
     buffer: Any = nl.sbuf,
-) -> List:
+) -> list:
     """
     Allocate a nested list of NKI tiles.
 
@@ -636,7 +655,7 @@ def transpose_tiles(
     src_tensor: nl.NkiTensor,
     dst_tensor: nl.NkiTensor,
     src_tile_size: int,
-    engine: Optional[Any] = None,
+    engine: Any | None = None,
 ) -> None:
     """
     Transpose tiles from source to destination tensor.
@@ -656,7 +675,7 @@ def transpose_tiles(
     num_tiles = src_tensor.shape[1] // src_tile_size
     out_row_size = src_tile_size
 
-    step_size = min(nl.tile_size.psum_fmax // dst_tile_size, num_tiles)
+    step_size = min(nl.tile_size.psum_bank_fmax // dst_tile_size, num_tiles)
 
     for start_idx in range(0, num_tiles, step_size):
         chunk_size = min(step_size, num_tiles - start_idx)
@@ -692,7 +711,7 @@ def transpose_tiles(
 def compute_rowsum_single_tile(
     o_tile: nl.NkiTensor,
     dy_transposed: nl.NkiTensor,
-    dy_o_partial: List[nl.NkiTensor],
+    dy_o_partial: list[nl.NkiTensor],
     i_d_head_tile: int,
     q_seq_tile_size: int,
     d_head_v_tile_size: int,
@@ -717,7 +736,7 @@ def compute_rowsum_single_tile(
     Returns:
         None
     """
-    dy_o_mul = ndarray((num_tiles,), (q_seq_tile_size, d_head_v_tile_size), nl.float32)
+    dy_o_mul = ndarray(block_dim=(num_tiles,), tile_shape=(q_seq_tile_size, d_head_v_tile_size), dtype=nl.float32)
 
     for tile_idx in range(num_tiles):
         tmp_transpose_psum = nl.ndarray((q_seq_tile_size, d_head_v_tile_size), dtype=o_tile.dtype, buffer=nl.psum)
@@ -745,7 +764,7 @@ def load_kv(  # pragma: no cover - no caller in module (dead helper)
     seqlen_k: int,
     offset_k: int,
     offset_v: int,
-) -> Tuple[List[nl.NkiTensor], List[nl.NkiTensor]]:
+) -> tuple[list[nl.NkiTensor], list[nl.NkiTensor]]:
     """
     Load K and V tiles from HBM with potentially different head dimensions.
 
@@ -767,8 +786,8 @@ def load_kv(  # pragma: no cover - no caller in module (dead helper)
             k_local has length d_head_qk_n_tiles with tiles of shape (d_head_qk_tile_size, k_seq_tile_size).
             v_local has length d_head_v_n_tiles with tiles of shape (d_head_v_tile_size, k_seq_tile_size).
     """
-    k_local = ndarray((d_head_qk_n_tiles,), (d_head_qk_tile_size, k_seq_tile_size), dtype)
-    v_local = ndarray((d_head_v_n_tiles,), (d_head_v_tile_size, k_seq_tile_size), dtype)
+    k_local = ndarray(block_dim=(d_head_qk_n_tiles,), tile_shape=(d_head_qk_tile_size, k_seq_tile_size), dtype=dtype)
+    v_local = ndarray(block_dim=(d_head_v_n_tiles,), tile_shape=(d_head_v_tile_size, k_seq_tile_size), dtype=dtype)
 
     for d_head_tile_idx in range(d_head_qk_n_tiles):
         nisa.dma_copy(
@@ -803,7 +822,7 @@ def load_q_dy(
     seqlen_q: int,
     offset_q: int,
     offset_dy: int,
-) -> Tuple[List[nl.NkiTensor], List[nl.NkiTensor]]:
+) -> tuple[list[nl.NkiTensor], list[nl.NkiTensor]]:
     """
     Load Q and dY tiles from HBM with potentially different head dimensions.
 
@@ -825,8 +844,8 @@ def load_q_dy(
             q_local has length d_head_qk_n_tiles with tiles of shape (d_head_qk_tile_size, q_seq_tile_size).
             dy_local has length d_head_v_n_tiles with tiles of shape (d_head_v_tile_size, q_seq_tile_size).
     """
-    q_local = ndarray((d_head_qk_n_tiles,), (d_head_qk_tile_size, q_seq_tile_size), dtype)
-    dy_local = ndarray((d_head_v_n_tiles,), (d_head_v_tile_size, q_seq_tile_size), dtype)
+    q_local = ndarray(block_dim=(d_head_qk_n_tiles,), tile_shape=(d_head_qk_tile_size, q_seq_tile_size), dtype=dtype)
+    dy_local = ndarray(block_dim=(d_head_v_n_tiles,), tile_shape=(d_head_v_tile_size, q_seq_tile_size), dtype=dtype)
 
     for d_head_tile_idx in range(d_head_qk_n_tiles):
         nisa.dma_copy(
@@ -859,7 +878,7 @@ def get_required_tiles_mask(
     k_seq_tile_size: int,
     sliding_window: int,
     cp_offset: int = 0,
-) -> Tuple[List[bool], bool]:
+) -> tuple[list[bool], bool]:
     """
     Determine which tiles require computation based on causal and sliding window masks.
 
@@ -906,22 +925,63 @@ def get_required_tiles_mask(
     return tile_required, any_tile_required
 
 
-def recompute_qk_softmax(
-    cfg: AttentionBwdConfig,
-    q_local: List[nl.NkiTensor],
-    k_local: List[nl.NkiTensor],
-    softmax_exp_bias: nl.NkiTensor,
-    softmax_y: List[nl.NkiTensor],
+def _qk_tile_needs_mask(
     use_causal_mask: bool,
     sliding_window: int,
-    tile_required: List[bool],
+    q_tile_idx: int,
+    q_seq_tile_size: int,
+    k_tile_start_pos: int,
+    k_seq_tile_size: int,
+    cp_offset: int,
+) -> bool:
+    """
+    Whether a required [Q tile, K tile] score block masks out any position (causal or sliding window).
+
+    Mirrors the trace-time checks in recompute_qk_softmax: the causal mask is a no-op when the tile's first
+    query sees the K tile's last key, and the sliding-window mask is a no-op when the tile's last query
+    still sees the K tile's first key.
+
+    Args:
+        use_causal_mask (bool): Whether causal masking is enabled.
+        sliding_window (int): Sliding window size, 0 to disable.
+        q_tile_idx (int): Global index of the Q tile.
+        q_seq_tile_size (int): Q tile size.
+        k_tile_start_pos (int): Global position of the K tile's first key.
+        k_seq_tile_size (int): K tile size.
+        cp_offset (int): Context parallelism offset for Q positions.
+
+    Returns:
+        bool: True if the block needs a mask.
+    """
+    if not use_causal_mask:
+        return False
+    min_q_pos = q_tile_idx * q_seq_tile_size + cp_offset
+    max_k_pos = k_tile_start_pos + k_seq_tile_size - 1
+    if min_q_pos < max_k_pos:
+        return True
+    if sliding_window > 0:
+        max_q_pos = min_q_pos + q_seq_tile_size - 1
+        if k_tile_start_pos < max_q_pos - sliding_window + 1:
+            return True
+    return False
+
+
+def recompute_qk_softmax(
+    cfg: AttentionBwdConfig,
+    q_local: list[nl.NkiTensor],
+    k_local: list[nl.NkiTensor],
+    softmax_exp_bias: nl.NkiTensor,
+    softmax_y: list[nl.NkiTensor],
+    use_causal_mask: bool,
+    sliding_window: int,
+    tile_required: list[bool],
     q_tile_group_size: int,
     local_i_q_seq_tile: int,
     local_i_k_seq_tile: int,
     global_k_seq_offset: int = 0,
-    range_select_bounds=None,
-    bound_min_sbuf: Optional[nl.NkiTensor] = None,
-    bound_max_sbuf: Optional[nl.NkiTensor] = None,
+    range_select_bounds: tuple[nl.NkiTensor, nl.NkiTensor] | None = None,
+    bound_min_sbuf: nl.NkiTensor | None = None,
+    bound_max_sbuf: nl.NkiTensor | None = None,
     cp_offset: int = 0,
 ) -> None:
     """
@@ -962,8 +1022,13 @@ def recompute_qk_softmax(
     use_sequence_packing = cfg.use_sequence_packing
 
     k_tile_start_pos = global_k_seq_offset + local_i_k_seq_tile * k_seq_tile_size
+    # Score tiles that need no mask feed the exp straight from PSUM, saving a PSUM -> SBUF copy on Vector. Float32
+    # inputs keep the copy: their blocks are PE-bound, and reading PSUM measured up to 1.0% slower on causal ones.
+    exp_reads_psum = not use_sequence_packing and range_select_bounds is None and cfg.kernel_dtype != nl.float32
 
-    qk_res_buf = ndarray((q_tile_group_size,), (q_seq_tile_size, k_seq_tile_size), nl.float32)
+    qk_res_buf = ndarray(
+        block_dim=(q_tile_group_size,), tile_shape=(q_seq_tile_size, k_seq_tile_size), dtype=nl.float32
+    )
     qk_psum_buf = [None] * q_tile_group_size
     for i_q_tile_group_size in range(q_tile_group_size):
         if not tile_required[i_q_tile_group_size]:
@@ -980,7 +1045,7 @@ def recompute_qk_softmax(
                 dst=qk_psum,
             )
 
-        grp_idx = local_i_q_seq_tile + i_q_tile_group_size
+        group_idx = local_i_q_seq_tile + i_q_tile_group_size
         if use_sequence_packing:
             # Fuse PSUM->SBUF copy and masking in one range_select instruction.
             # bound_max_sbuf is already clamped to min(bound_max, q+1) for causal (done in flash_attn_bwd).
@@ -990,13 +1055,22 @@ def recompute_qk_softmax(
                 on_false_value=_FLOAT32_MIN,
                 comp_op0=nl.greater_equal,  # k_idx >= bound_min[q_idx]
                 comp_op1=nl.less,  # k_idx < bound_max[q_idx]
-                bound0=bound_min_sbuf[:, grp_idx : grp_idx + 1],
-                bound1=bound_max_sbuf[:, grp_idx : grp_idx + 1],
+                bound0=bound_min_sbuf[:, group_idx : group_idx + 1],
+                bound1=bound_max_sbuf[:, group_idx : group_idx + 1],
                 range_start=k_tile_start_pos,
             )
         else:
-            if range_select_bounds is not None:
-                # Keep PSUM for range_select (needs PSUM as on_true_tile)
+            unmasked = exp_reads_psum and not _qk_tile_needs_mask(
+                use_causal_mask=use_causal_mask,
+                sliding_window=sliding_window,
+                q_tile_idx=group_idx,
+                q_seq_tile_size=q_seq_tile_size,
+                k_tile_start_pos=k_tile_start_pos,
+                k_seq_tile_size=k_seq_tile_size,
+                cp_offset=cp_offset,
+            )
+            if range_select_bounds is not None or unmasked:
+                # Keep PSUM: range_select reads it as on_true_tile, and an unmasked tile's exp reads it directly
                 qk_psum_buf[i_q_tile_group_size] = qk_psum
             else:
                 nisa.tensor_copy(qk_res_buf[i_q_tile_group_size], qk_psum)
@@ -1005,11 +1079,22 @@ def recompute_qk_softmax(
         if not tile_required[i_q_tile_group_size]:
             continue
 
-        grp_idx = local_i_q_seq_tile + i_q_tile_group_size
-        if not use_sequence_packing and use_causal_mask:
+        group_idx = local_i_q_seq_tile + i_q_tile_group_size
+        exp_src = qk_res_buf[i_q_tile_group_size]
+        if exp_reads_psum and not _qk_tile_needs_mask(
+            use_causal_mask=use_causal_mask,
+            sliding_window=sliding_window,
+            q_tile_idx=group_idx,
+            q_seq_tile_size=q_seq_tile_size,
+            k_tile_start_pos=k_tile_start_pos,
+            k_seq_tile_size=k_seq_tile_size,
+            cp_offset=cp_offset,
+        ):
+            exp_src = qk_psum_buf[i_q_tile_group_size]
+        elif not use_sequence_packing and use_causal_mask:
             if range_select_bounds is not None:
                 # Dynamic offset path: use range_select (PSUM -> SBUF)
-                rs_ub, rs_lb = range_select_bounds
+                range_select_upper_bound, range_select_lower_bound = range_select_bounds
                 k_start = local_i_k_seq_tile * k_seq_tile_size
                 reduce_res = nl.ndarray((q_seq_tile_size, 1), dtype=nl.float32, buffer=nl.sbuf)
                 nisa.range_select(
@@ -1018,18 +1103,18 @@ def recompute_qk_softmax(
                     on_false_value=_FLOAT32_MIN,
                     comp_op0=nl.greater_equal,
                     comp_op1=nl.less_equal,
-                    bound0=rs_lb,
-                    bound1=rs_ub[:q_seq_tile_size, (local_i_q_seq_tile + i_q_tile_group_size)],
+                    bound0=range_select_lower_bound,
+                    bound1=range_select_upper_bound[:q_seq_tile_size, (local_i_q_seq_tile + i_q_tile_group_size)],
                     range_start=k_start,
                 )
             else:
-                min_q_pos = grp_idx * q_seq_tile_size + cp_offset
+                min_q_pos = group_idx * q_seq_tile_size + cp_offset
                 max_k_pos = k_tile_start_pos + k_seq_tile_size - 1
                 if min_q_pos < max_k_pos:
                     nisa.affine_select(
                         qk_res_buf[i_q_tile_group_size],
                         pattern=[[-1, k_seq_tile_size]],
-                        offset=grp_idx * q_seq_tile_size + cp_offset - k_tile_start_pos,
+                        offset=group_idx * q_seq_tile_size + cp_offset - k_tile_start_pos,
                         channel_multiplier=1,
                         cmp_op=nl.greater_equal,
                         on_true_tile=qk_res_buf[i_q_tile_group_size],
@@ -1043,13 +1128,16 @@ def recompute_qk_softmax(
                     )
 
                 if sliding_window > 0:
+                    # The window's lower edge, q - sliding_window + 1, rises with the query row, so the
+                    # mask is a no-op only if the tile's last row still keeps the K tile's first key.
                     min_k_pos = k_tile_start_pos
-                    earliest_attendable = min_q_pos - sliding_window + 1
+                    max_q_pos = min_q_pos + q_seq_tile_size - 1
+                    earliest_attendable = max_q_pos - sliding_window + 1
                     if min_k_pos < earliest_attendable:
                         nisa.affine_select(
                             qk_res_buf[i_q_tile_group_size],
                             pattern=[[1, k_seq_tile_size]],
-                            offset=k_tile_start_pos - (grp_idx * q_seq_tile_size + cp_offset - sliding_window + 1),
+                            offset=k_tile_start_pos - (group_idx * q_seq_tile_size + cp_offset - sliding_window + 1),
                             channel_multiplier=-1,
                             cmp_op=nl.greater_equal,
                             on_true_tile=qk_res_buf[i_q_tile_group_size],
@@ -1065,7 +1153,7 @@ def recompute_qk_softmax(
         nisa.activation(
             dst=softmax_y[i_q_tile_group_size],
             op=nl.exp,
-            data=qk_res_buf[i_q_tile_group_size],
+            data=exp_src,
             bias=softmax_exp_bias[:, (local_i_q_seq_tile + i_q_tile_group_size)],
             scale=cfg.softmax_scale,
         )
@@ -1073,13 +1161,13 @@ def recompute_qk_softmax(
 
 def compute_softmax_backward_dx(
     cfg: AttentionBwdConfig,
-    dy_local: List[nl.NkiTensor],
-    v_local: List[nl.NkiTensor],
-    softmax_y: List[nl.NkiTensor],
+    dy_local: list[nl.NkiTensor],
+    v_local: list[nl.NkiTensor],
+    softmax_y: list[nl.NkiTensor],
     dy_o_sum: nl.NkiTensor,
-    tile_required: List[bool],
+    tile_required: list[bool],
     q_tile_group_size: int,
-    softmax_dx_local: List[nl.NkiTensor],
+    softmax_dx_local: list[nl.NkiTensor],
 ) -> None:
     """
     Compute gradients through softmax for flash attention backward.
@@ -1141,16 +1229,16 @@ def flash_attn_bwd(
     out_dq_ref: nl.NkiTensor,
     out_dk_ref: nl.NkiTensor,
     out_dv_ref: nl.NkiTensor,
-    out_dsinks_ref: Optional[nl.NkiTensor],
+    out_dsinks_ref: nl.NkiTensor | None,
     q_ref: nl.NkiTensor,
     k_ref: nl.NkiTensor,
     v_ref: nl.NkiTensor,
     o_ref: nl.NkiTensor,
     dy_ref: nl.NkiTensor,
     lse_ref: nl.NkiTensor,
-    sinks_ref: Optional[nl.NkiTensor],
-    bound_min: Optional[nl.NkiTensor],
-    bound_max: Optional[nl.NkiTensor],
+    sinks_ref: nl.NkiTensor | None,
+    bound_min: nl.NkiTensor | None,
+    bound_max: nl.NkiTensor | None,
     use_causal_mask: bool,
     mixed_precision: bool,
     softmax_scale: float,
@@ -1188,11 +1276,11 @@ def flash_attn_bwd(
         dQ is written incrementally and reloaded for each K section.
     """
     cfg = setup_config(
-        q_ref,
-        k_ref,
-        v_ref,
-        sinks_ref,
-        mixed_precision,
+        q_ref=q_ref,
+        k_ref=k_ref,
+        v_ref=v_ref,
+        sinks_ref=sinks_ref,
+        mixed_precision=mixed_precision,
         softmax_scale=softmax_scale,
         use_sequence_packing=bound_min is not None,
     )
@@ -1233,14 +1321,14 @@ def flash_attn_bwd(
         )
         # Causal/SWA clamping: iota pattern repeats per batch, so clamp each batch slice separately
         causal_ub = None
-        swa_lb = None
+        sliding_window_lower_bound = None
         if use_causal_mask:
             causal_ub = nl.ndarray((q_seq_tile_size, q_seq_n_tiles), dtype=nl.float32, buffer=nl.sbuf)
             nisa.iota(causal_ub, pattern=[[q_seq_tile_size, q_seq_n_tiles]], offset=1 + cp_offset, channel_multiplier=1)
         if sliding_window > 0:
-            swa_lb = nl.ndarray((q_seq_tile_size, q_seq_n_tiles), dtype=nl.float32, buffer=nl.sbuf)
+            sliding_window_lower_bound = nl.ndarray((q_seq_tile_size, q_seq_n_tiles), dtype=nl.float32, buffer=nl.sbuf)
             nisa.iota(
-                swa_lb,
+                sliding_window_lower_bound,
                 pattern=[[q_seq_tile_size, q_seq_n_tiles]],
                 offset=-(sliding_window - 1) + cp_offset,
                 channel_multiplier=1,
@@ -1249,8 +1337,10 @@ def flash_attn_bwd(
             b_slice = slice(b * q_seq_n_tiles, (b + 1) * q_seq_n_tiles)
             if causal_ub is not None:
                 nisa.tensor_tensor(bound_max_sbuf[:, b_slice], bound_max_sbuf[:, b_slice], causal_ub, op=nl.minimum)
-            if swa_lb is not None:
-                nisa.tensor_tensor(bound_min_sbuf[:, b_slice], bound_min_sbuf[:, b_slice], swa_lb, op=nl.maximum)
+            if sliding_window_lower_bound is not None:
+                nisa.tensor_tensor(
+                    bound_min_sbuf[:, b_slice], bound_min_sbuf[:, b_slice], sliding_window_lower_bound, op=nl.maximum
+                )
 
     # Calculate start and end indices for sharded input
     if nl.program_ndim() == 0:
@@ -1263,8 +1353,7 @@ def flash_attn_bwd(
     end_idx = min(start_idx + shard_size, bs * nheads_kv)
 
     for sample_idx in range(start_idx, end_idx):
-        batch_id = sample_idx // nheads_kv
-        head_id = sample_idx % nheads_kv
+        batch_id, head_id = divmod(sample_idx, nheads_kv)
 
         # Extract batch-specific bounds slice
         bound_min_sbuf_slice = None
@@ -1274,10 +1363,14 @@ def flash_attn_bwd(
             bound_min_sbuf_slice = bound_min_sbuf[:, b_slice]
             bound_max_sbuf_slice = bound_max_sbuf[:, b_slice]
 
-        dy_o_sum = ndarray((nheads_per_kv_head,), (q_seq_tile_size, q_seq_n_tiles), dtype=nl.float32, value=0.0)
+        dy_o_sum = ndarray(
+            block_dim=(nheads_per_kv_head,), tile_shape=(q_seq_tile_size, q_seq_n_tiles), dtype=nl.float32, value=0.0
+        )
 
         # Step 2.4 Prefetch exp bias for softmax
-        softmax_exp_bias = ndarray((nheads_per_kv_head,), (q_seq_tile_size, q_seq_n_tiles), mixed_dtype)
+        softmax_exp_bias = ndarray(
+            block_dim=(nheads_per_kv_head,), tile_shape=(q_seq_tile_size, q_seq_n_tiles), dtype=mixed_dtype
+        )
         for i_q_head in range(nheads_per_kv_head):
             offset_lse = batch_id * cfg.offset_lse_bs + (head_id * nheads_per_kv_head + i_q_head) * cfg.offset_lse_head
             nisa.dma_copy(
@@ -1291,29 +1384,39 @@ def flash_attn_bwd(
 
         # Double buffer K/V: prefetch next section while computing on current section.
         max_section_len = min(cfg.k_seq_section_len, seqlen_k)
-        kv_k_buf_0 = ndarray((d_head_qk_n_tiles,), (d_head_qk_tile_size, max_section_len), kernel_dtype)
-        kv_v_buf_0 = ndarray((d_head_v_n_tiles,), (d_head_v_tile_size, max_section_len), kernel_dtype)
-        kv_k_buf_1 = ndarray((d_head_qk_n_tiles,), (d_head_qk_tile_size, max_section_len), kernel_dtype)
-        kv_v_buf_1 = ndarray((d_head_v_n_tiles,), (d_head_v_tile_size, max_section_len), kernel_dtype)
+        kv_k_buf_0 = ndarray(
+            block_dim=(d_head_qk_n_tiles,), tile_shape=(d_head_qk_tile_size, max_section_len), dtype=kernel_dtype
+        )
+        kv_v_buf_0 = ndarray(
+            block_dim=(d_head_v_n_tiles,), tile_shape=(d_head_v_tile_size, max_section_len), dtype=kernel_dtype
+        )
+        kv_k_buf_1 = ndarray(
+            block_dim=(d_head_qk_n_tiles,), tile_shape=(d_head_qk_tile_size, max_section_len), dtype=kernel_dtype
+        )
+        kv_v_buf_1 = ndarray(
+            block_dim=(d_head_v_n_tiles,), tile_shape=(d_head_v_tile_size, max_section_len), dtype=kernel_dtype
+        )
 
         # Prefetch first section into buffer 0
-        kv_k_offset_base = batch_id * cfg.offset_k_bs + head_id * cfg.offset_k_head
-        kv_v_offset_base = batch_id * cfg.offset_v_bs + head_id * cfg.offset_v_head
         for i_d_head_tile in range(d_head_qk_n_tiles):
             nisa.dma_copy(
                 dst=kv_k_buf_0[i_d_head_tile],
-                src=k_ref.ap(
-                    pattern=[[seqlen_k, d_head_qk_tile_size], [1, max_section_len]],
-                    offset=kv_k_offset_base + i_d_head_tile * d_head_qk_tile_size * seqlen_k,
-                ),
+                src=k_ref[
+                    batch_id,
+                    head_id,
+                    i_d_head_tile * d_head_qk_tile_size : (i_d_head_tile + 1) * d_head_qk_tile_size,
+                    0:max_section_len,
+                ],
             )
         for i_d_head_tile in range(d_head_v_n_tiles):
             nisa.dma_copy(
                 dst=kv_v_buf_0[i_d_head_tile],
-                src=v_ref.ap(
-                    pattern=[[seqlen_k, d_head_v_tile_size], [1, max_section_len]],
-                    offset=kv_v_offset_base + i_d_head_tile * d_head_v_tile_size * seqlen_k,
-                ),
+                src=v_ref[
+                    batch_id,
+                    head_id,
+                    i_d_head_tile * d_head_v_tile_size : (i_d_head_tile + 1) * d_head_v_tile_size,
+                    0:max_section_len,
+                ],
             )
 
         # Pre-allocate transposed Q and dY buffers with block dim folded into free dim.
@@ -1354,31 +1457,39 @@ def flash_attn_bwd(
             next_k_start = k_seq_start + cfg.k_seq_section_len
             if next_k_start < seqlen_k:
                 next_section_len = min(cfg.k_seq_section_len, seqlen_k - next_k_start)
-                nxt = 1 - cur
-                next_k_buf = kv_k_bufs[nxt]
-                next_v_buf = kv_v_bufs[nxt]
+                next_buf_idx = 1 - cur
+                next_k_buf = kv_k_bufs[next_buf_idx]
+                next_v_buf = kv_v_bufs[next_buf_idx]
                 for i_d_head_tile in range(d_head_qk_n_tiles):
                     nisa.dma_copy(
                         # Slice dst to the actual transfer width: the final tail section can be
                         # shorter than the full-size buffer (max_section_len) when seqlen_k is not
                         # a multiple of k_seq_section_len, so dst must match src's element count.
                         dst=next_k_buf[i_d_head_tile][:, :next_section_len],
-                        src=k_ref.ap(
-                            pattern=[[seqlen_k, d_head_qk_tile_size], [1, next_section_len]],
-                            offset=kv_k_offset_base + i_d_head_tile * d_head_qk_tile_size * seqlen_k + next_k_start,
-                        ),
+                        src=k_ref[
+                            batch_id,
+                            head_id,
+                            i_d_head_tile * d_head_qk_tile_size : (i_d_head_tile + 1) * d_head_qk_tile_size,
+                            next_k_start : next_k_start + next_section_len,
+                        ],
                     )
                 for i_d_head_tile in range(d_head_v_n_tiles):
                     nisa.dma_copy(
                         dst=next_v_buf[i_d_head_tile][:, :next_section_len],
-                        src=v_ref.ap(
-                            pattern=[[seqlen_k, d_head_v_tile_size], [1, next_section_len]],
-                            offset=kv_v_offset_base + i_d_head_tile * d_head_v_tile_size * seqlen_k + next_k_start,
-                        ),
+                        src=v_ref[
+                            batch_id,
+                            head_id,
+                            i_d_head_tile * d_head_v_tile_size : (i_d_head_tile + 1) * d_head_v_tile_size,
+                            next_k_start : next_k_start + next_section_len,
+                        ],
                     )
 
-            dk_local_reduced = ndarray((d_head_qk_n_tiles,), (d_head_qk_tile_size, cur_k_section_len), mixed_dtype)
-            dv_local_reduced = ndarray((d_head_v_n_tiles,), (d_head_v_tile_size, cur_k_section_len), mixed_dtype)
+            dk_local_reduced = ndarray(
+                block_dim=(d_head_qk_n_tiles,), tile_shape=(d_head_qk_tile_size, cur_k_section_len), dtype=mixed_dtype
+            )
+            dv_local_reduced = ndarray(
+                block_dim=(d_head_v_n_tiles,), tile_shape=(d_head_v_tile_size, cur_k_section_len), dtype=mixed_dtype
+            )
             memset_chunk = k_seq_tile_size  # 128-element chunks for pipelined memset
             for i_d_head_tile in range(d_head_qk_n_tiles):
                 for i_chunk in range(cur_k_section_len // memset_chunk):
@@ -1393,12 +1504,61 @@ def flash_attn_bwd(
                         value=0.0,
                     )
 
+            # Blocks of this section: (Q tile group, K tile) pairs that some Q tile reaches, over all Q heads
+            n_section_blocks = 0
+            for i_q_seq_tile in range(0, q_seq_n_tiles, cfg.q_tile_group_size):
+                cur_q_tile_group_size = min(cfg.q_tile_group_size, q_seq_n_tiles - i_q_seq_tile)
+                for i_k_seq_tile in range(cur_k_seq_n_tiles):
+                    _, any_tile_required = get_required_tiles_mask(
+                        q_tile_group_size=cur_q_tile_group_size,
+                        use_causal_mask=use_causal_mask,
+                        i_q_seq_tile=i_q_seq_tile,
+                        q_seq_tile_size=q_seq_tile_size,
+                        k_seq_start=k_seq_start,
+                        i_k_seq_tile=i_k_seq_tile,
+                        k_seq_tile_size=k_seq_tile_size,
+                        sliding_window=sliding_window,
+                        cp_offset=cp_offset,
+                    )
+                    if any_tile_required:
+                        n_section_blocks += nheads_per_kv_head
+            # The memsets above zero the section's dK and dV on Vector, K tile by K tile. In a section with fewer
+            # blocks than half its K tiles they make Vector the busiest engine, so the dS^T copies stay on Scalar:
+            # with 2 blocks in 5 to 16 K tiles, that measured up to 3.3% faster than alternating them.
+            alternate_dst_copy = 2 * n_section_blocks >= cur_k_seq_n_tiles
+
             for i_q_head in range(nheads_per_kv_head):
                 q_head_offset = head_id * nheads_per_kv_head
 
                 # Setup dq tensor (initialize with zero for the first iteration, reload otherwise)
                 for i_q_seq_tile in range(0, q_seq_n_tiles, cfg.q_tile_group_size):
                     cur_q_tile_group_size = min(cfg.q_tile_group_size, q_seq_n_tiles - i_q_seq_tile)
+
+                    # Q tiles of the group that some K tile of this section reaches
+                    q_has_k = [False] * cur_q_tile_group_size
+                    for i_k_seq_tile in range(cur_k_seq_n_tiles):
+                        tile_required, _ = get_required_tiles_mask(
+                            q_tile_group_size=cur_q_tile_group_size,
+                            use_causal_mask=use_causal_mask,
+                            i_q_seq_tile=i_q_seq_tile,
+                            q_seq_tile_size=q_seq_tile_size,
+                            k_seq_start=k_seq_start,
+                            i_k_seq_tile=i_k_seq_tile,
+                            k_seq_tile_size=k_seq_tile_size,
+                            sliding_window=sliding_window,
+                            cp_offset=cp_offset,
+                        )
+                        for i_q_tile_group_size in range(cur_q_tile_group_size):
+                            q_has_k[i_q_tile_group_size] = (
+                                q_has_k[i_q_tile_group_size] or tile_required[i_q_tile_group_size]
+                            )
+                    group_has_k = any(q_has_k)
+                    if k_seq_start > 0 and not group_has_k:
+                        # No K tile of this section reaches the group, so its dQ stays as the earlier sections
+                        # wrote it: skip its reload, Q and dY loads and store. The reload otherwise waits behind
+                        # the previous section's dK/dV stores, which made 512 queries against 8704 keys slower.
+                        continue
+
                     offset_q = batch_id * cfg.offset_q_bs + (i_q_head + q_head_offset) * cfg.offset_q_head
                     offset_dy = (
                         batch_id * cfg.nheads * cfg.d_head_v * seqlen_q
@@ -1406,8 +1566,8 @@ def flash_attn_bwd(
                     )
 
                     dq_local = ndarray(
-                        (d_head_qk_n_tiles,),
-                        (d_head_qk_tile_size, q_seq_tile_size * cur_q_tile_group_size),
+                        block_dim=(d_head_qk_n_tiles,),
+                        tile_shape=(d_head_qk_tile_size, q_seq_tile_size * cur_q_tile_group_size),
                         dtype=mixed_dtype,
                         value=0.0 if k_seq_start == 0 else None,
                     )
@@ -1415,15 +1575,13 @@ def flash_attn_bwd(
                         for i_d_head_tile in range(d_head_qk_n_tiles):
                             nisa.dma_copy(
                                 dq_local[i_d_head_tile],
-                                out_dq_ref.ap(
-                                    pattern=[
-                                        [seqlen_q, d_head_qk_tile_size],
-                                        [1, q_seq_tile_size * cur_q_tile_group_size],
-                                    ],
-                                    offset=offset_q
-                                    + i_d_head_tile * d_head_qk_tile_size * seqlen_q
-                                    + i_q_seq_tile * q_seq_tile_size,
-                                ),
+                                out_dq_ref[
+                                    batch_id,
+                                    i_q_head + q_head_offset,
+                                    i_d_head_tile * d_head_qk_tile_size : (i_d_head_tile + 1) * d_head_qk_tile_size,
+                                    i_q_seq_tile * q_seq_tile_size : (i_q_seq_tile + cur_q_tile_group_size)
+                                    * q_seq_tile_size,
+                                ],
                             )
 
                     # Load and transpose q, dy
@@ -1445,52 +1603,52 @@ def flash_attn_bwd(
                         tq_start = i_d_head_tile * trans_q_stride
                         tq_end = tq_start + d_head_qk_tile_size * cur_q_tile_group_size
                         transpose_tiles(
-                            q_local[i_d_head_tile],
-                            trans_q_pinned[:, tq_start:tq_end],
-                            q_seq_tile_size,
+                            src_tensor=q_local[i_d_head_tile],
+                            dst_tensor=trans_q_pinned[:, tq_start:tq_end],
+                            src_tile_size=q_seq_tile_size,
                             engine=nisa.scalar_engine,
                         )
                     for i_d_head_tile in range(d_head_v_n_tiles):
                         tdy_start = i_d_head_tile * trans_dy_stride
                         tdy_end = tdy_start + d_head_v_tile_size * cur_q_tile_group_size
                         transpose_tiles(
-                            dy_local[i_d_head_tile],
-                            dy_trans_pinned[:, tdy_start:tdy_end],
-                            q_seq_tile_size,
+                            src_tensor=dy_local[i_d_head_tile],
+                            dst_tensor=dy_trans_pinned[:, tdy_start:tdy_end],
+                            src_tile_size=q_seq_tile_size,
                             engine=nisa.scalar_engine,
                         )
 
                     # Compute dy_o_sum for current q tiles
                     if k_seq_start == 0:
                         o_local = ndarray(
-                            (d_head_v_n_tiles,),
-                            (d_head_v_tile_size, q_seq_tile_size * cur_q_tile_group_size),
-                            kernel_dtype,
+                            block_dim=(d_head_v_n_tiles,),
+                            tile_shape=(d_head_v_tile_size, q_seq_tile_size * cur_q_tile_group_size),
+                            dtype=o_ref.dtype,
                         )  # o
                         for i_d_head_tile in range(d_head_v_n_tiles):
                             nisa.dma_copy(
                                 dst=o_local[i_d_head_tile],
-                                src=o_ref.ap(
-                                    pattern=[
-                                        [seqlen_q, d_head_v_tile_size],
-                                        [1, q_seq_tile_size * cur_q_tile_group_size],
-                                    ],
-                                    offset=offset_dy
-                                    + i_d_head_tile * d_head_v_tile_size * seqlen_q
-                                    + i_q_seq_tile * q_seq_tile_size,
-                                ),
+                                src=o_ref[
+                                    batch_id,
+                                    i_q_head + q_head_offset,
+                                    i_d_head_tile * d_head_v_tile_size : (i_d_head_tile + 1) * d_head_v_tile_size,
+                                    i_q_seq_tile * q_seq_tile_size : (i_q_seq_tile + cur_q_tile_group_size)
+                                    * q_seq_tile_size,
+                                ],
                             )
 
                         dy_o_partial = ndarray(
-                            (cur_q_tile_group_size,), (q_seq_tile_size, d_head_v_n_tiles), nl.float32
+                            block_dim=(cur_q_tile_group_size,),
+                            tile_shape=(q_seq_tile_size, d_head_v_n_tiles),
+                            dtype=nl.float32,
                         )
                         for i_d_head_tile in range(d_head_v_n_tiles):
                             tdy_start = i_d_head_tile * trans_dy_stride
                             tdy_end = tdy_start + d_head_v_tile_size * cur_q_tile_group_size
                             compute_rowsum_single_tile(
-                                o_local[i_d_head_tile],
-                                dy_trans_pinned[:, tdy_start:tdy_end],
-                                dy_o_partial,
+                                o_tile=o_local[i_d_head_tile],
+                                dy_transposed=dy_trans_pinned[:, tdy_start:tdy_end],
+                                dy_o_partial=dy_o_partial,
                                 i_d_head_tile=i_d_head_tile,
                                 q_seq_tile_size=q_seq_tile_size,
                                 d_head_v_tile_size=d_head_v_tile_size,
@@ -1506,19 +1664,44 @@ def flash_attn_bwd(
                                 axis=1,
                             )
 
+                    # dQ accumulates in PSUM across this section's K tiles and is added to dq_local once. A Q tile
+                    # that no K tile of the section reaches gets no matmul, so its columns are zeroed instead
+                    # (matmuls must not accumulate onto a memset location); a Q tile group that none reaches
+                    # skips the accumulators. Float32 inputs keep one add per K tile: their slower matmuls make
+                    # the PE the bottleneck, and the accumulators measured slower there.
+                    dq_psum_acc = None
+                    if kernel_dtype != nl.float32 and group_has_k:
+                        dq_psum_acc = []
+                        for i_d_head_tile in range(d_head_qk_n_tiles):
+                            dq_acc = nl.ndarray(
+                                (d_head_qk_tile_size, q_seq_tile_size * cur_q_tile_group_size),
+                                dtype=nl.float32,
+                                buffer=nl.psum,
+                            )
+                            for i_q_tile_group_size in range(cur_q_tile_group_size):
+                                if not q_has_k[i_q_tile_group_size]:
+                                    nisa.memset(
+                                        dq_acc[
+                                            :,
+                                            i_q_tile_group_size * q_seq_tile_size : (i_q_tile_group_size + 1)
+                                            * q_seq_tile_size,
+                                        ],
+                                        value=0.0,
+                                    )
+                            dq_psum_acc.append(dq_acc)
+
                     # Compute dq, dk, dv tiles
-                    offset_k = batch_id * cfg.offset_k_bs + head_id * cfg.offset_k_head
                     for i_k_seq_tile in range(cur_k_seq_n_tiles):
                         tile_required, any_tile_required = get_required_tiles_mask(
-                            cur_q_tile_group_size,
-                            use_causal_mask,
-                            i_q_seq_tile,
-                            q_seq_tile_size,
-                            k_seq_start,
-                            i_k_seq_tile,
-                            k_seq_tile_size,
-                            sliding_window,
-                            cp_offset,
+                            q_tile_group_size=cur_q_tile_group_size,
+                            use_causal_mask=use_causal_mask,
+                            i_q_seq_tile=i_q_seq_tile,
+                            q_seq_tile_size=q_seq_tile_size,
+                            k_seq_start=k_seq_start,
+                            i_k_seq_tile=i_k_seq_tile,
+                            k_seq_tile_size=k_seq_tile_size,
+                            sliding_window=sliding_window,
+                            cp_offset=cp_offset,
                         )
 
                         if any_tile_required:
@@ -1537,7 +1720,7 @@ def flash_attn_bwd(
                                 )
 
                             _flash_attn_bwd_core(
-                                cfg,
+                                cfg=cfg,
                                 q_local=q_local,
                                 k_local=k_local,
                                 v_local=v_local,
@@ -1559,40 +1742,50 @@ def flash_attn_bwd(
                                 bound_min_sbuf=bound_min_sbuf_slice,
                                 bound_max_sbuf=bound_max_sbuf_slice,
                                 cp_offset=cp_offset,
+                                dq_psum_acc=dq_psum_acc,
+                                alternate_dst_copy=alternate_dst_copy,
+                            )
+
+                    if dq_psum_acc is not None:
+                        for i_d_head_tile in range(d_head_qk_n_tiles):
+                            nisa.scalar_tensor_tensor(
+                                dst=dq_local[i_d_head_tile],
+                                data=dq_psum_acc[i_d_head_tile],
+                                op0=nl.multiply,
+                                operand0=cfg.softmax_scale,
+                                op1=nl.add,
+                                operand1=dq_local[i_d_head_tile],
                             )
 
                     # Write dq
                     for i_d_head_tile in range(d_head_qk_n_tiles):
                         nisa.dma_copy(
-                            out_dq_ref.ap(
-                                pattern=[[seqlen_q, d_head_qk_tile_size], [1, q_seq_tile_size * cur_q_tile_group_size]],
-                                offset=offset_q
-                                + i_d_head_tile * d_head_qk_tile_size * seqlen_q
-                                + i_q_seq_tile * q_seq_tile_size,
-                            ),
+                            out_dq_ref[
+                                batch_id,
+                                i_q_head + q_head_offset,
+                                i_d_head_tile * d_head_qk_tile_size : (i_d_head_tile + 1) * d_head_qk_tile_size,
+                                i_q_seq_tile * q_seq_tile_size : (i_q_seq_tile + cur_q_tile_group_size)
+                                * q_seq_tile_size,
+                            ],
                             dq_local[i_d_head_tile],
                         )
 
             # Write dk, dv
             for i_d_head_tile in range(d_head_qk_n_tiles):
-                offset_k = batch_id * cfg.offset_k_bs + head_id * cfg.offset_k_head
                 nisa.dma_copy(
-                    out_dk_ref.ap(
-                        pattern=[[seqlen_k, d_head_qk_tile_size], [1, cur_k_section_len]],
-                        offset=offset_k + i_d_head_tile * d_head_qk_tile_size * seqlen_k + k_seq_start,
-                    ),
+                    out_dk_ref[
+                        batch_id,
+                        head_id,
+                        i_d_head_tile * d_head_qk_tile_size : (i_d_head_tile + 1) * d_head_qk_tile_size,
+                        k_seq_start : k_seq_start + cur_k_section_len,
+                    ],
                     dk_local_reduced[i_d_head_tile],
                 )
 
             # Write dv: [bs, seqlen_k, nheads_kv, d_head_v] if transpose_dv, else [bs, nheads_kv, d_head_v, seqlen_k]
             if transpose_dv:
                 d_head_v = cfg.d_head_v
-                # out_dv_ref is [bs, seqlen_k, nheads_kv, d_head_v] flattened
-                # batch stride = seqlen_k * nheads_kv * d_head_v
-                # For a given (batch_id, head_id), each seq position is at stride nheads_kv * d_head_v
-                # Each d_head_tile starts at head_id * d_head_v + i_d_head_tile * d_head_v_tile_size
-                offset_dv_batch = batch_id * seqlen_k * nheads_kv * d_head_v
-                offset_dv_head = head_id * d_head_v
+                # out_dv_ref is [bs, seqlen_k, nheads_kv, d_head_v]
                 seq_chunk = min(nl.tile_size.pmax, cur_k_section_len)
                 n_seq_chunks = cur_k_section_len // seq_chunk
                 for i_d_head_tile in range(d_head_v_n_tiles):
@@ -1608,23 +1801,23 @@ def flash_attn_bwd(
                         nisa.tensor_copy(dst_chunk, transposed_chunk)
                         seq_offset = k_seq_start + i_seq_chunk * seq_chunk
                         nisa.dma_copy(
-                            out_dv_ref.ap(
-                                pattern=[[nheads_kv * d_head_v, seq_chunk], [1, d_head_v_tile_size]],
-                                offset=offset_dv_batch
-                                + seq_offset * nheads_kv * d_head_v
-                                + offset_dv_head
-                                + i_d_head_tile * d_head_v_tile_size,
-                            ),
+                            out_dv_ref[
+                                batch_id,
+                                seq_offset : seq_offset + seq_chunk,
+                                head_id,
+                                i_d_head_tile * d_head_v_tile_size : (i_d_head_tile + 1) * d_head_v_tile_size,
+                            ],
                             dst_chunk,
                         )
             else:
                 for i_d_head_tile in range(d_head_v_n_tiles):
-                    offset_v = batch_id * cfg.offset_v_bs + head_id * cfg.offset_v_head
                     nisa.dma_copy(
-                        out_dv_ref.ap(
-                            pattern=[[seqlen_k, d_head_v_tile_size], [1, cur_k_section_len]],
-                            offset=offset_v + i_d_head_tile * d_head_v_tile_size * seqlen_k + k_seq_start,
-                        ),
+                        out_dv_ref[
+                            batch_id,
+                            head_id,
+                            i_d_head_tile * d_head_v_tile_size : (i_d_head_tile + 1) * d_head_v_tile_size,
+                            k_seq_start : k_seq_start + cur_k_section_len,
+                        ],
                         dv_local_reduced[i_d_head_tile],
                     )
 
@@ -1683,13 +1876,13 @@ def flash_attn_bwd(
 
 def _flash_attn_bwd_core(
     cfg: AttentionBwdConfig,
-    q_local: List[nl.NkiTensor],
-    k_local: List[nl.NkiTensor],
-    v_local: List[nl.NkiTensor],
-    dy_local: List[nl.NkiTensor],
-    dk_local_reduced: List[nl.NkiTensor],
-    dv_local_reduced: List[nl.NkiTensor],
-    dq_local: List[nl.NkiTensor],
+    q_local: list[nl.NkiTensor],
+    k_local: list[nl.NkiTensor],
+    v_local: list[nl.NkiTensor],
+    dy_local: list[nl.NkiTensor],
+    dk_local_reduced: list[nl.NkiTensor],
+    dv_local_reduced: list[nl.NkiTensor],
+    dq_local: list[nl.NkiTensor],
     softmax_exp_bias: nl.NkiTensor,
     dy_o_sum: nl.NkiTensor,
     trans_q_local: nl.NkiTensor,
@@ -1698,13 +1891,15 @@ def _flash_attn_bwd_core(
     local_i_k_seq_tile: int,
     use_causal_mask: bool,
     sliding_window: int,
-    tile_required: List[bool],
+    tile_required: list[bool],
     q_tile_group_size: int = 1,
     global_k_seq_offset: int = 0,
-    range_select_bounds=None,
-    bound_min_sbuf: Optional[nl.NkiTensor] = None,
-    bound_max_sbuf: Optional[nl.NkiTensor] = None,
+    range_select_bounds: tuple[nl.NkiTensor, nl.NkiTensor] | None = None,
+    bound_min_sbuf: nl.NkiTensor | None = None,
+    bound_max_sbuf: nl.NkiTensor | None = None,
     cp_offset: int = 0,
+    dq_psum_acc: list[nl.NkiTensor] | None = None,
+    alternate_dst_copy: bool = True,
 ) -> None:
     """
     Core backward pass computation for flash attention.
@@ -1730,6 +1925,11 @@ def _flash_attn_bwd_core(
         q_tile_group_size: Number of Q tiles being processed.
         global_k_seq_offset: Global offset for K sequence position.
         cp_offset: Context parallelism offset for Q positions.
+        dq_psum_acc: PSUM dQ accumulators of the Q tile group, length d_head_qk_n_tiles, each
+            (d_head_qk_tile_size, q_seq_tile_size * q_tile_group_size). The dQ matmuls accumulate into them
+            and the caller adds them to dq_local once. None to add this call's dQ to dq_local here.
+        alternate_dst_copy: Whether the dS^T PSUM -> SBUF copies alternate between the Vector and Scalar
+            engines (not for float32 inputs). False keeps them all on Scalar.
     """
     q_seq_tile_size = cfg.q_seq_tile_size
     k_seq_tile_size = cfg.k_seq_tile_size
@@ -1744,19 +1944,21 @@ def _flash_attn_bwd_core(
     trans_dy_stride = d_head_v_tile_size * cfg.q_tile_group_size
 
     # Step 2. Recompute (softmax(Q^T@K))
-    softmax_y = ndarray((q_tile_group_size,), (q_seq_tile_size, k_seq_tile_size), kernel_dtype)
+    softmax_y = ndarray(
+        block_dim=(q_tile_group_size,), tile_shape=(q_seq_tile_size, k_seq_tile_size), dtype=cfg.mixed_dtype
+    )
     recompute_qk_softmax(
-        cfg,
-        q_local,
-        k_local,
-        softmax_exp_bias,
-        softmax_y,
-        use_causal_mask,
-        sliding_window,
-        tile_required,
-        q_tile_group_size,
-        local_i_q_seq_tile,
-        local_i_k_seq_tile,
+        cfg=cfg,
+        q_local=q_local,
+        k_local=k_local,
+        softmax_exp_bias=softmax_exp_bias,
+        softmax_y=softmax_y,
+        use_causal_mask=use_causal_mask,
+        sliding_window=sliding_window,
+        tile_required=tile_required,
+        q_tile_group_size=q_tile_group_size,
+        local_i_q_seq_tile=local_i_q_seq_tile,
+        local_i_k_seq_tile=local_i_k_seq_tile,
         global_k_seq_offset=global_k_seq_offset,
         range_select_bounds=range_select_bounds,
         bound_min_sbuf=bound_min_sbuf,
@@ -1764,9 +1966,59 @@ def _flash_attn_bwd_core(
         cp_offset=cp_offset,
     )
 
+    if cfg.mixed_dtype == kernel_dtype:
+        softmax_y_mm = softmax_y
+    else:
+        softmax_y_mm = ndarray(
+            block_dim=(q_tile_group_size,), tile_shape=(q_seq_tile_size, k_seq_tile_size), dtype=kernel_dtype
+        )
+        for i_q_tile_group_size in range(q_tile_group_size):
+            if not tile_required[i_q_tile_group_size]:
+                continue
+            # Alternate the cast between the Vector and Scalar engines to balance their load
+            if i_q_tile_group_size % 2 == 1:
+                nisa.tensor_copy(
+                    softmax_y_mm[i_q_tile_group_size],
+                    softmax_y[i_q_tile_group_size],
+                    engine=nisa.scalar_engine,
+                )
+            else:
+                nisa.tensor_copy(softmax_y_mm[i_q_tile_group_size], softmax_y[i_q_tile_group_size])
+
+    # Step 3.1: Calculate dV, with matmul(stationary=dy, moving=softmax) where y=softmax@V
+    for i_d_head_tile in range(d_head_v_n_tiles):
+        dv_psum = nl.ndarray((d_head_v_tile_size, k_seq_tile_size), dtype=nl.float32, buffer=nl.psum)
+        tdy_base = i_d_head_tile * trans_dy_stride
+        for i_q_tile_group_size in range(q_tile_group_size):
+            if not tile_required[i_q_tile_group_size]:
+                continue
+
+            nisa.nc_matmul(
+                stationary=trans_dy[
+                    :,
+                    tdy_base + i_q_tile_group_size * d_head_v_tile_size : tdy_base
+                    + (i_q_tile_group_size + 1) * d_head_v_tile_size,
+                ],
+                moving=softmax_y_mm[i_q_tile_group_size][:, :],
+                dst=dv_psum,
+            )
+
+        nisa.tensor_tensor(
+            dv_local_reduced[i_d_head_tile][
+                :, local_i_k_seq_tile * k_seq_tile_size : (local_i_k_seq_tile + 1) * k_seq_tile_size
+            ],
+            data1=dv_local_reduced[i_d_head_tile][
+                :, local_i_k_seq_tile * k_seq_tile_size : (local_i_k_seq_tile + 1) * k_seq_tile_size
+            ],
+            data2=dv_psum,
+            op=nl.add,
+        )
+
     # Step 4: Calculate the softmax backward gradients dL/dx, where y=softmax(x).
     # Computes: dL/dx = y * (dL/dy - rowsum(dO_O)), where y = softmax(x)
-    softmax_dx_local = ndarray((q_tile_group_size,), (q_seq_tile_size, k_seq_tile_size), kernel_dtype)
+    softmax_dx_local = ndarray(
+        block_dim=(q_tile_group_size,), tile_shape=(q_seq_tile_size, k_seq_tile_size), dtype=kernel_dtype
+    )
     compute_softmax_backward_dx(
         cfg=cfg,
         dy_local=dy_local,
@@ -1780,23 +2032,26 @@ def _flash_attn_bwd_core(
 
     # Step 5.2 Calculate dQ
     transposed_k_local = ndarray(
-        (d_head_qk_n_tiles,),
-        (k_seq_tile_size_backward, d_head_qk_tile_size * k_seq_fwd_bwd_tile_multiplier),
-        k_local[0].dtype,
+        block_dim=(d_head_qk_n_tiles,),
+        tile_shape=(k_seq_tile_size_backward, d_head_qk_tile_size * k_seq_fwd_bwd_tile_multiplier),
+        dtype=k_local[0].dtype,
     )
     for i_d_head_tile in range(d_head_qk_n_tiles):
         transpose_tiles(
-            k_local[i_d_head_tile],
-            transposed_k_local[i_d_head_tile],
-            k_seq_tile_size_backward,
+            src_tensor=k_local[i_d_head_tile],
+            dst_tensor=transposed_k_local[i_d_head_tile],
+            src_tile_size=k_seq_tile_size_backward,
             engine=nisa.scalar_engine,
         )
 
     transposed_softmax_dx_local = ndarray(
-        (k_seq_fwd_bwd_tile_multiplier,),
-        (k_seq_tile_size_backward, q_seq_tile_size * q_tile_group_size),
-        softmax_dx_local[0].dtype,
+        block_dim=(k_seq_fwd_bwd_tile_multiplier,),
+        tile_shape=(k_seq_tile_size_backward, q_seq_tile_size * q_tile_group_size),
+        dtype=softmax_dx_local[0].dtype,
     )
+    # Float32 inputs keep these copies on Scalar: their blocks are PE-bound, and alternating them measured between
+    # 2.4% faster and 1.1% slower across float32 shapes, with no shape rule that avoided every slowdown.
+    dst_copy_alternates = alternate_dst_copy and kernel_dtype != nl.float32
     for i_k_seq_tile_backward in range(k_seq_fwd_bwd_tile_multiplier):
         transposed_softmax_dx_local_psum = nl.ndarray(
             (k_seq_tile_size_backward, q_seq_tile_size * q_tile_group_size),
@@ -1818,22 +2073,27 @@ def _flash_attn_bwd_core(
                 ],
             )
 
+        # Alternate the PSUM -> SBUF copy between the Vector and Scalar engines to balance their load
+        on_vector = dst_copy_alternates and i_k_seq_tile_backward % 2 == 0
         nisa.tensor_copy(
             transposed_softmax_dx_local[i_k_seq_tile_backward],
             transposed_softmax_dx_local_psum,
-            engine=nisa.scalar_engine,
+            engine=nisa.vector_engine if on_vector else nisa.scalar_engine,
         )
 
     any_tile_skipped = False
-    for i in range(q_tile_group_size):
-        if not tile_required[i]:
+    for i_q_tile_in_group in range(q_tile_group_size):
+        if not tile_required[i_q_tile_in_group]:
             any_tile_skipped = True
     for i_d_head_tile in range(d_head_qk_n_tiles):
-        dq_psum = nl.ndarray(
-            (d_head_qk_tile_size, q_seq_tile_size * q_tile_group_size), dtype=nl.float32, buffer=nl.psum
-        )
-        if any_tile_skipped:
-            nisa.memset(dq_psum, value=0.0)
+        if dq_psum_acc is not None:
+            dq_psum = dq_psum_acc[i_d_head_tile]
+        else:
+            dq_psum = nl.ndarray(
+                (d_head_qk_tile_size, q_seq_tile_size * q_tile_group_size), dtype=nl.float32, buffer=nl.psum
+            )
+            if any_tile_skipped:
+                nisa.memset(dq_psum, value=0.0)
         for i_k_seq_tile_backward in range(k_seq_fwd_bwd_tile_multiplier):
             for i_q_tile_group_size in range(q_tile_group_size):
                 if not tile_required[i_q_tile_group_size]:
@@ -1850,43 +2110,15 @@ def _flash_attn_bwd_core(
                     dst=dq_psum[:, i_q_tile_group_size * q_seq_tile_size : (i_q_tile_group_size + 1) * q_seq_tile_size],
                 )
 
-        nisa.scalar_tensor_tensor(
-            dst=dq_local[i_d_head_tile],
-            data=dq_psum,
-            op0=nl.multiply,
-            operand0=cfg.softmax_scale,
-            op1=nl.add,
-            operand1=dq_local[i_d_head_tile],
-        )
-
-    # Step 3.1: Calculate dV, with matmul(stationary=dy, moving=softmax) where y=softmax@V
-    for i_d_head_tile in range(d_head_v_n_tiles):
-        dv_psum = nl.ndarray((d_head_v_tile_size, k_seq_tile_size), dtype=nl.float32, buffer=nl.psum)
-        tdy_base = i_d_head_tile * trans_dy_stride
-        for i_q_tile_group_size in range(q_tile_group_size):
-            if not tile_required[i_q_tile_group_size]:
-                continue
-
-            nisa.nc_matmul(
-                stationary=trans_dy[
-                    :,
-                    tdy_base + i_q_tile_group_size * d_head_v_tile_size : tdy_base
-                    + (i_q_tile_group_size + 1) * d_head_v_tile_size,
-                ],
-                moving=softmax_y[i_q_tile_group_size][:, :],
-                dst=dv_psum,
+        if dq_psum_acc is None:
+            nisa.scalar_tensor_tensor(
+                dst=dq_local[i_d_head_tile],
+                data=dq_psum,
+                op0=nl.multiply,
+                operand0=cfg.softmax_scale,
+                op1=nl.add,
+                operand1=dq_local[i_d_head_tile],
             )
-
-        nisa.tensor_tensor(
-            dv_local_reduced[i_d_head_tile][
-                :, local_i_k_seq_tile * k_seq_tile_size : (local_i_k_seq_tile + 1) * k_seq_tile_size
-            ],
-            data1=dv_local_reduced[i_d_head_tile][
-                :, local_i_k_seq_tile * k_seq_tile_size : (local_i_k_seq_tile + 1) * k_seq_tile_size
-            ],
-            data2=dv_psum,
-            op=nl.add,
-        )
 
     # Step 5.1 Calculate dK, with matmul(stationary=Q, moving=softmax_dx)
     # Post-multiply by softmax_scale since Q is loaded unscaled

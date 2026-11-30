@@ -20,12 +20,12 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.core.topk.rotational_topk import (
+from nkilib.core.topk.rotational_topk import (
     create_rotational_topk_config,
     create_topk_config,
     rotational_topk,
 )
-from nkilib_src.nkilib.core.topk.rotational_topk_torch import rotational_topk_torch_ref
+from nkilib.core.topk.rotational_topk_torch import rotational_topk_torch_ref
 from typing_extensions import override
 
 try:
@@ -131,13 +131,17 @@ def filter_topk_combinations(batch, seqlen, vocab, K, lnc_degree):
 @final
 class TestTopKKernel:
     @staticmethod
-    def generate_inputs(batch: int, seqlen: int, vocab: int, k: int, dtype, sorted: bool = True):
-        """Generate input tensors for topk test."""
+    def generate_inputs(batch: int, seqlen: int, vocab: int, k: int, dtype, sorted: bool = True, ties: bool = False):
+        """Generate input tensors for topk test. With ``ties``, the values are integers in [-8, 8), so each value
+        appears about vocab / 16 times per row and the top k values hold exact ties."""
         # set seed so that inputs to kernel match
         np.random.seed(seed=42)
         np_dtype = _get_np_dtype(dtype)
         BxS = batch * seqlen
-        inp = np.random.randn(BxS, vocab).astype(np_dtype)
+        if ties:
+            inp = np.random.randint(-8, 8, size=(BxS, vocab)).astype(np_dtype)
+        else:
+            inp = np.random.randn(BxS, vocab).astype(np_dtype)
         return {"inp": inp, "k": k, "sorted": sorted, "batch": batch, "seqlen": seqlen, "vocab": vocab, "dtype": dtype}
 
     @staticmethod
@@ -145,8 +149,8 @@ class TestTopKKernel:
         """Define output tensor shapes for validation.
 
         Note:
-            topk_indices are included but not validated for exact match due to
-            tie-breaking. Validation passes if topk_values are correct.
+            topk_indices are not compared with the golden indices, since PyTorch and
+            NKI may break ties differently; they are checked against the input instead.
         """
         inp = kernel_input.get("inp", kernel_input.get("inp.must_alias_input"))
         config = kernel_input["config"]
@@ -171,19 +175,20 @@ class TestTopKKernel:
         k: int,
         dtype,
         sorted: bool = True,
+        ties: bool = False,
     ):
         """Run a single topk test case.
 
         Note:
-            Only topk_values are validated. Indices are implicitly correct: if the
-            kernel returns correct top-k values, the indices must point to those
-            values in the input. This handles tie-breaking where PyTorch and NKI
-            may return different valid indices for equal values.
+            topk_values must match the golden values. Per row, topk_indices must be
+            distinct, below vocab, and each hold exactly the value returned beside it.
+            Which of several equal values an index points to is not checked, since
+            PyTorch and NKI may break ties differently.
         """
         """Run topk test using UnitTestFramework."""
 
         def input_generator(test_config, input_tensor_def=None):
-            inputs = self.generate_inputs(batch, seqlen, vocab, k, dtype, sorted)
+            inputs = self.generate_inputs(batch, seqlen, vocab, k, dtype, sorted, ties)
 
             # Build config outside kernel — no nl API calls needed
             inp_3d = inputs["inp"].reshape((batch, seqlen, vocab))
@@ -209,6 +214,9 @@ class TestTopKKernel:
         def topk_comparator(golden_dict, output_tensors):
             input_tensor = inputs.get("inp", inputs.get("inp.must_alias_input"))
             golden_values = golden_dict["topk_values"]
+            # ValuesValidator runs first (the order of the dict returned below) and keeps the values it read, so that
+            # IndicesValidator can check each index against the value returned beside it.
+            kernel_values: dict[str, npt.NDArray[Any]] = {}
 
             class ValuesValidator(CustomValidator):
                 @override
@@ -216,6 +224,7 @@ class TestTopKKernel:
                     BxS, _ = input_tensor.shape
                     k = inputs["config"].topk_config.k
                     output = np.frombuffer(inference_output, dtype=input_tensor.dtype).reshape(BxS, k)
+                    kernel_values["topk_values"] = output
                     self._print_with_log("Results for topk_values:")
                     values_correct = maxAllClose(
                         np.sort(output, axis=-1),
@@ -245,10 +254,31 @@ class TestTopKKernel:
             class IndicesValidator(CustomValidator):
                 @override
                 def validate(self, inference_output: npt.NDArray[Any]):
-                    BxS, _ = input_tensor.shape
+                    BxS, vocab_size = input_tensor.shape
                     k = inputs["config"].topk_config.k
                     output = np.frombuffer(inference_output, dtype=np.uint32).reshape(BxS, k)
+                    # Per row: distinct indices below vocab, each holding exactly the value returned beside it. The
+                    # allclose check below alone passes a repeated index among equal values, or an index of a close
+                    # but different value.
+                    out_of_range = int(np.sum(output >= vocab_size))
+                    if out_of_range > 0:
+                        self._print_with_log(f"FAIL: {out_of_range} indices >= vocab {vocab_size}")
+                        return False
+                    sorted_output = np.sort(output, axis=-1)
+                    rows_with_repeats = np.flatnonzero(np.any(sorted_output[:, 1:] == sorted_output[:, :-1], axis=-1))
+                    if rows_with_repeats.size > 0:
+                        self._print_with_log(
+                            f"FAIL: repeated indices in {rows_with_repeats.size} rows, first row {rows_with_repeats[0]}"
+                        )
+                        return False
                     val = np.take_along_axis(input_tensor, output.astype(np.uint64), axis=-1)
+                    assert "topk_values" in kernel_values, "topk_values must be validated before topk_indices"
+                    mismatches = int(np.sum(val != kernel_values["topk_values"]))
+                    if mismatches > 0:
+                        self._print_with_log(
+                            f"FAIL: {mismatches} returned values differ from the input at their indices"
+                        )
+                        return False
                     self._print_with_log("Results for topk_indices:")
                     return maxAllClose(
                         np.sort(golden_values, axis=-1),
@@ -292,14 +322,22 @@ class TestTopKKernel:
     _ABBREVS = {"lnc_degree": "lnc", "batch": "b", "seqlen": "s", "vocab_size": "v", "K": "K", "dtype": "dt"}
 
     large_batch_perms  = [
-            pytest.param(2, 150, 1, 1000, 50, nl.float32, marks=pytest.mark.fast),
+            [2, 150, 1, 1000, 50, nl.float32],
             [2, 200, 1, 2000, 64, nl.float32],
             [2, 1024, 1, 5000, 128, nl.float32],
         ]
 
     topk_unit_perms = [
         # Llama 3 76B before global gather
-        pytest.param(2, 8, 5, 4058, 256, nl.float32, marks=pytest.mark.fast),
+        pytest.param(2, 8, 5, 4058, 256, nl.float32, marks=[
+            pytest.mark.fast,
+            pytest.mark.keep_fast(
+                reason=(
+                    "only fast row whose sorted PE-unfold width exceeds K: "
+                    "6 stages x 48 = 288 candidates sorted down to 256"
+                )
+            ),
+        ]),
         [2, 5, 5, 4058, 256, nl.float32],
 
         # Llama 3 76B after global gather
@@ -339,6 +377,7 @@ class TestTopKKernel:
         [2, 1, 1, 3168, 8, nl.float32],
         [2, 1, 1, 3168, 64, nl.float32],
         [2, 1, 1, 3168, 192, nl.float32],
+        [2, 1, 1, 3168, 512, nl.float32],
 
         # K generalization hard
         pytest.param(2, 1, 1, 3168, 1, nl.float32, marks=pytest.mark.fast),
@@ -349,12 +388,17 @@ class TestTopKKernel:
         # Mixed tests
         [1, 1, 7, 3999, 256, nl.float32],
         [1, 1, 63, 3999, 20, nl.float32],
-        pytest.param(2, 1, 127, 3999, 256, nl.float32, marks=pytest.mark.fast),
+        pytest.param(2, 1, 127, 3999, 256, nl.float32, marks=[
+            pytest.mark.fast,
+            pytest.mark.keep_fast(
+                reason="only fast row whose LNC2 core 1 compiles a partial BxS tile in the sorted PE-unfold epilogue"
+            ),
+        ]),
         [2, 1, 127, 3999, 1, nl.float32],
         [1, 1, 127, 3999, 20, nl.float32],
 
         # bfloat16 tests
-        [2, 1, 1, 3168, 256, nl.bfloat16],
+        pytest.param(2, 1, 1, 3168, 256, nl.bfloat16, marks=pytest.mark.fast),
         [2, 8, 5, 4058, 256, nl.bfloat16],
         [2, 1, 1, 16000, 256, nl.bfloat16],
         [2, 32, 1, 3168, 256, nl.bfloat16],
@@ -454,6 +498,40 @@ class TestTopKKernel:
             k=K,
             dtype=dtype,
             sorted=False,
+        )
+
+    # Small-integer inputs: each value appears about 200 times per row, so the top k values hold exact ties and the
+    # tie-break decides which of the equal values come back. At B 3 one core sorts two rows with sort() and the other
+    # sorts one row with _rank_sort; k 512 gives _rank_sort its largest case, 4 slots of 128 candidates.
+    topk_ties_perms = [
+        [2, 3, 1, 3168, 256, nl.float32],
+        [2, 1, 1, 3168, 512, nl.bfloat16],
+    ]
+
+    @pytest_parametrize(topk_unit_params, topk_ties_perms, abbrevs=_ABBREVS)
+    def test_topk_ties(
+        self,
+        test_manager: Orchestrator,
+        collector: MetricsCollector,
+        platform_target: Platforms,
+        lnc_degree,
+        batch,
+        seqlen,
+        vocab_size,
+        K,
+        dtype,
+    ):
+        """Sorted top-k of inputs with exact ties among the top values."""
+        self.run_topk_test(
+            test_manager=test_manager,
+            platform_target=platform_target,
+            lnc_degree=lnc_degree,
+            batch=batch,
+            seqlen=seqlen,
+            vocab=vocab_size,
+            k=K,
+            dtype=dtype,
+            ties=True,
         )
 
     # Trivial k == vocab_size fast-return path: the kernel returns the input unchanged

@@ -73,6 +73,7 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
+from ...core.utils.dma_names import dma_name, inst_name
 from ...core.utils.kernel_assert import kernel_assert
 
 
@@ -193,6 +194,6 @@ def gpt_oss_mxfp4_decode_layer(
     # and scatter the new K/V into k_cache/v_cache at slot_mapping.
     layer_output = nl.ndarray((T, H), dtype=dtype, buffer=nl.shared_hbm)
     zeros_sb = nl.ndarray((T, H), dtype=dtype, buffer=nl.sbuf)
-    nisa.memset(dst=zeros_sb, value=0)
-    nisa.dma_copy(dst=layer_output, src=zeros_sb)
+    nisa.memset(dst=zeros_sb, value=0, name=inst_name("layer_output_zeros_memset"))
+    nisa.dma_copy(dst=layer_output, src=zeros_sb, name=dma_name("layer_output_zeros_store"))
     return layer_output

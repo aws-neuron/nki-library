@@ -25,8 +25,8 @@ class MXFP8MOECheckpointConfig(nl.NKIObject):
 
     ``save_gate_up_proj_act`` controls whether the forward saves
     gate_up_proj_act_checkpoint_T: when disabled the checkpoint is not computed/
-    stored/allocated/returned (the backward recomputes it). The gate/up checkpoint
-    is required by the current backward, so it defaults to saved.
+    stored/allocated/returned. The current backward requires the gate/up checkpoint
+    (it cannot yet recompute the gate and up activations), so it defaults to saved.
 
     The checkpoint is always stored token-major as ``[N, 2, B, I_TP]``. The
     scaled-intermediate checkpoint is not emitted because the backward does not

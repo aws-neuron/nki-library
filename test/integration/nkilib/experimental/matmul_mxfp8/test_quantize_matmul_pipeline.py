@@ -34,21 +34,22 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_generic_kernel
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import (
+from nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_generic_kernel
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import (
     quantize_lhs_matmul_pipeline_torch_ref,
     quantize_rhs_matmul_pipeline_torch_ref,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._common_utils import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils._common_utils import (
     create_and_set_active_sbm,
     get_active_sbm,
     with_active_sbm,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._quantize_mxfp8_utils import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils._quantize_mxfp8_utils import (
     QUANT_SCHEME_1X32,
     QUANT_SCHEME_WRAPX,
 )
-from nkilib_src.nkilib.experimental.quantize_mxfp8.quantize_mxfp8 import (
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import TensorOrientation
+from nkilib.experimental.quantize_mxfp8.quantize_mxfp8 import (
     quantize_block_mxfp8_kernel,
 )
 from typing_extensions import override
@@ -267,6 +268,124 @@ def quantize_matmul_fast_dgt_bf16_pipeline_torch_ref(
     return quantize_rhs_matmul_pipeline_torch_ref(matmul_utils.swizzle_tensor(lhs_f_by_k.T), rhs_f_by_k, **kwargs)
 
 
+@nki.jit
+@with_active_sbm
+def quantize_logical_matmul_pipeline_kernel(
+    lhs_src,
+    rhs_src,
+    quantize_lhs: bool,
+    src_k_by_f: bool,
+    return_fp8_dtype: str,
+    run_with_lnc2: bool,
+    TILES_IN_BLOCK_M: int,
+    TILES_IN_BLOCK_N: int,
+    TILES_IN_BLOCK_K: int,
+    TILES_IN_LOAD_M: int,
+    TILES_IN_LOAD_N: int,
+    lhs_matmul_tile_shape_logical: tuple,
+    rhs_matmul_tile_shape_logical: tuple,
+    block_loop_order: str,
+    tile_loop_order: str,
+    output_dtype,
+    float8_dtype: str,
+    use_scale_packing: bool,
+    spill_reload: bool,
+    quant_scheme: str,
+):
+    """Quantize one operand to the logical layout and feed it to the matmul unswizzled.
+
+    The quantized operand's source is F-by-K ([M, K] / [N, K]) or, with src_k_by_f, K-by-F
+    ([K, M] / [K, N]); its logical data keeps that shape. The other operand is swizzled BF16.
+    """
+    if get_active_sbm() is None:
+        create_and_set_active_sbm()
+    sbm = get_active_sbm()
+    sbm.open_scope("TEST QUANT LOGICAL + MM")
+
+    orientation = TensorOrientation.K_BY_F if src_k_by_f else TensorOrientation.F_BY_K
+    quantized_src = lhs_src if quantize_lhs else rhs_src
+    scales_hbm, data_hbm = quantize_block_mxfp8_kernel(
+        quantized_src,
+        return_fp8_dtype,
+        run_with_lnc2,
+        quant_scheme,
+        src_orientation=orientation,
+        logical_layout=True,
+    )
+    if quantize_lhs:
+        operands = {
+            "lhs": data_hbm,
+            "lhs_scales": scales_hbm,
+            "lhs_orientation": orientation,
+            "rhs": rhs_src,
+        }
+    else:
+        operands = {
+            "lhs": lhs_src,
+            "rhs": data_hbm,
+            "rhs_scales": scales_hbm,
+            "rhs_orientation": orientation,
+        }
+
+    output = matmul_mxfp8_generic_kernel.matmul_mxfp8(
+        **operands,
+        TILES_IN_BLOCK_M=TILES_IN_BLOCK_M,
+        TILES_IN_BLOCK_N=TILES_IN_BLOCK_N,
+        TILES_IN_BLOCK_K=TILES_IN_BLOCK_K,
+        TILES_IN_LOAD_M=TILES_IN_LOAD_M,
+        TILES_IN_LOAD_N=TILES_IN_LOAD_N,
+        lhs_matmul_tile_shape_logical=lhs_matmul_tile_shape_logical,
+        rhs_matmul_tile_shape_logical=rhs_matmul_tile_shape_logical,
+        block_loop_order=block_loop_order,
+        tile_loop_order=tile_loop_order,
+        float8_dtype=float8_dtype,
+        output_dtype=output_dtype,
+        run_with_lnc2=run_with_lnc2,
+        use_scale_packing=use_scale_packing,
+        spill_reload=spill_reload,
+        quant_scheme=quant_scheme,
+    )
+
+    sbm.close_scope()
+    return output
+
+
+def quantize_logical_matmul_pipeline_torch_ref(
+    lhs_src,
+    rhs_src,
+    quantize_lhs,
+    src_k_by_f,
+    return_fp8_dtype,
+    run_with_lnc2,
+    TILES_IN_BLOCK_M,
+    TILES_IN_BLOCK_N,
+    TILES_IN_BLOCK_K,
+    TILES_IN_LOAD_M,
+    TILES_IN_LOAD_N,
+    lhs_matmul_tile_shape_logical,
+    rhs_matmul_tile_shape_logical,
+    block_loop_order,
+    tile_loop_order,
+    output_dtype,
+    float8_dtype,
+    use_scale_packing,
+    spill_reload,
+    quant_scheme,
+):
+    """Golden: the logical layout holds the same quantized values as the swizzled 1x32 pipeline."""
+    kwargs = {
+        "return_fp8_dtype": return_fp8_dtype,
+        "output_dtype": output_dtype,
+        "float8_dtype": float8_dtype,
+        "quant_scheme": quant_scheme,
+    }
+    if quantize_lhs:
+        lhs_bf16 = lhs_src.T if src_k_by_f else lhs_src
+        return quantize_lhs_matmul_pipeline_torch_ref(np.ascontiguousarray(lhs_bf16), rhs_src, **kwargs)
+    rhs_bf16 = rhs_src.T if src_k_by_f else rhs_src
+    return quantize_rhs_matmul_pipeline_torch_ref(lhs_src, np.ascontiguousarray(rhs_bf16), **kwargs)
+
+
 # ============================================================================
 # Input construction helpers
 # ============================================================================
@@ -375,10 +494,22 @@ _MEDIUM_SHAPES = [
 
 _LARGE_SHAPES = [(1024, 3072, 3072)]
 
+# Qwen3-32B TP4, micro-batch 2 x 4096 tokens: the weight GEMMs as (M, K, N), fprop then dgrad
+# (the dgrad of gate/up is the down fprop shape and vice versa).
+_QWEN3_32B_TP4_WEIGHT_GEMMS = [
+    (8192, 5120, 2560),  # qkv fprop
+    (8192, 2048, 5120),  # o_proj fprop
+    (8192, 5120, 6400),  # gate/up fprop, down dgrad
+    (8192, 6400, 5120),  # down fprop, gate/up dgrad
+    (8192, 2560, 5120),  # qkv dgrad
+    (8192, 5120, 2048),  # o_proj dgrad
+]
+_QWEN3_32B_TP4_WEIGHT_GEMM_IDS = ["qkv", "o_proj", "gate_up", "down", "qkv_dgrad", "o_proj_dgrad"]
+
 # K aligned to MX_PARTITION_SIZE (32) but not to L_TILE_K (512), so the quantize kernel emits a
 # 256 / 128 / sub-128 remainder decomposition. The comment gives that decomposition.
 _K_DIV_32_SHAPES = [
-    pytest.param(512, 544, 512, marks=pytest.mark.fast),  # 512 + 32
+    (512, 544, 512),  # 512 + 32
     (512, 640, 512),  # 512 + 128
     (1024, 1696, 512),  # 3x512 + 128 + 32
     (512, 2016, 1024),  # 3x512 + 256 + 128 + 96
@@ -401,6 +532,12 @@ unswizzled one. Getting it wrong is not a subtle numerical drift: it silently co
 K and the result is ~100% off.
 
 1x32 is immune, since k = 4 * row + p holds regardless of tiling."""
+
+
+def _mark_fast_shapes(shapes, fast_shapes, fast_mark=pytest.mark.fast):
+    """Wrap the (M, K, N) entries of shapes that are in fast_shapes with fast_mark."""
+    return [pytest.param(*shape, marks=fast_mark) if shape in fast_shapes else shape for shape in shapes]
+
 
 # ============================================================================
 # Test class
@@ -436,6 +573,7 @@ class TestQuantizeMatmulPipeline:
         spill_reload: bool = False,
         quant_scheme: str = QUANT_SCHEME_WRAPX,
         bf16_fast_dgt: bool = False,
+        logical_k_by_f=None,
     ):
         """Execute the combined quantize->matmul pipeline and validate.
 
@@ -485,6 +623,25 @@ class TestQuantizeMatmulPipeline:
             }
             pipeline_kernel = quantize_matmul_fast_dgt_bf16_pipeline_kernel
             torch_ref = quantize_matmul_fast_dgt_bf16_pipeline_torch_ref
+        if logical_k_by_f is not None:
+            # The quantized operand goes through the logical layout; logical_k_by_f picks its source orientation.
+            if quantize_lhs:
+                lhs_src, rhs_src = np.asarray(kernel_input.pop("lhs_bf16")), kernel_input.pop("rhs_sw")
+                if logical_k_by_f:
+                    lhs_src = np.ascontiguousarray(lhs_src.T)
+            else:
+                lhs_src, rhs_src = kernel_input.pop("lhs_sw"), np.asarray(kernel_input.pop("rhs_bf16"))
+                if logical_k_by_f:
+                    rhs_src = np.ascontiguousarray(rhs_src.T)
+            kernel_input = {
+                "lhs_src": lhs_src,
+                "rhs_src": rhs_src,
+                "quantize_lhs": quantize_lhs,
+                "src_k_by_f": logical_k_by_f,
+                **kernel_input,
+            }
+            pipeline_kernel = quantize_logical_matmul_pipeline_kernel
+            torch_ref = quantize_logical_matmul_pipeline_torch_ref
 
         def _mxfp8_comparator(golden_dict, output_tensors):
             """Wrap torch ref golden with MXFP8 check_correctness validation."""
@@ -526,8 +683,14 @@ class TestQuantizeMatmulPipeline:
     # Case 1: LHS pre-quantized, RHS BF16 → quantize RHS → matmul
     #         (with and without scale packing)
     # ------------------------------------------------------------------
-    @pytest.mark.fast
-    @pytest.mark.parametrize("M,K,N", _SMALL_SHAPES + [_MEDIUM_SHAPES[0]] + _LARGE_SHAPES)
+    @pytest.mark.parametrize(
+        "M,K,N",
+        _mark_fast_shapes(
+            _SMALL_SHAPES + [_MEDIUM_SHAPES[0]] + _LARGE_SHAPES,
+            {(1024, 3072, 3072)},
+            pytest.mark.fast(cases=[{"spill_reload": True}]),
+        ),
+    )
     @pytest.mark.parametrize("use_scale_packing", [True, False], ids=["packed", "unpacked"])
     @pytest.mark.parametrize("spill_reload", [True, False])
     def test_lhs_prequantized_rhs_bf16(self, test_manager, platform_target, M, K, N, use_scale_packing, spill_reload):
@@ -568,8 +731,14 @@ class TestQuantizeMatmulPipeline:
     # ------------------------------------------------------------------
     # Case 3: the same two directions under the 1x32 layout
     # ------------------------------------------------------------------
-    @pytest.mark.fast
-    @pytest.mark.parametrize("M,K,N", _SMALL_SHAPES + [_MEDIUM_SHAPES[0]] + _LARGE_SHAPES)
+    @pytest.mark.parametrize(
+        "M,K,N",
+        _mark_fast_shapes(
+            _SMALL_SHAPES + [_MEDIUM_SHAPES[0]] + _LARGE_SHAPES,
+            {(1024, 3072, 3072)},
+            pytest.mark.fast(cases=[{"quantize_lhs": True, "use_scale_packing": False}]),
+        ),
+    )
     @pytest.mark.parametrize("use_scale_packing", [True, False], ids=["packed", "unpacked"])
     @pytest.mark.parametrize("quantize_lhs", [True, False], ids=["quant_lhs", "quant_rhs"])
     def test_1x32_pipeline(self, test_manager, platform_target, M, K, N, use_scale_packing, quantize_lhs):
@@ -640,7 +809,8 @@ class TestQuantizeMatmulPipeline:
     # ------------------------------------------------------------------
     @pytest.mark.parametrize(
         "M,K,N",
-        [pytest.param(128, 672, 512, marks=pytest.mark.fast)] + _K_DIV_32_SHAPES,  # 512 + 128 + 32
+        [pytest.param(128, 672, 512, marks=pytest.mark.fast)]  # 512 + 128 + 32
+        + _mark_fast_shapes(_K_DIV_32_SHAPES, {(512, 544, 512)}),
     )
     @pytest.mark.parametrize("quantize_lhs", [True, False], ids=["quant_lhs", "quant_rhs"])
     @pytest.mark.platforms(exclude=[common_dataclasses.Platforms.TRN3_A0, common_dataclasses.Platforms.TRN3_PDS_A0])
@@ -662,4 +832,80 @@ class TestQuantizeMatmulPipeline:
             use_scale_packing=False,
             quant_scheme=QUANT_SCHEME_WRAPX,
             bf16_fast_dgt=True,
+        )
+
+    # ------------------------------------------------------------------
+    # Case 7: 1x32 through the logical layout (data shaped like the operand)
+    # ------------------------------------------------------------------
+    @pytest.mark.parametrize(
+        "M,K,N",
+        [
+            pytest.param(
+                512,
+                512,
+                512,
+                marks=[
+                    pytest.mark.fast(cases=[{"use_scale_packing": False}]),
+                    pytest.mark.keep_fast(
+                        reason="only fast rows passing a K-by-F logical-layout LHS or RHS with explicit K_BY_F "
+                        "and the default swizzled flag",
+                        cases=[{"logical_k_by_f": True, "use_scale_packing": False}],
+                    ),
+                ],
+            )
+        ]
+        + [_SMALL_SHAPES[1], _MEDIUM_SHAPES[0], (512, 640, 1152)]
+        + _K_DIV_32_SHAPES[1:],
+    )
+    @pytest.mark.parametrize("use_scale_packing", [True, False], ids=["packed", "unpacked"])
+    @pytest.mark.parametrize("quantize_lhs", [True, False], ids=["quant_lhs", "quant_rhs"])
+    @pytest.mark.parametrize("logical_k_by_f", [False, True], ids=["f_by_k", "k_by_f"])
+    def test_1x32_logical_layout_pipeline(
+        self, test_manager, platform_target, M, K, N, use_scale_packing, quantize_lhs, logical_k_by_f
+    ):
+        """quantize(1x32, logical_layout) -> matmul with the operand unswizzled.
+
+        F-by-K logical data [F, K] with scales [F, K // 32], K-by-F logical data [K, F] with
+        scales [K // 32, F]; the matmul transposes either into its swizzled SBUF layout on load.
+        """
+        self._run_pipeline(
+            test_manager,
+            platform_target,
+            M=M,
+            K=K,
+            N=N,
+            quantize_lhs=quantize_lhs,
+            quantize_rhs=not quantize_lhs,
+            use_scale_packing=use_scale_packing,
+            quant_scheme=QUANT_SCHEME_1X32,
+            logical_k_by_f=logical_k_by_f,
+        )
+
+    # ------------------------------------------------------------------
+    # Case 8: Qwen3-32B TP4 weight GEMMs, swizzled and logical 1x32, quantize -> matmul
+    # ------------------------------------------------------------------
+    # LNC1 only: the pipeline kernel quantizes and multiplies in one launch with no cross-core
+    # barrier, so under LNC2 a core's matmul could read the other core's half of the quantized
+    # operand before it is written. LNC2 is covered by the quantize and matmul suites separately.
+    @pytest.mark.parametrize("M,K,N", _QWEN3_32B_TP4_WEIGHT_GEMMS, ids=_QWEN3_32B_TP4_WEIGHT_GEMM_IDS)
+    @pytest.mark.parametrize(
+        "logical_k_by_f", [None, False, True], ids=["swizzled", "logical_f_by_k", "logical_k_by_f"]
+    )
+    def test_1x32_pipeline_qwen3_32b_tp4(self, test_manager, platform_target, M, K, N, logical_k_by_f):
+        """quantize(weight, 1x32) -> matmul on the Qwen3-32B TP4 uBS2 weight GEMMs.
+
+        The weight (rhs) is quantized by the kernel and fed straight into the matmul: swizzled, or
+        logical from an F-by-K [N, K] (the fprop orientation) or K-by-F [K, N] (dgrad) source.
+        """
+        self._run_pipeline(
+            test_manager,
+            platform_target,
+            M=M,
+            K=K,
+            N=N,
+            quantize_lhs=False,
+            quantize_rhs=True,
+            use_scale_packing=False,
+            quant_scheme=QUANT_SCHEME_1X32,
+            logical_k_by_f=logical_k_by_f,
         )

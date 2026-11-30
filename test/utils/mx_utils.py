@@ -21,10 +21,10 @@ import numpy as np
 from neuron_dtypes import static_cast
 
 # Re-export of utilities that have been moved to src/.
-from nkilib_src.nkilib.core.utils.mx_torch_common import (
+from nkilib.core.utils.mx_torch_common import (
     get_p_contiguous_scale as get_p_contiguous_scale,
 )
-from nkilib_src.nkilib.core.utils.mx_torch_common import (
+from nkilib.core.utils.mx_torch_common import (
     nc_matmul_mx_golden as nc_matmul_mx_golden,
 )
 

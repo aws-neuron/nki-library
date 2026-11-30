@@ -27,8 +27,8 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.experimental.mla.glm.glm_indexer import glm_indexer_proj, kv_row_bf16_width, score_row_width
-from nkilib_src.nkilib.experimental.mla.glm.glm_indexer_torch import glm_indexer_proj_cp_ref, glm_indexer_proj_ref
+from nkilib.experimental.mla.glm.glm_indexer import glm_indexer_proj, kv_row_bf16_width, score_row_width
+from nkilib.experimental.mla.glm.glm_indexer_torch import glm_indexer_proj_cp_ref, glm_indexer_proj_ref
 from typing_extensions import override
 
 from test.utils.common_dataclasses import (
@@ -211,10 +211,19 @@ class TestGlmIndexerProj:
         "s_local, s_global",
         [
             pytest.param(128, 8192, id="glm_S128_Sglob8k"),
-            pytest.param(2048, 131072, id="glm_S2048_Sglob128k"),
+            pytest.param(
+                2048,
+                131072,
+                marks=[
+                    pytest.mark.fast,
+                    pytest.mark.keep_fast(
+                        reason="only fast row whose double-buffered tile loop runs more than once per LNC core"
+                    ),
+                ],
+                id="glm_S2048_Sglob128k",
+            ),
         ],
     )
-    @pytest.mark.fast
     def test_projections(self, test_manager: Orchestrator, platform_target, s_local, s_global):
         # More slots than tokens, so unwritten slots must stay zero.
         n_slots = s_local + 64
@@ -336,7 +345,7 @@ def _assert_topk_exact_from_artifacts(s_local: int, end_pos: int, index_topk: in
 
 
 @pytest.mark.high_rank
-@pytest.mark.skip_simulation  # cp_degree >= 2 ranks; the CPU simulator runs one rank
+@pytest.mark.skip_simulation  # the paged cases' all_gather needs matching source and destination buffers at LNC2
 class TestGlmIndexerCpGather:
     """Stage 4: the CP all-gather of K, on real ranks.
 
@@ -914,7 +923,7 @@ class TestGlmIndexerScore:
 
 
 @pytest.mark.high_rank
-@pytest.mark.skip_simulation  # cp_degree >= 8 ranks; the CPU simulator runs one rank
+@pytest.mark.skip_simulation  # perf-only: no golden output for simulation to validate against
 class TestGlmIndexerCpPerf:
     """Production shape, PERFORMANCE only -- no goldens.
 

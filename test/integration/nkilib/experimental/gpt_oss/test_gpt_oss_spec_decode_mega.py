@@ -44,6 +44,11 @@ giga-kernel measurement so the two are comparable:
 builds as ``triu(ones(s,s))`` in that layout, so this driver exercises the production mask
 bit-for-bit. vllm-neuron has no tree-draft path, so a chain is the only topology needed.
 
+``test_spec_decode_mega_serving_call`` makes the call the vLLM plugin makes: an int32 ``rank_id``, ``x_first_full``
+(layer 0 skips its attention-input AllGather) and ``aux_layer_ids``. It traces and compiles the serving-only code: the
+rank-id read of an int32 rank id, the schedule moves without layer 0's attention-input AllGather, and the aux stores
+(layer 0 from ``x_shard``, later layers from the previous layer's output). ``test_spec_decode_mega`` is the plain call.
+
 Golden is NOT available at S_tkg > 1 (the oracle reshapes the hidden state to ``(B_attn, H)``
 and slices ``T_shard`` rows -- both S_tkg=1 assumptions), so this driver requires
 ``VLLM_NEURON_MEGA_SKIP_GOLDEN=1`` and makes no correctness claim.
@@ -64,7 +69,7 @@ import os
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.models.gpt_oss.c128spec_giga_kernel.experimental.gpt_oss.gpt_oss_spec_decode_layer_dp_tp_ep import (  # noqa: E501
+from nkilib.models.gpt_oss.c128spec_giga_kernel.experimental.gpt_oss.gpt_oss_spec_decode_layer_dp_tp_ep import (  # noqa: E501
     gpt_oss_spec_decode_mega_kernel,
 )
 
@@ -74,6 +79,19 @@ from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
 
 # Active tokens per sequence per verify pass = spec_len + 1. Default 4 == spec_len 3.
 _S_TKG = int(os.environ.get("VLLM_NEURON_MEGA_S_TKG", "4"))
+# aux_layer_ids of the serving call, cut to the layer count: layer 0 (stored from x_shard), layer 1 (stored from the
+# previous layer's output) and the layers whose input the GPT-OSS-120B EAGLE3 draft reads (2, 18, 33).
+_SERVING_AUX_LAYER_IDS = (0, 1, 2, 18, 33)
+
+
+@functools.lru_cache(maxsize=1)
+def _real_layer_npz():
+    """The MEGA_REAL_LAYER_NPZ arrays (see generate_array_inputs) or None when the variable is unset."""
+    path = os.environ.get("MEGA_REAL_LAYER_NPZ", "").strip()
+    if not path:
+        return None
+    with np.load(path) as z:
+        return {k: z[k] for k in ("X", "router_w", "router_b", "input_layernorm", "post_attention_layernorm")}
 
 
 def _patch_shared_harness(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -110,6 +128,8 @@ def _make_spec_stub_ref():
     def ref(**kw):
         x = np.asarray(kw["x_shard"])
         res = {"out": np.zeros(x.shape, dtype=x.dtype)}
+        if kw.get("aux_layer_ids"):
+            res["aux_out"] = np.zeros((len(kw["aux_layer_ids"]),) + x.shape, dtype=x.dtype)
         if mega._KV_UPDATE:
             res["K_cache"] = np.zeros_like(np.asarray(kw["K_cache"]))
             res["V_cache"] = np.zeros_like(np.asarray(kw["V_cache"]))
@@ -136,6 +156,31 @@ class TestGptOssSpecDecodeMega:
         giga_variant: str,
         num_layers: int,
         logical_nc_config: int,
+    ):
+        """A uint32 rank_id; layer 0 gathers its attention input from x_shard; no aux output."""
+        self._run(test_manager, platform_target, monkeypatch, num_layers, logical_nc_config, serving_call=False)
+
+    @mega.pytest_parametrize(mega.LAYER_PARAM_NAMES, _SPEC_LAYER_PARAMS, abbrevs=mega._ABBREVS)
+    def test_spec_decode_mega_serving_call(
+        self,
+        test_manager: mega.Orchestrator,
+        platform_target: mega.Platforms,
+        monkeypatch: pytest.MonkeyPatch,
+        giga_variant: str,
+        num_layers: int,
+        logical_nc_config: int,
+    ):
+        """The vLLM plugin's call: an int32 rank_id, x_first_full and aux_layer_ids (see the module docstring)."""
+        self._run(test_manager, platform_target, monkeypatch, num_layers, logical_nc_config, serving_call=True)
+
+    def _run(
+        self,
+        test_manager: mega.Orchestrator,
+        platform_target: mega.Platforms,
+        monkeypatch: pytest.MonkeyPatch,
+        num_layers: int,
+        logical_nc_config: int,
+        serving_call: bool,
     ):
         if not platform_target.is_trn3():
             pytest.skip("MXFP4 (float4_e2m1fn_x4) is only supported on TRN3.")
@@ -219,6 +264,7 @@ class TestGptOssSpecDecodeMega:
                     "s_tkg": _S_TKG,
                     "fp8_kv": mega._FP8_KV,
                     "kv_quant_dtype": str(mega._KV_QUANT_DTYPE) if mega._FP8_KV else None,
+                    "serving_call": serving_call,
                 },
                 source_files,
             )
@@ -269,7 +315,7 @@ class TestGptOssSpecDecodeMega:
             (iln, wqkv, bqkv, wout, bout, sink, kcache, vcache, paln, rw, rb, egu, edn, egus, edns, egub, edb, swa) = (
                 [] for _ in range(18)
             )
-            x_shard = None
+            x_shard = x_first_full = None
             cos0 = sin0 = abt0 = mask0 = upd0 = pos0 = None
             k_scale0 = v_scale0 = None
             for li in range(layer_input_count):
@@ -285,6 +331,7 @@ class TestGptOssSpecDecodeMega:
                 X_full = aki["X"].reshape(B_attn * _S_TKG, _H)
                 if li == 0:
                     x_shard = X_full[tp_rank * T_shard_rows : (tp_rank + 1) * T_shard_rows].copy()
+                    x_first_full = X_full.copy()  # the TP AllGather of x_shard (serving call)
 
                 Wqkv_full = aki["W_qkv"]
                 kbase = q_all
@@ -417,11 +464,64 @@ class TestGptOssSpecDecodeMega:
                 "kv_cache_update_idx": upd0,
                 "pos_ids": pos0,
                 "pos_ids_swa": pos0_swa,
-                "rank_id": np.array([[rank_id]], dtype=np.uint32),
+                # The vLLM plugin passes an int32 rank id.
+                "rank_id": np.array([[rank_id]], dtype=np.int32 if serving_call else np.uint32),
             }
+
+            # MEGA_RANDOM_ROUTER=1: seeded Gaussian router weights, zero bias: balanced routing (about 16 tokens per
+            # expert). The synthetic router's bias ramp otherwise sends nearly every token to the four highest experts.
+            # Needs its own VLLM_NEURON_MEGA_INPUT_CACHE_TAG (the cache key does not see this variable).
+            if os.environ.get("MEGA_RANDOM_ROUTER") == "1":
+                _rr = np.random.RandomState(20261014)
+                _rw = arrays["router_weights"]
+                arrays["router_weights"] = np.ascontiguousarray(
+                    (_rr.standard_normal(_rw.shape) * float(np.asarray(_rw, dtype=np.float32).std())).astype(_rw.dtype)
+                )
+                arrays["router_bias"] = np.zeros_like(arrays["router_bias"])
+            # MEGA_REAL_LAYER_NPZ=<file>: one checkpoint layer from extract_real_layer.py (X = 512 real embedding rows,
+            # router_w / router_b, the two norm gammas) replaces the synthetic hidden state (rank r takes rows
+            # r*T_shard_rows ..) and, in every layer slot, the synthetic router and norms. Needs its own cache tag.
+            _real = _real_layer_npz()
+            if _real is not None:
+                _ha = mega._H_ACTUAL
+
+                def _pad_h(a, axis):
+                    pad = [(0, 0)] * a.ndim
+                    pad[axis] = (0, _H - a.shape[axis])
+                    return np.pad(np.asarray(a, dtype=np.float32), pad)
+
+                def _per_layer(a_real, like):
+                    out = np.broadcast_to(a_real.reshape(like.shape[1:]), like.shape)
+                    return np.ascontiguousarray(out.astype(like.dtype))
+
+                rows = _real["X"][rank_id * T_shard_rows : (rank_id + 1) * T_shard_rows]
+                if rows.shape != (T_shard_rows, _ha):
+                    raise ValueError(f"MEGA_REAL_LAYER_NPZ: X {_real['X'].shape} has no rows for rank {rank_id}")
+                arrays["x_shard"] = np.ascontiguousarray(_pad_h(rows, 1).astype(np.asarray(arrays["x_shard"]).dtype))
+                _tp0 = dp_replica * _TP * T_shard_rows
+                x_first_full = _pad_h(_real["X"][_tp0 : _tp0 + _TP * T_shard_rows], 1)
+                arrays["router_weights"] = _per_layer(_pad_h(_real["router_w"].T, 0), arrays["router_weights"])
+                arrays["router_bias"] = _per_layer(
+                    np.asarray(_real["router_b"], dtype=np.float32), arrays["router_bias"]
+                )
+                arrays["post_attn_layernorm_weight"] = _per_layer(
+                    _pad_h(_real["post_attention_layernorm"], 0), arrays["post_attn_layernorm_weight"]
+                )
+                arrays["input_layernorm_weight"] = _per_layer(
+                    _pad_h(_real["input_layernorm"], 0), arrays["input_layernorm_weight"]
+                )
+                # MEGA_REAL_LAYER_FREEZE=1: zero W_out and the expert down projection, so the residual stays at X and
+                # every layer routes like the checkpoint layer does on it; the same instructions run, only loop counts change.
+                if os.environ.get("MEGA_REAL_LAYER_FREEZE") == "1":
+                    for _k in ("W_out", "bias_out", "expert_down_weights_scale", "expert_down_bias"):
+                        arrays[_k] = np.zeros_like(arrays[_k])
             if mega._FP8_KV:
                 arrays["k_scale"] = k_scale0
                 arrays["v_scale"] = v_scale0
+            if serving_call:
+                arrays["x_first_full"] = np.ascontiguousarray(
+                    np.asarray(x_first_full).astype(np.asarray(arrays["x_shard"]).dtype)
+                )
             return arrays
 
         def create_inputs(rank_id: int):
@@ -446,6 +546,8 @@ class TestGptOssSpecDecodeMega:
                 "up_clamp_upper_limit": mega._UP_CLAMP_UPPER,
                 "up_clamp_lower_limit": mega._UP_CLAMP_LOWER,
             }
+            if serving_call:
+                result["aux_layer_ids"] = tuple(a for a in _SERVING_AUX_LAYER_IDS if a < num_layers)
             if mega._FP8_KV:
                 k_scale_scalar = float(np.asarray(arrays["k_scale"]).reshape(-1)[0])
                 result["softmax_scale"] = softmax_scale / k_scale_scalar
@@ -459,7 +561,12 @@ class TestGptOssSpecDecodeMega:
         torch_ref = _make_spec_stub_ref()
         comparator = mega._passthrough_comparator
 
-        _extra_cc_args = ["--enable-ocp-compliant-scale-computation"]
+        # MEGA_EXTRA_CC_ARGS: whitespace-split compiler flags; MEGA_BACKEND_OPTS: one backend argv element (may
+        # contain spaces). Same contract as the c128 mega test.
+        _extra_cc_args = ["--enable-ocp-compliant-scale-computation"] + os.environ.get("MEGA_EXTRA_CC_ARGS", "").split()
+        _backend_opts = os.environ.get("MEGA_BACKEND_OPTS", "").strip()
+        if _backend_opts:
+            _extra_cc_args.append(f"--internal-backend-options={_backend_opts}")
 
         mega.CollectiveUnitTestFramework(
             test_manager=test_manager,
@@ -475,7 +582,9 @@ class TestGptOssSpecDecodeMega:
                 nki_compilation_mode=mega.NKICompilationMode.tracer,
                 additional_cmd_args=_extra_cc_args,
             ),
-            output_keys=(["out", "K_cache", "V_cache"] if mega._KV_UPDATE else ["out"]),
+            output_keys=(
+                ["out"] + (["aux_out"] if serving_call else []) + (["K_cache", "V_cache"] if mega._KV_UPDATE else [])
+            ),
             rtol=7e-2,
             atol=1e-2,
             custom_comparator=comparator,
@@ -484,6 +593,7 @@ class TestGptOssSpecDecodeMega:
                 enable_determinism_check=False,
                 profile_all_ranks=mega._env_enabled("VLLM_NEURON_MEGA_PROFILE_ALL_RANKS"),
                 env_vars=mega._WORKER_ENV or None,
+                hold_budget_seconds=mega._HOLD_BUDGET_SECONDS,
             ),
             profile_only=True,
             input_artifacts_directory=mega._REUSE_INPUT_ARTIFACTS or None,

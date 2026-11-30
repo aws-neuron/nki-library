@@ -14,7 +14,7 @@
 
 """PyTorch reference implementation for qkv_tkg kernel."""
 
-from typing import Any, Dict, Optional
+from typing import Any
 
 import nki.language as nl
 import numpy as np
@@ -31,28 +31,33 @@ _Q_WIDTH = 4
 def qkv_tkg_torch_ref(
     hidden: torch.Tensor,
     qkv_w: torch.Tensor,
-    norm_w: Optional[torch.Tensor] = None,
+    norm_w: torch.Tensor | None = None,
     fused_add: bool = False,
-    mlp_prev: Optional[torch.Tensor] = None,
-    attn_prev: Optional[torch.Tensor] = None,
-    d_head: Optional[int] = None,
-    num_kv_heads: Optional[int] = None,
-    num_q_heads: Optional[int] = None,
+    mlp_prev: torch.Tensor | None = None,
+    attn_prev: torch.Tensor | None = None,
+    d_head: int | None = None,
+    num_kv_heads: int | None = None,
+    num_q_heads: int | None = None,
     output_layout: QKVOutputLayout = QKVOutputLayout.BSD,
     eps: float = 1e-6,
     norm_type: NormType = NormType.RMS_NORM,
     quantization_type: QuantizationType = QuantizationType.NONE,
     is_h_dim_4h_transposed: bool = False,
-    qkv_w_scale: Optional[torch.Tensor] = None,
-    qkv_in_scale: Optional[torch.Tensor] = None,
+    qkv_w_scale: torch.Tensor | None = None,
+    qkv_in_scale: torch.Tensor | None = None,
     output_in_sbuf: bool = False,
-    qkv_bias: Optional[torch.Tensor] = None,
-    norm_bias: Optional[torch.Tensor] = None,
-    hidden_actual: Optional[int] = None,
+    qkv_bias: torch.Tensor | None = None,
+    norm_bias: torch.Tensor | None = None,
+    hidden_actual: int | None = None,
     sbm: Any = None,  # noqa: ARG001 — SbufManager is hardware-only; accepted for signature parity with kernel
     transposed_in: bool = False,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
-) -> Dict[str, torch.Tensor]:
+    lora_q_A: torch.Tensor | None = None,
+    lora_k_A: torch.Tensor | None = None,
+    lora_v_A: torch.Tensor | None = None,
+    lora_qkv_B: torch.Tensor | None = None,
+    adapter_ids: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor]:
     """
     PyTorch reference implementation for qkv_tkg kernel.
 
@@ -103,6 +108,12 @@ def qkv_tkg_torch_ref(
             If specified, normalization uses this value instead of H for mean calculation.
         transposed_in (bool): When True, hidden is [H0, n_prgs, H1_shard, BxS]; converted
             to [B, S, H] internally. Default: False.
+        lora_q_A, lora_k_A, lora_v_A (torch.Tensor, optional): LoRA A per projection,
+            [num_slots, H, rank]; K/V fall back to lora_q_A.
+        lora_qkv_B (torch.Tensor, optional): Fused LoRA B, [num_slots, rank, I].
+        adapter_ids (torch.Tensor, optional): Adapter slot per token, [B * S, 1]. Each token t
+            adds norm(hidden)[t] @ {q,k,v}_A[a_t] @ qkv_B[a_t] at its q/k/v columns. LoRA with
+            MX quantization raises ValueError.
 
     Returns:
         Dict[str, torch.Tensor]: Dictionary with the following keys:
@@ -128,6 +139,9 @@ def qkv_tkg_torch_ref(
     norm_w = norm_w.to(torch.float32) if norm_w is not None else None
     norm_bias = norm_bias.to(torch.float32) if norm_bias is not None else None
     qkv_bias = qkv_bias.to(torch.float32) if qkv_bias is not None else None
+
+    if lora_q_A is not None and quantization_type.is_mx():
+        raise ValueError("qkv_tkg LoRA is not supported with MX quantization")
 
     if quantization_type == QuantizationType.MX:
         return _qkv_tkg_mx_torch_ref(
@@ -201,6 +215,12 @@ def qkv_tkg_torch_ref(
     else:
         hidden = norm_name2func_torch[norm_type](hidden, norm_w, eps=eps, norm_b=norm_bias)
 
+    lora_delta = None
+    if lora_q_A is not None:
+        lora_delta = _lora_qkv_delta(
+            hidden, lora_q_A, lora_k_A, lora_v_A, lora_qkv_B, adapter_ids, d_head, num_q_heads, num_kv_heads
+        )
+
     if is_static or is_static_mx:
         if d_head is None:
             raise ValueError("d_head required for STATIC/STATIC_MX quantization")
@@ -247,6 +267,9 @@ def qkv_tkg_torch_ref(
     if qkv_bias is not None:
         qkv_out += qkv_bias
 
+    if lora_delta is not None:
+        qkv_out = qkv_out + lora_delta
+
     B, S, d_heads = qkv_out.shape
 
     if output_layout in (QKVOutputLayout.NBSd, QKVOutputLayout.NBdS):
@@ -272,26 +295,58 @@ def qkv_tkg_torch_ref(
         return {"out": qkv_out}
 
 
+def _lora_qkv_delta(
+    hidden: torch.Tensor,
+    lora_q_A: torch.Tensor,
+    lora_k_A: torch.Tensor | None,
+    lora_v_A: torch.Tensor | None,
+    lora_qkv_B: torch.Tensor,
+    adapter_ids: torch.Tensor,
+    d_head: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+) -> torch.Tensor:
+    """Per-token LoRA delta [B, S, I] for the q/k/v column windows of the fused output."""
+    B, S, H = hidden.shape
+    x = hidden.reshape(B * S, H).float()
+    ids = adapter_ids.reshape(-1).long()
+    q_out = d_head * num_q_heads
+    kv_out = d_head * num_kv_heads
+    B_all = lora_qkv_B.float()
+    delta = torch.zeros((B * S, B_all.shape[2]), dtype=torch.float32)
+    windows = (
+        (lora_q_A, 0, q_out),
+        (lora_k_A if lora_k_A is not None else lora_q_A, q_out, kv_out),
+        (lora_v_A if lora_v_A is not None else lora_q_A, q_out + kv_out, kv_out),
+    )
+    for A, col_start, width in windows:
+        A_all = A.float()
+        for t in range(B * S):
+            a = int(ids[t])
+            delta[t, col_start : col_start + width] = (x[t] @ A_all[a]) @ B_all[a][:, col_start : col_start + width]
+    return delta.reshape(B, S, -1)
+
+
 def _qkv_tkg_mx_torch_ref(
     hidden: torch.Tensor,
     qkv_w,  # numpy fp8 [H//4, I, 4]
-    norm_w: Optional[torch.Tensor],
+    norm_w: torch.Tensor | None,
     fused_add: bool,
-    mlp_prev: Optional[torch.Tensor],
-    attn_prev: Optional[torch.Tensor],
-    d_head: Optional[int],
-    num_kv_heads: Optional[int],
-    num_q_heads: Optional[int],
+    mlp_prev: torch.Tensor | None,
+    attn_prev: torch.Tensor | None,
+    d_head: int | None,
+    num_kv_heads: int | None,
+    num_q_heads: int | None,
     output_layout: QKVOutputLayout,
     eps: float,
     norm_type: NormType,
     is_h_dim_4h_transposed: bool,
     qkv_w_scale,
     qkv_in_scale,
-    qkv_bias: Optional[torch.Tensor],
-    norm_bias: Optional[torch.Tensor],
-    hidden_actual: Optional[int],
-) -> Dict[str, torch.Tensor]:
+    qkv_bias: torch.Tensor | None,
+    norm_bias: torch.Tensor | None,
+    hidden_actual: int | None,
+) -> dict[str, torch.Tensor]:
     """MX torch reference for QKV TKG.
 
     Mirrors the kernel: unswizzle input/gamma, norm, MX block quantize,

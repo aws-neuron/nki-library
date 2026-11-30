@@ -22,10 +22,10 @@ from typing import final
 import ml_dtypes
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.mxfp_subkernels.mxfp_load_utils import (
+from nkilib.experimental.mxfp_subkernels.mxfp_load_utils import (
     mxfp_load_performance_wrapper,
 )
-from nkilib_src.nkilib.experimental.mxfp_subkernels.mxfp_load_utils_torch import (
+from nkilib.experimental.mxfp_subkernels.mxfp_load_utils_torch import (
     mxfp_load_performance_wrapper_torch_ref,
 )
 
@@ -44,8 +44,18 @@ K_BLOCK_SIZE = 512
 @final
 @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
 class TestMxfpLoadPerformance:
-    @pytest.mark.fast
-    @pytest.mark.parametrize("K", [1024, 1536, 2048, 2560, 3072, 3584, 4096])
+    @pytest.mark.parametrize(
+        "K",
+        [
+            pytest.param(1024, marks=pytest.mark.fast),
+            1536,
+            2048,
+            2560,
+            3072,
+            3584,
+            pytest.param(4096, marks=pytest.mark.fast),
+        ],
+    )
     def test_mxfp_load_performance(self, test_manager: Orchestrator, platform_target: Platforms, K):
         """Sweep K dimension for load_and_quantize_mxfp_mk performance."""
 

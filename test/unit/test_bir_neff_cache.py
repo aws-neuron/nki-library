@@ -53,7 +53,7 @@ class TestS3Keys:
 
 
 class TestComputeCacheKey:
-    def _make_bir_result(self, tmpdir, kernel_json_content="{}"):
+    def _make_bir_result(self, tmpdir, kernel_json_content="{}", cache_hash=None):
         kernel_json_path = os.path.join(tmpdir, "kernel.json")
         with open(kernel_json_path, "w") as f:
             f.write(kernel_json_content)
@@ -66,7 +66,15 @@ class TestComputeCacheKey:
         class MockBirResult:
             descriptor: MockDescriptor
 
-        return MockBirResult(descriptor=MockDescriptor(kernel_json_path=kernel_json_path))
+        @dataclass
+        class MockNirResult:
+            descriptor: MockDescriptor
+            cache_hash: str
+
+        descriptor = MockDescriptor(kernel_json_path=kernel_json_path)
+        if cache_hash is None:
+            return MockBirResult(descriptor=descriptor)
+        return MockNirResult(descriptor=descriptor, cache_hash=cache_hash)
 
     def _make_compile_opts(self):
         @dataclass
@@ -74,6 +82,8 @@ class TestComputeCacheKey:
             target: str = "trn2"
             lnc: int = 2
             neuronx_cc_args: tuple = ()
+            neuronx_cc_backend_opts: tuple = ()
+            lnc1_with_shared_mem: bool | None = None
             enable_device_dump: bool = False
 
         return MockCompileOpts()
@@ -126,6 +136,54 @@ class TestComputeCacheKey:
             opts2.neuronx_cc_args = ("--jobs=4",)
             assert compute_cache_key(bir_result, opts1) != compute_cache_key(bir_result, opts2)
 
+    def test_backend_opts_and_their_order_affect_key(self):
+        # A later backend option can override an earlier one, so their order is part of the key.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bir_result = self._make_bir_result(tmpdir, cache_hash="c11da6fb2bd09cb07")
+            opts1 = self._make_compile_opts()
+            opts2 = self._make_compile_opts()
+            opts2.neuronx_cc_backend_opts = ("--skip-pass=post_sched",)
+            opts3 = self._make_compile_opts()
+            opts3.neuronx_cc_backend_opts = ("--prefetch-ring-size=1024", "--prefetch-ring-size=2048")
+            opts4 = self._make_compile_opts()
+            opts4.neuronx_cc_backend_opts = ("--prefetch-ring-size=2048", "--prefetch-ring-size=1024")
+            assert compute_cache_key(bir_result, opts1) != compute_cache_key(bir_result, opts2)
+            assert compute_cache_key(bir_result, opts3) != compute_cache_key(bir_result, opts4)
+
+    def test_lnc1_with_shared_mem_affects_key(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bir_result = self._make_bir_result(tmpdir, cache_hash="c11da6fb2bd09cb07")
+            opts1 = self._make_compile_opts()
+            opts2 = self._make_compile_opts()
+            opts2.lnc1_with_shared_mem = True
+            assert compute_cache_key(bir_result, opts1) != compute_cache_key(bir_result, opts2)
+
+    def test_neuron_cc_flags_affect_key(self, monkeypatch):
+        # NKI appends NEURON_CC_FLAGS to every neuronx-cc invocation.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bir_result = self._make_bir_result(tmpdir, cache_hash="c11da6fb2bd09cb07")
+            opts = self._make_compile_opts()
+            monkeypatch.delenv("NEURON_CC_FLAGS", raising=False)
+            unset = compute_cache_key(bir_result, opts)
+            monkeypatch.setenv("NEURON_CC_FLAGS", "--target=trn3")
+            assert compute_cache_key(bir_result, opts) != unset
+
+    def test_compile_opts_without_backend_fields(self):
+        # Older NKI versions have neither neuronx_cc_backend_opts nor lnc1_with_shared_mem; their
+        # options key as the defaults do.
+        @dataclass
+        class OlderCompileOpts:
+            target: str = "trn2"
+            lnc: int = 2
+            neuronx_cc_args: tuple = ()
+            enable_device_dump: bool = False
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bir_result = self._make_bir_result(tmpdir, cache_hash="c11da6fb2bd09cb07")
+            assert compute_cache_key(bir_result, OlderCompileOpts()) == compute_cache_key(
+                bir_result, self._make_compile_opts()
+            )
+
     def test_npy_files_affect_key(self):
         import numpy as np
 
@@ -162,6 +220,44 @@ class TestComputeCacheKey:
             bir2 = self._make_bir_result(tmpdir2, json_b)
             opts = self._make_compile_opts()
             assert compute_cache_key(bir1, opts) == compute_cache_key(bir2, opts)
+
+    def test_nki_cache_hash_makes_key_independent_of_source_paths(self):
+        # The kernel file embeds the absolute paths of the kernel's sources, which differ
+        # for every checkout location; NKI's debug-free cache_hash does not.
+        json_a = '{"loc": "/workspace/run-a/src/nkilib/core/mlp.py"}'
+        json_b = '{"loc": "/workspace/run-b/src/nkilib/core/mlp.py"}'
+        with tempfile.TemporaryDirectory() as tmpdir1, tempfile.TemporaryDirectory() as tmpdir2:
+            bir1 = self._make_bir_result(tmpdir1, json_a, cache_hash="c11da6fb2bd09cb07")
+            bir2 = self._make_bir_result(tmpdir2, json_b, cache_hash="c11da6fb2bd09cb07")
+            opts = self._make_compile_opts()
+            assert compute_cache_key(bir1, opts) == compute_cache_key(bir2, opts)
+
+    def test_different_nki_cache_hash_different_key(self):
+        with tempfile.TemporaryDirectory() as tmpdir1, tempfile.TemporaryDirectory() as tmpdir2:
+            bir1 = self._make_bir_result(tmpdir1, cache_hash="c11da6fb2bd09cb07")
+            bir2 = self._make_bir_result(tmpdir2, cache_hash="0629916d88ba1881a")
+            opts = self._make_compile_opts()
+            assert compute_cache_key(bir1, opts) != compute_cache_key(bir2, opts)
+
+    def test_npy_files_and_options_still_affect_key_with_nki_cache_hash(self):
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmpdir1, tempfile.TemporaryDirectory() as tmpdir2:
+            bir1 = self._make_bir_result(tmpdir1, cache_hash="c11da6fb2bd09cb07")
+            bir2 = self._make_bir_result(tmpdir2, cache_hash="c11da6fb2bd09cb07")
+            np.save(os.path.join(tmpdir2, "const.npy"), np.array([1.0, 2.0]))
+            opts1 = self._make_compile_opts()
+            opts2 = self._make_compile_opts()
+            opts2.lnc = 1
+            assert compute_cache_key(bir1, opts1) != compute_cache_key(bir2, opts1)
+            assert compute_cache_key(bir1, opts1) != compute_cache_key(bir1, opts2)
+
+    def test_empty_nki_cache_hash_falls_back_to_kernel_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir1, tempfile.TemporaryDirectory() as tmpdir2:
+            bir1 = self._make_bir_result(tmpdir1, '{"ops": [1]}', cache_hash="")
+            bir2 = self._make_bir_result(tmpdir2, '{"ops": [2]}', cache_hash="")
+            opts = self._make_compile_opts()
+            assert compute_cache_key(bir1, opts) != compute_cache_key(bir2, opts)
 
     def test_missing_kernel_json_returns_none(self):
         @dataclass

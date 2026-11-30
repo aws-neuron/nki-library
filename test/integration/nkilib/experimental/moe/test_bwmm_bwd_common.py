@@ -18,7 +18,7 @@ import hashlib
 import math
 
 import numpy as np
-from nkilib_src.nkilib.experimental.moe.bwd.moe_bwd_parameters import (
+from nkilib.experimental.moe.bwd.moe_bwd_parameters import (
     ActFnType,
     AffinityOption,
     ShardOption,

@@ -16,34 +16,37 @@
 
 from inspect import signature
 from types import SimpleNamespace
+from typing import Any
 
 import nki.language as nl
 import pytest
 from nki.dtype import float8_e4m3fn_x4  # ty: ignore[unresolved-import]
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import MatmulMxfp8KernelConfig
-from nkilib_src.nkilib.experimental.moe.bwd.moe_bwd_parameters import (
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import MatmulMxfp8KernelConfig
+from nkilib.experimental.moe.bwd.moe_bwd_parameters import (
     ActFnType,
     AffinityOption,
     ClampLimits,
     ShardOption,
     SkipMode,
 )
-from nkilib_src.nkilib.experimental.moe_mxfp8.bwd.blockwise_mm_backward_mxfp8 import (
+from nkilib.experimental.moe_mxfp8.bwd.blockwise_mm_backward_mxfp8 import (
     _resolve_phase_configs,
     _validate_inputs_and_derive_dims,
     _validate_kernel_options,
+    _wrapx_operands_fast_dgt,
     blockwise_mm_bwd_mxfp8,
 )
-from nkilib_src.nkilib.experimental.moe_mxfp8.bwd.blockwise_mm_backward_mxfp8_torch import (
+from nkilib.experimental.moe_mxfp8.bwd.blockwise_mm_backward_mxfp8_torch import (
     blockwise_mm_bwd_mxfp8_torch_ref,
 )
-from nkilib_src.nkilib.experimental.moe_mxfp8.bwd.config import (
+from nkilib.experimental.moe_mxfp8.bwd.config import (
+    _OPERAND_SWIZZLE_MODE_NAMES,
     MXFP8MOEBwdConfig,
     SwizzleMode,
     TransposeMode,
 )
-from nkilib_src.nkilib.experimental.moe_mxfp8.config_helpers import ExecutionMode
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
+from nkilib.experimental.moe_mxfp8.config_helpers import ExecutionMode
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
     QuantScheme,
     TensorDescriptor,
     TensorOrientation,
@@ -364,6 +367,16 @@ class TestMXFP8MOEBwdPhaseSettings:
 
 
 class TestMXFP8MOEBwdConfigValidation:
+    @pytest.mark.parametrize("mode", list(ExecutionMode))
+    def test_quant_scheme_is_computed_not_preset(self, mode):
+        # Unset phases keep the backward's _1x32 default in every execution mode.
+        assert MXFP8MOEBwdConfig(execution_mode=mode).quant_scheme == QuantScheme._1x32
+        wrapx = MXFP8MOEBwdConfig(phase3_config=MatmulMxfp8KernelConfig(M=0, K=0, N=0, quant_scheme=QuantScheme.WRAPX))
+        assert wrapx.quant_scheme == QuantScheme.WRAPX
+        computed: dict[str, Any] = {"quant_scheme": QuantScheme.WRAPX}
+        with pytest.raises(TypeError, match="quant_scheme is computed from the phase configs"):
+            MXFP8MOEBwdConfig(**computed)
+
     def test_rejects_mixed_quantization_schemes(self):
         with pytest.raises(AssertionError, match="same quantization scheme"):
             MXFP8MOEBwdConfig(
@@ -371,6 +384,23 @@ class TestMXFP8MOEBwdConfigValidation:
                 phase2_config=MatmulMxfp8KernelConfig(M=0, K=0, N=0, quant_scheme=QuantScheme.WRAPX),
                 phase3_config=MatmulMxfp8KernelConfig(M=0, K=0, N=0, quant_scheme=QuantScheme._1x32),
                 phase4_config=MatmulMxfp8KernelConfig(M=0, K=0, N=0, quant_scheme=QuantScheme._1x32),
+            )
+
+    @pytest.mark.parametrize(("phase_name", "axis"), [("phase1", "M"), ("phase4", "N")])
+    def test_rejects_tiles_in_load_not_dividing_block(self, phase_name, axis):
+        # A non-dividing load leaves the block remainder unloaded while the matmul consumes it.
+        tiles: dict[str, Any] = {f"TILES_IN_BLOCK_{axis}": 4, f"TILES_IN_LOAD_{axis}": 3}
+        phase = MatmulMxfp8KernelConfig(M=0, K=0, N=0, quant_scheme=QuantScheme.WRAPX, **tiles)
+        phases: dict[str, Any] = {f"{phase_name}_config": phase}
+        config = MXFP8MOEBwdConfig(**phases)
+        match = rf"{phase_name}: TILES_IN_BLOCK_{axis} \(4\).*TILES_IN_LOAD_{axis} \(3\)"
+
+        with pytest.raises(AssertionError, match=match):
+            _resolve_phase_configs(
+                config=config,
+                phase_shapes=((512, 512, 128), (512, 512, 256), (256, 512, 256), (256, 512, 256)),
+                hidden_size=512,
+                run_with_lnc2=True,
             )
 
     def test_preserves_nested_configs_and_modes(self):
@@ -526,9 +556,7 @@ def _fake_tensor(shape, dtype=nl.bfloat16):
     return SimpleNamespace(shape=shape, dtype=dtype)
 
 
-def _orientation_validator_inputs(gate_up_orientation, down_orientation):
-    hidden = 256
-    intermediate = 128
+def _orientation_validator_inputs(gate_up_orientation, down_orientation, hidden=256, intermediate=128):
     tokens = 256
     block_size = 256
     gate_up_shape = (
@@ -556,6 +584,103 @@ def _orientation_validator_inputs(gate_up_orientation, down_orientation):
         "gate_up_weight_orientation": gate_up_orientation,
         "down_weight_orientation": down_orientation,
     }
+
+
+def _alignment_validator_inputs(hidden, intermediate, quant_scheme, single_expert_dense):
+    inputs = _orientation_validator_inputs(
+        TensorOrientation.F_BY_K, TensorOrientation.F_BY_K, hidden=hidden, intermediate=intermediate
+    )
+    inputs["quant_scheme"] = quant_scheme
+    if not single_expert_dense:
+        # Routed: real routing tensors for N = 1 block of 256 tokens.
+        inputs["single_expert_dense"] = False
+        inputs["token_position_to_id"] = _fake_tensor((256,), nl.int32)
+    return inputs
+
+
+class TestMXFP8MOEBwdDimensionAlignment:
+    @pytest.mark.parametrize("single_expert_dense", [True, False], ids=["dense", "routed"])
+    @pytest.mark.parametrize(("hidden", "intermediate"), [(672, 160), (1056, 96), (96, 1504)])
+    def test_1x32_accepts_div32_dims(self, hidden, intermediate, single_expert_dense):
+        inputs = _alignment_validator_inputs(hidden, intermediate, QuantScheme._1x32, single_expert_dense)
+        assert _validate_inputs_and_derive_dims(**inputs) == (256, hidden, intermediate, 1, 1)
+
+    @pytest.mark.parametrize("single_expert_dense", [True, False], ids=["dense", "routed"])
+    @pytest.mark.parametrize(("hidden", "intermediate"), [(672, 160), (1056, 96), (96, 1504)])
+    def test_wrapx_fast_dgt_accepts_div32_dims(self, hidden, intermediate, single_expert_dense):
+        inputs = _alignment_validator_inputs(hidden, intermediate, QuantScheme.WRAPX, single_expert_dense)
+        inputs["wrapx_fast_dgt"] = True
+        assert _validate_inputs_and_derive_dims(**inputs) == (256, hidden, intermediate, 1, 1)
+
+    @pytest.mark.parametrize(
+        ("hidden", "intermediate", "match"),
+        [
+            pytest.param(656, 160, "H=656 must be divisible by 32", id="h"),
+            pytest.param(672, 144, "I_TP=144 must be divisible by 32", id="itp"),
+        ],
+    )
+    def test_wrapx_fast_dgt_rejects_non_div32_dims(self, hidden, intermediate, match):
+        inputs = _alignment_validator_inputs(hidden, intermediate, QuantScheme.WRAPX, True)
+        inputs["wrapx_fast_dgt"] = True
+        with pytest.raises(AssertionError, match=match):
+            _validate_inputs_and_derive_dims(**inputs)
+
+    @pytest.mark.parametrize(
+        ("overrides", "unset", "quantized", "expected"),
+        [
+            pytest.param({}, list(_OPERAND_SWIZZLE_MODE_NAMES), (False, False), True, id="all_unset"),
+            pytest.param({}, [], (False, False), True, id="all_explicit_dgt"),
+            pytest.param({"d_gate_up_t_swizzle_mode": SwizzleMode.PE}, [], (False, False), False, id="explicit_pe_p3"),
+            pytest.param(
+                {"gate_up_weight_swizzle_mode": SwizzleMode.PE}, [], (False, False), False, id="explicit_pe_weight"
+            ),
+            # A pre-quantized weight loads by dma_copy, so its swizzle mode does not matter.
+            pytest.param(
+                {"gate_up_weight_swizzle_mode": SwizzleMode.PE, "down_weight_swizzle_mode": SwizzleMode.PE},
+                [],
+                (True, True),
+                True,
+                id="explicit_pe_prequantized_weights",
+            ),
+            pytest.param(
+                {"down_weight_swizzle_mode": SwizzleMode.PE}, [], (True, False), False, id="pe_bf16_down_weight"
+            ),
+            pytest.param(
+                {"output_grad_swizzle_mode": SwizzleMode.PE},
+                ["output_grad_swizzle_mode"],
+                (False, False),
+                True,
+                id="unset_resolved_pe",
+            ),
+            pytest.param({"fast_dma_transpose": False}, [], (False, False), False, id="no_fast_dma"),
+            pytest.param({"pe_transpose_only": True}, [], (False, False), False, id="pe_transpose_only"),
+            pytest.param({"quant_scheme": QuantScheme._1x32}, [], (False, False), False, id="1x32"),
+        ],
+    )
+    def test_wrapx_operands_fast_dgt(self, overrides, unset, quantized, expected):
+        fields: dict[str, Any] = dict.fromkeys(_OPERAND_SWIZZLE_MODE_NAMES, SwizzleMode.DGT)
+        fields.update(fast_dma_transpose=True, pe_transpose_only=False)
+        quant_scheme = overrides.pop("quant_scheme", QuantScheme.WRAPX)
+        fields.update(overrides)
+        config = MXFP8MOEBwdConfig(**fields)
+        config.quant_scheme = quant_scheme  # resolved from the phase configs in the kernel
+        assert _wrapx_operands_fast_dgt(config, unset, *quantized) == expected
+
+    @pytest.mark.parametrize(
+        ("hidden", "intermediate", "quant_scheme", "single_expert_dense", "match"),
+        [
+            pytest.param(656, 160, QuantScheme._1x32, True, "H=656 must be divisible by 32", id="1x32_h"),
+            pytest.param(672, 144, QuantScheme._1x32, True, "I_TP=144 must be divisible by 32", id="1x32_itp"),
+            pytest.param(672, 256, QuantScheme.WRAPX, True, "H=672 must be divisible by 128", id="wrapx_h"),
+            pytest.param(512, 160, QuantScheme.WRAPX, True, "I_TP=160 must be divisible by 128", id="wrapx_itp"),
+            pytest.param(656, 160, QuantScheme._1x32, False, "H=656 must be divisible by 32", id="routed_1x32_h"),
+            pytest.param(672, 256, QuantScheme.WRAPX, False, "H=672 must be divisible by 128", id="routed_wrapx_h"),
+        ],
+    )
+    def test_rejects_misaligned_dims(self, hidden, intermediate, quant_scheme, single_expert_dense, match):
+        inputs = _alignment_validator_inputs(hidden, intermediate, quant_scheme, single_expert_dense)
+        with pytest.raises(Exception, match=match):
+            _validate_inputs_and_derive_dims(**inputs)
 
 
 class TestMXFP8MOEBwdWeightOrientations:
@@ -600,12 +725,33 @@ class TestMXFP8MOEBwdWeightOrientations:
         config = MXFP8MOEBwdConfig(
             execution_mode=ExecutionMode.ROUTED_MOE,
             fast_dma_transpose=False,
-            gate_up_weight_td=TensorDescriptor(orientation=TensorOrientation.K_BY_F),
-            down_weight_td=TensorDescriptor(orientation=TensorOrientation.K_BY_F),
+            gate_up_weight_td=TensorDescriptor(orientation=TensorOrientation.K_BY_F, quant_scheme=QuantScheme._1x32),
+            down_weight_td=TensorDescriptor(orientation=TensorOrientation.K_BY_F, quant_scheme=QuantScheme._1x32),
             gate_up_weight_swizzle_mode=SwizzleMode.DGT,
             down_weight_swizzle_mode=SwizzleMode.DGT,
         )
         _validate_kernel_options(config=config, down_proj_act_checkpoint=None, E=2)
+
+    @pytest.mark.parametrize("activation_type", [ActFnType.SiLU, ActFnType.Swish])
+    def test_accepts_silu_and_swish(self, activation_type):
+        config = MXFP8MOEBwdConfig(activation_type=activation_type)
+        _validate_kernel_options(config=config, down_proj_act_checkpoint=None, E=1)
+
+    def test_rejects_other_activations(self):
+        config = MXFP8MOEBwdConfig(activation_type=ActFnType.GELU)
+        with pytest.raises(AssertionError, match="supports ActFnType.SiLU and ActFnType.Swish"):
+            _validate_kernel_options(config=config, down_proj_act_checkpoint=None, E=1)
+
+    @pytest.mark.parametrize("field", ["gate_up_weight_td", "down_weight_td"])
+    def test_weight_td_scheme_must_match_phase_scheme(self, field):
+        # The backward reads only orientation from a weight TD, so a WRAPX TD under the
+        # default _1x32 phases would otherwise run 1x32 against WRAPX weights.
+        weight_td: dict[str, Any] = {field: TensorDescriptor(quant_scheme=QuantScheme.WRAPX)}
+        config = MXFP8MOEBwdConfig(**weight_td)
+        with pytest.raises(AssertionError, match=f"{field} quant_scheme must match the phase-config quant_scheme"):
+            _validate_kernel_options(config=config, down_proj_act_checkpoint=None, E=1)
+        getattr(config, field).quant_scheme = QuantScheme._1x32
+        _validate_kernel_options(config=config, down_proj_act_checkpoint=None, E=1)
 
     def test_prequantized_layout_is_not_reinterpreted_by_bf16_descriptor(self):
         inputs = _orientation_validator_inputs(TensorOrientation.K_BY_F, TensorOrientation.K_BY_F)
@@ -657,23 +803,31 @@ class TestMXFP8MOEBwdKernelDefaults:
 
 
 class TestMXFP8MOEBwdWeightSwizzleValidation:
-    """PE weight loads are rejected for E > 1 instead of silently reading expert 0.
+    """wrapX PE BF16 weight loads are rejected for routed / E > 1 instead of silently reading expert 0.
 
     The routed path selects the per-expert weight slice through
-    TensorDescriptor.scalar_offset, which load_tile_PE_swizzle_wrapX never applies. The
-    weight swizzle modes default to PE, so multi-expert callers must be told to switch
-    them back to DGT rather than getting wrong weight gradients.
+    TensorDescriptor.scalar_offset, which the wrapX PE loader (load_tile_PE_swizzle_wrapX) never
+    applies. The 1x32 loader takes the offset as f_scalar_offset and pre-quantized weights load
+    through dma_copy, so the default 1x32 phase configs (with PE or DGT weight modes) and
+    pre-quantized weights are accepted.
     """
 
-    def _validate(self, config, E):
-        _validate_kernel_options(config=config, down_proj_act_checkpoint=None, E=E)
+    def _validate(self, config, E, **weight_scales):
+        # The entry resolves the phase defaults before validating.
+        config.resolve_phase_defaults()
+        _validate_kernel_options(config=config, down_proj_act_checkpoint=None, E=E, **weight_scales)
+
+    def _dgt_config(self, quant_scheme=QuantScheme.WRAPX, **kwargs):
+        return MXFP8MOEBwdConfig(
+            phase1_config=MatmulMxfp8KernelConfig(M=0, K=0, N=0, quant_scheme=quant_scheme),
+            gate_up_weight_swizzle_mode=SwizzleMode.DGT,
+            down_weight_swizzle_mode=SwizzleMode.DGT,
+            **kwargs,
+        )
 
     def test_pe_weight_modes_rejected_for_multiple_experts(self):
         for field in ("gate_up_weight_swizzle_mode", "down_weight_swizzle_mode"):
-            config = MXFP8MOEBwdConfig(
-                gate_up_weight_swizzle_mode=SwizzleMode.DGT,
-                down_weight_swizzle_mode=SwizzleMode.DGT,
-            )
+            config = self._dgt_config()
             setattr(config, field, SwizzleMode.PE)
             with pytest.raises(Exception, match="requires E == 1"):
                 self._validate(config, E=2)
@@ -683,19 +837,41 @@ class TestMXFP8MOEBwdWeightSwizzleValidation:
         self._validate(MXFP8MOEBwdConfig(), E=1)
 
     def test_dgt_weight_modes_allowed_for_multiple_experts(self):
+        self._validate(self._dgt_config(), E=8)
+
+    @pytest.mark.parametrize("weight_mode", [None, SwizzleMode.DGT], ids=["default_pe", "dgt"])
+    @pytest.mark.parametrize("E", [1, 2])
+    def test_1x32_bf16_weights_allowed_for_routed(self, E, weight_mode):
+        # Default (1x32) phase configs: the 1x32 loader applies the f_scalar_offset expert offset
+        # whichever weight mode is set.
         config = MXFP8MOEBwdConfig(
-            gate_up_weight_swizzle_mode=SwizzleMode.DGT,
-            down_weight_swizzle_mode=SwizzleMode.DGT,
+            execution_mode=ExecutionMode.ROUTED_MOE,
+            fast_dma_transpose=False,
+            gate_up_weight_swizzle_mode=weight_mode,
+            down_weight_swizzle_mode=weight_mode,
         )
-        self._validate(config, E=8)
+        self._validate(config, E=E)
+
+    @pytest.mark.parametrize("quant_scheme", [QuantScheme.WRAPX, QuantScheme._1x32])
+    @pytest.mark.parametrize("weight_mode", [SwizzleMode.PE, SwizzleMode.DGT])
+    def test_prequantized_weights_allowed_for_routed(self, quant_scheme, weight_mode):
+        # Pre-quantized weights load through dma_copy, which applies the per-expert offset.
+        config = self._dgt_config(
+            quant_scheme=quant_scheme, execution_mode=ExecutionMode.ROUTED_MOE, fast_dma_transpose=False
+        )
+        config.gate_up_weight_swizzle_mode = weight_mode
+        config.down_weight_swizzle_mode = weight_mode
+        self._validate(config, E=2, gate_up_weight_scales=object(), down_weight_scales=object())
+
+    def test_fast_dma_transpose_allowed_for_routed(self):
+        # The fast DGT loader applies the routed expert offset as an F-row f_scalar_offset.
+        config = MXFP8MOEBwdConfig(execution_mode=ExecutionMode.ROUTED_MOE, fast_dma_transpose=True)
+        self._validate(config, E=2)
 
     def test_non_weight_pe_modes_unrestricted_for_multiple_experts(self):
         # Only the two weight operands carry a scalar_offset, so the activation and
         # gradient operands keep their PE default regardless of expert count.
-        config = MXFP8MOEBwdConfig(
-            gate_up_weight_swizzle_mode=SwizzleMode.DGT,
-            down_weight_swizzle_mode=SwizzleMode.DGT,
-        )
+        config = self._dgt_config()
         assert config.output_grad_swizzle_mode is None
         assert config.scaled_intermediate_t_swizzle_mode is None
         config.resolve_phase_defaults()
@@ -710,3 +886,72 @@ class TestMXFP8MOEBwdWeightSwizzleValidation:
         ref = signature(blockwise_mm_bwd_mxfp8_torch_ref).parameters
         assert ref["block_size"].default == kernel["block_size"].default == 4096
         assert ref["config"].default is None and kernel["config"].default is None
+
+
+_DOWN_BIAS_FLAG_MATCH = "down_proj_bias must be provided exactly when config.bias=True"
+
+
+@pytest.mark.parametrize(
+    "config_bias, down_bias",
+    [
+        pytest.param(True, False, marks=pytest.mark.fast, id="flag_without_down_bias"),
+        pytest.param(False, True, id="down_bias_without_flag"),
+    ],
+)
+def test_down_proj_bias_matches_bias_flag(config_bias, down_bias):
+    # The affinity gradient needs the forward's down bias whenever bias gradients are on.
+    config = MXFP8MOEBwdConfig(bias=config_bias, execution_mode=ExecutionMode.ROUTED_MOE, fast_dma_transpose=False)
+    config.resolve_phase_defaults()
+    bias_kwargs: dict[str, Any] = {"down_proj_bias": _fake_tensor((2, 256))} if down_bias else {}
+    with pytest.raises(AssertionError, match=_DOWN_BIAS_FLAG_MATCH):
+        _validate_kernel_options(config=config, down_proj_act_checkpoint=None, E=2, **bias_kwargs)
+
+
+@pytest.mark.parametrize(
+    "shape, dtype, match",
+    [
+        pytest.param((1, 256), nl.bfloat16, None, marks=pytest.mark.fast, id="valid"),
+        pytest.param((1, 1, 256), nl.bfloat16, "down_proj_bias shape", id="bf16_kernel_layout"),
+        pytest.param((1, 256), nl.float32, "dtype must match hidden_states", id="fp32_bias"),
+    ],
+)
+def test_down_proj_bias_shape_contract(shape, dtype, match):
+    inputs = _orientation_validator_inputs(TensorOrientation.F_BY_K, TensorOrientation.F_BY_K)
+    inputs["down_proj_bias"] = _fake_tensor(shape, dtype)
+    if match is None:
+        assert _validate_inputs_and_derive_dims(**inputs) == (256, 256, 128, 1, 1)
+        return
+    with pytest.raises(AssertionError, match=match):
+        _validate_inputs_and_derive_dims(**inputs)
+
+
+@pytest.mark.parametrize(
+    "execution_mode, match",
+    [
+        pytest.param(ExecutionMode.ROUTED_MOE, None, id="routed"),
+        pytest.param(ExecutionMode.DENSE_MOE, "skip_grad_initialization is routed-only", id="dense_moe"),
+        pytest.param(ExecutionMode.MLP, "skip_grad_initialization is routed-only", id="mlp"),
+    ],
+)
+def test_skip_grad_initialization_is_routed_only(execution_mode, match):
+    # Dense blocks initialize every gradient themselves, so the flag would be a silent no-op.
+    config = MXFP8MOEBwdConfig(execution_mode=execution_mode, fast_dma_transpose=False, skip_grad_initialization=True)
+    config.resolve_phase_defaults()
+    if match is None:
+        _validate_kernel_options(config=config, down_proj_act_checkpoint=None, E=1)
+        return
+    with pytest.raises(AssertionError, match=match):
+        _validate_kernel_options(config=config, down_proj_act_checkpoint=None, E=1)
+
+
+def test_mlp_rejects_an_affinity_gradient_buffer():
+    # MLP mode returns no affinity gradient, so the buffer would be silently ignored.
+    config = MXFP8MOEBwdConfig(execution_mode=ExecutionMode.MLP, fast_dma_transpose=False)
+    config.resolve_phase_defaults()
+    with pytest.raises(AssertionError, match="MLP mode has no affinity gradient"):
+        _validate_kernel_options(
+            config=config,
+            down_proj_act_checkpoint=None,
+            E=1,
+            expert_affinities_masked_grad_out=_fake_tensor((256, 1)),
+        )

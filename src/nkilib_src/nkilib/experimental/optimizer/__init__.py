@@ -14,6 +14,8 @@
 
 """NKI kernels for optimizer operations."""
 
+from .fused_adagrad import adagrad_kernel
 from .fused_adam import adam_kernel, adamw_kernel
+from .fused_sgd import sgd_kernel
 
-__all__ = ["adam_kernel", "adamw_kernel"]
+__all__ = ["adagrad_kernel", "adam_kernel", "adamw_kernel", "sgd_kernel"]

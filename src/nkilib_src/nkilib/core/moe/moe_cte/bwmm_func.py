@@ -26,7 +26,7 @@ fp32 weights to the MX torch_ref without polluting the kernel input dict.
 
 import weakref
 from enum import Enum
-from typing import Callable, Tuple
+from typing import Callable
 
 from ....experimental.moe.moe_cte.bwmm_shard_on_block_v2 import (
     bwmm_shard_on_block as bwmm_shard_on_block_v2,
@@ -34,12 +34,14 @@ from ....experimental.moe.moe_cte.bwmm_shard_on_block_v2 import (
 from ....experimental.moe.moe_cte.bwmm_shard_on_block_v2 import (
     bwmm_shard_on_block_hybrid,
 )
+from ...utils.kernel_assert import kernel_assert
 from .bwmm_shard_on_block import bwmm_shard_on_block
 from .bwmm_shard_on_I import (
     blockwise_mm_baseline_shard_intermediate,
     blockwise_mm_baseline_shard_intermediate_hybrid,
     blockwise_mm_shard_intermediate_dropping,
 )
+from .moe_cte import MoECTESpec
 
 
 class BWMMFunc(Enum):
@@ -58,7 +60,7 @@ class BWMMFunc(Enum):
     BASELINE = 100
     BASELINE_ALLOCATED = 200
 
-    def get_bwmm_func(self) -> Tuple[Callable, bool, bool]:
+    def get_bwmm_func(self) -> tuple[Callable, bool, bool]:
         """Return the kernel function, whether the kernel is nki.jit, whether it is dynamic."""
         if self == BWMMFunc.SHARD_ON_INTERMEDIATE:
             return blockwise_mm_baseline_shard_intermediate, True, False
@@ -73,9 +75,7 @@ class BWMMFunc(Enum):
         elif self == BWMMFunc.SHARD_ON_INTERMEDIATE_DROPPING:
             return blockwise_mm_shard_intermediate_dropping, True, False
         else:
-            # NKI's parser does not support `raise`; use `assert` for fatal
-            # errors per the compiler's own guidance.
-            assert False, f"invalid BWMM kernel name: {self}"  # noqa: S101
+            kernel_assert(False, f"invalid BWMM kernel name: {self}")
 
 
 # Module-level storage for MX _internal data (keyed by id(spec)).
@@ -84,7 +84,7 @@ class BWMMFunc(Enum):
 _mx_internal_data: dict = {}
 
 
-def store_mx_internal(spec, data) -> None:
+def store_mx_internal(spec: MoECTESpec, data: dict[str, object]) -> None:
     """Store MX golden ``data`` keyed by ``id(spec)`` with spec-bound lifetime.
 
     Registers a weakref finalizer so the entry is removed automatically when

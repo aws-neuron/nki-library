@@ -46,12 +46,15 @@ from .conv3d_bwd_helpers import (
     _dw_compute,
     _dw_free_tensors,
     _dw_load_work_set,
+    _dw_pointwise_staged,
     _dw_psum_grid,
     _dw_repl_params,
     _dw_store,
     _dw_tap_groups,
     _dw_taps_per_pass,
     _forward_out_dim,
+    _plan_dw_pointwise_strided,
+    _plan_dx_pointwise_strided,
 )
 from .conv3d_bwd_kernels import (
     _conv3d_db,
@@ -66,6 +69,8 @@ from .conv3d_bwd_kernels import (
     _conv3d_dx_gemm2d,
     _conv3d_dx_pointwise,
     _conv3d_dx_pointwise_strided,
+    _dw_fast_geom,
+    _dw_fast_packed_bytes,
     _dw_fast_prefetch,
     _dw_fast_prologue_load,
     _dw_fast_reserve,
@@ -202,12 +207,6 @@ def conv3d_bwd(
     return out[0] if len(out) == 1 else out
 
 
-# NKI 33523c02 opts kernels out of non-SSA legalization by default. Conv3DBwd's
-# dw path still relies on that backend transformation for correct numerics.
-if hasattr(conv3d_bwd, "enable_non_ssa_legalization"):
-    conv3d_bwd = conv3d_bwd.enable_non_ssa_legalization()
-
-
 def _pointwise_supported(cfg: "Conv3dBwdConfig") -> bool:
     """True when the 1x1 pointwise dw fast path applies."""
     return cfg.n_taps == 1 and cfg.padding == (0, 0, 0, 0, 0, 0) and cfg.dilation == (1, 1, 1)
@@ -244,6 +243,7 @@ def _batched_gemm_supported(cfg: "Conv3dBwdConfig") -> bool:
 def _phase_split_supported(cfg: "Conv3dBwdConfig") -> bool:
     """True when the stride-2 phase-split x-load is applicable (see DwXLoadMethod)."""
     P_MAX = nl.tile_size.pmax
+    F_MAX = nl.tile_size.psum_fmax
     if cfg.D != 1 or cfg.K_d != 1 or cfg.stride_d != 1:
         return False
     if cfg.stride_h != 2 or cfg.stride_w != 2:
@@ -254,12 +254,14 @@ def _phase_split_supported(cfg: "Conv3dBwdConfig") -> bool:
         return False
     if cfg.C_in > P_MAX // 2:
         return False
+    if cfg.n_cols > F_MAX:
+        return False
     return True
 
 
 def _plan_dw_x_load(cfg: "Conv3dBwdConfig") -> DwXLoadMethod:
     """Select the dw x-load method from the problem geometry."""
-    if _pointwise_supported(cfg):
+    if _pointwise_supported(cfg) and (not _dw_pointwise_staged(cfg) or _dw_pointwise_staged_fits(cfg)):
         return DwXLoadMethod.POINTWISE
     if _phase_split_supported(cfg):
         return DwXLoadMethod.PHASE_SPLIT
@@ -268,6 +270,12 @@ def _plan_dw_x_load(cfg: "Conv3dBwdConfig") -> DwXLoadMethod:
     if _batched_gemm_supported(cfg):
         return DwXLoadMethod.BATCHED_GEMM
     return DwXLoadMethod.GATHER_TRANSPOSE
+
+
+def _dw_pointwise_staged_fits(cfg: "Conv3dBwdConfig") -> bool:
+    """True when the staged 1x1 dw has an SBUF plan, leaving room for the db partials a folded dx keeps live."""
+    db_live = 2 * cfg.n_co * _ACC_DTYPE_SIZE if cfg.compute_db else 0
+    return _plan_dw_pointwise_strided(cfg, nl.tile_size.total_available_sbuf_size - db_live) != None
 
 
 def _plan_dx(cfg: "Conv3dBwdConfig") -> "DxMethod":
@@ -335,7 +343,34 @@ def _plan_dw_unit_variant(cfg: "Conv3dBwdConfig") -> "DwUnitVariant":
     # FUSED: large resident plane with multiple co-tiles -> double-buffer dy across batches.
     if cfg.spatial_out >= 2048 and n_co > 1 and cfg.dtype_size == 2:
         return DwUnitVariant.FUSED
+    # FUSED is also the only unit path whose dy residency does not scale with the batch, so fall
+    # back to it when BASELINE's all-batches-resident dy would not fit the SBUF partition.
+    if not _pw_unit_baseline_fits(cfg, n_co, n_cb):
+        return DwUnitVariant.FUSED
     return DwUnitVariant.BASELINE
+
+
+def _pw_unit_baseline_fits(cfg: "Conv3dBwdConfig", n_co: int, n_cb: int) -> bool:
+    """True when the BASELINE unit-path resident set fits SBUF.
+
+    BASELINE keeps every batch this program owns resident at once (_pw_alloc's dy_res is
+    [co_tile, Bp*P] per co tile), so its dy cost grows with B while FUSED holds two
+    single-batch slots instead. Nothing else bounds that buffer: SHARE_DY_POINTWISE is
+    selected on a plane/tile ratio that is independent of B, and _pw_residency_fits only
+    gates the PACKED variant.
+    """
+    P_MAX = nl.tile_size.pmax
+    ds = cfg.dtype_size
+    plane = cfg.D * cfg.H * cfg.W
+    Bp = div_ceil(cfg.B, cfg.n_prgs)
+    co_blk = min(nl.tile_size.psum_fmax, cfg.C_out)
+    dy_res = n_co * max(1, Bp) * plane * ds  # _pw_alloc, non-double-buffered branch
+    filters_t = n_co * cfg.C_in * ds  # _pw_load_filters_t
+    identity = P_MAX * ds
+    xt_bufs = min(2, div_ceil(plane, P_MAX)) * cfg.C_in * ds  # _pw_dw_perbatch
+    dyt_bufs = n_cb * co_blk * ds
+    total = dy_res + filters_t + identity + xt_bufs + dyt_bufs
+    return total <= nl.tile_size.total_available_sbuf_size - _SBUF_HEADROOM
 
 
 def _pw_residency_fits(cfg: "Conv3dBwdConfig", n_ci: int, n_cb: int) -> bool:
@@ -596,6 +631,10 @@ def _dw_fast_supported(cfg: Conv3dBwdConfig) -> bool:
     co_tile = min(P_MAX, cfg.C_out)
     n_co = div_ceil(cfg.C_out, co_tile)
     n_pos = div_ceil(spatial_out, P_MAX)
+    if _plan_dw_fast_variant(cfg) == DwFastVariant.PACKED:
+        geom = _dw_fast_geom(cfg, nl.tile_size.total_available_sbuf_size)
+        packed_bytes = _dw_fast_packed_bytes(cfg, geom)
+        return packed_bytes <= nl.tile_size.total_available_sbuf_size - _SBUF_HEADROOM
     fast_bytes = (
         spatial_in * ds  # x_plane
         + n_co * spatial_out * ds  # y_plane
@@ -616,13 +655,12 @@ def _conv3d_dw(
     prologue: dict[str, object] | None = None,
     want_db: bool = False,
     prefetch: dict[str, object] | None = None,
+    staged_plan: dict | None = None,
 ) -> tuple[nl.NkiTensor, nl.NkiTensor | None]:
     """Compute dw = [K_d, K_h, K_w, C_in, C_out] via the tiled dy-stationary GEMM."""
     if cfg.dw_x_load_method == DwXLoadMethod.POINTWISE:
-        spatial_out = cfg.D_out * cfg.H_out * cfg.W_out
-        packable = spatial_out < nl.tile_size.pmax and cfg.B > 1
-        if cfg.stride != (1, 1, 1) or packable:
-            return _conv3d_dw_pointwise_strided(cfg, dy, x_in, sbm), None
+        if _dw_pointwise_staged(cfg):
+            return _conv3d_dw_pointwise_strided(cfg, dy, x_in, sbm, plan=staged_plan), None
         return _conv3d_dw_pointwise(cfg, dy, x_in, sbm), None
     if cfg.dw_x_load_method == DwXLoadMethod.PHASE_SPLIT:
         return _conv3d_dw_phasesplit(cfg, dy, x_in, sbm), None
@@ -807,6 +845,8 @@ def _dx_gemm_supported(cfg: Conv3dBwdConfig) -> bool:
         return False
     if cfg.W_out > P_MAX:
         return False
+    if cfg.K_h * cfg.K_w * cfg.C_in > F_MAX:
+        return False
     if cfg.B * cfg.C_in > F_MAX:
         return False
     return True
@@ -863,15 +903,12 @@ def _dx_gemm2d_supported(cfg: "Conv3dBwdConfig") -> bool:
 
 
 def _dx_pointwise_strided_supported(cfg: "Conv3dBwdConfig") -> bool:
-    """True when dx is a 1x1x1 conv with stride>1 and no padding/dilation."""
-    return (
+    """True when dx is a 1x1x1 conv with stride>1, no padding/dilation, and its SBUF plan fits."""
+    if not (
         cfg.n_taps == 1 and cfg.padding == (0, 0, 0, 0, 0, 0) and cfg.dilation == (1, 1, 1) and cfg.stride != (1, 1, 1)
-    )
-
-
-def _db_foldable_into_dx_pointwise_strided(cfg: "Conv3dBwdConfig") -> bool:
-    """True when db can be folded for free into the batch-packed pointwise-strided dx pass."""
-    return cfg.compute_db and cfg.compute_dx and _dx_pointwise_strided_supported(cfg)
+    ):
+        return False
+    return _plan_dx_pointwise_strided(cfg, fold_db=cfg.compute_db and cfg.compute_dx) != None
 
 
 def _conv3d_dx(
@@ -933,8 +970,6 @@ def _conv3d_dx(
         return _conv3d_dx_gemm(cfg, dy, filters, sbm)
     if cfg.dx_method == DxMethod.POINTWISE:
         return _conv3d_dx_pointwise(cfg, dy, filters, sbm)
-    if cfg.dx_method == DxMethod.POINTWISE_STRIDED:
-        return _conv3d_dx_pointwise_strided(cfg, dy, filters, sbm)
     if cfg.dx_method == DxMethod.GEMM2D:
         return _conv3d_dx_gemm2d(cfg, dy, filters, sbm, db)
     return _conv3d_dx_col2im(cfg, dy, filters, sbm)
@@ -1019,24 +1054,29 @@ def _run_per_gradient(
             out.append(db_fused if fuse_db else _conv3d_db(cfg, dy, sbm))
         return tuple(out)
     if cfg.dx_method == DxMethod.POINTWISE_STRIDED and cfg.compute_dx:
-        fold_db = cfg.compute_db and _db_foldable_into_dx_pointwise_strided(cfg)
-        db_defer = None
+        fold_db = cfg.compute_db  # db is always folded into this dx pass
+        dx_plan = _plan_dx_pointwise_strided(cfg, fold_db, sbm.get_free_space())
+        kernel_assert(dx_plan != None, f"no strided 1x1 dx plan fits {sbm.get_free_space()} B of free SBUF")
+        # Plan dw once, before dx. Keep dx's buffers through dw (so dw's first loads don't wait on dx's
+        # last stores) only when that leaves dw's plan unchanged.
+        dw_plan = None
+        keep_dx = False
+        if cfg.compute_dw and cfg.dw_x_load_method == DwXLoadMethod.POINTWISE:
+            dw_free = sbm.get_free_space() - dx_plan["db_bytes"]
+            dw_plan = _plan_dw_pointwise_strided(cfg, dw_free)
+            keep_dx = dw_plan == _plan_dw_pointwise_strided(cfg, dw_free - dx_plan["live_bytes"])
+        dxr = _conv3d_dx_pointwise_strided(cfg, dy, filters, sbm, fold_db=fold_db, keep_buffers=keep_dx, plan=dx_plan)
+        n_live = dxr["n_live"]
+        out.append(dxr["dx"])
         if fold_db:
-            dx, db_folded, db_part = _conv3d_dx_pointwise_strided(cfg, dy, filters, sbm, fold_db=True)
-            db_defer = (db_folded, db_part)
-        else:
-            dx = _conv3d_dx_pointwise_strided(cfg, dy, filters, sbm)
-        out.append(dx)
+            _issue_db_sendrecv(cfg, dxr["db_part"], dxr["db_recv"])
         if cfg.compute_dw:
-            db_recv = _issue_db_sendrecv(cfg, db_defer[1], sbm) if db_defer != None else None
-            out.append(_conv3d_dw(cfg, dy, x_in, sbm)[0])
-            if db_defer != None:
-                _finalize_db_pointwise_strided(cfg, dy, db_defer[0], db_defer[1], db_recv, sbm)
-        elif db_defer != None:
-            db_recv = _issue_db_sendrecv(cfg, db_defer[1], sbm)
-            _finalize_db_pointwise_strided(cfg, dy, db_defer[0], db_defer[1], db_recv, sbm)
-        if cfg.compute_db:
-            out.append(db_defer[0] if fold_db else _conv3d_db(cfg, dy, sbm))
+            out.append(_conv3d_dw(cfg, dy, x_in, sbm, staged_plan=dw_plan)[0])
+        for _ in range(n_live):
+            sbm.pop_heap()  # dx working buffers held through dw
+        if fold_db:
+            _finalize_db_pointwise_strided(cfg, dy, dxr["db"], dxr["db_part"], dxr["db_recv"], sbm)
+            out.append(dxr["db"])
         return tuple(out)
     is_fast = cfg.dw_x_load_method == DwXLoadMethod.FAST_PLANE
     is_packed = is_fast and cfg.dw_fast_variant == DwFastVariant.PACKED

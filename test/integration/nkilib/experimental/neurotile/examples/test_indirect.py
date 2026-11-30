@@ -23,40 +23,40 @@ comparator.
 import ml_dtypes
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.neurotile.examples._05_indirect import (
+from nkilib.experimental.neurotile.examples._05_indirect import (
     _01_gather_scatter as gather_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._05_indirect import (
+from nkilib.experimental.neurotile.examples._05_indirect import (
     _01_gather_scatter_torch as gather_refs,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._05_indirect import (
+from nkilib.experimental.neurotile.examples._05_indirect import (
     _02_dynamic_select as dynamic_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._05_indirect import (
+from nkilib.experimental.neurotile.examples._05_indirect import (
     _02_dynamic_select_torch as dynamic_refs,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._05_indirect import (
+from nkilib.experimental.neurotile.examples._05_indirect import (
     _03_kv_cache as kv_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._05_indirect import (
+from nkilib.experimental.neurotile.examples._05_indirect import (
     _03_kv_cache_torch as kv_refs,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._05_indirect import (
+from nkilib.experimental.neurotile.examples._05_indirect import (
     _04_subtile_indexing as subtile_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._05_indirect import (
+from nkilib.experimental.neurotile.examples._05_indirect import (
     _04_subtile_indexing_torch as subtile_refs,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._05_indirect import (
+from nkilib.experimental.neurotile.examples._05_indirect import (
     _05_remainder_handling as remainder_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._05_indirect import (
+from nkilib.experimental.neurotile.examples._05_indirect import (
     _05_remainder_handling_torch as remainder_refs,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._05_indirect import (
+from nkilib.experimental.neurotile.examples._05_indirect import (
     _06_coalesced_remainder as coalesced_mod,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._05_indirect import (
+from nkilib.experimental.neurotile.examples._05_indirect import (
     _06_coalesced_remainder_torch as coalesced_refs,
 )
 

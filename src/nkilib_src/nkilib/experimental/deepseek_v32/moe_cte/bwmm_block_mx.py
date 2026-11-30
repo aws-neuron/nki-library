@@ -58,6 +58,15 @@ from ....core.moe.moe_cte.bwmm_shard_on_I import OutputTensors
 from ....core.moe.moe_cte.down_projection_mx import down_projection_mx
 from ....core.moe.moe_cte.gate_up_projection_mx import gate_up_projection_mx_tp
 from ....core.moe.moe_cte.moe_cte_mx_utils import (
+    _P_MAX as _pmax,
+)
+from ....core.moe.moe_cte.moe_cte_mx_utils import (
+    _Q_HEIGHT as _q_height,
+)
+from ....core.moe.moe_cte.moe_cte_mx_utils import (
+    _Q_WIDTH as _q_width,
+)
+from ....core.moe.moe_cte.moe_cte_mx_utils import (
     SBUF_QUADRANT_SIZE,
     BWMMMXConfigs,
     BWMMMXDimensionSizes,
@@ -65,9 +74,6 @@ from ....core.moe.moe_cte.moe_cte_mx_utils import (
     ProjConfig,
     SharedBuffers,
     _generate_expert_index_vector,
-    _pmax,
-    _q_height,
-    _q_width,
     apply_clamp,
     compute_hidden_index_vector,
     convert_to_mxfp_dtype,

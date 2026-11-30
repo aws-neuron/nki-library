@@ -14,14 +14,16 @@
 
 """Fused optional residual add + RMSNorm + MX quantization kernel optimized for token generation (decoding) phase."""
 
+import os as _os
 from typing import Optional
 
 import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from ..mlp.mlp_tkg.projection_mx_constants import _q_width
+from ..mlp.mlp_tkg.projection_mx_constants import SBUF_QUADRANT_SIZE, SCALE_P_ELEM_PER_QUADRANT, _q_width
 from ..quantization.fp8_quantize import row_quantization, static_quantization
+from ..utils.dma_names import dma_name, inst_name
 from ..utils.kernel_helpers import div_ceil
 from ..utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 from .norm_tkg_utils import _1B_XPOSE_PSUM_STEP, _MX_SCALE_DTYPE, _UINT8_TP_VIEW_DTYPE, validate_rmsnorm_mx_quantize_tkg
@@ -170,20 +172,24 @@ def rmsnorm_mx_quantize_tkg(
             (dims.H0, dims.num_H512_tiles, cfg.shard_size), dtype=_MX_SCALE_DTYPE, buffer=nl.sbuf
         )
 
-    nisa.memset(zero_bias, value=0.0)
-    nisa.memset(reduction_const_matrix, value=1.0)
-    nisa.memset(eps_loaded, value=cfg.eps)
+    nisa.memset(zero_bias, value=0.0, name=inst_name("prequant_zero_bias_memset"))
+    nisa.memset(reduction_const_matrix, value=1.0, name=inst_name("prequant_reduction_const_memset"))
+    nisa.memset(eps_loaded, value=cfg.eps, name=inst_name("prequant_eps_memset"))
 
     # Load gamma with transpose: (1, H) -> (H) -> (H1, H0) -> (H0, H1)
     gamma_hbm = gamma.flatten_dims(start_dim=0, end_dim=1)
     gamma_hbm_view = gamma_hbm.reshape_dim(dim=0, shape=[dims.H1, dims.H0]).expand_dim(dim=1).expand_dim(dim=1)
     gamma_sb_view = gamma_sb.expand_dim(dim=1).expand_dim(dim=1)
-    nisa.dma_transpose(dst=gamma_sb_view, src=gamma_hbm_view)
+    nisa.dma_transpose(dst=gamma_sb_view, src=gamma_hbm_view, name=dma_name("prequant_gamma_load"))
 
     # STATIC_MX pre-quantization for E_L=1 case (currently not used): Load and broadcast input dequant scale once before tile loop.
     # When gate_up_in_scale=None for STATIC_MX, quantization is skipped (handled per-expert downstream in expert MLP loop).
     if cfg.is_static_mx and gate_up_in_scale != None:
-        nisa.dma_copy(dst=output_input_dequant_scale[:1, :], src=gate_up_in_scale[0:1, :])
+        nisa.dma_copy(
+            dst=output_input_dequant_scale[:1, :],
+            src=gate_up_in_scale[0:1, :],
+            name=dma_name("prequant_input_dequant_scale_load"),
+        )
         stream_shuffle_broadcast(src=output_input_dequant_scale, dst=output_input_dequant_scale)
 
     # Reshape HBM views for loading with NkiTensor
@@ -229,6 +235,7 @@ def rmsnorm_mx_quantize_tkg(
             reduction_const_matrix=reduction_const_matrix,
             eps_loaded=eps_loaded,
             output_tile_BxS_slice=tile_BxS_slice_with_offset,
+            tile_idx=bxs_tile_idx,
         )
 
         # Step 3.4: Swizzle and MX quantize (skipped when output_quant=None for STATIC_MX bf16-only output)
@@ -263,6 +270,7 @@ def rmsnorm_mx_quantize_tkg(
             src=output[0 : dims.H0, nl.ds(cfg.BxS_offset, cfg.shard_size), 0 : dims.H1],
             dst=output[0 : dims.H0, nl.ds((1 - cfg.shard_id) * cfg.shard_size, cfg.shard_size), 0 : dims.H1],
             pipe_id=0,
+            name=inst_name("prequant_output_gather_sendrecv"),
         )
 
     # Step 5: Gather output_quant and output_scale across NCs
@@ -277,6 +285,7 @@ def rmsnorm_mx_quantize_tkg(
                 0 : dims.H0, 0 : dims.num_H512_tiles, nl.ds((1 - cfg.shard_id) * cfg.shard_size, cfg.shard_size)
             ],
             pipe_id=1,
+            name=inst_name("prequant_quant_gather_sendrecv"),
         )
         nisa.sendrecv(
             send_to_rank=send_to_rank,
@@ -286,6 +295,7 @@ def rmsnorm_mx_quantize_tkg(
                 0 : dims.H0, 0 : dims.num_H512_tiles, nl.ds((1 - cfg.shard_id) * cfg.shard_size, cfg.shard_size)
             ],
             pipe_id=2,
+            name=inst_name("prequant_scale_gather_sendrecv"),
         )
         # ROW_MX: exchange per-token dequant scales across LNC cores
         if is_row_quant and output_row_dequant_scale is not None:
@@ -296,6 +306,7 @@ def rmsnorm_mx_quantize_tkg(
                 src=dequant_flat[:, nl.ds(cfg.BxS_offset, cfg.shard_size)],
                 dst=dequant_flat[:, nl.ds((1 - cfg.shard_id) * cfg.shard_size, cfg.shard_size)],
                 pipe_id=0,
+                name=inst_name("prequant_dequant_gather_sendrecv"),
             )
 
     # When output is packed in HBM, transpose and concatenate [quant | scales] -> [B*S, H + H/4] for A2A-v
@@ -306,7 +317,9 @@ def rmsnorm_mx_quantize_tkg(
         # Reinterpret f8x4 -> f32 for transpose, since PE does not allow transpose with f8x4
         output_quant_sb = output_quant_sb.view(nl.float32)
         output_quant_transposed_sb = nl.ndarray((dims.pmax, n_BxS_tiles, H_packed), dtype=nl.float32, buffer=nl.sbuf)
-        _transpose_qmx_output(dims=dims, cfg=cfg, src_sb=output_quant_sb, dst_sb=output_quant_transposed_sb)
+        _transpose_qmx_output(
+            dims=dims, cfg=cfg, src_sb=output_quant_sb, dst_sb=output_quant_transposed_sb, name_tag="quant"
+        )
 
         # Reinterpret f32 -> f8 (unpacks x4 to individual f8 elements), then spill quant data to [B*S, 0:H]
         output_quant_transposed_view = output_quant_transposed_sb.view(cfg.output_quant_dtype)
@@ -324,28 +337,75 @@ def rmsnorm_mx_quantize_tkg(
         output_scale_transposed_sb = nl.ndarray(
             (dims.pmax, n_BxS_tiles, H_packed), dtype=_UINT8_TP_VIEW_DTYPE, buffer=nl.sbuf
         )
-        _transpose_qmx_output(dims=dims, cfg=cfg, src_sb=output_scale_sb, dst_sb=output_scale_transposed_sb)
+        _transpose_qmx_output(
+            dims=dims, cfg=cfg, src_sb=output_scale_sb, dst_sb=output_scale_transposed_sb, name_tag="scale"
+        )
 
         # Reinterpret f8 -> f8 used by packed output_quant, then spill scales to [B*S, H:H+H/4]
         output_scale_transposed_sb = output_scale_transposed_sb.view(cfg.output_quant_dtype)
-        _spill_tiled_sb_to_hbm(
-            src_sb=output_scale_transposed_sb,
-            dst_hbm=output_quant,
-            shard_size=cfg.shard_size,
-            BxS_offset=cfg.BxS_offset,
-            total_free=H_packed,
-            dst_free_offset=dims.H,
-        )
+        if output_quant.shape[-1] == dims.H + dims.H // 4:
+            _spill_tiled_sb_to_hbm(
+                src_sb=output_scale_transposed_sb,
+                dst_hbm=output_quant,
+                shard_size=cfg.shard_size,
+                BxS_offset=cfg.BxS_offset,
+                total_free=H_packed,
+                dst_free_offset=dims.H,
+            )
+        else:
+            # Compact row [B*S, H + H/32] (PQ_SCALE_COMPACT): quantize_mx leaves one scale per 32-value block
+            # in partitions 0-3 of each 32-partition quadrant, i.e. transposed columns g*32 + (0..3) for the
+            # H/128 quadrant groups g. Move those 4-byte runs to columns g*4 + (0..3) in place (same-dtype copies,
+            # as the PSUM->SBUF scale copies; no new SBUF tensor) and spill only the first H/32 columns.
+            # g = 0 is already in place. Copy A moves g = 1..7, whose destinations (< 32) lie before every source;
+            # copy B moves g >= 8, whose destinations overwrite sources copy A has already read (WAR orders B
+            # after A) and lie before its own sources.
+            n_grp = H_packed // SBUF_QUADRANT_SIZE
+            g_b = SBUF_QUADRANT_SIZE // SCALE_P_ELEM_PER_QUADRANT
+            src_u8 = output_scale_transposed_sb.view(_UINT8_TP_VIEW_DTYPE)
+            for bxs_tile_idx in range(n_BxS_tiles):
+                tile_tokens = min(dims.pmax, cfg.shard_size - bxs_tile_idx * dims.pmax)
+                for g_lo, g_hi, tag in ((1, g_b, "a"), (g_b, n_grp, "b")):
+                    nisa.tensor_copy(
+                        dst=src_u8.ap(
+                            pattern=[
+                                [n_BxS_tiles * H_packed, tile_tokens],
+                                [SCALE_P_ELEM_PER_QUADRANT, g_hi - g_lo],
+                                [1, SCALE_P_ELEM_PER_QUADRANT],
+                            ],
+                            offset=bxs_tile_idx * H_packed + SCALE_P_ELEM_PER_QUADRANT * g_lo,
+                        ),
+                        src=src_u8.ap(
+                            pattern=[
+                                [n_BxS_tiles * H_packed, tile_tokens],
+                                [SBUF_QUADRANT_SIZE, g_hi - g_lo],
+                                [1, SCALE_P_ELEM_PER_QUADRANT],
+                            ],
+                            offset=bxs_tile_idx * H_packed + SBUF_QUADRANT_SIZE * g_lo,
+                        ),
+                        engine=nisa.vector_engine,
+                        name=inst_name(f"prequant_scale_compact_{tag}_b{bxs_tile_idx}"),
+                    )
+            _spill_tiled_sb_to_hbm(
+                src_sb=output_scale_transposed_sb.slice(dim=2, start=0, end=n_grp * SCALE_P_ELEM_PER_QUADRANT),
+                dst_hbm=output_quant,
+                shard_size=cfg.shard_size,
+                BxS_offset=cfg.BxS_offset,
+                total_free=n_grp * SCALE_P_ELEM_PER_QUADRANT,
+                dst_free_offset=dims.H,
+            )
 
     # When output is untransposed in HBM, gather output_quant and output_scale separately in HBM
     elif output_quant != None:
         nisa.dma_copy(
             src=output_quant_sb[0 : dims.H0, 0 : dims.num_H512_tiles, 0 : cfg.shard_size],
             dst=output_quant[0 : dims.H0, 0 : dims.num_H512_tiles, nl.ds(cfg.BxS_offset, cfg.shard_size)],
+            name=dma_name(f"prequant_gather_quant_b{cfg.BxS_offset}"),
         )
         nisa.dma_copy(
             src=output_scale_sb[0 : dims.H0, 0 : dims.num_H512_tiles, 0 : cfg.shard_size],
             dst=output_scale[0 : dims.H0, 0 : dims.num_H512_tiles, nl.ds(cfg.BxS_offset, cfg.shard_size)],
+            name=dma_name(f"prequant_gather_scale_b{cfg.BxS_offset}"),
         )
 
     # Step 6: Spill residual result to HBM
@@ -402,8 +462,16 @@ def _load_hidden_compute_residual(
         )
 
         # Transpose load residual and input
-        nisa.dma_transpose(dst=residual_dst_view, src=residual_src_view)
-        nisa.dma_transpose(dst=input_dst_view, src=input_src_view)
+        nisa.dma_transpose(
+            dst=residual_dst_view,
+            src=residual_src_view,
+            name=dma_name(f"prequant_residual_load_t{tile_BxS_start_idx}"),
+        )
+        nisa.dma_transpose(
+            dst=input_dst_view,
+            src=input_src_view,
+            name=dma_name(f"prequant_hidden_load_t{tile_BxS_start_idx}"),
+        )
 
         # Residual add: hidden = input + residual
         nisa.tensor_tensor(
@@ -411,11 +479,16 @@ def _load_hidden_compute_residual(
             input_tile_sb,
             residual_sb[:, residual_tile_BxS_slice, :],
             nl.add,
+            name=inst_name(f"prequant_residual_add_t{tile_BxS_start_idx}"),
         )
         hidden_sb = residual_sb[:, residual_tile_BxS_slice, :]
     else:
         # Transpose load input
-        nisa.dma_transpose(dst=input_dst_view, src=input_src_view)
+        nisa.dma_transpose(
+            dst=input_dst_view,
+            src=input_src_view,
+            name=dma_name(f"prequant_hidden_load_t{tile_BxS_start_idx}"),
+        )
         hidden_sb = input_tile_sb
 
     return hidden_sb
@@ -432,6 +505,7 @@ def _compute_rmsnorm(
     reduction_const_matrix,
     eps_loaded,
     output_tile_BxS_slice,
+    tile_idx=None,
 ):
     """Compute RMSNorm on tile: output = (hidden * gamma) / RMS(hidden)."""
 
@@ -442,24 +516,46 @@ def _compute_rmsnorm(
     sqrt = nl.ndarray((dims.H0, cfg.BxS_tile_size), dtype=dims.inter_dtype, buffer=nl.sbuf)
 
     # Input ^2
-    nisa.activation(dst=square, op=nl.square, data=hidden_sb, bias=zero_bias)
+    nisa.activation(
+        dst=square, op=nl.square, data=hidden_sb, bias=zero_bias, name=inst_name(f"prequant_rms_square_t{tile_idx}")
+    )
 
     # Input * gamma (broadcast gamma across BxS_tile_size)
     gamma_sb_view = gamma_sb.expand_dim(dim=1).broadcast(dim=1, size=cfg.BxS_tile_size)
-    nisa.tensor_tensor(input_tile_sb, hidden_sb, gamma_sb_view, nl.multiply)
+    nisa.tensor_tensor(
+        input_tile_sb, hidden_sb, gamma_sb_view, nl.multiply, name=inst_name(f"prequant_gamma_mul_t{tile_idx}")
+    )
 
     # Reduce squared input along H1 dimension (last free dimension)
-    nisa.tensor_reduce(dst=reduced, op=nl.add, data=square, axis=2)
+    nisa.tensor_reduce(dst=reduced, op=nl.add, data=square, axis=2, name=inst_name(f"prequant_rms_reduce_t{tile_idx}"))
 
     # Complete reduction across H0 dimension using matmul
-    nisa.nc_matmul(dst=final_reduced, stationary=reduction_const_matrix, moving=reduced)
+    nisa.nc_matmul(
+        dst=final_reduced,
+        stationary=reduction_const_matrix,
+        moving=reduced,
+        name=inst_name(f"prequant_rms_matmul_reduce_t{tile_idx}"),
+    )
 
     # Compute 1/sqrt(mean(x^2) + eps)
-    nisa.activation(dst=sqrt, op=nl.rsqrt, data=final_reduced, scale=(1.0 / dims.hidden_actual), bias=eps_loaded)
+    nisa.activation(
+        dst=sqrt,
+        op=nl.rsqrt,
+        data=final_reduced,
+        scale=(1.0 / dims.hidden_actual),
+        bias=eps_loaded,
+        name=inst_name(f"prequant_rms_rsqrt_t{tile_idx}"),
+    )
 
     # Compute input * 1/RMS(input)
     sqrt_view = sqrt.expand_dim(dim=2).broadcast(dim=2, size=dims.H1)
-    nisa.tensor_tensor(output[:, output_tile_BxS_slice, :], input_tile_sb, sqrt_view, nl.multiply)
+    nisa.tensor_tensor(
+        output[:, output_tile_BxS_slice, :],
+        input_tile_sb,
+        sqrt_view,
+        nl.multiply,
+        name=inst_name(f"prequant_norm_mul_t{tile_idx}"),
+    )
 
 
 def _swizzle_quantize_mx(
@@ -484,11 +580,16 @@ def _swizzle_quantize_mx(
     if is_row_quant:
         # ROW_QUANT: quantize first, then swizzle the quantized data
         output_tile_fresh = nl.ndarray((dims.H0, cfg.BxS_tile_size, dims.H1), dtype=output.dtype, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=output_tile_fresh, src=output[0 : dims.H0, output_tile_BxS_slice, 0 : dims.H1])
+        nisa.tensor_copy(
+            dst=output_tile_fresh,
+            src=output[0 : dims.H0, output_tile_BxS_slice, 0 : dims.H1],
+            name=inst_name(f"prequant_row_fresh_copy_o{tile_BxS_offset}"),
+        )
         quantized_tile_bf16, tile_dequant_scale = row_quantization(output_tile_fresh)
         nisa.tensor_copy(
             dst=output_row_dequant_scale[0 : dims.H0, tile_BxS_offset : tile_BxS_offset + cfg.BxS_tile_size, 0:1],
             src=tile_dequant_scale,
+            name=inst_name(f"prequant_row_dequant_copy_o{tile_BxS_offset}"),
         )
         for h512_tile_idx in nl.affine_range(dims.num_H512_tiles):
             for q_idx in nl.affine_range(_q_width):
@@ -497,15 +598,31 @@ def _swizzle_quantize_mx(
                     src=quantized_tile_bf16[
                         0 : dims.H0, 0 : cfg.BxS_tile_size, q_idx * dims.num_H512_tiles + h512_tile_idx
                     ],
+                    name=inst_name(f"prequant_row_swizzle_copy_o{tile_BxS_offset}_h{h512_tile_idx}_q{q_idx}"),
                 )
     else:
         # STATIC_MX / HW_MX: swizzle directly from normalized output
-        for h512_tile_idx in nl.affine_range(dims.num_H512_tiles):
-            for q_idx in nl.affine_range(_q_width):
-                nisa.tensor_copy(
-                    dst=output_tile_swizzled[0 : dims.H0, h512_tile_idx, 0 : cfg.BxS_tile_size, q_idx],
-                    src=output[0 : dims.H0, output_tile_BxS_slice, q_idx * dims.num_H512_tiles + h512_tile_idx],
-                )
+        if _os.environ.get("VLLM_NEURON_MEGA_ROUTER_FUSE") == "1":
+            # One strided copy instead of num_H512_tiles * q_width tiny copies: H1 index = q * num_H512 + h,
+            # so view the source as [H0, BxS, q, h] and permute to the swizzled [H0, h, BxS, q] layout.
+            src_view = (
+                output[0 : dims.H0, output_tile_BxS_slice, 0 : dims.H1]
+                .reshape_dim(dim=2, shape=[_q_width, dims.num_H512_tiles])
+                .permute(dims=[0, 3, 1, 2])
+            )
+            nisa.tensor_copy(
+                dst=output_tile_swizzled[0 : dims.H0, 0 : dims.num_H512_tiles, 0 : cfg.BxS_tile_size, 0:_q_width],
+                src=src_view,
+                name=inst_name(f"prequant_swizzle_copy_o{tile_BxS_offset}_fused"),
+            )
+        else:
+            for h512_tile_idx in nl.affine_range(dims.num_H512_tiles):
+                for q_idx in nl.affine_range(_q_width):
+                    nisa.tensor_copy(
+                        dst=output_tile_swizzled[0 : dims.H0, h512_tile_idx, 0 : cfg.BxS_tile_size, q_idx],
+                        src=output[0 : dims.H0, output_tile_BxS_slice, q_idx * dims.num_H512_tiles + h512_tile_idx],
+                        name=inst_name(f"prequant_swizzle_copy_o{tile_BxS_offset}_h{h512_tile_idx}_q{q_idx}"),
+                    )
 
     # Quantize
     if is_row_quant:
@@ -513,22 +630,28 @@ def _swizzle_quantize_mx(
         total_free = dims.num_H512_tiles * cfg.BxS_tile_size * _q_width
         swizzled_flat = output_tile_swizzled.reshape((dims.H0, total_free))
         quantized_fp8 = nl.ndarray(swizzled_flat.shape, dtype=nl.float8_e4m3fn, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=quantized_fp8, src=swizzled_flat)
+        nisa.tensor_copy(
+            dst=quantized_fp8, src=swizzled_flat, name=inst_name(f"prequant_row_fp8_copy_o{tile_BxS_offset}")
+        )
         total_x4 = dims.num_H512_tiles * cfg.BxS_tile_size
         temp_quant = nl.ndarray((dims.H0, total_x4), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf)
         nisa.tensor_copy(
             dst=temp_quant.view(nl.uint32),
             src=quantized_fp8.view(nl.uint32),
             engine=nisa.vector_engine,
+            name=inst_name(f"prequant_row_pack_copy_o{tile_BxS_offset}"),
         )
         temp_quant_3d = temp_quant.reshape((dims.H0, dims.num_H512_tiles, cfg.BxS_tile_size))
         for h512_tile_idx in nl.sequential_range(dims.num_H512_tiles):
             nisa.tensor_copy(
                 dst=output_quant[0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, quant_tile_BxS_slice],
                 src=temp_quant_3d[:, h512_tile_idx : h512_tile_idx + 1, :],
+                name=inst_name(f"prequant_row_quant_store_o{tile_BxS_offset}_h{h512_tile_idx}"),
             )
             nisa.memset(
-                dst=output_scale[0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, quant_tile_BxS_slice], value=127
+                dst=output_scale[0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, quant_tile_BxS_slice],
+                value=127,
+                name=inst_name(f"prequant_row_scale_memset_o{tile_BxS_offset}_h{h512_tile_idx}"),
             )
     elif cfg.is_static_mx:
         # STATIC_MX: software static quantization + dummy 127 MX scales
@@ -537,19 +660,29 @@ def _swizzle_quantize_mx(
         quantized_flat, _ = static_quantization(swizzled_flat, output_input_dequant_scale)
         # Cast bf16 → fp8, then reinterpret as fp8_x4
         quantized_fp8 = nl.ndarray(quantized_flat.shape, dtype=nl.float8_e4m3fn, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=quantized_fp8, src=quantized_flat)
+        nisa.tensor_copy(
+            dst=quantized_fp8, src=quantized_flat, name=inst_name(f"prequant_static_fp8_copy_o{tile_BxS_offset}")
+        )
         total_x4 = dims.num_H512_tiles * cfg.BxS_tile_size
         temp_quant = nl.ndarray((dims.H0, total_x4), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=temp_quant.view(nl.uint32), src=quantized_fp8.view(nl.uint32), engine=nisa.vector_engine)
+        nisa.tensor_copy(
+            dst=temp_quant.view(nl.uint32),
+            src=quantized_fp8.view(nl.uint32),
+            engine=nisa.vector_engine,
+            name=inst_name(f"prequant_static_pack_copy_o{tile_BxS_offset}"),
+        )
         # Copy to output per H512 tile
         temp_quant_3d = temp_quant.reshape((dims.H0, dims.num_H512_tiles, cfg.BxS_tile_size))
         for h512_tile_idx in nl.sequential_range(dims.num_H512_tiles):
             nisa.tensor_copy(
                 dst=output_quant[0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, quant_tile_BxS_slice],
                 src=temp_quant_3d[:, h512_tile_idx : h512_tile_idx + 1, :],
+                name=inst_name(f"prequant_static_quant_store_o{tile_BxS_offset}_h{h512_tile_idx}"),
             )
             nisa.memset(
-                dst=output_scale[0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, quant_tile_BxS_slice], value=127
+                dst=output_scale[0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, quant_tile_BxS_slice],
+                value=127,
+                name=inst_name(f"prequant_static_scale_memset_o{tile_BxS_offset}_h{h512_tile_idx}"),
             )
     else:
         # Hardware MX quantization
@@ -561,10 +694,11 @@ def _swizzle_quantize_mx(
                 ],
                 dst=output_quant_sb[0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, quant_tile_BxS_slice],
                 dst_scale=output_scale_sb[0 : dims.H0, h512_tile_idx : h512_tile_idx + 1, quant_tile_BxS_slice],
+                name=inst_name(f"prequant_quantize_mx_o{tile_BxS_offset}_h{h512_tile_idx}"),
             )
 
 
-def _transpose_qmx_output(dims, cfg, src_sb, dst_sb):
+def _transpose_qmx_output(dims, cfg, src_sb, dst_sb, name_tag=None):
     """Transpose from [H0, num_H512_tiles, shard_size] to [pmax, shard_size/pmax, num_H512_tiles * H0].
 
     Determines PSUM sizing and strided transpose based on src dtype:
@@ -601,6 +735,7 @@ def _transpose_qmx_output(dims, cfg, src_sb, dst_sb):
                 nisa.nc_transpose(
                     data=src_sb[0 : dims.H0, H_tile_idx, nl.ds(bxs_start, tile_tokens)],
                     dst=dst_tile,
+                    name=inst_name(f"prequant_{name_tag}_xpose_b{bxs_tile_idx}_g{H_group_idx}_t{H_tile_grp_idx}"),
                 )
             dst_H_offset = H_group_idx * num_H_tiles_per_psum * dims.H0
             src_tile = (
@@ -608,10 +743,14 @@ def _transpose_qmx_output(dims, cfg, src_sb, dst_sb):
                 if is_1byte
                 else transposed_psum[0:tile_tokens, 0:psum_tile_H]
             )
+            # PREQUANT_XPOSE_COPY_ENGINE=act: all PSUM->SBUF copies on Scalar, keeping Vector free for the
+            # router chain that runs concurrently (default alternates Vector/Scalar by H-group).
+            copy_on_act = _os.environ.get("VLLM_NEURON_MEGA_PREQUANT_XPOSE_COPY_ENGINE") == "act"
             nisa.tensor_copy(
                 dst=dst_sb[0:tile_tokens, bxs_tile_idx, nl.ds(dst_H_offset, psum_tile_H)],
                 src=src_tile,
-                engine=nisa.vector_engine if H_group_idx % 2 == 0 else nisa.scalar_engine,
+                engine=nisa.vector_engine if H_group_idx % 2 == 0 and not copy_on_act else nisa.scalar_engine,
+                name=inst_name(f"prequant_{name_tag}_xpose_copy_b{bxs_tile_idx}_g{H_group_idx}"),
             )
 
 
@@ -649,6 +788,9 @@ def _transpose_residual(dims, cfg, residual_sb):
                         pmax_token_tile_idx * dims.pmax : pmax_token_tile_idx * dims.pmax + tile_tokens_actual,
                         H1_idx,
                     ],
+                    name=inst_name(
+                        f"prequant_resid_xpose_p{pmax_token_tile_idx}_t{transpose_tile_idx}_h{h1_in_tile_idx}"
+                    ),
                 )
             nisa.tensor_copy(
                 dst=residual_transposed_sb[
@@ -658,6 +800,7 @@ def _transpose_residual(dims, cfg, residual_sb):
                 ],
                 src=residual_transposed_tile_psum[0:tile_tokens_actual, 0:transpose_tile_H],
                 engine=nisa.vector_engine if transpose_tile_idx % 2 == 0 else nisa.scalar_engine,
+                name=inst_name(f"prequant_resid_xpose_copy_p{pmax_token_tile_idx}_t{transpose_tile_idx}"),
             )
 
     return residual_transposed_sb
@@ -694,6 +837,7 @@ def _spill_tiled_sb_to_hbm(src_sb, dst_hbm, shard_size, BxS_offset, total_free, 
         nisa.dma_copy(
             src=src_3d,
             dst=dst_tile,
+            name=dma_name(f"prequant_spill_full_f{dst_free_offset}_b{BxS_offset}"),
         )
     elif remainder == 0:
         # Single full tile
@@ -704,6 +848,7 @@ def _spill_tiled_sb_to_hbm(src_sb, dst_hbm, shard_size, BxS_offset, total_free, 
         nisa.dma_copy(
             src=src_tile,
             dst=dst_tile,
+            name=dma_name(f"prequant_spill_single_f{dst_free_offset}_b{BxS_offset}"),
         )
     else:
         # Has partial last tile
@@ -720,6 +865,7 @@ def _spill_tiled_sb_to_hbm(src_sb, dst_hbm, shard_size, BxS_offset, total_free, 
             nisa.dma_copy(
                 src=src_3d,
                 dst=dst_tile,
+                name=dma_name(f"prequant_spill_full_f{dst_free_offset}_b{BxS_offset}"),
             )
         elif num_full_tiles == 1:
             # Single full tile
@@ -730,6 +876,7 @@ def _spill_tiled_sb_to_hbm(src_sb, dst_hbm, shard_size, BxS_offset, total_free, 
             nisa.dma_copy(
                 src=src_tile,
                 dst=dst_tile,
+                name=dma_name(f"prequant_spill_single_f{dst_free_offset}_b{BxS_offset}"),
             )
         # Single DMA for partial last tile
         partial_offset = num_full_tiles * pmax
@@ -740,4 +887,5 @@ def _spill_tiled_sb_to_hbm(src_sb, dst_hbm, shard_size, BxS_offset, total_free, 
         nisa.dma_copy(
             src=src_partial,
             dst=dst_partial,
+            name=dma_name(f"prequant_spill_partial_f{dst_free_offset}_b{BxS_offset}"),
         )

@@ -16,7 +16,6 @@
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
 
 import nki.language as nl
 
@@ -286,13 +285,13 @@ class QKNormConfig(nl.NKIObject):
             with sin_lo_fused in [:,:,0:d_half] and sin_hi_fused in [:,:,d_half:d_head].
     """
 
-    q_norm: Optional[NormType] = NormType.RMS_NORM
-    k_norm: Optional[NormType] = NormType.RMS_NORM
+    q_norm: NormType | None = NormType.RMS_NORM
+    k_norm: NormType | None = NormType.RMS_NORM
     eps: float = 1e-6
-    q_gamma_norm_weights: Optional[nl.NkiTensor] = None
-    k_gamma_norm_weights: Optional[nl.NkiTensor] = None
-    q_beta_norm_weights: Optional[nl.NkiTensor] = None
-    k_beta_norm_weights: Optional[nl.NkiTensor] = None
+    q_gamma_norm_weights: nl.NkiTensor | None = None
+    k_gamma_norm_weights: nl.NkiTensor | None = None
+    q_beta_norm_weights: nl.NkiTensor | None = None
+    k_beta_norm_weights: nl.NkiTensor | None = None
     gamma_fused_in_rope_caches: bool = False
 
 
@@ -344,3 +343,27 @@ class AttentionLayout(Enum):
 
     HEAD_MAJOR = 0  # [..., d, S]
     SEQ_MAJOR = 1  # [..., S, d]
+
+
+class SkipMode(nl.NKIObject):
+    """
+    Controls DMA skipping behavior for out-of-range token indices and for weight loads.
+
+    Shared by the kernels that take a ``skip_dma`` argument: moe_cte uses both flags for
+    its token gathers and weight loads, and qkv_cte uses ``skip_token`` for the block-KV
+    cache scatter.
+
+    Attributes:
+        skip_token (bool): Skip DMA operations for out-of-bounds tokens (default: False)
+        skip_weight (bool): Skip DMA operations for weight loading (default: False)
+
+    Usage:
+        skip_mode = SkipMode(skip_token=True, skip_weight=False)
+    """
+
+    skip_token: bool = False
+    skip_weight: bool = False
+
+    def __init__(self, skip_token: bool = False, skip_weight: bool = False):
+        self.skip_token = skip_token
+        self.skip_weight = skip_weight

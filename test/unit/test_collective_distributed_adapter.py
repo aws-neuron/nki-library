@@ -14,6 +14,7 @@
 
 """Unit tests for distributed adapter and SimDistRunner thread safety."""
 
+import sys
 import threading
 import time
 from unittest.mock import MagicMock, patch
@@ -166,6 +167,38 @@ class TestDistributedAdapterThreadSafety:
         for r in range(4):
             assert results["r2"][r]["rank"][0] == r
             assert results["r2"][r]["size"][0] == 4
+
+    def test_runners_forking_on_many_threads_start_all_processes(self):
+        """Runners on several threads start every rank process while other threads fork."""
+        rg = ReplicaGroup([[0, 1]])
+        runners = [SimDistRunner(num_ranks=2, replica_groups=[rg]) for _ in range(4)]
+        results = {}
+        errors = []
+
+        def torch_ref(replica_groups: ReplicaGroup):
+            return {"rank": np.array([get_rank()])}
+
+        def run(index):
+            try:
+                results[index] = runners[index].run(torch_ref, {r: {"replica_groups": rg} for r in range(2)})
+            except Exception as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=run, args=(index,)) for index in range(len(runners))]
+        previous_interval = sys.getswitchinterval()
+        # Switch threads often so that process starts on different threads overlap.
+        sys.setswitchinterval(1e-6)
+        try:
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            sys.setswitchinterval(previous_interval)
+
+        assert not errors, errors
+        for index in range(len(runners)):
+            assert [results[index][r]["rank"][0] for r in range(2)] == [0, 1]
 
     def test_allgather_correctness_under_concurrency(self):
         """all_gather produces correct results when multiple ranks run concurrently."""

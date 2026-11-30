@@ -249,7 +249,10 @@ def max_all_close_with_accuracy(
         )
         if largest_abs_diff < atol or b_non_nan_max == 0:
             return 0.0
-        return (largest_abs_diff - atol) / b_non_nan_max
+        # float(b_non_nan_max): in "max" mode brange is a numpy scalar of b's dtype, and under
+        # NumPy 2 the quotient would stay e.g. np.float32, which the metrics emitter cannot
+        # serialize. Dividing by a python float computes in float64, as NumPy 1 did.
+        return float((largest_abs_diff - atol) / float(b_non_nan_max))
 
     all_close = np.all(close) and is_finiteness_matching
     if all_close or min_pass_rate >= 1.0:

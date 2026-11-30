@@ -21,12 +21,12 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.utils.common_types import (
     ActFnType,
     ExpertAffinityScaleMode,
     QuantizationType,
 )
-from nkilib_src.nkilib.experimental.kimi_k3.moe_tkg_decode import (
+from nkilib.experimental.kimi_k3.moe_tkg_decode import (
     moe_tkg_decode,
     moe_tkg_decode_torch_ref,
 )

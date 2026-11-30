@@ -32,7 +32,7 @@ from typing import final
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.topk.rotational_topk_utils import (
+from nkilib.core.topk.rotational_topk_utils import (
     BFLOAT16_MIN,
     FLOAT32_MIN,
     _estimate_rotational_cost,
@@ -96,9 +96,9 @@ class TestTopKUtils:
     def test_estimate_rotational_cost(self):
         """Cost estimate returns inf for infeasible n_stages; finite (sorted/unsorted) otherwise."""
         # vocab/n_stages = 20000 > 2^14 -> infeasible (L436 True arc)
-        assert _estimate_rotational_cost(orig_k=256, vocab_size=20000, ns=1) == float("inf")
-        sorted_cost = _estimate_rotational_cost(orig_k=256, vocab_size=4000, ns=16, sorted=True)
-        unsorted_cost = _estimate_rotational_cost(orig_k=256, vocab_size=4000, ns=16, sorted=False)
+        assert _estimate_rotational_cost(orig_k=256, vocab_size=20000, n_stages=1) == float("inf")
+        sorted_cost = _estimate_rotational_cost(orig_k=256, vocab_size=4000, n_stages=16, sorted=True)
+        unsorted_cost = _estimate_rotational_cost(orig_k=256, vocab_size=4000, n_stages=16, sorted=False)
         assert sorted_cost != float("inf")
         assert unsorted_cost != float("inf")
         # The sort pass adds latency (L444 True arc), so sorted must exceed unsorted (L444 False arc).

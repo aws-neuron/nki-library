@@ -1742,10 +1742,9 @@ class NDSlice(nl.NKIObject):
             assert isinstance(d, int) and not isinstance(d, bool), (
                 "NDSlice.permute: dims[" + str(i) + "] must be int, got " + str(d)
             )
-        # Tracer-safe permutation check: the NKI ParserFrontend cannot resolve
-        # builtins.sorted at trace time, so verify every axis in range(ndim)
-        # appears in dims. Combined with the len(dims) == ndim guard above, that
-        # is exactly a permutation (no duplicates, none out of range).
+        # Verify every axis in range(ndim) appears in dims. Combined with the
+        # len(dims) == ndim guard above, that is exactly a permutation
+        # (no duplicates, none out of range).
         for expected in range(self.ndim):
             found = False
             for i in range(len(dims)):

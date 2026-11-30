@@ -14,8 +14,6 @@
 
 """This module implements the Mixture of Experts (MoE) token generation kernel with support for all-expert and selective-expert modes."""
 
-from typing import Optional
-
 import nki
 import nki.isa as nisa
 import nki.language as nl
@@ -61,30 +59,30 @@ def moe_tkg(
     expert_affinities: nl.NkiTensor,
     expert_index: nl.NkiTensor,
     is_all_expert: bool,
-    rank_id: Optional[nl.NkiTensor] = None,
-    expert_gate_up_bias: Optional[nl.NkiTensor] = None,
-    expert_down_bias: Optional[nl.NkiTensor] = None,
-    expert_gate_up_weights_scale: Optional[nl.NkiTensor] = None,
-    expert_down_weights_scale: Optional[nl.NkiTensor] = None,
-    hidden_input_scale: Optional[nl.NkiTensor] = None,
-    expert_gate_up_input_scale: Optional[nl.NkiTensor] = None,
-    expert_down_input_scale: Optional[nl.NkiTensor] = None,
+    rank_id: nl.NkiTensor | None = None,
+    expert_gate_up_bias: nl.NkiTensor | None = None,
+    expert_down_bias: nl.NkiTensor | None = None,
+    expert_gate_up_weights_scale: nl.NkiTensor | None = None,
+    expert_down_weights_scale: nl.NkiTensor | None = None,
+    hidden_input_scale: nl.NkiTensor | None = None,
+    expert_gate_up_input_scale: nl.NkiTensor | None = None,
+    expert_down_input_scale: nl.NkiTensor | None = None,
     mask_unselected_experts: bool = False,
-    expert_affinities_eager: Optional[nl.NkiTensor] = None,
+    expert_affinities_eager: nl.NkiTensor | None = None,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.NO_SCALE,
     activation_fn: ActFnType = ActFnType.SiLU,
-    output_dtype: nki.dtype = None,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
+    output_dtype: nl.DType | None = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
     output_in_sbuf: bool = False,
     is_all_expert_dynamic: bool = False,
     block_size: int = None,
-    input_dequant_scale: Optional[nl.NkiTensor] = None,
+    input_dequant_scale: nl.NkiTensor | None = None,
     all_to_all_v_strategy: MoEAllToAllVStrategy = MoEAllToAllVStrategy.DISABLED,
     output_layout: MoEBlockIOLayout = MoEBlockIOLayout.B_S_H,
-    output: Optional[nl.NkiTensor] = None,
+    output: nl.NkiTensor | None = None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
 ) -> nl.NkiTensor:
     """
@@ -148,7 +146,7 @@ def moe_tkg(
         expert_affinities_scaling_mode (ExpertAffinityScaleMode): When to apply affinity scaling. Supported
             values: NO_SCALE, POST_SCALE. (default: NO_SCALE)
         activation_fn (ActFnType): Activation function type. (default: SiLU)
-        output_dtype: Output tensor data type. Defaults to None.
+        output_dtype (nl.DType, optional): Output tensor data type. Defaults to None.
             If None, uses hidden_input dtype when hidden_input is a ≥ 2 byte dtype or bf16 when hidden_input is quantized.
         gate_clamp_upper_limit (float, optional): Upper bound value to clamp gate projection results.
         gate_clamp_lower_limit (float, optional): Lower bound value to clamp gate projection results.
@@ -174,7 +172,11 @@ def moe_tkg(
                 Final T-N rows are padded with 0s. Token indices are appended as trailing 2 columns of output.
                 When this strategy is used, the final 4 elements of hidden_input must be 0 for all padded rows, and the real token indices must be 1-indexed.
         output_layout (MoEBlockIOLayout): Output tensor layout. When _128_Nprgs_Hfree_T, output is
-            [128, n_prgs, H//128//n_prgs, T]. Not supported with output_in_sbuf. Default is B_S_H.
+            [128, n_prgs, H//128//n_prgs, T]. Not supported with output_in_sbuf or MX weights. Default is B_S_H.
+        output (nl.NkiTensor, optional): Pre-allocated output tensor written in place. If None (default), the kernel
+            allocates it with the shape implied by output_in_sbuf, output_layout and all_to_all_v_strategy:
+            same shape as hidden_input in SBUF, [128, n_prgs, H//128//n_prgs, T] in HBM, [T, H] in HBM, or
+            [T, H + 2] in HBM when all_to_all_v_strategy != DISABLED (two extra bf16 columns hold token indices).
         dtype_mode (DtypeMode): Explicit FP8 E4M3 dtype selection for STATIC/ROW
             quantization weight tiles (mirrors core/mlp).
             - ``DtypeMode.NON_OCP`` (default): ``nl.float8_e4m3`` (max=240).
@@ -330,18 +332,32 @@ def moe_tkg(
         output_dtype=output_dtype,
     )
 
+    # The selective MX path indexes expert_index as [T, K] with row stride K (K = shape[-1])
+    if is_mx_kernel and not is_all_expert:
+        kernel_assert(
+            len(expert_index.shape) == 2 and expert_index.shape[0] >= T,
+            f"{_MOE_TKG_ERROR_PREFIX} selective-expert MX path requires expert_index to be 2D [T, K] with "
+            f"shape[0] >= T={T}, got expert_index.shape={expert_index.shape}",
+        )
+
     # Allocate output tensor if not provided by caller
     _T_LAYOUT = MoEBlockIOLayout._128_Nprgs_Hfree_T
     kernel_assert(
         not (output_layout == _T_LAYOUT and output_in_sbuf),
         f"{_MOE_TKG_ERROR_PREFIX} output_layout=_128_Nprgs_Hfree_T is not supported with output_in_sbuf=True",
     )
+    # The MX expert implementations write the output as [T, H] only.
+    kernel_assert(
+        not (output_layout == _T_LAYOUT and is_mx_kernel),
+        f"{_MOE_TKG_ERROR_PREFIX} output_layout=_128_Nprgs_Hfree_T is not supported with MX weights, "
+        f"got expert_gate_up_weights.dtype={expert_gate_up_weights.dtype}",
+    )
     if output is None:
         if output_in_sbuf:
             output = nl.ndarray(hidden_input.shape, dtype=output_dtype, buffer=nl.sbuf)
         elif output_layout == _T_LAYOUT:
             _, n_prgs, _ = get_verified_program_sharding_info("moe_tkg", (0, 1))
-            H0 = 128
+            H0 = nl.tile_size.pmax
             H1_shard = H // (H0 * n_prgs)
             output = nl.ndarray((H0, n_prgs, H1_shard, T), dtype=output_dtype, buffer=nl.shared_hbm)
         elif all_to_all_v_strategy == MoEAllToAllVStrategy.DISABLED:
@@ -353,7 +369,7 @@ def moe_tkg(
     # Dispatch to expert MLP implementation
     if is_all_expert:
         if is_mx_kernel:
-            _all_expert_moe_tkg_mx(mlp_params, output, output_t_offset=0)
+            _all_expert_moe_tkg_mx(mlp_params=mlp_params, output=output, output_t_offset=0)
         else:
             _all_expert_moe_tkg(mlp_params, output)
     else:
@@ -367,10 +383,10 @@ def moe_tkg(
 
 def _extract_quantization_type(
     expert_gate_up_weights: nl.NkiTensor,
-    expert_gate_up_weights_scale: Optional[nl.NkiTensor],
-    expert_down_weights_scale: Optional[nl.NkiTensor],
-    expert_gate_up_input_scale: Optional[nl.NkiTensor],
-    expert_down_input_scale: Optional[nl.NkiTensor],
+    expert_gate_up_weights_scale: nl.NkiTensor | None,
+    expert_down_weights_scale: nl.NkiTensor | None,
+    expert_gate_up_input_scale: nl.NkiTensor | None,
+    expert_down_input_scale: nl.NkiTensor | None,
 ) -> tuple[QuantizationType, bool]:
     """
     Extract quantization type from kernel parameters.
@@ -417,15 +433,15 @@ def _validate_moe_tkg_inputs(
     all_to_all_v_strategy: MoEAllToAllVStrategy,
     block_size: int,
     is_mx_kernel: bool,
-    expert_weight_dtype: nki.dtype,
-    expert_gate_up_weights_scale: Optional[nl.NkiTensor],
-    expert_down_weights_scale: Optional[nl.NkiTensor],
-    hidden_input_scale: Optional[nl.NkiTensor],
+    expert_weight_dtype: nl.DType,
+    expert_gate_up_weights_scale: nl.NkiTensor | None,
+    expert_down_weights_scale: nl.NkiTensor | None,
+    hidden_input_scale: nl.NkiTensor | None,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode,
-    expert_gate_up_input_scale: Optional[nl.NkiTensor],
-    expert_down_input_scale: Optional[nl.NkiTensor],
-    expert_affinities_eager: Optional[nl.NkiTensor],
-    output_dtype: nki.dtype,
+    expert_gate_up_input_scale: nl.NkiTensor | None,
+    expert_down_input_scale: nl.NkiTensor | None,
+    expert_affinities_eager: nl.NkiTensor | None,
+    output_dtype: nl.DType,
 ) -> None:
     """
     Validate MoE TKG kernel input parameters.
@@ -443,7 +459,7 @@ def _validate_moe_tkg_inputs(
         expert_gate_up_input_scale (nl.NkiTensor, optional): FP8 dequantization scale for gate/up input.
         expert_down_input_scale (nl.NkiTensor, optional): FP8 dequantization scale for down input.
         expert_affinities_eager (nl.NkiTensor, optional): Eager expert affinities.
-        output_dtype (nki.dtype): Resolved output dtype (must be at least 2 bytes).
+        output_dtype (nl.DType): Resolved output dtype (must be at least 2 bytes).
 
     Returns:
         None
@@ -459,7 +475,6 @@ def _validate_moe_tkg_inputs(
             f"{_MOE_TKG_ERROR_PREFIX} MX weights are only supported on gen4+ (Trn3+) but got {nisa.get_nc_version()=}",
         )
 
-    # Dynamic control flow requires is_all_expert=True and block_size != None
     if is_all_expert_dynamic:
         kernel_assert(
             is_all_expert,

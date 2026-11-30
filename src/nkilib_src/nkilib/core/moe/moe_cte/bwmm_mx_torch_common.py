@@ -17,7 +17,7 @@
 Implements the per-block MoE loop using MX projection torch refs from mlp_proj_mx_torch.py.
 """
 
-from typing import Any, Optional
+from typing import Any
 
 import neuron_dtypes as dt
 import nki.language as nl
@@ -26,6 +26,7 @@ import torch
 
 from ...mlp.mlp_parameters import MLPQuantizationParameters
 from ...utils.common_types import ActFnType, ExpertAffinityScaleMode
+from ...utils.kernel_helpers import div_ceil
 from ...utils.mx_torch_common import (
     quantize_to_mx,
     unpack_float4_x4,
@@ -39,12 +40,15 @@ from ..moe_tkg.mlp_proj_mx_torch import (
 from .moe_cte_torch_utils import torch_act_fn
 from .moe_cte_utils import SkipMode
 
-_pmax = 128
-_q_width = 4
-_q_height = 8
+_P_MAX = nl.tile_size.pmax
+# Quantization block shape: _Q_HEIGHT partitions x _Q_WIDTH free-dimension elements
+_Q_WIDTH = 4
+_Q_HEIGHT = 8
+# Largest finite float8_e4m3fn value, used to clip inputs before the FP8 cast
+_FP8_E4M3_MAX = 448.0
 
 
-def _get_unpack_fn(weight_dtype):
+def _get_unpack_fn(weight_dtype: Any):
     """Return the appropriate unpack function for the given MX weight dtype."""
     dtype_str = str(weight_dtype)
     if 'float4_e2m1fn' in dtype_str:
@@ -56,7 +60,7 @@ def _get_unpack_fn(weight_dtype):
     raise ValueError(f"Unsupported weight dtype: {weight_dtype}")
 
 
-def _quantize_hidden_to_mx(hidden_np, H, BxS):
+def _quantize_hidden_to_mx(hidden_np: np.ndarray, H: int, BxS: int):
     """Quantize raw hidden states to MX float8_e4m3fn format.
 
     Args:
@@ -67,15 +71,15 @@ def _quantize_hidden_to_mx(hidden_np, H, BxS):
         (hidden_mx numpy x4 [128, H//512, BxS], hidden_scale numpy uint8 [16, H//512, BxS])
     """
     # Reshape to MX layout: [BxS, 4, H/512, 128] -> transpose -> [128, H/512*BxS*4]
-    reshaped = hidden_np.reshape(BxS, _q_width, H // _pmax // _q_width, _pmax)
-    transposed = reshaped.transpose(3, 2, 0, 1).reshape(_pmax, -1)
+    reshaped = hidden_np.reshape(BxS, _Q_WIDTH, H // _P_MAX // _Q_WIDTH, _P_MAX)
+    transposed = reshaped.transpose(3, 2, 0, 1).reshape(_P_MAX, -1)
     mx_data, mx_scale = quantize_to_mx(transposed, nl.float8_e4m3fn_x4)
-    hidden_mx = mx_data.reshape(_pmax, H // _pmax // _q_width, BxS)
-    hidden_scale = mx_scale.reshape(_pmax // _q_height, H // _pmax // _q_width, BxS)
+    hidden_mx = mx_data.reshape(_P_MAX, H // _P_MAX // _Q_WIDTH, BxS)
+    hidden_scale = mx_scale.reshape(_P_MAX // _Q_HEIGHT, H // _P_MAX // _Q_WIDTH, BxS)
     return hidden_mx, hidden_scale
 
 
-def _to_numpy(x):
+def _to_numpy(x: torch.Tensor | np.ndarray | None):
     """Convert torch tensor or numpy array to numpy float32."""
     if x is None:
         return None
@@ -91,23 +95,23 @@ def bwmm_mx_blockwise_loop(
     down_proj_weight: torch.Tensor,
     token_position_to_id: torch.Tensor,
     block_to_expert: torch.Tensor,
-    gate_up_proj_scale: Optional[torch.Tensor],
-    down_proj_scale: Optional[torch.Tensor],
+    gate_up_proj_scale: torch.Tensor | None,
+    down_proj_scale: torch.Tensor | None,
     block_size: int,
     activation_function: ActFnType,
     skip_dma: SkipMode,
     weight_dtype: Any,
     is_tensor_update_accumulating: bool,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode,
-    gate_and_up_proj_bias: Optional[torch.Tensor] = None,
-    down_proj_bias: Optional[torch.Tensor] = None,
-    conditions: Optional[torch.Tensor] = None,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
+    gate_and_up_proj_bias: torch.Tensor | None = None,
+    down_proj_bias: torch.Tensor | None = None,
+    conditions: torch.Tensor | None = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
     separate_outputs: bool = False,
-    quant_params: Optional[MLPQuantizationParameters] = None,
+    quant_params: MLPQuantizationParameters | None = None,
 ) -> dict:
     """Core per-block MoE loop for MX kernels, shared by shard-on-block and shard-on-I.
 
@@ -124,40 +128,40 @@ def bwmm_mx_blockwise_loop(
         tok_ids = token_position_to_id.astype(np.int32)
 
     if isinstance(block_to_expert, torch.Tensor):
-        b2e = block_to_expert.numpy().astype(np.int32).flatten()
+        block_to_expert_ids = block_to_expert.numpy().astype(np.int32).flatten()
     else:
-        b2e = block_to_expert.astype(np.int32).flatten()
+        block_to_expert_ids = block_to_expert.astype(np.int32).flatten()
 
     # Ensure weight/scale are numpy (x4 packed types can't be torch tensors)
     # Handle uint16/uint32 (torch tensors from torch_ref_wrapper) or numpy x4 arrays
-    def _ensure_numpy_weights(w):
+    def _ensure_numpy_weights(w: torch.Tensor | np.ndarray):
         if isinstance(w, torch.Tensor):
             return w.numpy()
         return w
 
-    gup_w = _ensure_numpy_weights(gate_up_proj_weight)
+    gate_up_weight = _ensure_numpy_weights(gate_up_proj_weight)
     down_w = _ensure_numpy_weights(down_proj_weight)
     gup_s = gate_up_proj_scale if isinstance(gate_up_proj_scale, np.ndarray) else gate_up_proj_scale.numpy()
     down_s = down_proj_scale if isinstance(down_proj_scale, np.ndarray) else down_proj_scale.numpy()
 
     # Handle uint16/uint32 weights (NxD simulation): view back to original x4 dtype
     _UINT_TO_X4 = {np.dtype('uint16'): nl.float4_e2m1fn_x4, np.dtype('uint32'): nl.float8_e4m3fn_x4}
-    if gup_w.dtype in _UINT_TO_X4:
-        x4_dtype = _UINT_TO_X4.get(gup_w.dtype)
+    if gate_up_weight.dtype in _UINT_TO_X4:
+        x4_dtype = _UINT_TO_X4.get(gate_up_weight.dtype)
         if weight_dtype is not None:
             x4_np = np.dtype(weight_dtype)
         else:
             x4_np = np.dtype(x4_dtype)
-        gup_w = gup_w.view(x4_np)
+        gate_up_weight = gate_up_weight.view(x4_np)
         down_w = down_w.view(x4_np)
 
     # Bias: convert to numpy if torch
     gup_bias_np = _to_numpy(gate_and_up_proj_bias)
     down_bias_np = _to_numpy(down_proj_bias)
 
-    E = gup_w.shape[0]
+    E = gate_up_weight.shape[0]
     H = hidden_states_np.shape[-1]
-    I_TP = gup_w.shape[-1]
+    I_TP = gate_up_weight.shape[-1]
     B = block_size
     T_dim = hidden_states_np.shape[0]
     T = T_dim if skip_dma.skip_token else T_dim - 1
@@ -203,13 +207,13 @@ def bwmm_mx_blockwise_loop(
                 break
 
         local_ids = tok_ids_2d[b_idx]
-        expert_idx = int(b2e[b_idx])
+        expert_idx = int(block_to_expert_ids[b_idx])
         # For weight skipping, expert_idx may be >= E (sentinel) but we still
         # need the real expert's weights for computation
         real_expert_idx = expert_idx
 
         if skip_dma.skip_weight:
-            is_same = b_idx > 0 and b2e[b_idx] == b2e[b_idx - 1]
+            is_same = b_idx > 0 and block_to_expert_ids[b_idx] == block_to_expert_ids[b_idx - 1]
             if is_same:
                 real_expert_idx = expert_idx
                 expert_idx = E  # sentinel to trigger skip logic below
@@ -233,15 +237,15 @@ def bwmm_mx_blockwise_loop(
         if is_static_mx:
             # ── STATIC_MX golden: FP8 round-trip + MX matmul with dummy 127 weight scales
             # + post-matmul dequant. Mirrors MoE TKG's _moe_tkg_static_mx_ref. ──
-            n_H512 = H // _pmax // _q_width
+            n_H512 = H // _P_MAX // _Q_WIDTH
             in_scale = float(gate_up_in_dequant_np[real_expert_idx, 0])
             gate_w_dequant = float(gate_w_dequant_np[real_expert_idx, 0])
             up_w_dequant = float(up_w_dequant_np[real_expert_idx, 0])
             down_w_dequant = float(down_w_dequant_np[real_expert_idx, 0])
 
             # FP8 quantize hidden via per-tensor in_scale (mirrors kernel's tensor_scalar).
-            quantized_hidden = np.clip(local_hidden / in_scale, -448.0, 448.0)
-            h_reshape = quantized_hidden.reshape(B, _q_width, n_H512, _pmax).transpose(3, 2, 0, 1).reshape(_pmax, -1)
+            quantized_hidden = np.clip(local_hidden / in_scale, -_FP8_E4M3_MAX, _FP8_E4M3_MAX)
+            h_reshape = quantized_hidden.reshape(B, _Q_WIDTH, n_H512, _P_MAX).transpose(3, 2, 0, 1).reshape(_P_MAX, -1)
             h_fp8 = unpack_float8_e4m3fn_x4(
                 dt.static_cast(np.ascontiguousarray(h_reshape.astype(np.float32)), nl.float8_e4m3fn_x4)
             )
@@ -249,18 +253,20 @@ def bwmm_mx_blockwise_loop(
             # (no per-block normalization), so feed raw FP8 bytes directly.
             h_fp8_np = h_fp8.numpy()
             h_fp8_packed = h_fp8_np.astype(dt.float8_e4m3fn)
-            hidden_mx = np.frombuffer(h_fp8_packed.tobytes(), dtype=np.uint32).reshape(_pmax, -1)
-            hidden_mx = hidden_mx.reshape(_pmax, n_H512, B)
-            hidden_scale_t = torch.full((_pmax // _q_height, n_H512, B), 127, dtype=torch.uint8)
+            hidden_mx = np.frombuffer(h_fp8_packed.tobytes(), dtype=np.uint32).reshape(_P_MAX, -1)
+            hidden_mx = hidden_mx.reshape(_P_MAX, n_H512, B)
+            hidden_scale_t = torch.full((_P_MAX // _Q_HEIGHT, n_H512, B), 127, dtype=torch.uint8)
 
-            gw = gup_w[real_expert_idx, :, 0, :, :]
-            uw = gup_w[real_expert_idx, :, 1, :, :]
-            dummy_w_scale = torch.full((gw.shape[0] // _q_height,) + gw.shape[1:], 127, dtype=torch.uint8)
+            gate_weight = gate_up_weight[real_expert_idx, :, 0, :, :]
+            up_weight = gate_up_weight[real_expert_idx, :, 1, :, :]
+            dummy_w_scale = torch.full(
+                (gate_weight.shape[0] // _Q_HEIGHT,) + gate_weight.shape[1:], 127, dtype=torch.uint8
+            )
 
             gate_out = gate_up_proj_mx_torch_ref(
                 hidden_qtz=hidden_mx,
                 hidden_scale=hidden_scale_t,
-                weight_qtz=gw,
+                weight_qtz=gate_weight,
                 weight_scale=dummy_w_scale,
                 bias=None,
                 H=H,
@@ -272,7 +278,7 @@ def bwmm_mx_blockwise_loop(
             up_out = gate_up_proj_mx_torch_ref(
                 hidden_qtz=hidden_mx,
                 hidden_scale=hidden_scale_t,
-                weight_qtz=uw,
+                weight_qtz=up_weight,
                 weight_scale=dummy_w_scale,
                 bias=None,
                 H=H,
@@ -287,15 +293,15 @@ def bwmm_mx_blockwise_loop(
             # Bias after dequant — kernel applies bias in the same nisa.activation as the
             # dequant scale (combined*matmul + bias), so add bias directly here in fp32.
             # Bias HBM layout: [E, I_TP_par_dim, 2, n_I512, q_width] where
-            # I_TP_par_dim = min(_pmax, I//q_width). When I < _pmax*q_width, the kernel
-            # zero-pads partitions [I_TP_par_dim:_pmax] in SBUF (see gup_bias_full memset),
-            # so we mirror that here by zero-padding the partition dim up to _pmax.
+            # I_TP_par_dim = min(_P_MAX, I//q_width). When I < _P_MAX*q_width, the kernel
+            # zero-pads partitions [I_TP_par_dim:_P_MAX] in SBUF (see gup_bias_full memset),
+            # so we mirror that here by zero-padding the partition dim up to _P_MAX.
             if gup_bias_np is not None:
                 gb = gup_bias_np[real_expert_idx, :, 0, :, :].astype(np.float32)
                 ub = gup_bias_np[real_expert_idx, :, 1, :, :].astype(np.float32)
                 I_par_dim = gb.shape[0]
-                if I_par_dim < _pmax:
-                    pad_shape = (_pmax - I_par_dim,) + gb.shape[1:]
+                if I_par_dim < _P_MAX:
+                    pad_shape = (_P_MAX - I_par_dim,) + gb.shape[1:]
                     gb = np.concatenate([gb, np.zeros(pad_shape, dtype=np.float32)], axis=0)
                     ub = np.concatenate([ub, np.zeros(pad_shape, dtype=np.float32)], axis=0)
                 gate_out = gate_out + gb[:, :, None, :]  # broadcast over BxS dim
@@ -305,12 +311,12 @@ def bwmm_mx_blockwise_loop(
             up_act = torch.from_numpy(up_out)
         else:
             # ── MX golden: existing path (unchanged) ──
-            hidden_mx, hidden_scale = _quantize_hidden_to_mx(local_hidden, H, B)
+            hidden_mx, hidden_scale = _quantize_hidden_to_mx(hidden_np=local_hidden, H=H, BxS=B)
 
             gate_result = gate_up_proj_mx_torch_ref(
                 hidden_qtz=hidden_mx,
                 hidden_scale=torch.from_numpy(hidden_scale),
-                weight_qtz=gup_w[real_expert_idx, :, 0, :, :],  # [128, n_H512, I_TP]
+                weight_qtz=gate_up_weight[real_expert_idx, :, 0, :, :],  # [128, n_H512, I_TP]
                 weight_scale=torch.from_numpy(gup_s[real_expert_idx, :, 0, :, :]),
                 bias=torch.from_numpy(gup_bias_np[real_expert_idx, :, 0, :, :]) if gup_bias_np is not None else None,
                 H=H,
@@ -322,7 +328,7 @@ def bwmm_mx_blockwise_loop(
             up_result = gate_up_proj_mx_torch_ref(
                 hidden_qtz=hidden_mx,
                 hidden_scale=torch.from_numpy(hidden_scale),
-                weight_qtz=gup_w[real_expert_idx, :, 1, :, :],
+                weight_qtz=gate_up_weight[real_expert_idx, :, 1, :, :],
                 weight_scale=torch.from_numpy(gup_s[real_expert_idx, :, 1, :, :]),
                 bias=torch.from_numpy(gup_bias_np[real_expert_idx, :, 1, :, :]) if gup_bias_np is not None else None,
                 H=H,
@@ -335,7 +341,6 @@ def bwmm_mx_blockwise_loop(
             gate_act = gate_result["out"]  # [128, n_I512, B, 4]
             up_act = up_result["out"]
 
-        # Clamp
         if gate_clamp_lower_limit is not None or gate_clamp_upper_limit is not None:
             gate_act = torch.clamp(gate_act, min=gate_clamp_lower_limit, max=gate_clamp_upper_limit)
         if up_clamp_lower_limit is not None or up_clamp_upper_limit is not None:
@@ -352,7 +357,7 @@ def bwmm_mx_blockwise_loop(
             down_w_dequant = float(down_w_dequant_np[real_expert_idx, 0])
 
             inter_np = intermediate.numpy() if isinstance(intermediate, torch.Tensor) else intermediate
-            inter_quantized = np.clip(inter_np.astype(np.float32) / d_in_scale, -448.0, 448.0)
+            inter_quantized = np.clip(inter_np.astype(np.float32) / d_in_scale, -_FP8_E4M3_MAX, _FP8_E4M3_MAX)
             # Round-trip through fp8 saturation cast (mirrors kernel's tensor_scalar fp8 cast).
             inter_fp8_pre = (
                 unpack_float8_e4m3fn_x4(dt.static_cast(np.ascontiguousarray(inter_quantized), nl.float8_e4m3fn_x4))
@@ -364,8 +369,10 @@ def bwmm_mx_blockwise_loop(
                 intermediate.shape if isinstance(intermediate, torch.Tensor) else inter_np.shape
             )
             mult_t = torch.from_numpy(inter_for_ref)
-            dw = down_w[real_expert_idx]
-            dummy_down_w_scale = torch.full((dw.shape[0] // _q_height,) + dw.shape[1:], 127, dtype=torch.uint8)
+            down_weight = down_w[real_expert_idx]
+            dummy_down_w_scale = torch.full(
+                (down_weight.shape[0] // _Q_HEIGHT,) + down_weight.shape[1:], 127, dtype=torch.uint8
+            )
             # down_proj_mx_torch_ref re-quantizes via quantize_to_mx — but since the input is
             # already FP8-rounded values (within ±448), the per-block max is small/uniform so
             # the resulting MX scales are near-uniform. To match the kernel's dummy 127 path
@@ -373,14 +380,14 @@ def bwmm_mx_blockwise_loop(
             from ...utils.mx_torch_common import mx_matmul as _mx_matmul
 
             inter_t = mult_t.float()
-            I_padded_q = (I_TP + _q_width - 1) // _q_width
+            I_padded_q = div_ceil(I_TP, _Q_WIDTH)
             if I_TP < 512:
                 inter_t = inter_t[:I_padded_q]
-            inter_flat = inter_t.permute(1, 0, 2, 3).reshape(-1, B * _q_width).numpy()
-            weight_np = dw.transpose(1, 0, 2).reshape(-1, H)
+            inter_flat = inter_t.permute(1, 0, 2, 3).reshape(-1, B * _Q_WIDTH).numpy()
+            weight_np = down_weight.transpose(1, 0, 2).reshape(-1, H)
             w_sc = dummy_down_w_scale.permute(1, 0, 2).reshape(-1, H).float()
             P = inter_flat.shape[0]
-            P_aligned = w_sc.shape[0] * _q_height
+            P_aligned = w_sc.shape[0] * _Q_HEIGHT
             if P < P_aligned:
                 inter_flat = np.pad(inter_flat, ((0, P_aligned - P), (0, 0)))
             if weight_np.shape[0] < P_aligned:
@@ -390,7 +397,7 @@ def bwmm_mx_blockwise_loop(
             # Pack the FP8-rounded inter to x4 uint32 directly (no MX scale extraction).
             inter_fp8_bytes = inter_flat.astype(dt.float8_e4m3fn)
             inter_x4 = np.frombuffer(inter_fp8_bytes.tobytes(), dtype=np.uint32).reshape(P_aligned, -1)
-            dummy_inter_sc = torch.full((P_aligned // _q_height, inter_x4.shape[1]), 127, dtype=torch.uint8)
+            dummy_inter_sc = torch.full((P_aligned // _Q_HEIGHT, inter_x4.shape[1]), 127, dtype=torch.uint8)
             down_no_bias = _mx_matmul(
                 unpack_float8_e4m3fn_x4(inter_x4),
                 unpack_fn(weight_np),

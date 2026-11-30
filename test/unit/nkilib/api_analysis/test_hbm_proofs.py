@@ -20,12 +20,7 @@ import numpy as np
 import pytest
 from nki.language.buffers import is_hbm  # ty: ignore[unresolved-import]
 
-from test.utils.simulation_setup import setup_simulation_mode
-
 from .framework_ready_api_spec import HBM_SAFE_PROOF, HbmProof, ProofTensorSpec
-
-# Cap BLAS threads in xdist workers; no import-order dependency
-setup_simulation_mode()
 
 
 def _assert_outputs_are_hbm(result: object, label: str):

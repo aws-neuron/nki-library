@@ -27,6 +27,12 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# Metadata file that maps fetched-weight store ids to their S3 location.
+FETCHED_WEIGHTS_FILE_NAME = "fetched_weights_private.json"
+
+# The file at the root of a source checkout.
+_CHECKOUT_ROOT_MARKER = "pyproject.toml"
+
 
 def default_metadata_dir() -> Path:
     """Locate configuration/test_vector_metadata from either source or installed layout.
@@ -40,6 +46,36 @@ def default_metadata_dir() -> Path:
         if candidate.is_dir():
             return candidate
     return Path(__file__).parent.parent.parent / "configuration" / "test_vector_metadata"
+
+
+def find_configuration_file(name: str, start: Path | None = None) -> Path | None:
+    """Locate the regular file ``configuration/<name>`` by walking up from ``start``.
+
+    ``start`` is a file or directory inside the tree and defaults to this module, so the walk handles both the
+    source-tree path (test/utils/) and the installed nkilib_testing package path (site-packages/nkilib_testing/).
+    The walk stops at the nearest ancestor that has a ``configuration/`` directory and returns the file there, or None
+    when that directory lacks it. It also stops, with None, at the root of a source checkout (the directory that holds
+    ``pyproject.toml``) that has no such directory. A checkout nested in another tree therefore never reads that tree's
+    file, whether or not it has a ``configuration/`` directory of its own. Returns None as well when no ancestor has
+    such a directory, and when a directory on the way cannot be searched.
+    """
+    here = Path(__file__ if start is None else start).resolve()
+    try:
+        for directory in (here, *here.parents):
+            configuration = directory / "configuration"
+            if configuration.is_dir():
+                candidate = configuration / name
+                return candidate if candidate.is_file() else None
+            if (directory / _CHECKOUT_ROOT_MARKER).is_file():
+                return None
+    except OSError as e:
+        logger.warning("Cannot search for configuration/%s: %s", name, e)
+    return None
+
+
+def default_fetched_weights_file() -> Path | None:
+    """Locate the fetched-weights metadata file, or None when no such file is installed."""
+    return find_configuration_file(FETCHED_WEIGHTS_FILE_NAME)
 
 
 def compute_config_version_id(config: dict) -> str:

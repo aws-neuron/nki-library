@@ -14,9 +14,8 @@
 
 """MLP CTE basic tensor I/O operations for non-MX quantization types."""
 
-from typing import Callable, Optional
+from typing import Callable
 
-import nki
 import nki.isa as nisa
 import nki.language as nl
 
@@ -46,7 +45,9 @@ def _calc_vec_crossload_free_dim_len(vector_tensor_hbm: nl.NkiTensor) -> tuple[i
 
 
 def _reshape_io_tensor(constants: MLPCTEConstants, tensor: nl.NkiTensor) -> nl.NkiTensor:
-    if constants.sharded_dim != ShardedDim.BATCH_X_SEQUENCE_LENGTH:
+    # BxS and intermediate sharding tile one flat B*S token dimension (MLPCTEConstants.get_bxs_size),
+    # so view [B, S, ...] as [1, B*S, ...].
+    if constants.sharded_dim not in (ShardedDim.BATCH_X_SEQUENCE_LENGTH, ShardedDim.INTERMEDIATE):
         return tensor
     shape_list = [1, tensor.shape[0] * tensor.shape[1]]
     for i in range(2, len(tensor.shape)):
@@ -62,6 +63,21 @@ def load_and_transpose_hidden_tensor_tile(
     indices: MlpBxsIndices,
     output_tile_sbuf_list: list[nl.NkiTensor],
 ):
+    """
+    Load one BxS tile of mlp_params.hidden_tensor from HBM into SBUF with a DMA transpose.
+
+    The hidden dimension is split into H_TILE_COUNT tiles of H_TILE_SIZE and placed on the partition dimension.
+
+    Args:
+        mlp_params (MLPParameters): MLP configuration parameters.
+        tile_info (MLPCTEBasicTileInfo): Tiling information for the computation.
+        constants (MLPCTEConstants): MLP CTE constants configuration.
+        indices (MlpBxsIndices): Batch, program and BxS tile indices of the current tile.
+        output_tile_sbuf_list (list[nl.NkiTensor]): Destination tiles in SBUF, one per BxS subtile. Each is viewed as [BXS_SUBTILE_SIZE, H_TILE_COUNT, H_TILE_SIZE].
+
+    Returns:
+        None. The transposed hidden tile is written into output_tile_sbuf_list.
+    """
     bxs_dim_tile = tile_info.bxs_dim_tile
     hidden_dim_tile = tile_info.src_proj_hidden_dim_tile
     BXS_SUBTILE_SIZE = bxs_dim_tile.subtile_dim_info.tile_size
@@ -95,27 +111,36 @@ def load_hidden_tensor_tile(
     indices: MlpBxsIndices,
     output_tile_sbuf_list: list[nl.NkiTensor],
 ):
+    """
+    Load one BxS tile of mlp_params.hidden_tensor from HBM into SBUF with a DMA copy, one BxS subtile at a time.
+
+    Args:
+        mlp_params (MLPParameters): MLP configuration parameters.
+        tile_info (MLPCTEBasicTileInfo): Tiling information for the computation.
+        constants (MLPCTEConstants): MLP CTE constants configuration.
+        indices (MlpBxsIndices): Batch, program and BxS tile indices of the current tile.
+        output_tile_sbuf_list (list[nl.NkiTensor]): Destination tiles in SBUF, one per BxS subtile. Rows [0:p_bxs_size] and columns [0:hidden_size] are written.
+
+    Returns:
+        None. The hidden tile is written into output_tile_sbuf_list.
+    """
     bxs_dim_tile = tile_info.bxs_dim_tile
 
     hidden_tensor_hbm_view = _reshape_io_tensor(constants, mlp_params.hidden_tensor)
 
     tensor_bxs_offset = constants.get_bxs_offset()
-    tensor_bxs_size = constants.get_bxs_size(mlp_params)
 
     for bxs_subtile_idx in range(bxs_dim_tile.subtile_dim_info.tile_count):
         p_bxs_size = bxs_dim_tile.get_subtile_bound(indices.bxs_tile_idx, bxs_subtile_idx)
         if p_bxs_size > 0:
             bxs_offset = bxs_dim_tile.get_subtile_start(indices.bxs_tile_idx, bxs_subtile_idx) + tensor_bxs_offset
-            hidden_tensor_offset = (
-                indices.batch_idx * hidden_tensor_hbm_view.shape[1] * hidden_tensor_hbm_view.shape[2]
-                + (bxs_offset) * hidden_tensor_hbm_view.shape[2]
-            )
             nisa.dma_copy(
                 dst=output_tile_sbuf_list[bxs_subtile_idx][0:p_bxs_size, 0 : mlp_params.hidden_size],
-                src=hidden_tensor_hbm_view.ap(
-                    [[hidden_tensor_hbm_view.shape[2], p_bxs_size], [1, mlp_params.hidden_size]],
-                    offset=hidden_tensor_offset,
-                ),
+                src=hidden_tensor_hbm_view[
+                    indices.batch_idx,
+                    bxs_offset : bxs_offset + p_bxs_size,
+                    0 : mlp_params.hidden_size,
+                ],
             )
 
 
@@ -126,6 +151,21 @@ def load_fused_hidden_tensor_tile(
     indices: MlpBxsIndices,
     output_tile_sbuf_list: list[nl.NkiTensor],
 ):
+    """
+    Load one BxS tile of mlp_params.hidden_tensor and mlp_params.fused_add_params.fused_add_tensor from HBM and add them into SBUF.
+
+    The addition is done by the DMA engine (dma_compute with nl.add).
+
+    Args:
+        mlp_params (MLPParameters): MLP configuration parameters.
+        tile_info (MLPCTEBasicTileInfo): Tiling information for the computation.
+        constants (MLPCTEConstants): MLP CTE constants configuration.
+        indices (MlpBxsIndices): Batch, program and BxS tile indices of the current tile.
+        output_tile_sbuf_list (list[nl.NkiTensor]): Destination tiles in SBUF, one per BxS subtile. Rows [0:p_bxs_size] and columns [0:hidden_size] are written.
+
+    Returns:
+        None. The sum of the hidden tensor and the fused add tensor is written into output_tile_sbuf_list.
+    """
     bxs_dim_tile = tile_info.bxs_dim_tile
 
     hidden_tensor_hbm_view = _reshape_io_tensor(constants, mlp_params.hidden_tensor)
@@ -157,6 +197,22 @@ def store_hidden_tensor_tile(
     hidden_tile_sbuf: list[nl.NkiTensor],
     output_tensor_hbm: nl.NkiTensor,
 ):
+    """
+    Store one BxS tile of hidden values from SBUF to HBM, one BxS subtile at a time.
+
+    Subtiles that start at or beyond the end of the BxS range are skipped and the last subtile is clipped to it.
+
+    Args:
+        mlp_params (MLPParameters): MLP configuration parameters.
+        tile_info (MLPCTEBasicTileInfo): Tiling information for the computation.
+        constants (MLPCTEConstants): MLP CTE constants configuration.
+        indices (MlpBxsIndices): Batch, program and BxS tile indices of the current tile.
+        hidden_tile_sbuf (list[nl.NkiTensor]): Source tiles in SBUF, one per BxS subtile. Each is viewed as [BXS_SUBTILE_SIZE, hidden_size].
+        output_tensor_hbm (nl.NkiTensor): Destination tensor in HBM. Dim 1 and dim 2 are used to compute the write offset for the current batch.
+
+    Returns:
+        None. The tile is written into output_tensor_hbm.
+    """
     bxs_dim_tile = tile_info.bxs_dim_tile
     BXS_SUBTILE_SIZE = bxs_dim_tile.subtile_dim_info.tile_size
 
@@ -191,21 +247,38 @@ def store_half_hidden_tensor_tile(
     hidden_tile_sbuf: list[nl.NkiTensor],
     output_tensor_hbm: nl.NkiTensor,
 ):
+    """
+    Store one BxS tile from SBUF to HBM, covering only half of the hidden dimension.
+
+    The half is selected by indices.program_id and spans columns [program_id * hidden_size // 2, (program_id + 1) * hidden_size // 2).
+
+    Args:
+        mlp_params (MLPParameters): MLP configuration parameters.
+        tile_info (MLPCTEBasicTileInfo): Tiling information for the computation.
+        constants (MLPCTEConstants): MLP CTE constants configuration.
+        indices (MlpBxsIndices): Batch, program and BxS tile indices of the current tile.
+        hidden_tile_sbuf (list[nl.NkiTensor]): Source tiles in SBUF, one per BxS subtile.
+        output_tensor_hbm (nl.NkiTensor): Destination tensor in HBM.
+
+    Returns:
+        None. The columns owned by this program are written into output_tensor_hbm.
+    """
     bxs_dim_tile = tile_info.bxs_dim_tile
 
     output_tensor_hbm_view = _reshape_io_tensor(constants, output_tensor_hbm)
     half_hidden_size = mlp_params.hidden_size // 2
     hidden_offset = indices.program_id * half_hidden_size
-    tensor_bxs_size = constants.get_bxs_size(mlp_params)
-    H = output_tensor_hbm_view.shape[2]
 
     for bxs_subtile_idx in range(bxs_dim_tile.subtile_dim_info.tile_count):
         p_bxs_size = bxs_dim_tile.get_subtile_bound(indices.bxs_tile_idx, bxs_subtile_idx)
         if p_bxs_size > 0:
             bxs_offset = bxs_dim_tile.get_subtile_start(indices.bxs_tile_idx, bxs_subtile_idx)
-            output_offset = indices.batch_idx * H * output_tensor_hbm_view.shape[1] + bxs_offset * H + hidden_offset
             nisa.dma_copy(
-                dst=output_tensor_hbm_view.ap([[H, p_bxs_size], [1, half_hidden_size]], offset=output_offset),
+                dst=output_tensor_hbm_view[
+                    indices.batch_idx,
+                    bxs_offset : bxs_offset + p_bxs_size,
+                    hidden_offset : hidden_offset + half_hidden_size,
+                ],
                 src=hidden_tile_sbuf[bxs_subtile_idx][0:p_bxs_size, hidden_offset : hidden_offset + half_hidden_size],
             )
 
@@ -216,36 +289,79 @@ def load_hidden_tensor_tile_opt_fused_add(
     constants: MLPCTEConstants,
     indices: MlpBxsIndices,
     output_tile_sbuf_list: list[nl.NkiTensor],
-    output_tile_scales_sbuf_list: Optional[nl.NkiTensor],
-    output_stored_add_tensor_hbm: Optional[nl.NkiTensor],
+    output_tile_scales_sbuf_list: list[nl.NkiTensor] | None,
+    output_stored_add_tensor_hbm: nl.NkiTensor | None,
 ):
     if mlpp_has_fused_add(mlp_params):
-        load_fused_hidden_tensor_tile(mlp_params, tile_info, constants, indices, output_tile_sbuf_list)
+        load_fused_hidden_tensor_tile(
+            mlp_params=mlp_params,
+            tile_info=tile_info,
+            constants=constants,
+            indices=indices,
+            output_tile_sbuf_list=output_tile_sbuf_list,
+        )
         if mlpp_store_fused_add(mlp_params):
             store_hidden_tensor_tile(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                output_tile_sbuf_list,
-                output_stored_add_tensor_hbm,
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                indices=indices,
+                hidden_tile_sbuf=output_tile_sbuf_list,
+                output_tensor_hbm=output_stored_add_tensor_hbm,
             )
     else:
         if mlpp_has_dma_xpose(mlp_params):
-            load_and_transpose_hidden_tensor_tile(mlp_params, tile_info, constants, indices, output_tile_sbuf_list)
+            load_and_transpose_hidden_tensor_tile(
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                indices=indices,
+                output_tile_sbuf_list=output_tile_sbuf_list,
+            )
         else:
-            load_hidden_tensor_tile(mlp_params, tile_info, constants, indices, output_tile_sbuf_list)
+            load_hidden_tensor_tile(
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                indices=indices,
+                output_tile_sbuf_list=output_tile_sbuf_list,
+            )
         if mlpp_input_has_packed_scale(mlp_params):
-            load_packed_hidden_scales(mlp_params, tile_info, constants, indices, output_tile_scales_sbuf_list)
+            load_packed_hidden_scales(
+                mlp_params=mlp_params,
+                tile_info=tile_info,
+                constants=constants,
+                indices=indices,
+                output_tile_scales_sbuf_list=output_tile_scales_sbuf_list,
+            )
 
 
 def load_bias_vector(
     bias_tensor_hbm: nl.NkiTensor,
-    data_type: nki.dtype,
+    data_type: nl.DType,
     allocator: Callable,
     offset: int = 0,
-    size: Optional[int] = None,
+    size: int | None = None,
 ) -> nl.NkiTensor:
+    """
+    Load a bias vector from HBM into SBUF and broadcast it across all partitions.
+
+    Row 0 is loaded by DMA and then replicated into each group of 32 partitions with nc_stream_shuffle.
+
+    Args:
+        bias_tensor_hbm (nl.NkiTensor): Bias vector in HBM with shape [1, X].
+        data_type (nl.DType): Data type of the SBUF tensor.
+        allocator (Callable): SBUF allocator used to create the output tensor.
+        offset (int): Column offset of the first element to load. Defaults to 0.
+        size (int | None): Number of elements to load. When None, all elements from offset to the end are loaded.
+
+    Returns:
+        nl.NkiTensor: SBUF tensor of shape [nl.tile_size.pmax, size], or [nl.tile_size.pmax, X - offset] when size is None, where every partition holds a copy of the loaded vector.
+
+    Notes:
+        bias_tensor_hbm.shape[0] must be 1 (kernel_assert).
+    """
+    # Partitions per nc_stream_shuffle group. Row 0 is broadcast into each group of this size.
     shuffle_group_size = 32
     num_broadcasts = nl.tile_size.pmax // shuffle_group_size
     bias_vector_len = bias_tensor_hbm.shape[1] - offset if size is None else size
@@ -253,7 +369,7 @@ def load_bias_vector(
 
     kernel_assert(
         bias_tensor_hbm.shape[0] == 1,
-        "Internal error: Bias vector first dimension should be of length 1",
+        f"Internal error: Bias vector first dimension should be of length 1 ({bias_tensor_hbm.shape[0]=})",
     )
 
     shuffle_mask = [0] * shuffle_group_size
@@ -278,11 +394,28 @@ def load_packed_hidden_scales(
     indices: MlpBxsIndices,
     output_tile_scales_sbuf_list: list[nl.NkiTensor],
 ):
+    """
+    Load the per-row packed scales of mlp_params.hidden_tensor from HBM into SBUF.
+
+    Each row of the hidden tensor is read as fp32 elements and its last fp32 element is the scale. The row holds hidden_size // 4 + 1 fp32 elements.
+
+    Args:
+        mlp_params (MLPParameters): MLP configuration parameters.
+        tile_info (MLPCTEBasicTileInfo): Tiling information for the computation.
+        constants (MLPCTEConstants): MLP CTE constants configuration.
+        indices (MlpBxsIndices): Batch, program and BxS tile indices of the current tile.
+        output_tile_scales_sbuf_list (list[nl.NkiTensor]): Destination tiles in SBUF, one per BxS subtile. Column 0 of rows [0:p_bxs_size] is written.
+
+    Returns:
+        None. The scales are written into output_tile_scales_sbuf_list.
+    """
     bxs_dim_tile = tile_info.bxs_dim_tile
+    # Packed hidden elements per fp32 element (the packed scale is read as fp32 from the hidden tensor row).
     DTYPE_SIZE_RATIO = 4
 
     tensor_bxs_offset = constants.get_bxs_offset()
 
+    # +1: trailing fp32 element of the row holds the packed scale (read at hidden_size_fp32 - 1 below).
     hidden_size_fp32 = (mlp_params.hidden_size // DTYPE_SIZE_RATIO) + 1
     hidden_tensor_hbm_view = _reshape_io_tensor(constants, mlp_params.hidden_tensor)
 
@@ -310,6 +443,22 @@ def load_source_projection_row_scales(
     sbm: SbufManager,
     tensor_name: str,
 ) -> nl.NkiTensor:
+    """
+    Load the source projection row scales for this core's intermediate shard from HBM into SBUF.
+
+    The tile_info argument is not used by the function body.
+
+    Args:
+        mlp_params (MLPParameters): MLP configuration parameters.
+        tile_info (MLPCTEBasicTileInfo): Tiling information for the computation.
+        constants (MLPCTEConstants): MLP CTE constants configuration.
+        src_proj_scales_hbm (nl.NkiTensor): Source projection row scales in HBM. Rows [0:nl.tile_size.pmax] are read starting at column constants.get_intermediate_offset().
+        sbm (SbufManager): SBUF manager whose alloc_heap allocates the output tensor. If falsy, nl.NkiTensor is used to allocate it.
+        tensor_name (str): Name of the allocated SBUF tensor.
+
+    Returns:
+        nl.NkiTensor: float32 SBUF tensor of shape [nl.tile_size.pmax, mlp_params.intermediate_size] holding the loaded scales.
+    """
     alloc_heap = sbm.alloc_heap if sbm else nl.NkiTensor
 
     src_proj_scales_sbuf = alloc_heap(
@@ -329,10 +478,25 @@ def load_source_projection_row_scales(
 
 def load_vector_across_partitions(
     vector_tensor_hbm: nl.NkiTensor,
-    data_type: nki.dtype,
+    data_type: nl.DType,
     allocator: Callable,
     tensor_name: str,
 ) -> nl.NkiTensor:
+    """
+    Load a vector from HBM into SBUF so that consecutive elements are spread across partitions.
+
+    Args:
+        vector_tensor_hbm (nl.NkiTensor): Vector in HBM with shape [1, X] or [X, 1].
+        data_type (nl.DType): Data type of the SBUF tensor.
+        allocator (Callable): SBUF allocator used to create the output tensor.
+        tensor_name (str): Name of the allocated SBUF tensor.
+
+    Returns:
+        nl.NkiTensor: SBUF tensor of shape [nl.tile_size.pmax, ceil(X / nl.tile_size.pmax)]. Element k of the vector is placed at partition k % nl.tile_size.pmax and column k // nl.tile_size.pmax.
+
+    Notes:
+        vector_tensor_hbm must be 2D with shape [1, X] or [X, 1] (kernel_assert).
+    """
     vec_len, elements_per_partition = _calc_vec_crossload_free_dim_len(vector_tensor_hbm)
     vector_tensor_hbm_view = vector_tensor_hbm.reshape((vec_len, 1))
     output_tensor_sbuf = allocator(
@@ -360,6 +524,23 @@ def prepare_static_scales(
     up_proj_static_weight_scales_sbuf: nl.NkiTensor,
     down_proj_static_weight_scales_sbuf: nl.NkiTensor,
 ):
+    """
+    Load the static quantization scales from mlp_params.quant_params into SBUF.
+
+    Each weight scale is multiplied by the matching input scale, and the down projection input scale is replaced by its reciprocal.
+
+    Args:
+        mlp_params (MLPParameters): MLP configuration parameters.
+        constants (MLPCTEConstants): MLP CTE constants configuration.
+        gate_up_proj_static_input_scales_sbuf (nl.NkiTensor): SBUF tensor that receives gate_up_in_scale in rows [0:nl.tile_size.pmax], column 0.
+        down_proj_static_input_scales_sbuf (nl.NkiTensor): SBUF tensor that receives down_in_scale in rows [0:nl.tile_size.pmax], column 0. Its reciprocal is stored back in place at the end.
+        gate_proj_static_weight_scales_sbuf (nl.NkiTensor): SBUF tensor that receives the gate weight scale multiplied by the gate/up input scale. Untouched when mlp_params.skip_gate_proj is set.
+        up_proj_static_weight_scales_sbuf (nl.NkiTensor): SBUF tensor that receives the up weight scale multiplied by the gate/up input scale.
+        down_proj_static_weight_scales_sbuf (nl.NkiTensor): SBUF tensor that receives the down weight scale multiplied by the down input scale.
+
+    Returns:
+        None. The scales are written into the SBUF tensor arguments.
+    """
     nisa.dma_copy(
         dst=gate_up_proj_static_input_scales_sbuf[0 : nl.tile_size.pmax, 0:1],
         src=mlp_params.quant_params.gate_up_in_scale[0 : nl.tile_size.pmax, 0:1],
@@ -370,22 +551,22 @@ def prepare_static_scales(
     )
     if not mlp_params.skip_gate_proj:
         _load_and_multiply_static_weight_scales(
-            constants,
-            mlp_params.quant_params.gate_w_scale,
-            gate_up_proj_static_input_scales_sbuf,
-            gate_proj_static_weight_scales_sbuf,
+            constants=constants,
+            static_weight_scale_hbm=mlp_params.quant_params.gate_w_scale,
+            static_input_scale_sbuf=gate_up_proj_static_input_scales_sbuf,
+            static_weight_scale_sbuf=gate_proj_static_weight_scales_sbuf,
         )
     _load_and_multiply_static_weight_scales(
-        constants,
-        mlp_params.quant_params.up_w_scale,
-        gate_up_proj_static_input_scales_sbuf,
-        up_proj_static_weight_scales_sbuf,
+        constants=constants,
+        static_weight_scale_hbm=mlp_params.quant_params.up_w_scale,
+        static_input_scale_sbuf=gate_up_proj_static_input_scales_sbuf,
+        static_weight_scale_sbuf=up_proj_static_weight_scales_sbuf,
     )
     _load_and_multiply_static_weight_scales(
-        constants,
-        mlp_params.quant_params.down_w_scale,
-        down_proj_static_input_scales_sbuf,
-        down_proj_static_weight_scales_sbuf,
+        constants=constants,
+        static_weight_scale_hbm=mlp_params.quant_params.down_w_scale,
+        static_input_scale_sbuf=down_proj_static_input_scales_sbuf,
+        static_weight_scale_sbuf=down_proj_static_weight_scales_sbuf,
     )
     nisa.reciprocal(
         dst=down_proj_static_input_scales_sbuf[0 : nl.tile_size.pmax, 0:1],

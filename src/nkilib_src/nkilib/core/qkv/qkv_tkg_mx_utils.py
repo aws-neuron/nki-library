@@ -15,7 +15,7 @@
 """Utility classes and functions for the QKV TKG MXFP Kernel."""
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 import nki.language as nl
 
@@ -38,25 +38,25 @@ class QKV_TKG_MXFP_UserInput(nl.NKIObject):
 
     hidden: nl.NkiTensor
     weights_qtz_hbm: nl.NkiTensor
-    norm_w: Optional[nl.NkiTensor] = None
+    norm_w: nl.NkiTensor | None = None
     fused_add: bool = False
-    mlp_prev: Optional[nl.NkiTensor] = None
-    attn_prev: Optional[nl.NkiTensor] = None
-    d_head: Optional[int] = None
-    num_kv_heads: Optional[int] = None
-    num_q_heads: Optional[int] = None
+    mlp_prev: nl.NkiTensor | None = None
+    attn_prev: nl.NkiTensor | None = None
+    d_head: int | None = None
+    num_kv_heads: int | None = None
+    num_q_heads: int | None = None
     output_layout: QKVOutputLayout = QKVOutputLayout.BSD
     eps: float = 1e-6
     norm_type: NormType = NormType.NO_NORM
     quantization_type: QuantizationType = QuantizationType.MX
     is_h_dim_4h_transposed: bool = False
-    weight_scales_hbm: Optional[nl.NkiTensor] = None
-    input_scale_hbm: Optional[nl.NkiTensor] = None
+    weight_scales_hbm: nl.NkiTensor | None = None
+    input_scale_hbm: nl.NkiTensor | None = None
     output_in_sbuf: bool = False
-    qkv_bias: Optional[nl.NkiTensor] = None
-    norm_bias: Optional[nl.NkiTensor] = None
-    hidden_actual: Optional[int] = None
-    sbm: Optional[SbufManager] = None
+    qkv_bias: nl.NkiTensor | None = None
+    norm_bias: nl.NkiTensor | None = None
+    hidden_actual: int | None = None
+    sbm: SbufManager | None = None
 
 
 def _validate_user_inputs(args: QKV_TKG_MXFP_UserInput) -> None:
@@ -132,7 +132,6 @@ def _validate_user_inputs(args: QKV_TKG_MXFP_UserInput) -> None:
     kernel_assert(
         args.fused_add == False, f"[QKV TKG MXFP] fused_add is not supported, got fused_add={args.fused_add}."
     )
-    # output_layout only BSD
     kernel_assert(
         args.output_layout == QKVOutputLayout.BSD,
         f"[QKV TKG MXFP] Only BSD output_layout is supported, got output_layout={args.output_layout}.",
@@ -142,7 +141,6 @@ def _validate_user_inputs(args: QKV_TKG_MXFP_UserInput) -> None:
         args.norm_type == NormType.NO_NORM or args.norm_type == NormType.RMS_NORM,
         f"[QKV TKG MXFP] Only NO_NORM / RMS_NORM is supported, got norm_type={args.norm_type}.",
     )
-    # Ensure quantization type is MX, STATIC_MX, or ROW_MX
     kernel_assert(
         args.quantization_type.is_mx(),
         f"[QKV TKG MXFP] quantization_type must be MX, STATIC_MX, or ROW_MX, got quantization_type={args.quantization_type}.",
@@ -208,9 +206,9 @@ class QKV_TKG_MXFP_Config(nl.NKIObject):
     force_lnc1: bool  # True if H too small to shard
 
     # Head dimensions (for STATIC_MX per-Q/K/V dequant)
-    d_head: Optional[int]
-    num_q_heads: Optional[int]
-    num_kv_heads: Optional[int]
+    d_head: int | None
+    num_q_heads: int | None
+    num_kv_heads: int | None
 
 
 def _build_config(args: QKV_TKG_MXFP_UserInput) -> QKV_TKG_MXFP_Config:

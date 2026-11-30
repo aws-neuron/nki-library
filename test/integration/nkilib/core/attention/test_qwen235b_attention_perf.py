@@ -39,8 +39,8 @@ attention model-config source (test_attention_cte_model_config.py).
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.attention.attention_bwd import attention_bwd
-from nkilib_src.nkilib.core.attention.attention_bwd_torch import attention_bwd_torch_ref
+from nkilib.core.attention.attention_bwd import attention_bwd
+from nkilib.core.attention.attention_bwd_torch import attention_bwd_torch_ref
 
 from test.integration.nkilib.core.attention.test_attention_bwd import (
     generate_inputs,

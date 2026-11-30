@@ -16,14 +16,17 @@
 
 import math
 from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple
+from typing import Any
 
 import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 
+from ..._deprecation import deprecated
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil
+from ..utils.kernel_helpers import get_ceil_aligned_size as _get_ceil_aligned_size
+from ..utils.kernel_helpers import reduce as _reduce
 from ..utils.logging import get_logger
 
 logger = get_logger("topk")
@@ -31,12 +34,29 @@ logger = get_logger("topk")
 FLOAT32_MIN = np.finfo(np.float32).min.item()
 BFLOAT16_MIN = -9948.0
 
+# Each top-k scan runs two DVE passes: one finds the top 8 values and one replaces them with -inf.
+_DVE_PASSES_PER_SCAN = 2
 
-def _get_dtype_min(dtype):
+# Width of each nc_transpose chunk when building stage offsets, and the alignment of the padded offsets length.
+_TRANSPOSE_CHUNK_SIZE = 32
+
+
+def _get_dtype_min(dtype: nl.DType):
     """Get minimum value for padding based on dtype."""
     if dtype == nl.bfloat16:
         return BFLOAT16_MIN
     return FLOAT32_MIN
+
+
+def _get_dtype_finite_max(dtype: nl.DType) -> float | None:
+    """Largest finite value of a float32, bfloat16 or float16 dtype; None for other dtypes."""
+    if dtype == nl.float32:
+        return np.finfo(np.float32).max.item()
+    if dtype == nl.bfloat16:
+        return 3.3895313892515355e38  # (2 - 2**-7) * 2**127
+    if dtype == nl.float16:
+        return np.finfo(np.float16).max.item()
+    return None
 
 
 @dataclass(frozen=True, eq=True)
@@ -62,13 +82,13 @@ class TopkHardwareParams(nl.NKIObject):
         tile_overhead (int): Fixed overhead cycles per BxS tile iteration
         gather_group_size (int): Max elements per partition that nc_n_gather handles in a
             single ISA group. A gather wider than this splits into ceil(width/group_size)
-            internal groups; the multi-group form corrupts results on hardware
-            (NKILIB-1592), so wide gathers must be tiled to this width.
+            internal groups; the multi-group form corrupts results on hardware,
+            so wide gathers must be tiled to this width.
     """
 
     dve_max_alus: int = 8
     topk_per_stage: int = 8
-    index_dtype: type = nl.uint32
+    index_dtype: nl.DType = nl.uint32
     num_sbuf_quadrants: int = 4
     fixed_dve_inst_overhead: int = 144
     max_free_dim: int = 2**14
@@ -85,36 +105,20 @@ class TopkHardwareParams(nl.NKIObject):
 HW_PARAMS = TopkHardwareParams()
 
 
-def reduce(op: str = 'mul', input_list: Optional[List] = None, initial_value=None):
+@deprecated(since="2.34", use_instead="nkilib.core.utils.kernel_helpers.reduce")
+def reduce(op: str = 'mul', input_list: list[int] | tuple[int, ...] | None = None, initial_value: int | None = None):
     """
     Apply reduction operation over a list of values.
 
     Args:
         op (str): Operation to apply ('mul', 'add', 'max', 'min')
-        input_list (Optional[List]): List of values to reduce
+        input_list (list[int] | tuple[int, ...] | None): Values to reduce
         initial_value: Starting value for reduction
 
     Returns:
         Reduced value after applying operation
     """
-    supported_ops = ['mul', 'add', 'max', 'min']
-    kernel_assert(initial_value != None, "initial_value must be set")
-    kernel_assert(input_list != None, "input_list must be set")
-    kernel_assert(op in supported_ops, f"only ops in {supported_ops} are supported, got {op}")
-    for element in input_list:
-        if op == 'mul':
-            initial_value = initial_value * element
-        elif op == 'add':
-            initial_value = initial_value + element
-        elif op == 'min':
-            initial_value = min(initial_value, element)
-        elif op == 'max':
-            initial_value = max(initial_value, element)
-        # This else only absorbs the phantom false-arc coverage flags off the last
-        # elif; it is unreachable given the supported_ops assert above.
-        else:  # pragma: no cover - unreachable: op validated against supported_ops above
-            kernel_assert(False, f"reduce: no handler for op '{op}' despite passing supported_ops check")
-    return initial_value
+    return _reduce(op=op, input=input_list, initial_value=initial_value)
 
 
 @dataclass(frozen=True, eq=True)
@@ -130,7 +134,7 @@ class TopkConfig(nl.NKIObject):
         k (int): Number of top elements
         sorted (bool): Sort flag
         inp_dtype (np.dtype): Input data type
-        index_dtype (np.dtype): Index data type (nl.uint32)
+        index_dtype (nl.DType): Index data type (nl.uint32)
         BxS (int): Combined batch and sequence dimensions
         vocab_size (int): Vocabulary dimension size
         out_shape (tuple): Output shape (B, S, k)
@@ -140,11 +144,11 @@ class TopkConfig(nl.NKIObject):
         _pmax (int): Maximum partition size
     """
 
-    inp_shape: Tuple
+    inp_shape: tuple
     k: int
     sorted: bool
     inp_dtype: np.dtype
-    index_dtype: np.dtype
+    index_dtype: nl.DType
     BxS: int
     vocab_size: int
     out_shape: tuple
@@ -177,18 +181,22 @@ class TopkConfig(nl.NKIObject):
             - Actual performance may vary based on memory access patterns
             - DVE instructions account for fixed DVE instruction overhead
         """
-        return div_ceil(self.k, HW_PARAMS.dve_max_alus) * 2 * (self.vocab_size + HW_PARAMS.fixed_dve_inst_overhead)
+        return (
+            div_ceil(self.k, HW_PARAMS.dve_max_alus)
+            * _DVE_PASSES_PER_SCAN
+            * (self.vocab_size + HW_PARAMS.fixed_dve_inst_overhead)
+        )
 
 
 def create_topk_config(
-    inp_shape: Tuple, inp_dtype: np.dtype, k: int, sorted: bool = True, num_programs: int = 2
+    inp_shape: tuple[int, ...], inp_dtype: nl.DType | np.dtype, k: int, sorted: bool = True, num_programs: int = 2
 ) -> TopkConfig:
     """
     Factory function to create a TopkConfig with all derived values pre-calculated.
 
     Args:
-        inp_shape (Tuple): Shape of input tensor (2D or 3D)
-        inp_dtype (np.dtype): Data type of input tensor
+        inp_shape (tuple[int, ...]): Shape of input tensor (2D or 3D)
+        inp_dtype (nl.DType | np.dtype): Data type of input tensor
         k (int): Number of top elements to retrieve
         sorted (bool): Whether to sort the output (default: True)
         num_programs (int): Number of logical cores (default: 2)
@@ -196,10 +204,10 @@ def create_topk_config(
     Returns:
         TopkConfig: Frozen, hashable configuration instance
     """
-    pmax = 128
+    pmax = nl.tile_size.pmax
     index_dtype = HW_PARAMS.index_dtype
 
-    BxS = reduce('mul', inp_shape[:-1], 1)
+    BxS = _reduce('mul', inp_shape[:-1], 1)
     vocab_size = inp_shape[-1]
     out_shape = tuple(list(inp_shape[:-1]) + [k])
 
@@ -212,7 +220,7 @@ def create_topk_config(
         prg_id = 0
         n_prgs = 1
 
-    per_lnc_BxS = (BxS + n_prgs - 1) // n_prgs
+    per_lnc_BxS = div_ceil(BxS, n_prgs)
 
     config = TopkConfig(
         inp_shape=inp_shape,
@@ -256,7 +264,7 @@ class RotationalTopkConfig(nl.NKIObject):
         prg_id (int): Program ID for SPMD grid
         per_lnc_BxS (int): Batch size per logical core
         inp_dtype (np.dtype): Input data type
-        index_dtype (np.dtype): Index data type
+        index_dtype (nl.DType): Index data type
         local_top_k_per_stage (int): Local top-k per stage
         n_stages (int): Number of rotational stages
         stage_free_size (int): Free dimension size per stage
@@ -269,7 +277,7 @@ class RotationalTopkConfig(nl.NKIObject):
         _shared_const_cache (dict): Cache of shared constant file paths
     """
 
-    inp_shape: Tuple
+    inp_shape: tuple
     BxS: int
     vocab_size: int
     orig_k: int
@@ -278,7 +286,7 @@ class RotationalTopkConfig(nl.NKIObject):
     prg_id: int
     per_lnc_BxS: int
     inp_dtype: np.dtype
-    index_dtype: np.dtype
+    index_dtype: nl.DType
     local_top_k_per_stage: int
     n_stages: int
     stage_free_size: int
@@ -316,7 +324,7 @@ class RotationalTopkConfig(nl.NKIObject):
             )
         )
 
-    def __eq__(self, other):
+    def __eq__(self, other: object):
         if not isinstance(other, RotationalTopkConfig):
             return NotImplemented
         return (
@@ -379,7 +387,7 @@ class RotationalTopkConfig(nl.NKIObject):
             "+" + "=" * 50 + "+",
         ]
         msg = "\n".join(lines)
-        print(msg)
+        logger.debug(msg)
         logger.info(msg)
 
 
@@ -388,7 +396,7 @@ _SMALL_K_THRESHOLD = 64
 
 def _calculate_rotational_constants_baseline(
     orig_k: int, vocab_size: int, pmax: int, BxS_tile: int
-) -> Tuple[int, int, int, int, int]:
+) -> tuple[int, int, int, int, int]:
     """Calculate rotational constants using the simple ideal-stages heuristic.
 
     Used as fallback for small K (<= _SMALL_K_THRESHOLD) where the detailed
@@ -408,7 +416,7 @@ def _calculate_rotational_constants_baseline(
         f"Cannot satisfy HW constraint: need {min_n_stages_for_hw} stages but only {max_n_stages} fit with BxS_tile={BxS_tile}",
     )
 
-    local_top_k_per_stage = get_ceil_aligned_size(div_ceil(orig_k, n_stages), HW_PARAMS.topk_per_stage)
+    local_top_k_per_stage = _get_ceil_aligned_size(div_ceil(orig_k, n_stages), HW_PARAMS.topk_per_stage)
     padded_k = local_top_k_per_stage * n_stages
 
     chunk_size = div_ceil(vocab_size, n_stages)
@@ -427,38 +435,52 @@ def _calculate_rotational_constants_baseline(
     return local_top_k_per_stage, padded_k, n_stages, chunk_size, padded_vocab_size
 
 
-def _estimate_rotational_cost(orig_k: int, vocab_size: int, ns: int, sorted: bool = True) -> float:
+def _estimate_rotational_cost(orig_k: int, vocab_size: int, n_stages: int, sorted: bool = True) -> float:
     """Estimate total DVE cycle cost for a given n_stages configuration.
 
     Returns float('inf') if the configuration violates HW constraints.
     """
     MAX_FREE_DIM = 2**14
-    lk = get_ceil_aligned_size(div_ceil(orig_k, ns), HW_PARAMS.topk_per_stage)
-    pk = lk * ns
-    sf = div_ceil(vocab_size, ns)
-    cf = sf + ns * lk
-    if sf > MAX_FREE_DIM or cf > MAX_FREE_DIM:
+    local_top_k_per_stage = _get_ceil_aligned_size(div_ceil(orig_k, n_stages), HW_PARAMS.topk_per_stage)
+    padded_k = local_top_k_per_stage * n_stages
+    stage_free_size = div_ceil(vocab_size, n_stages)
+    concatenated_free_size = stage_free_size + n_stages * local_top_k_per_stage
+    if stage_free_size > MAX_FREE_DIM or concatenated_free_size > MAX_FREE_DIM:
         return float("inf")
 
     topk_cost = 0
-    for stage_idx in range(ns):
-        topk_cost += div_ceil(lk, 8) * 2 * (sf + lk * stage_idx + HW_PARAMS.fixed_dve_inst_overhead)
+    for stage_idx in range(n_stages):
+        topk_cost += (
+            div_ceil(local_top_k_per_stage, HW_PARAMS.topk_per_stage)
+            * _DVE_PASSES_PER_SCAN
+            * (stage_free_size + local_top_k_per_stage * stage_idx + HW_PARAMS.fixed_dve_inst_overhead)
+        )
 
     sort_latency = 0
     if sorted:
-        sort_passes = div_ceil(pk, 8)
-        sort_latency = sort_passes * 2 * (pk + HW_PARAMS.fixed_dve_inst_overhead) + HW_PARAMS.sort_fixed_overhead
+        sort_passes = div_ceil(padded_k, HW_PARAMS.dve_max_alus)
+        sort_latency = (
+            sort_passes * _DVE_PASSES_PER_SCAN * (padded_k + HW_PARAMS.fixed_dve_inst_overhead)
+            + HW_PARAMS.sort_fixed_overhead
+        )
 
-    gather_latency = ns * div_ceil(lk, 8) * HW_PARAMS.gather_latency_per_pass
-    rotation_latency = (ns - 1) * 2 * div_ceil(lk, HW_PARAMS.rotation_tile_size) * HW_PARAMS.rotation_latency_per_tile
-    insert_latency = (ns - 1) * lk * HW_PARAMS.insert_latency_per_element
-    sync_latency = ns * HW_PARAMS.sync_latency_per_stage
+    gather_latency = (
+        n_stages * div_ceil(local_top_k_per_stage, HW_PARAMS.topk_per_stage) * HW_PARAMS.gather_latency_per_pass
+    )
+    rotation_latency = (
+        (n_stages - 1)
+        * 2
+        * div_ceil(local_top_k_per_stage, HW_PARAMS.rotation_tile_size)
+        * HW_PARAMS.rotation_latency_per_tile
+    )
+    insert_latency = (n_stages - 1) * local_top_k_per_stage * HW_PARAMS.insert_latency_per_element
+    sync_latency = n_stages * HW_PARAMS.sync_latency_per_stage
     return topk_cost + sort_latency + gather_latency + rotation_latency + insert_latency + sync_latency
 
 
 def _calculate_rotational_constants(
     orig_k: int, vocab_size: int, pmax: int, BxS_tile: int
-) -> Tuple[int, int, int, int, int]:
+) -> tuple[int, int, int, int, int]:
     """Calculate rotational constants using detailed component-level DVE cost model.
 
     Accounts for topk, sort, gather, rotation, insert, and sync costs separately
@@ -475,7 +497,9 @@ def _calculate_rotational_constants(
         Tuple[int, int, int, int, int]: (local_top_k_per_stage, padded_k, n_stages, chunk_size, padded_vocab_size)
     """
     if orig_k <= _SMALL_K_THRESHOLD:
-        return _calculate_rotational_constants_baseline(orig_k, vocab_size, pmax, BxS_tile)
+        return _calculate_rotational_constants_baseline(
+            orig_k=orig_k, vocab_size=vocab_size, pmax=pmax, BxS_tile=BxS_tile
+        )
 
     MAX_FREE_DIM = 2**14
     max_n_stages = pmax // BxS_tile
@@ -484,16 +508,18 @@ def _calculate_rotational_constants(
     best_cost = float("inf")
 
     for ns in range(max(2, min_n_stages_for_hw), max_n_stages + 1):
-        cost = _estimate_rotational_cost(orig_k, vocab_size, ns)
+        cost = _estimate_rotational_cost(orig_k=orig_k, vocab_size=vocab_size, n_stages=ns)
         if cost < best_cost:
             best_cost = cost
             best_ns = ns
 
     if best_ns == None:
-        return _calculate_rotational_constants_baseline(orig_k, vocab_size, pmax, BxS_tile)
+        return _calculate_rotational_constants_baseline(
+            orig_k=orig_k, vocab_size=vocab_size, pmax=pmax, BxS_tile=BxS_tile
+        )
 
     ns = best_ns
-    lk = get_ceil_aligned_size(div_ceil(orig_k, ns), HW_PARAMS.topk_per_stage)
+    lk = _get_ceil_aligned_size(div_ceil(orig_k, ns), HW_PARAMS.topk_per_stage)
     pk = lk * ns
     sf = div_ceil(vocab_size, ns)
     kernel_assert(sf <= HW_PARAMS.max_free_dim, f"HW constraint: sf={sf}")
@@ -518,27 +544,29 @@ def _find_optimal_tile_size(orig_k: int, vocab_size: int, per_lnc_BxS: int, pmax
         Optimal tile size
     """
     if orig_k <= _SMALL_K_THRESHOLD:
-        return _find_optimal_tile_size_baseline(orig_k, vocab_size, per_lnc_BxS, pmax, topk_sorted)
+        return _find_optimal_tile_size_baseline(
+            orig_k=orig_k, vocab_size=vocab_size, per_lnc_BxS=per_lnc_BxS, pmax=pmax, topk_sorted=topk_sorted
+        )
 
     MAX_FREE_DIM = 2**14
     best_tile_size = None
     best_cost = float("inf")
 
     for tile_size in range(1, pmax + 1):
-        n_tiles = div_ceil(per_lnc_BxS, tile_size)
+        n_bxs_tiles = div_ceil(per_lnc_BxS, tile_size)
         max_n_stages = pmax // tile_size
         best_ns_cost = float("inf")
         min_ns_hw = div_ceil(vocab_size, MAX_FREE_DIM)
 
         for ns in range(max(2, min_ns_hw), max_n_stages + 1):
-            cost = _estimate_rotational_cost(orig_k, vocab_size, ns)
+            cost = _estimate_rotational_cost(orig_k=orig_k, vocab_size=vocab_size, n_stages=ns)
             if cost < best_ns_cost:
                 best_ns_cost = cost
 
         if best_ns_cost == float("inf"):
             continue
 
-        total_cost = n_tiles * (best_ns_cost + HW_PARAMS.tile_overhead)
+        total_cost = n_bxs_tiles * (best_ns_cost + HW_PARAMS.tile_overhead)
         if total_cost < best_cost:
             best_cost = total_cost
             best_tile_size = tile_size
@@ -575,17 +603,23 @@ def _find_optimal_tile_size_baseline(
             stage_free_size > HW_PARAMS.max_free_dim
         ):  # pragma: no cover - unreachable: n_stages>=ceil(vocab/max_free) forces stage_free=ceil(vocab/n_stages)<=max_free
             continue
-        k_per_stage = get_ceil_aligned_size(div_ceil(orig_k, n_stages), HW_PARAMS.topk_per_stage)
+        k_per_stage = _get_ceil_aligned_size(div_ceil(orig_k, n_stages), HW_PARAMS.topk_per_stage)
         if stage_free_size + n_stages * k_per_stage > HW_PARAMS.max_free_dim:
             continue
 
         padded_k = k_per_stage * n_stages
-        per_stage_cost = div_ceil(k_per_stage, 8) * 2 * (stage_free_size + HW_PARAMS.fixed_dve_inst_overhead)
+        per_stage_cost = (
+            div_ceil(k_per_stage, HW_PARAMS.topk_per_stage)
+            * _DVE_PASSES_PER_SCAN
+            * (stage_free_size + HW_PARAMS.fixed_dve_inst_overhead)
+        )
         unsorted_cost = n_stages * per_stage_cost
         needs_sort = topk_sorted or padded_k != orig_k
         if needs_sort:
             base_sort_cost = (
-                div_ceil(padded_k, HW_PARAMS.dve_max_alus) * 2 * (padded_k + HW_PARAMS.fixed_dve_inst_overhead)
+                div_ceil(padded_k, HW_PARAMS.dve_max_alus)
+                * _DVE_PASSES_PER_SCAN
+                * (padded_k + HW_PARAMS.fixed_dve_inst_overhead)
             )
             sort_efficiency = tile_size / pmax
             sorted_cost = base_sort_cost / sort_efficiency
@@ -593,8 +627,8 @@ def _find_optimal_tile_size_baseline(
             sorted_cost = 0
         cost_per_tile = unsorted_cost + sorted_cost
 
-        n_tiles = div_ceil(per_lnc_BxS, tile_size)
-        total_cost = n_tiles * cost_per_tile
+        n_bxs_tiles = div_ceil(per_lnc_BxS, tile_size)
+        total_cost = n_bxs_tiles * cost_per_tile
 
         if total_cost < best_cost:
             best_cost = total_cost
@@ -618,12 +652,12 @@ def _exceeds_concatenated_free_dim(orig_k: int, vocab_size: int, tile_size: int,
     if n_stages > max_n_stages:
         return True
     chunk = div_ceil(vocab_size, n_stages)
-    local_k = get_ceil_aligned_size(div_ceil(orig_k, n_stages), HW_PARAMS.topk_per_stage)
+    local_k = _get_ceil_aligned_size(div_ceil(orig_k, n_stages), HW_PARAMS.topk_per_stage)
     return chunk + n_stages * local_k > HW_PARAMS.max_free_dim
 
 
 def create_rotational_topk_config(
-    inp_shape: Tuple, topk_config: TopkConfig, shared_const_cache: Optional[dict] = None
+    inp_shape: tuple, topk_config: TopkConfig, shared_const_cache: dict | None = None
 ) -> RotationalTopkConfig:
     """
     Factory function to create a RotationalTopkConfig with all derived values pre-calculated.
@@ -640,7 +674,7 @@ def create_rotational_topk_config(
     Returns:
         RotationalTopkConfig: Frozen, hashable configuration instance
     """
-    pmax = 128
+    pmax = nl.tile_size.pmax
 
     kernel_assert(len(inp_shape) == 2, f"rotated topk expects input to be 2D, actual was {len(inp_shape)}")
 
@@ -656,14 +690,18 @@ def create_rotational_topk_config(
     index_dtype = topk_config.index_dtype
 
     # Find optimal tile size if BxS > PMAX or default tile violates HW constraints
-    if per_lnc_BxS > pmax or _exceeds_concatenated_free_dim(orig_k, vocab_size, per_lnc_BxS, pmax):
-        tile_size = _find_optimal_tile_size(orig_k, vocab_size, per_lnc_BxS, pmax, topk_config.sorted)
+    if per_lnc_BxS > pmax or _exceeds_concatenated_free_dim(
+        orig_k=orig_k, vocab_size=vocab_size, tile_size=per_lnc_BxS, pmax=pmax
+    ):
+        tile_size = _find_optimal_tile_size(
+            orig_k=orig_k, vocab_size=vocab_size, per_lnc_BxS=per_lnc_BxS, pmax=pmax, topk_sorted=topk_config.sorted
+        )
         n_bxs_tiles = div_ceil(per_lnc_BxS, tile_size)
     else:
         tile_size = per_lnc_BxS
         n_bxs_tiles = 1
 
-    const_info = _calculate_rotational_constants(orig_k, vocab_size, pmax, tile_size)
+    const_info = _calculate_rotational_constants(orig_k=orig_k, vocab_size=vocab_size, pmax=pmax, BxS_tile=tile_size)
     local_top_k_per_stage = const_info[0]
     padded_k = const_info[1]
     n_stages = const_info[2]
@@ -720,7 +758,7 @@ def pe_unfold_supported(n_stages: int, local_top_k_per_stage: int) -> bool:
     """
     lk = local_top_k_per_stage
     f_max = nl.tile_size.gemm_moving_fmax
-    psum_bank_elems = nl.tile_size.psum_fmax
+    psum_bank_elems = nl.tile_size.psum_bank_fmax
     psum_partition_elems = psum_bank_elems * nl.tile_size.psum_num_banks
     if lk > f_max:
         return False
@@ -771,7 +809,7 @@ def unfold_with_pe(
     n_stages: int,
     flat_value: nl.NkiTensor,
     flat_index: nl.NkiTensor,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Un-fold stage-layout (value, global_index) into flat tensors with 0/1 selection matmuls on TensorE.
 
@@ -833,16 +871,16 @@ def build_stage_offsets(n_stages: int, bxs_size: int, stage_free_size: int):
                    [ 8192]]   # partition 5: stage 2
     """
     total_partition_dim = n_stages * bxs_size
-    padded = ((total_partition_dim + 31) // 32) * 32
+    padded = (div_ceil(total_partition_dim, _TRANSPOSE_CHUNK_SIZE)) * _TRANSPOSE_CHUNK_SIZE
     lhs = nl.ndarray((1, padded), dtype=nl.float32, buffer=nl.sbuf)
     nisa.iota(lhs[:, 0:total_partition_dim], pattern=[[0, bxs_size], [stage_free_size, n_stages]])
     offsets = nl.ndarray((padded, 1), dtype=nl.float32, buffer=nl.sbuf)
     # Transpose in <=32-wide chunks, clamping the last chunk to total_partition_dim
     # so it never reads the alignment padding that iota does not fill.
-    n_chunks = (total_partition_dim + 31) // 32
+    n_chunks = div_ceil(total_partition_dim, _TRANSPOSE_CHUNK_SIZE)
     for i in nl.affine_range(n_chunks):
-        chunk = min(32, total_partition_dim - i * 32)
-        chunk_slice = nl.ds(i * 32, chunk)
+        chunk = min(_TRANSPOSE_CHUNK_SIZE, total_partition_dim - i * _TRANSPOSE_CHUNK_SIZE)
+        chunk_slice = nl.ds(i * _TRANSPOSE_CHUNK_SIZE, chunk)
         nisa.nc_transpose(dst=offsets[chunk_slice, 0:1], data=lhs[0:1, chunk_slice], engine=nisa.vector_engine)
     return offsets[0:total_partition_dim, 0:1]
 
@@ -853,7 +891,7 @@ def chunked_nc_n_gather(dst: nl.NkiTensor, data: nl.NkiTensor, indices: nl.NkiTe
 
     A single gather wider than the group size splits into multiple internal ISA groups, and that
     multi-group form corrupts the tail elements of the last BxS tile on hardware while the simulator,
-    which executes the gather atomically, stays correct (NKILIB-1592).
+    which executes the gather atomically, stays correct.
 
     Args:
         dst (nl.NkiTensor): [m, width], Gather destination in SBUF
@@ -868,7 +906,7 @@ def chunked_nc_n_gather(dst: nl.NkiTensor, data: nl.NkiTensor, indices: nl.NkiTe
         nisa.nc_n_gather(dst=dst[:, chunk_slice], data=data, indices=indices[:, chunk_slice])
 
 
-def rotate(dst: nl.NkiTensor, tensor: nl.NkiTensor, rotation_matrix: nl.NkiTensor) -> nl.NkiTensor:
+def rotate(dst: nl.NkiTensor, tensor: nl.NkiTensor, rotation_matrix: nl.NkiTensor) -> nisa.NkiInstruction:
     """
     Apply rotation matrix to tensor.
 
@@ -878,14 +916,16 @@ def rotate(dst: nl.NkiTensor, tensor: nl.NkiTensor, rotation_matrix: nl.NkiTenso
         rotation_matrix (nl.NkiTensor): Rotation matrix
 
     Returns:
-        nl.NkiTensor: Rotated tensor (dst)
+        nisa.NkiInstruction: The last matmul, for scheduling dependencies
     """
     f_max = nl.tile_size.gemm_moving_fmax
     free_size = tensor.shape[1]
     n_tiles = div_ceil(free_size, f_max)
+    last_matmul = None
     for tile_idx in nl.affine_range(n_tiles):
         tile_slice = nl.ds(tile_idx * f_max, min(f_max, free_size - tile_idx * f_max))
-        nisa.nc_matmul(dst[:, tile_slice], rotation_matrix, tensor[:, tile_slice])
+        last_matmul = nisa.nc_matmul(dst[:, tile_slice], rotation_matrix, tensor[:, tile_slice])
+    return last_matmul
 
 
 def insert(tensor: nl.NkiTensor, values: nl.NkiTensor, offset: int = 0) -> None:
@@ -912,7 +952,7 @@ def validate_topk_input(inp: nl.NkiTensor, n_fold: int = 1, local_top_k_per_stag
     """
     kernel_assert(len(inp.shape) == 2, f"input has {len(inp.shape)} dims, topk expects input to be 2D")
     kernel_assert(
-        div_ceil(inp.shape[1], n_fold) + local_top_k_per_stage <= 2**14,
+        div_ceil(inp.shape[1], n_fold) + local_top_k_per_stage <= HW_PARAMS.max_free_dim,
         f"topk tensor cannot have dim 1 > 16k * n_fold, got {inp.shape[1]} with n_fold={n_fold}",
     )
 
@@ -931,7 +971,7 @@ def validate_config(topk_config: TopkConfig) -> None:
     )
 
 
-def naive_scanning_topk(inp: nl.NkiTensor, topk_config: TopkConfig) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+def naive_scanning_topk(inp: nl.NkiTensor, topk_config: TopkConfig) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Top-K kernel using scanning approach with DVE instructions.
 
@@ -962,10 +1002,10 @@ def naive_scanning_topk(inp: nl.NkiTensor, topk_config: TopkConfig) -> Tuple[nl.
     topk_indices = nl.ndarray((BxS, k), dtype=HW_PARAMS.index_dtype, buffer=nl.shared_hbm)
 
     tile_size = min(per_lnc_BxS, P_MAX)
-    n_tiles = div_ceil(per_lnc_BxS, tile_size)
+    n_bxs_tiles = div_ceil(per_lnc_BxS, tile_size)
     lnc_batch_start = program_id * per_lnc_BxS
 
-    for tile_idx in nl.sequential_range(n_tiles):
+    for tile_idx in nl.sequential_range(n_bxs_tiles):
         tile_batch_start = lnc_batch_start + tile_idx * tile_size
         tile_batch_end = min(tile_batch_start + tile_size, min(lnc_batch_start + per_lnc_BxS, BxS))
         tile_bxs = tile_batch_end - tile_batch_start
@@ -988,9 +1028,9 @@ def naive_scanning_topk(inp: nl.NkiTensor, topk_config: TopkConfig) -> Tuple[nl.
 def topk_core(
     data: nl.NkiTensor,
     k: int,
-    out_vals: Optional[nl.NkiTensor] = None,
-    out_inds: Optional[nl.NkiTensor] = None,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+    out_vals: nl.NkiTensor | None = None,
+    out_inds: nl.NkiTensor | None = None,
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Core top-k implementation using DVE instructions.
 
@@ -1057,7 +1097,7 @@ def sort(
     topk_val_buf: nl.NkiTensor,
     topk_idx_buf: nl.NkiTensor,
     global_topk_idx_buf: nl.NkiTensor,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Sort data by extracting top true_k elements using repeated max8 passes and masking them..
 
@@ -1107,7 +1147,227 @@ def sort(
     return topk_val_buf[:, :true_k], global_topk_idx_buf[:, :true_k]
 
 
-def reshape_with_dma(src, fold_factor, dtype):
+# _rank_sort ranks the rows of a tile one after the other, at about the same cost per row whatever k is, while
+# sort's ceil(k / 8) passes cover all rows of the tile at once: it takes tiles of up to _RANK_SORT_MAX_ROWS rows,
+# and a tile of m > 1 rows only when k >= m * _RANK_SORT_MIN_K_PER_ROW.
+_RANK_SORT_MAX_ROWS = 4
+_RANK_SORT_MIN_K_PER_ROW = 32
+
+
+def _rank_sort_supported(rows: int, n_candidates: int, true_k: int) -> bool:
+    """Whether ``_rank_sort`` handles this sort: up to _RANK_SORT_MAX_ROWS rows (more than one only when
+    true_k >= rows * _RANK_SORT_MIN_K_PER_ROW) of up to 512 candidates, on NeuronCore-v3 or later (the targets it is
+    tested on)."""
+    return (
+        1 <= rows <= _RANK_SORT_MAX_ROWS
+        and (rows == 1 or rows * _RANK_SORT_MIN_K_PER_ROW <= true_k)
+        and n_candidates <= nl.tile_size.gemm_moving_fmax
+        and nisa.get_nc_version() >= nisa.nc_version.gen3
+    )
+
+
+def _rank_slot(
+    rank_col: nl.NkiTensor,
+    row_bc: nl.NkiTensor,
+    cand_col: nl.NkiTensor,
+    slot_idx: int,
+    slot_size: int,
+    n_candidates: int,
+    tri_lower: nl.NkiTensor,
+) -> None:
+    """
+    Ranks of the slot_size candidates of slot slot_idx: positions slot_idx * 128 + q, q < slot_size, one per
+    partition.
+
+    The rank of candidate i counts the candidates at lower positions that are larger or equal and those at higher
+    positions that are larger. Earlier slots hold only lower positions and later slots only higher ones, so only the
+    slot's own block needs the position mask tri_lower[q, j] = j < q.
+
+    Args:
+        rank_col (nl.NkiTensor): [slot_size, 1], Output ranks (fp32)
+        row_bc (nl.NkiTensor): [128, n_candidates], The row's candidates, broadcast to every partition (fp32)
+        cand_col (nl.NkiTensor): [slot_size, 1], The slot's candidates, one per partition (fp32)
+        slot_idx (int): Slot index
+        slot_size (int): Candidates in the slot
+        n_candidates (int): Candidates in the row
+        tri_lower (nl.NkiTensor): [128, min(n_candidates, 128)], tri_lower[q, j] = j < q (fp32)
+    """
+    pmax = nl.tile_size.pmax
+    slot_start = slot_idx * pmax
+    counts = nl.ndarray((pmax, 3), dtype=nl.float32, buffer=nl.sbuf)
+    if slot_start > 0:
+        lower = nl.ndarray((pmax, slot_start), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar_reduce(
+            dst=lower[0:slot_size, :],
+            data=row_bc[0:slot_size, 0:slot_start],
+            op0=nl.greater_equal,
+            operand0=cand_col,
+            reduce_op=nl.add,
+            reduce_res=counts[0:slot_size, 0:1],
+        )
+    higher = nl.ndarray((pmax, n_candidates - slot_start), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar_reduce(
+        dst=higher[0:slot_size, :],
+        data=row_bc[0:slot_size, slot_start:n_candidates],
+        op0=nl.greater,
+        operand0=cand_col,
+        reduce_op=nl.add,
+        reduce_res=counts[0:slot_size, 1:2],
+    )
+    ties = nl.ndarray((pmax, pmax), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.scalar_tensor_tensor(
+        dst=ties[0:slot_size, 0:slot_size],
+        data=row_bc[0:slot_size, slot_start : slot_start + slot_size],
+        op0=nl.equal,
+        operand0=cand_col,
+        op1=nl.multiply,
+        operand1=tri_lower[0:slot_size, 0:slot_size],
+        reduce_op=nl.add,
+        reduce_res=counts[0:slot_size, 2:3],
+    )
+    first = 0 if slot_start > 0 else 1
+    nisa.tensor_reduce(dst=rank_col, op=nl.add, data=counts[0:slot_size, first:3], axis=1)
+
+
+def _rank_sort(
+    data_sbuf: nl.NkiTensor,
+    indices: nl.NkiTensor,
+    true_k: int,
+    topk_val_buf: nl.NkiTensor,
+    topk_idx_buf: nl.NkiTensor,
+    global_topk_idx_buf: nl.NkiTensor,
+    after: nisa.NkiInstruction | None = None,
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
+    """
+    Sort the candidates of each row (up to _RANK_SORT_MAX_ROWS rows) by rank instead of ``sort``'s ceil(true_k / 8)
+    dependent max8 passes.
+
+    Row by row, candidate i goes to partition i % 128, slot i // 128, and the row is broadcast to every partition.
+    Its rank (see _rank_slot) counts the larger candidates and the equal ones before it, so ranks are a permutation
+    of 0..n_candidates-1 and ties keep candidate order. One-hot matmuls of the candidate positions against the ranks
+    give the position of each of the first true_k ranks, row r on PSUM partition r, and values and global indices
+    are gathered by it. The result is exact for finite values: besides comparisons and data movement, only the
+    broadcast matmul touches them, and it multiplies the row by one and, with more than one row, the other rows by
+    zero. -inf and NaN are not supported: the ISA keeps NaN/Inf exact only in transposes, not in the broadcast
+    matmul, and NaN compares false to everything, so every NaN would get rank 0.
+
+    Args:
+        data_sbuf (nl.NkiTensor): [n_rows, n_candidates], Unsorted candidate values in SBUF, n_rows up to
+            _RANK_SORT_MAX_ROWS, n_candidates up to 512
+        indices (nl.NkiTensor): [n_rows, n_candidates], Global indices of the candidates
+        true_k (int): Number of sorted elements to return per row, at most n_candidates
+        topk_val_buf (nl.NkiTensor): [n_rows, padded_k], SBUF buffer for the sorted values
+        topk_idx_buf (nl.NkiTensor): [n_rows, padded_k], SBUF buffer for the candidate positions (uint32)
+        global_topk_idx_buf (nl.NkiTensor): [n_rows, padded_k], SBUF buffer for the global indices
+        after (nisa.NkiInstruction | None): The stages' last index-rotation matmul. The first one-hot matmul is
+            scheduled after it: the indices of the last stages are still in flight when the ranks are ready, and
+            the in-order PE queue would otherwise hold that rotation, and so the output, behind the sort's matmuls.
+
+    Returns:
+        Tuple[nl.NkiTensor, nl.NkiTensor]: sorted values [n_rows, true_k] and their global indices [n_rows, true_k]
+    """
+    pmax = nl.tile_size.pmax
+    n_rows, n_candidates = data_sbuf.shape
+    kernel_assert(true_k <= n_candidates, f"_rank_sort needs true_k <= n_candidates, got {true_k} > {n_candidates}")
+    n_slots = div_ceil(n_candidates, pmax)
+    data_dtype = data_sbuf.dtype
+
+    # Every SBUF/PSUM tile spans all 128 partitions so all operands start on partition 0 (instructions with two
+    # SBUF inputs need the same base partition); slots with fewer candidates use the first partitions.
+    # One row is broadcast to all partitions by a K=1 matmul whose stationary reads the same 1x1 tile of 1.0 for
+    # every partition, exact for finite values (x * 1).
+    if n_rows == 1:
+        one = nl.ndarray((1, 1), dtype=data_dtype, buffer=nl.sbuf)
+        nisa.memset(dst=one, value=1.0)
+
+    # pos[q, s] = s * 128 + q (candidate position), col_j[q, j] = j, tri_lower[q, j] = j < q; the one-hot compares
+    # the ranks against the first true_k columns of col_j (true_k <= n_candidates)
+    pos = nl.ndarray((pmax, n_slots), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(dst=pos, pattern=[[pmax, n_slots]], offset=0, channel_multiplier=1)
+    tri_width = min(n_candidates, pmax)
+    col_width = max(true_k, tri_width)
+    col_j = nl.ndarray((pmax, col_width), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(dst=col_j, pattern=[[1, col_width]], offset=0, channel_multiplier=0)
+    tri_lower = nl.ndarray((pmax, tri_width), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=tri_lower, data=col_j[:, 0:tri_width], op0=nl.less, operand0=pos[:, 0:1])
+
+    # Column layout of all rows: cand[q, s, r] = data[r, s * 128 + q], by bit-accurate PE transposes
+    cand = nl.ndarray((pmax, n_slots, n_rows), dtype=nl.float32, buffer=nl.sbuf)
+    for slot_idx in range(n_slots):
+        slot_size = min(pmax, n_candidates - slot_idx * pmax)  # candidates in this slot, one per partition
+        transposed = nl.ndarray((pmax, n_rows), dtype=data_dtype, buffer=nl.psum)
+        nisa.nc_transpose(transposed[0:slot_size, :], data_sbuf[0:n_rows, nl.ds(slot_idx * pmax, slot_size)])
+        nisa.tensor_copy(dst=cand[0:slot_size, slot_idx, :], src=transposed[0:slot_size, :], engine=nisa.scalar_engine)
+
+    # Positions as matmul stationaries: for row r, a [slot_size, n_rows] tile with the positions in column r and
+    # zeros elsewhere, so every row's one-hot matmuls accumulate into its own partition of inv_ps
+    if n_rows > 1:
+        pos_sel = nl.ndarray((pmax, n_slots, n_rows, n_rows), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.memset(dst=pos_sel, value=0.0)
+    rank = nl.ndarray((pmax, n_slots, n_rows), dtype=nl.float32, buffer=nl.sbuf)
+    inv_ps = nl.ndarray((n_rows, true_k), dtype=nl.float32, buffer=nl.psum)
+    for row_idx in range(n_rows):
+        # The row broadcast to all partitions: with more rows, a K=n_rows matmul with a selector that is one on the
+        # row and zero elsewhere
+        if n_rows == 1:
+            sel = one.broadcast(1, pmax)
+        else:
+            sel_i = nl.ndarray((n_rows, pmax), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.iota(dst=sel_i, pattern=[[0, pmax]], offset=-row_idx, channel_multiplier=1)
+            sel = nl.ndarray((n_rows, pmax), dtype=data_dtype, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=sel, data=sel_i, op0=nl.equal, operand0=0.0)
+        row_bc = nl.ndarray((pmax, n_candidates), dtype=nl.float32, buffer=nl.psum)
+        nisa.nc_matmul(row_bc, sel, data_sbuf[0:n_rows, 0:n_candidates])
+        for slot_idx in range(n_slots):
+            slot_size = min(pmax, n_candidates - slot_idx * pmax)
+            _rank_slot(
+                rank[0:slot_size, slot_idx, row_idx : row_idx + 1],
+                row_bc,
+                cand[0:slot_size, slot_idx, row_idx : row_idx + 1],
+                slot_idx,
+                slot_size,
+                n_candidates,
+                tri_lower,
+            )
+            one_hot = nl.ndarray((pmax, true_k), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(
+                dst=one_hot[0:slot_size, :],
+                data=col_j[0:slot_size, 0:true_k],
+                op0=nl.equal,
+                operand0=rank[0:slot_size, slot_idx, row_idx : row_idx + 1],
+            )
+            # inv[r, j] = sum over row r's candidates of position * [rank == j]: the position holding rank j
+            if n_rows > 1:
+                nisa.tensor_copy(
+                    dst=pos_sel[0:slot_size, slot_idx, row_idx, row_idx : row_idx + 1],
+                    src=pos[0:slot_size, slot_idx : slot_idx + 1],
+                )
+                one_hot_matmul = nisa.nc_matmul(
+                    inv_ps, pos_sel[0:slot_size, slot_idx, row_idx, :], one_hot[0:slot_size, :]
+                )
+            else:
+                one_hot_matmul = nisa.nc_matmul(
+                    inv_ps, pos[0:slot_size, slot_idx : slot_idx + 1], one_hot[0:slot_size, :]
+                )
+            # Scheduling dependencies need nki 0.7.0 or later; earlier releases schedule without the hint.
+            if row_idx == 0 and slot_idx == 0 and after is not None and hasattr(nisa, "dependency"):
+                one_hot_matmul.depends_on(after, kind=nisa.dependency.schedule)
+
+    nisa.tensor_copy(dst=topk_idx_buf[0:n_rows, 0:true_k], src=inv_ps)
+    chunked_nc_n_gather(
+        dst=topk_val_buf[0:n_rows, 0:true_k],
+        data=data_sbuf[0:n_rows, 0:n_candidates],
+        indices=topk_idx_buf[0:n_rows, 0:true_k],
+    )
+    chunked_nc_n_gather(
+        dst=global_topk_idx_buf[0:n_rows, 0:true_k],
+        data=indices[0:n_rows, 0:n_candidates],
+        indices=topk_idx_buf[0:n_rows, 0:true_k],
+    )
+    return topk_val_buf[:, :true_k], global_topk_idx_buf[:, :true_k]
+
+
+def reshape_with_dma(src: nl.NkiTensor, fold_factor: int, dtype: nl.DType):
     """
     Reshape tensor using DMA operations.
 
@@ -1130,6 +1390,7 @@ def reshape_with_dma(src, fold_factor, dtype):
     return out_sbuf
 
 
+@deprecated(since="2.34", use_instead="nkilib.core.utils.kernel_helpers.get_ceil_aligned_size")
 def get_ceil_aligned_size(size: int, alignment: int) -> int:
     """
     Calculate ceiling-aligned size.
@@ -1141,4 +1402,4 @@ def get_ceil_aligned_size(size: int, alignment: int) -> int:
     Returns:
         int: Smallest multiple of alignment >= size
     """
-    return ((size + alignment - 1) // alignment) * alignment
+    return _get_ceil_aligned_size(size, alignment)

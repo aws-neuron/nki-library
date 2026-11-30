@@ -26,12 +26,12 @@ from types import SimpleNamespace
 
 import nki.language as nl
 import pytest
-from nkilib_src.nkilib.core.mlp.mlp_tkg.mlp_tkg_constants import (
+from nkilib.core.mlp.mlp_tkg.mlp_tkg_constants import (
     MLPTKGConstants,
     MLPTKGConstantsDimensionSizes,
     MLPTKGConstantsGateUpTileCounts,
 )
-from nkilib_src.nkilib.core.utils.allocator import SbufManager
+from nkilib.core.utils.allocator import SbufManager
 
 
 class _QuantStub:

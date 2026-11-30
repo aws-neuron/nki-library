@@ -18,6 +18,7 @@ import nki.isa as nisa
 import nki.language as nl
 
 from ...utils.allocator import SbufManager
+from ...utils.dma_names import dma_name, inst_name
 from ...utils.interleave_copy import interleave_copy
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import div_ceil
@@ -114,6 +115,7 @@ def down_projection_lhs_rhs_swap(
                 dst=weight_sb_tile_slice,
                 src=weight_hbm_tile_slice.slice(dim=0, start=i_tile.start_offset, end=i_tile.end_offset),
                 dge_mode=nisa.dge_mode.hwdge if use_dge else adaptive_dge_mode(weight),
+                name=dma_name(f"down_swap_{sbm.get_name_prefix()}_w_h{hidden_tiles.index}_i{i_tile.index}"),
             )
 
             """
@@ -131,6 +133,10 @@ def down_projection_lhs_rhs_swap(
                             dim=1, start=h1_tile.start_offset, end=h1_tile.end_offset
                         ),
                         moving=hidden_sb_tile_slice,
+                        name=inst_name(
+                            f"down_swap_{sbm.get_name_prefix()}_mm_opt_h{hidden_tiles.index}"
+                            f"_i{i_tile.index}_h1{h1_tile.index}"
+                        ),
                     )
             else:
                 num_Htiles = div_ceil(hidden_tiles.size, H0)
@@ -144,6 +150,10 @@ def down_projection_lhs_rhs_swap(
                         dst=result_psums[psum_idx][0:H0, nl.ds(psum_offset * T, T)],
                         stationary=weight_reshaped.select(dim=1, index=h1_tile.index),
                         moving=hidden_sb_tile_slice,
+                        name=inst_name(
+                            f"down_swap_{sbm.get_name_prefix()}_mm_std_h{hidden_tiles.index}"
+                            f"_i{i_tile.index}_h1{h1_tile.index}"
+                        ),
                     )
 
     # Reshape output to 2D for PSUM copy (skip flatten if already 2D)
@@ -188,4 +198,5 @@ def down_projection_lhs_rhs_swap(
             data1=output_tile_2d,
             data2=bias_tile_broadcasted,
             op=nl.add,
+            name=inst_name(f"down_swap_{sbm.get_name_prefix()}_bias_add"),
         )

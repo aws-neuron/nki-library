@@ -17,10 +17,10 @@
 import ml_dtypes
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.neurotile.examples._05_indirect import (
+from nkilib.experimental.neurotile.examples._05_indirect import (
     _07_runtime_element_offset as runtime_offset_example,
 )
-from nkilib_src.nkilib.experimental.neurotile.examples._05_indirect import (
+from nkilib.experimental.neurotile.examples._05_indirect import (
     _07_runtime_element_offset_torch as runtime_offset_ref,
 )
 

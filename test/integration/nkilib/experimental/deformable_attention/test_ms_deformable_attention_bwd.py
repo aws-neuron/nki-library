@@ -17,10 +17,10 @@
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.deformable_attention.ms_deformable_attention_bwd import (
+from nkilib.experimental.deformable_attention.ms_deformable_attention_bwd import (
     ms_deformable_attention_bwd,
 )
-from nkilib_src.nkilib.experimental.deformable_attention.ms_deformable_attention_bwd_torch import (
+from nkilib.experimental.deformable_attention.ms_deformable_attention_bwd_torch import (
     ms_deformable_attention_bwd_torch_ref,
 )
 
@@ -154,7 +154,7 @@ MS_DEFORM_ATTN_BWD_BASIC_ALL_PARAMS = [
     pytest.param(1, 256, 4, 256, 4, 4, [(50, 45), (25, 21), (13, 9), (5, 7)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, None, "transpose", None, "vla", marks=pytest.mark.fast),
     # N_q % 128 != 0
     pytest.param(1, 263, 8, 32, 4, 8, [(50, 45), (25, 21), (13, 9), (5, 7)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, None, "transpose", None, "vla", marks=pytest.mark.fast),
-    pytest.param(1, 501, 8, 32, 4, 8, [(50, 45), (25, 21), (13, 9), (5, 7)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, None, "transpose", None, "vla", marks=pytest.mark.fast),
+    (1, 501, 8, 32, 4, 8, [(50, 45), (25, 21), (13, 9), (5, 7)], nl.bfloat16, "BLNC", "BQHLP2", False, "zeros", None, None, "transpose", None, "vla"),
 ]
 
 # BEVFormer test parameters

@@ -20,9 +20,9 @@ the tests import the functions directly and run under the simulator without any
 device kernel or marker.
 """
 
-import nkilib_src.nkilib.core.utils.logging as logging_mod
+import nkilib.core.utils.logging as logging_mod
 import pytest
-from nkilib_src.nkilib.core.utils.logging import (
+from nkilib.core.utils.logging import (
     Logger,
     LogLevel,
     _init_from_env_py,

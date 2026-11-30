@@ -15,7 +15,6 @@
 """Constants and configuration dataclasses for MLP TKG kernel tiling and memory allocation."""
 
 from dataclasses import dataclass
-from typing import Optional
 
 import nki.isa as nisa
 import nki.language as nl
@@ -33,6 +32,16 @@ from .mlp_parameters import (
     mlpp_has_layer_normalization,
     mlpp_has_rms_normalization,
 )
+
+# Initial H tile size of gate/up weight loads (doubled for quantized weights).
+_GATE_UP_INITIAL_H_TILE = 2048
+# Minimum weight tiles needed per gate/up projection before the H tile is reduced.
+_MIN_REQUIRED_W_TILES = 2
+# Number of gate/up weight tiles to have available and the cap on tiles allocated.
+_TARGET_W_TILES = 4
+# Initial H tile size of the down projection with column tiling (non-quantized / quantized weights).
+_DOWN_H_TILE = 4096
+_DOWN_H_TILE_QUANT = 8192
 
 
 @dataclass
@@ -66,8 +75,8 @@ class MLPTKGConstantsDimensionSizes(nl.NKIObject):
     max_I_shard_size: int
     do_norm_batch_sharding: int
     hidden_layout: HiddenLayout
-    K: Optional[int] = None
-    E: Optional[int] = None
+    K: int | None = None
+    E: int | None = None
 
 
 @dataclass
@@ -122,7 +131,7 @@ class MLPTKGConstants(nl.NKIObject):
 
         # --- Tile size constants ---
         _pmax = nl.tile_size.pmax  # Max partition dimension in SBUF
-        _psum_fmax = nl.tile_size.psum_fmax  # Max free dim for psum
+        _psum_fmax = nl.tile_size.psum_bank_fmax  # Max free dim for psum
         _psum_bmax = 8  # Max batch dimension for psum
         _q_width = _Q_WIDTH  # Quantization width for MX formats
         _q_height = _Q_HEIGHT  # Quantization height for MX formats
@@ -161,8 +170,7 @@ class MLPTKGConstants(nl.NKIObject):
         if params.expert_params and params.expert_params.expert_index:
             K = params.expert_params.expert_index.shape[-1]
 
-        H1_per_shard_base = H1 // num_shards
-        H1_remainder = H1 % num_shards
+        H1_per_shard_base, H1_remainder = divmod(H1, num_shards)
 
         # Unbalanced sharding is only supported for MoE all-expert BF16 path.
         # For all other paths, H1 must be evenly divisible by num_shards.
@@ -281,60 +289,61 @@ class MLPTKGConstants(nl.NKIObject):
         gate_up_io_size = 0 if sbm.is_auto_alloc() else sbm.get_stack_curr_addr()
         remaining_space = 0 if sbm.is_auto_alloc() else sbm.get_free_space()
 
-        w_dtype_sz = sizeinbytes(params.up_proj_weights_tensor.dtype)
+        w_dtype_size = sizeinbytes(params.up_proj_weights_tensor.dtype)
 
         # --- Compute HTile for Gate + Up projection ---
-        ini_HTile = 2048 * 2 if params.quant_params.is_quant() else 2048
+        initial_HTile = _GATE_UP_INITIAL_H_TILE * 2 if params.quant_params.is_quant() else _GATE_UP_INITIAL_H_TILE
         min_HTile = 512 * 2 if params.quant_params.is_quant() else 512
         min_ITile = 512
         # Weight tiles are loaded [HTile, I] at a time for efficient memory access
         if sbm.is_auto_alloc():
             HTile = min_HTile
-            w_tile_sz = I * (HTile // dims._pmax) * w_dtype_sz
+            w_tile_size = I * (HTile // dims._pmax) * w_dtype_size
             num_required_w_tile = div_ceil(dims.H_per_shard, HTile)
             num_allocated_w_tile = 2
         elif share_memory_scope:
-            HTile = ini_HTile
-            w_tile_sz = I * (HTile // dims._pmax) * w_dtype_sz
-            num_available_w_tile = remaining_space // w_tile_sz
+            HTile = initial_HTile
+            w_tile_size = I * (HTile // dims._pmax) * w_dtype_size
+            num_available_w_tile = remaining_space // w_tile_size
 
             # reduce HTile size. Fall back to min_HTile
             if num_available_w_tile < 1:
                 HTile = min_HTile
-                w_tile_sz = I * (HTile // dims._pmax) * w_dtype_sz
-                num_available_w_tile = remaining_space // w_tile_sz
+                w_tile_size = I * (HTile // dims._pmax) * w_dtype_size
+                num_available_w_tile = remaining_space // w_tile_size
 
             # compute num_allocated_w_tile
             num_required_w_tile = div_ceil(dims.H_per_shard, HTile)
             num_allocated_w_tile = min(num_required_w_tile, num_available_w_tile)
         else:
             I = min(I, dims.max_I_shard_size)
-            HTile = min(dims.H_per_shard, ini_HTile)
-            w_tile_sz = I * (HTile // dims._pmax) * w_dtype_sz
-            num_available_w_tile = remaining_space // w_tile_sz
+            HTile = min(dims.H_per_shard, initial_HTile)
+            w_tile_size = I * (HTile // dims._pmax) * w_dtype_size
+            num_available_w_tile = remaining_space // w_tile_size
             num_required_w_tile = div_ceil(dims.H_per_shard, HTile)
 
             # reduce HTile size
             # allocate at least 2 tiles for each gate and up projection
-            while (num_required_w_tile < 2 or num_available_w_tile < 4) and HTile >= min_HTile:
-                ini_HTile = ini_HTile // 2
-                HTile = min(dims.H_per_shard, ini_HTile)
-                w_tile_sz = I * (HTile // dims._pmax) * w_dtype_sz
-                num_available_w_tile = remaining_space // w_tile_sz
+            while (
+                num_required_w_tile < _MIN_REQUIRED_W_TILES or num_available_w_tile < _TARGET_W_TILES
+            ) and HTile >= min_HTile:
+                initial_HTile = initial_HTile // 2
+                HTile = min(dims.H_per_shard, initial_HTile)
+                w_tile_size = I * (HTile // dims._pmax) * w_dtype_size
+                num_available_w_tile = remaining_space // w_tile_size
                 num_required_w_tile = div_ceil(dims.H_per_shard, HTile)
 
-            # reduce I size
-            while num_available_w_tile < 4 and I >= min_ITile:
+            while num_available_w_tile < _TARGET_W_TILES and I >= min_ITile:
                 I = div_ceil(I, 2)
-                w_tile_sz = I * (HTile // dims._pmax) * w_dtype_sz
-                num_available_w_tile = remaining_space // w_tile_sz
+                w_tile_size = I * (HTile // dims._pmax) * w_dtype_size
+                num_available_w_tile = remaining_space // w_tile_size
 
             # compute num_allocated_w_tile
-            num_allocated_w_tile = min(4, num_available_w_tile)
+            num_allocated_w_tile = min(_TARGET_W_TILES, num_available_w_tile)
 
         kernel_assert(
             num_allocated_w_tile > 0,
-            "Not enough memory for Gate/Up projection weights",
+            f"Not enough memory for Gate/Up projection weights ({num_allocated_w_tile=})",
         )
 
         # --- PSUM management for Gate + Up projection ---
@@ -351,7 +360,7 @@ class MLPTKGConstants(nl.NKIObject):
         # index so Up projection loads after Gate to avoid anti-dependencies.
         w_mod = num_required_w_tile % num_allocated_w_tile
         last_gate_idx = num_allocated_w_tile if w_mod == 0 else w_mod
-        last_accessed_addr = gate_up_io_size + w_tile_sz * last_gate_idx
+        last_accessed_addr = gate_up_io_size + w_tile_size * last_gate_idx
 
         return MLPTKGConstantsGateUpTileCounts(
             HTile=HTile,
@@ -385,16 +394,16 @@ class MLPTKGConstants(nl.NKIObject):
 
         # H-tile size for Down projection
         if params.use_tkg_down_proj_column_tiling:
-            down_HTile = 8192 if params.quant_params.is_quant() else 4096
+            down_HTile = _DOWN_H_TILE_QUANT if params.quant_params.is_quant() else _DOWN_H_TILE
             down_HTile = min(dims.H_per_shard, down_HTile)
-            num_required_psums_per_HTile = div_ceil(down_HTile, dims._psum_fmax)
-            num_required_psum_after_column_tiling = div_ceil(num_required_psums_per_HTile, dims.column_tiling_factor)
+            num_required_psums_per_h_tile = div_ceil(down_HTile, dims._psum_fmax)
+            num_required_psum_after_column_tiling = div_ceil(num_required_psums_per_h_tile, dims.column_tiling_factor)
 
             while dims._psum_bmax < num_required_psum_after_column_tiling:
                 down_HTile = div_ceil(down_HTile, 2)
-                num_required_psums_per_HTile = div_ceil(down_HTile, dims._psum_fmax)
+                num_required_psums_per_h_tile = div_ceil(down_HTile, dims._psum_fmax)
                 num_required_psum_after_column_tiling = div_ceil(
-                    num_required_psums_per_HTile, dims.column_tiling_factor
+                    num_required_psums_per_h_tile, dims.column_tiling_factor
                 )
         else:
             down_HTile = dims.H1_shard * dims.H0
@@ -418,7 +427,7 @@ class MLPTKGConstants(nl.NKIObject):
 
         kernel_assert(
             down_num_allocated_w_tile > 0,
-            "Not enough memory for Down projection weights",
+            f"Not enough memory for Down projection weights ({down_num_allocated_w_tile=})",
         )
 
         # --- Compute starting weight index to avoid anti-dependencies with Gate/Up ---

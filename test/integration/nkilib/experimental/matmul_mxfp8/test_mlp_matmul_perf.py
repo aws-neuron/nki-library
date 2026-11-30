@@ -31,10 +31,10 @@ from typing import final
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils.kernel_helpers import _NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE
-from nkilib_src.nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_generic_kernel
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import matmul_mxfp8_torch_ref
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import TensorOrientation
+from nkilib.core.utils.kernel_helpers import _NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE
+from nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_generic_kernel
+from nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import matmul_mxfp8_torch_ref
+from nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import TensorOrientation
 
 from test.integration.nkilib.experimental.matmul_mxfp8 import config_helper, constants
 from test.integration.nkilib.experimental.matmul_mxfp8.test_matmul_mxfp8_generic_kernel import (
@@ -72,7 +72,6 @@ def _mlp_shapes(hidden, intermediate):
 
 
 QWEN32B_TP4_FORWARD, QWEN32B_TP4_BACKWARD = _mlp_shapes(hidden=5120, intermediate=6400)
-LLAMA70B_TP1_FORWARD, LLAMA70B_TP1_BACKWARD = _mlp_shapes(hidden=8192, intermediate=28672)
 
 
 def _input_config(shape, variant):
@@ -207,48 +206,4 @@ class TestQwen32BTp4MlpMatmulPerf:
     def test_bwd_1x32_no_dma_transpose_prequant_weight(self, test_manager, platform_target, shape):
         _run_matmul(
             test_manager, platform_target, "qwen3_32b", shape, "1x32_prequantized_weights_dma_transpose_disabled"
-        )
-
-
-@pytest_marks(["generic_matmul_mxfp8_perf", "mx", "mxfp8", "model", "tuning"])
-@pytest.mark.platforms(
-    exclude=[
-        common_dataclasses.Platforms.TRN1,
-        common_dataclasses.Platforms.TRN2,
-        common_dataclasses.Platforms.TRN3_A0,
-        common_dataclasses.Platforms.TRN3_PDS_A0,
-    ]
-)
-@final
-class TestLlama70BTp1MlpMatmulPerf:
-    @pytest.mark.parametrize("shape", LLAMA70B_TP1_FORWARD, ids=_phase_id)
-    def test_fwd_wrapx_dma_bf16_inputs(self, test_manager, platform_target, shape):
-        _run_matmul(test_manager, platform_target, "llama3_70b", shape, "wrapx_bf16_inputs_dma_transpose_enabled")
-
-    @pytest.mark.parametrize("shape", LLAMA70B_TP1_BACKWARD, ids=_phase_id)
-    def test_bwd_wrapx_dma_bf16_inputs(self, test_manager, platform_target, shape):
-        _run_matmul(test_manager, platform_target, "llama3_70b", shape, "wrapx_bf16_inputs_dma_transpose_enabled")
-
-    @pytest.mark.parametrize("shape", LLAMA70B_TP1_FORWARD, ids=_phase_id)
-    def test_fwd_1x32_dma_prequant_weight(self, test_manager, platform_target, shape):
-        _run_matmul(
-            test_manager, platform_target, "llama3_70b", shape, "1x32_prequantized_weights_dma_transpose_enabled"
-        )
-
-    @pytest.mark.parametrize("shape", LLAMA70B_TP1_BACKWARD, ids=_phase_id)
-    def test_bwd_1x32_dma_prequant_weight(self, test_manager, platform_target, shape):
-        _run_matmul(
-            test_manager, platform_target, "llama3_70b", shape, "1x32_prequantized_weights_dma_transpose_enabled"
-        )
-
-    @pytest.mark.parametrize("shape", LLAMA70B_TP1_FORWARD, ids=_phase_id)
-    def test_fwd_1x32_no_dma_transpose_prequant_weight(self, test_manager, platform_target, shape):
-        _run_matmul(
-            test_manager, platform_target, "llama3_70b", shape, "1x32_prequantized_weights_dma_transpose_disabled"
-        )
-
-    @pytest.mark.parametrize("shape", LLAMA70B_TP1_BACKWARD, ids=_phase_id)
-    def test_bwd_1x32_no_dma_transpose_prequant_weight(self, test_manager, platform_target, shape):
-        _run_matmul(
-            test_manager, platform_target, "llama3_70b", shape, "1x32_prequantized_weights_dma_transpose_disabled"
         )

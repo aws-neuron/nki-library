@@ -57,20 +57,20 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.core.moe.moe_cte.bwmm_shard_on_block_mx import (
+from nkilib.core.moe.moe_cte.bwmm_shard_on_block_mx import (
     bwmm_shard_on_block_mx,
     bwmm_shard_on_block_mx_v2,
 )
-from nkilib_src.nkilib.core.moe.moe_cte.bwmm_shard_on_block_mx_torch import bwmm_shard_on_block_mx_torch_ref
-from nkilib_src.nkilib.core.moe.moe_cte.bwmm_shard_on_I_mx import (
+from nkilib.core.moe.moe_cte.bwmm_shard_on_block_mx_torch import bwmm_shard_on_block_mx_torch_ref
+from nkilib.core.moe.moe_cte.bwmm_shard_on_I_mx import (
     blockwise_mm_shard_intermediate_mx,
     blockwise_mm_shard_intermediate_mx_hybrid,
 )
-from nkilib_src.nkilib.core.moe.moe_cte.bwmm_shard_on_I_mx_torch import (
+from nkilib.core.moe.moe_cte.bwmm_shard_on_I_mx_torch import (
     blockwise_mm_shard_intermediate_mx_hybrid_torch_ref,
     blockwise_mm_shard_intermediate_mx_torch_ref,
 )
-from nkilib_src.nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, QuantizationType
+from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, QuantizationType
 from typing_extensions import override
 
 # fmt: off
@@ -82,7 +82,7 @@ MOE_BWMM_MX_CTE_MODEL_PARAMS = "variant, vnc_degree, hidden, tokens, intermediat
 # Test Parameters - Shard-on-Block (unit tests)
 # ============================================================================
 
-# Full-only entries: excluded from fast suite (memory >3000 MB)
+# Full-only entries (not in the fast suite)
 _SHARD_BLOCK_FULL_ONLY = [
     # MXFP4 test cases (blk=256)
     [2, 3072, 10240, 384, 128, 256, 4, 1, ActFnType.Swish, ExpertAffinityScaleMode.POST_SCALE, nl.bfloat16, nl.float4_e2m1fn_x4, 1, True, False, 7.0, None, 7.0, -7.0, False, False, None, False, QuantizationType.MX],
@@ -135,6 +135,9 @@ _SHARD_BLOCK_FULL_ONLY = [
     # Demoted from fast by min-set workflow: skip_weight without skip_token adds no branch
     # coverage over skip_mode=3, but keeps the two flags separable in full runs.
     [1, 3072, 1024, 384, 16, 256, 2, 8, ActFnType.Swish, ExpertAffinityScaleMode.POST_SCALE, nl.bfloat16, nl.float8_e4m3fn_x4, 2, True, True, 7.0, None, 7.0, -7.0, False, False, None, False, QuantizationType.MX],
+    # n_active=7 < _DYN_INNER: the chunked loop never runs, so the whole dynamic range comes
+    # from the remainder loop. The only case that isolates the remainder trip count.
+    [1, 3072, 1024, 384, 2, 256, 2, 64, ActFnType.SiLU, ExpertAffinityScaleMode.POST_SCALE, nl.bfloat16, nl.float8_e4m3fn_x4, 3, True, True, 7.0, None, 7.0, -7.0, False, False, None, False, QuantizationType.MX],
 ]
 
 
@@ -155,23 +158,31 @@ _SHARD_BLOCK_FAST_RAW = [
     [1, 4096, 4096, 384, 2, 256, 2, 64, ActFnType.SiLU, ExpertAffinityScaleMode.POST_SCALE, nl.bfloat16, nl.float8_e4m3fn_x4, 3, False, True, None, None, None, None, False, False, 2, False, QuantizationType.MX],
     # LNC1 border cases.
     # skip_mode=0 runs the token gathers at oob_mode.error and the block_old pre-zero.
-    [1, 3072, 1024, 384, 16, 256, 2, 8, ActFnType.Swish, ExpertAffinityScaleMode.POST_SCALE, nl.bfloat16, nl.float8_e4m3fn_x4, 0, True, True, 7.0, None, 7.0, -7.0, False, False, None, False, QuantizationType.MX],
+    pytest.param(1, 3072, 1024, 384, 16, 256, 2, 8, ActFnType.Swish, ExpertAffinityScaleMode.POST_SCALE, nl.bfloat16, nl.float8_e4m3fn_x4, 0, True, True, 7.0, None, 7.0, -7.0, False, False, None, False, QuantizationType.MX, marks=pytest.mark.fast(cases=[{"kernel_entry": bwmm_shard_on_block_mx}])),
     # is_dynamic=False: no conditions vector, so all N blocks run on the static path.
     [1, 3072, 1024, 384, 8, 128, 4, 16, ActFnType.SiLU, ExpertAffinityScaleMode.POST_SCALE, nl.bfloat16, nl.float4_e2m1fn_x4, 1, False, False, None, None, None, None, False, False, None, False, QuantizationType.MX],
-    # n_active=7 < _DYN_INNER: the chunked loop never runs, so the whole dynamic range comes
-    # from the remainder loop. The only case that isolates the remainder trip count.
-    [1, 3072, 1024, 384, 2, 256, 2, 64, ActFnType.SiLU, ExpertAffinityScaleMode.POST_SCALE, nl.bfloat16, nl.float8_e4m3fn_x4, 3, True, True, 7.0, None, 7.0, -7.0, False, False, None, False, QuantizationType.MX],
     # I > 512 turns on the tiled gate/up path and its three weight-sourcing regimes. That path
     # keys off I alone, so E stays at 2 to bound the generator's E*H*I host allocation.
-    [1, 3072, 2048, 1536, 2, 256, 2, 8, ActFnType.SiLU, ExpertAffinityScaleMode.POST_SCALE, nl.bfloat16, nl.float8_e4m3fn_x4, 3, True, True, 7.0, None, 7.0, -7.0, False, False, None, False, QuantizationType.MX],
+    pytest.param(1, 3072, 2048, 1536, 2, 256, 2, 8, ActFnType.SiLU, ExpertAffinityScaleMode.POST_SCALE, nl.bfloat16, nl.float8_e4m3fn_x4, 3, True, True, 7.0, None, 7.0, -7.0, False, False, None, False, QuantizationType.MX, marks=pytest.mark.fast(cases=[{"kernel_entry": bwmm_shard_on_block_mx_v2}])),
     # block_size=512 with E=128 and fp4 weights; largest per-core unroll of the LNC1 set. N has
     # no H term, so H is held at the 512 minimum to keep the host allocation in budget.
     [1, 512, 10240, 384, 128, 512, 4, 1, ActFnType.Swish, ExpertAffinityScaleMode.POST_SCALE, nl.bfloat16, nl.float4_e2m1fn_x4, 1, True, True, 7.0, None, 7.0, -7.0, False, False, None, False, QuantizationType.MX],
 ]
 
+# List rows are fast for both kernel_entry values; pytest.param rows carry their own fast mark.
 SHARD_ON_BLOCK_UNIT_PERMS = [
-    pytest.param(*c, marks=pytest.mark.fast) for c in _SHARD_BLOCK_FAST_RAW
+    pytest.param(*c, marks=pytest.mark.fast) if isinstance(c, list) else c for c in _SHARD_BLOCK_FAST_RAW
 ] + _SHARD_BLOCK_FULL_ONLY
+
+# (tokens, exp, sk, pack_affin, affin_dt) keys of the TestMoeBwmmMxShardBlockKernel._PREQUANT_HIDDEN_PERMS
+# rows marked fast.
+_PREQUANT_HIDDEN_FAST_KEYS = frozenset(
+    {
+        (300, 16, 3, True, nl.bfloat16),
+        (1024, 17, 0, True, nl.float32),
+        (1024, 16, 0, False, nl.bfloat16),
+    }
+)
 
 # ============================================================================
 # Test Parameters - Shard-on-I-MX (unit tests)
@@ -994,7 +1005,7 @@ class TestMoeBwmmMxShardBlockKernel:
     # [T, H+H/4] fp8 tensor (fp8 data | uint8 MX scales). Real MX weights only.
     # use_packed_scales packs the WEIGHT scales (orthogonal to the hidden-state path).
     # pack_affin (last field): when True the dense expert affinities are folded into the hidden concat
-    # Fast configs are kept SMALL: the prequant path generates the fp8 concat plus a full fp32
+    # Configs here are kept SMALL: the prequant path generates the fp8 concat plus a full fp32
     # reference hidden on top of the MX weight tensors, so host input-gen memory (gated at 3000 MB in
     # the suite) scales with E * H * I. Keep E/H/I modest here; the larger shapes live in the
     # full-only list below.
@@ -1069,7 +1080,12 @@ class TestMoeBwmmMxShardBlockKernel:
         "gate_clamp_upper, gate_clamp_lower, up_clamp_upper, up_clamp_lower, use_packed_scales, pack_affinities, "
         "packed_affinities_dtype, ep_degree, ep_rank",
         # Non-EP rows predate the ep columns -> default (ep_degree=1, ep_rank=0). EP rows carry both and
-        [pytest.param(*c, 1, 0, marks=pytest.mark.fast) for c in _PREQUANT_HIDDEN_PERMS]
+        [
+            pytest.param(*c, 1, 0, marks=pytest.mark.fast)
+            if (c[2], c[4], c[11], c[19], c[20]) in _PREQUANT_HIDDEN_FAST_KEYS
+            else c + [1, 0]
+            for c in _PREQUANT_HIDDEN_PERMS
+        ]
         + _PREQUANT_HIDDEN_EP_PERMS
         + [c + [1, 0] for c in _PREQUANT_HIDDEN_FULL_PERMS],
         abbrevs=_ABBREVS,

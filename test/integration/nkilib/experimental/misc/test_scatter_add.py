@@ -17,8 +17,8 @@
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.misc.scatter_add import scatter_add
-from nkilib_src.nkilib.experimental.misc.scatter_add_torch import scatter_add_torch_ref
+from nkilib.experimental.misc.scatter_add import scatter_add
+from nkilib.experimental.misc.scatter_add_torch import scatter_add_torch_ref
 
 from test.utils.common_dataclasses import CompilerArgs, Platforms
 from test.utils.pytest_parametrize import pytest_parametrize
@@ -56,16 +56,16 @@ def _output_tensors(kernel_input):
 
 PARAM_NAMES = "bs_slen, dim_size, top_k, dtype"
 TEST_PARAMS = [
-    (128, 512, 4, nl.float32),
-    (128, 512, 2, nl.bfloat16),
+    pytest.param(128, 512, 4, nl.float32, marks=pytest.mark.fast),
+    pytest.param(128, 512, 2, nl.bfloat16, marks=pytest.mark.fast),
     (256, 2048, 8, nl.bfloat16),
     (256, 2048, 8, nl.float32),
     (512, 1024, 4, nl.bfloat16),
     (512, 1024, 4, nl.float32),
-    (1024, 4096, 2, nl.bfloat16),
-    (1024, 4096, 2, nl.float32),
-    (4096, 2880, 4, nl.bfloat16),
-    (4096, 2880, 4, nl.float32),
+    pytest.param(1024, 4096, 2, nl.bfloat16, marks=pytest.mark.fast),
+    pytest.param(1024, 4096, 2, nl.float32, marks=pytest.mark.fast),
+    pytest.param(4096, 2880, 4, nl.bfloat16, marks=pytest.mark.fast),
+    pytest.param(4096, 2880, 4, nl.float32, marks=pytest.mark.fast),
 ]
 
 
@@ -74,7 +74,6 @@ TEST_PARAMS = [
 class TestScatterAddKernel:
     """Test class for scatter_add kernel."""
 
-    @pytest.mark.fast
     @pytest_parametrize(PARAM_NAMES, TEST_PARAMS)
     def test_scatter_add(
         self,

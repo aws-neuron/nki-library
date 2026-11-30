@@ -14,12 +14,12 @@
 
 """MLP CTE MX allocation functions for MX, STATIC_MX, and ROW_MX quantization types."""
 
-import math
 from typing import Callable
 
 import nki.language as nl
 
 from ....utils.allocator import SbufManager, sizeinbytes
+from ....utils.kernel_helpers import div_ceil
 from ...mlp_parameters import MLPParameters, mlpp_input_has_mx_block_scale, mlpp_input_has_packed_scale
 from ..mlp_cte_constants import MlpBxsIndices, MLPCTEConstants
 from .mlp_cte_mx_tile_info import (
@@ -45,9 +45,9 @@ def allocate_hidden_tensor_tile(
     alloc_scale: Callable,
 ):
     hidden_tile_shape, hidden_tile_dtype = get_hidden_tile_tensor_info(
-        mlp_params,
-        constants,
-        tile_info.src_proj_hidden_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        src_proj_hidden_dim_tile=tile_info.src_proj_hidden_dim_tile,
     )
 
     for bxs_subtile_idx in range(tile_info.src_proj_bxs_dim_tile.subtile_dim_info.tile_count):
@@ -60,7 +60,7 @@ def allocate_hidden_tensor_tile(
         )
         hidden_tile_sbuf_list.append(hidden_tensor)
         if mlpp_input_has_mx_block_scale(mlp_params):
-            n_packed = math.ceil(tile_info.src_proj_hidden_dim_tile.tile_count / 4)
+            n_packed = div_ceil(tile_info.src_proj_hidden_dim_tile.tile_count, 4)
             hidden_scale_tensor = alloc_scale(
                 (nl.tile_size.pmax, n_packed, tile_info.src_proj_bxs_dim_tile.subtile_dim_info.tile_size),
                 dtype=nl.uint8,
@@ -86,15 +86,15 @@ def allocate_intermediate_tensor_tile(
     constants: MLPCTEConstants,
     indices: MlpBxsIndices,
     name: str,
-    dtype,
+    dtype: nl.DType,
     intermediate_tensor_sbuf_list: list,
     alloc: Callable,
 ):
     intermediate_tile_shape, _ = get_intermediate_tile_tensor_info(
-        mlp_params,
-        constants,
-        tile_info.down_proj_bxs_dim_tile,
-        tile_info.intermediate_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        down_proj_bxs_dim_tile=tile_info.down_proj_bxs_dim_tile,
+        intermediate_dim_tile=tile_info.intermediate_dim_tile,
     )
 
     for bxs_subtile_idx in range(tile_info.down_proj_bxs_dim_tile.subtile_dim_info.tile_count):
@@ -115,9 +115,9 @@ def allocate_output_tensor_tile(
     alloc: Callable,
 ):
     output_tile_shape, output_tile_dtype = get_output_tile_tensor_info(
-        mlp_params,
-        constants,
-        tile_info.down_proj_bxs_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        down_proj_bxs_dim_tile=tile_info.down_proj_bxs_dim_tile,
     )
 
     for bxs_subtile_idx in range(tile_info.down_proj_bxs_dim_tile.subtile_dim_info.tile_count):
@@ -139,10 +139,10 @@ def allocate_src_projection_weights(
     sbm: SbufManager,
 ):
     weights_tensor_shape, weights_tensor_dtype = get_gate_up_weights_tensor_info(
-        mlp_params,
-        constants,
-        tile_info.src_proj_hidden_dim_tile,
-        tile_info.intermediate_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        src_proj_hidden_dim_tile=tile_info.src_proj_hidden_dim_tile,
+        intermediate_dim_tile=tile_info.intermediate_dim_tile,
     )
     weights_tensor_size = sizeinbytes(weights_tensor_dtype)
     for dim_size in weights_tensor_shape[1:]:
@@ -174,10 +174,10 @@ def allocate_src_projection_scales(
         return None
 
     scales_tensor_shape, scales_tensor_dtype = get_gate_up_scales_tensor_info(
-        mlp_params,
-        constants,
-        tile_info.src_proj_hidden_dim_tile,
-        tile_info.intermediate_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        src_proj_hidden_dim_tile=tile_info.src_proj_hidden_dim_tile,
+        intermediate_dim_tile=tile_info.intermediate_dim_tile,
     )
 
     return alloc(
@@ -198,10 +198,10 @@ def allocate_down_projection_weights(
     alloc: Callable,
 ):
     weights_tensor_shape, weights_tensor_dtype = get_down_weights_tensor_info(
-        mlp_params,
-        constants,
-        tile_info.down_proj_hidden_dim_tile,
-        tile_info.intermediate_dim_tile,
+        mlp_params=mlp_params,
+        constants=constants,
+        down_proj_hidden_dim_tile=tile_info.down_proj_hidden_dim_tile,
+        intermediate_dim_tile=tile_info.intermediate_dim_tile,
     )
 
     for weight_buffer_idx in range(constants.down_proj_weights_buffer_count):
@@ -229,7 +229,10 @@ def allocate_down_projection_scales(
     hidden_dim_tile = tile_info.down_proj_hidden_dim_tile
 
     scales_tensor_shape, scales_tensor_dtype = get_down_scales_tensor_info(
-        mlp_params, constants, tile_info.down_proj_hidden_dim_tile, tile_info.intermediate_dim_tile
+        mlp_params=mlp_params,
+        constants=constants,
+        down_proj_hidden_dim_tile=tile_info.down_proj_hidden_dim_tile,
+        intermediate_dim_tile=tile_info.intermediate_dim_tile,
     )
 
     buffer_count = min(constants.down_proj_weights_scales_buffer_count, hidden_dim_tile.tile_count)

@@ -49,6 +49,8 @@ partial sub-tiles down to MIN_F_FOR_QUANTIZATION, so the QKV dW transpose of N=2
     - test_bwd_tp4_pe_swizzle_1x32 / _prequant_weight_1x32          -> G/H (dY via DMA transpose)
     - test_bwd_tp4_pe_swizzle_1x32_no_dma_transpose / _..._no_dma_transpose -> I/J
       (disable_dma_transpose=True: dY via dma_copy + nc_transpose, no DMA transpose)
+  Run one arm with: make integration-test ARGS="<platform flags> -k <method name>"
+  test/integration/nkilib/experimental/matmul_mxfp8/test_qwen235b_backward_perf.py
 
 Retuning the cache for these arms (both routes are cached separately):
   The autotune key appends "_nodma" for the no-DMA route, so DMA and no-DMA each keep
@@ -63,7 +65,7 @@ import neuron_dtypes as dtype
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_generic_backward_kernel
+from nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_generic_backward_kernel
 
 from test.integration.nkilib.experimental.matmul_mxfp8 import (
     config_helper,

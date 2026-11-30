@@ -60,8 +60,8 @@ import functools
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.moe_block.moe_block_tkg_torch import moe_block_tkg_torch_ref
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.moe_block.moe_block_tkg_torch import moe_block_tkg_torch_ref
+from nkilib.core.utils.common_types import (
     ActFnType,
     ExpertAffinityScaleMode,
     MoEBlockIOLayout,

@@ -27,6 +27,10 @@ from .kda_scan import (
     kda_scan_fori_tiled,
     kda_scan_fori_tiled_jit,
 )
+from .kda_short_conv_prefill import kda_short_conv_prefill
+from .kda_short_conv_prefill_torch import kda_short_conv_prefill_torch_ref
+from .kda_spec_verify import kda_spec_verify
+from .kda_spec_verify_torch import kda_spec_verify_torch_ref
 from .kda_tkg import kda_tkg
 from .kda_tkg_torch import kda_tkg_torch_ref
 
@@ -43,6 +47,10 @@ __all__ = [
     "kda_scan_fori",
     "kda_scan_fori_tiled",
     "kda_scan_fori_tiled_jit",
+    "kda_short_conv_prefill",
+    "kda_short_conv_prefill_torch_ref",
+    "kda_spec_verify",
+    "kda_spec_verify_torch_ref",
     "kda_tkg",
     "kda_tkg_torch_ref",
 ]

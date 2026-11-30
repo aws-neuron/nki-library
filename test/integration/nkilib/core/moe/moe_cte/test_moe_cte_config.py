@@ -22,16 +22,16 @@ untouched because every device config leaves the relevant flag at a single value
 """
 
 import pytest
-from nkilib_src.nkilib.core.moe.moe_cte.bwmm_func import BWMMFunc
-from nkilib_src.nkilib.core.moe.moe_cte.moe_cte import (
+from nkilib.core.moe.moe_cte.bwmm_func import BWMMFunc
+from nkilib.core.moe.moe_cte.moe_cte import (
     MoECTEImplementation,
     MoECTEShardingSpecs,
     MoECTESpec,
     ShardOnBlockConfig,
     ShardOnIConfig,
 )
-from nkilib_src.nkilib.core.moe.moe_cte.moe_cte_mx_utils import ProjConfig as MXProjConfig
-from nkilib_src.nkilib.core.moe.moe_cte.projection_mx_constants import (
+from nkilib.core.moe.moe_cte.moe_cte_mx_utils import ProjConfig as MXProjConfig
+from nkilib.core.moe.moe_cte.projection_mx_constants import (
     ProjConfig,
     pad_to_valid_qmx_partitions,
 )

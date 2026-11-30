@@ -19,7 +19,7 @@ dataclass configuration branches directly, without a device or simulator.
 """
 
 import pytest
-from nkilib_src.nkilib.core.moe.moe_tkg.projection_mx_constants import (
+from nkilib.core.moe.moe_tkg.projection_mx_constants import (
     ProjConfig,
     pad_to_valid_qmx_partitions,
 )

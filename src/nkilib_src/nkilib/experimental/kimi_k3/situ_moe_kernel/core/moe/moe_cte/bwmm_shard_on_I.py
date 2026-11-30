@@ -111,8 +111,7 @@ def blockwise_mm_baseline_shard_intermediate(
     down_proj_scale=None,
     gate_up_hidden_scale=None,
     down_hidden_scale=None,
-    # Quant mode flags. Flat booleans (not a nested QuantConfig) because the NKI
-    # parser frontend cannot read attributes off a nested NKIObject inside a kernel.
+    # Quant mode flags passed directly to the kernel.
     is_block_quant: bool = False,
     is_per_tensor: bool = False,
     # Meta parameters
@@ -310,9 +309,7 @@ def blockwise_mm_baseline_shard_intermediate(
         I_blocks_total = dims.I_TP // BLOCK_QUANT_SIZE
         inps.gate_up_proj_scale_flat = gate_up_proj_scale.reshape((dims.E, H_blocks * 2 * I_blocks_total * TILE_SIZE))
 
-    # Derive quant flags from direct kernel params. The NKI parser frontend can
-    # eliminate dead branches when guards are `param != None` on direct args; it
-    # cannot do so for attribute access on a nested NKIObject.
+    # Derive quant flags from direct kernel params.
     _is_quant = gate_up_proj_scale != None and down_proj_scale != None
     if is_per_tensor:
         _quant_activation_mode = ActivationQuantMode.PER_TENSOR
@@ -1098,7 +1095,7 @@ def compute_one_block(block_idx, dims: DimensionSizes, inps: InputTensors, outs:
     # Cast transposed hidden states to FP8 only for block-quant, which still uses double_row.
     # Per-channel quant falls back to mainline-style bf16-upcast + standard matmul (see below)
     # because the double_row .ap() pattern produces a partition/free-product mismatch that the
-    # MLIR tracer rejects (and the parser frontend silently miscompiles for per-channel scales).
+    # MLIR tracer rejects.
     if cfg.is_quant and cfg.is_block_quant:
         h_outer_tc = div_ceil(dims.H, PSUM_SIZE)
         h_inner_tc = PSUM_SIZE // TILE_SIZE
@@ -1343,8 +1340,7 @@ def compute_gate_and_up_projections_shard_on_intermediate(
         # path only; block quant accumulates in SBUF.
         grid_psum = None
         if gup_block_scale is None and not cap_psum:
-            # Explicit loops, not comprehensions: the parser frontend rejects an
-            # nl.ndarray allocation inside a comprehension.
+            # Allocate the grid of PSUM tiles.
             grid_psum = []
             for _ in range(N_PSUM_TILE):
                 grid_row = []
@@ -1435,7 +1431,7 @@ def compute_gate_and_up_projections_shard_on_intermediate(
                     # block_hidden_states_T is list[h_outer][h_inner] of 3D tiles for both paths.
                     # For per-channel FP8 quant we upcast the FP8 weights to bf16 first (matching mainline);
                     # the alternate FP8xFP8 + perf_mode="double_row" path produces an MLIR
-                    # partition/free-product mismatch that silently miscompiles in the parser frontend.
+                    # partition/free-product mismatch.
                     for h_inner_idx in range(h_inner_tripcount):
                         # Skip H tiles past the actual tensor extent (when H is not a multiple of PSUM_SIZE).
                         if h_outer_idx * h_inner_tripcount + h_inner_idx >= linearized_h_tripcount:

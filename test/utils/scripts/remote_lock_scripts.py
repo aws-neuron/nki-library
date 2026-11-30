@@ -15,7 +15,8 @@
 
 This file is deployed to remote hosts and executed under flock for atomic
 read-modify-write operations on locks.json. The functions are documented
-and tested locally, ensuring correctness before deployment.
+and tested locally, ensuring correctness before deployment. Its rendezvous
+checks, which touch no lock state, run without the flock.
 
 Communication protocol:
 - Caller passes --result-file <path> argument
@@ -27,7 +28,7 @@ Result format (written to result file):
     {"status": "ALLOCATED", "cores": [0, 1, 2, 3]}
     {"status": "NO_CORES"}
     {"status": "DRAINING"}
-    {"status": "RELEASED"}
+    {"status": "RELEASED", "cores": [0, 1]}
     {"status": "DRAINED", "max_lock_expiry": 1234567890}
     {"status": "UNDRAINED"}
     {"status": "ERROR", "message": "..."}
@@ -51,21 +52,33 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import errno
 import json
 import os
 import random
+import signal
+import socket
+import subprocess
+import sys
 import time
+import types
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 
-# Bump this whenever the helper's public verbs/API change (e.g. adding
-# poll/probe/dequeue). The remote deploy is version-gated: a client only
-# overwrites the deployed helper when its SCRIPT_VERSION is strictly newer than
-# the version already on the host, so a stale client can never downgrade a
-# newer deployed helper out from under concurrent newer clients.
-SCRIPT_VERSION = 6
+# Bump this whenever the helper's public verbs/API or the lock state it keeps
+# change (e.g. adding poll/probe/dequeue, or recording each lock's owner), and
+# with the locking protocol version, which equals it (DEFAULT_LOCKING_PROTOCOL_VERSION
+# in core_lock/client.py; version 9 is the first whose clients lock a host whose
+# infra_version.json names the trn-lockd lock mode through its trn-lockd). The
+# remote deploy is version-gated: a
+# client only overwrites the deployed helper when its SCRIPT_VERSION is strictly
+# newer than the version already on the host, so a stale client can never
+# downgrade a newer deployed helper out from under concurrent newer clients, and a
+# change shipped without a bump never reaches a host that already has a helper of
+# that version.
+SCRIPT_VERSION = 9
 EVENTS_LOG_PREFIX = "events-"
 
 # When this env var is truthy on the host, reconcile-driven grants emit a
@@ -76,7 +89,7 @@ DEBUG_EVENTS_ENV = "CORE_LOCK_DEBUG_EVENTS"
 
 # Shared timing constants for the FIFO core-allocation queue. This helper is the
 # single source of truth for these timings: because it is redeployed from this
-# exact file each run, the client imports identical values via core_lock_client.
+# exact file each run, the client imports identical values via core_lock.client.
 # COMMIT_WINDOW and STALE_THRESHOLD are derived from POLL_PERIOD so the
 # derivation is encoded, not hard-coded.
 POLL_PERIOD = 5
@@ -103,6 +116,32 @@ SOLVER_NODE_CAP: int = 5000
 # very deep ready-queue degrades gracefully instead of exceeding the interpreter
 # recursion limit. Kept well under sys.getrecursionlimit() (default 1000).
 SOLVER_DEPTH_CAP = 256
+
+# Physical cores per SEngine on trn2/trn3 (cores 2k and 2k+1). The pair shares one H2T DMA
+# engine that only a reset covering the whole SEngine re-initializes, so a sub-SEngine reset
+# followed by a skip on either core hangs it. (A trn1 SEngine has one core; pairing is harmless.)
+NC_PER_SENGINE = 2
+
+
+def _covers_whole_sengines(block: list[int]) -> bool:
+    """Whether ``block`` fully covers every SEngine it touches.
+
+    Cores 0-1 are one SEngine, cores 2-3 the next, and so on. Coverage fails when the
+    block holds one core of an SEngine but not its sibling.
+
+    lnc-agnostic: it reads the block's shape, not the lnc_config. Allocation blocks are
+    contiguous and self-aligned -- ``_candidate_blocks`` and ``find_contiguous_cores``
+    both step start positions by the block size -- so an lnc2 block, whose size is always
+    even, necessarily starts even and covers. Only an odd-sized or odd-started lnc1 block
+    can fail, which is why there is nothing lnc-specific to assert here.
+    """
+    if not block:
+        return False
+    # The edge-alignment check below is only valid for a contiguous block: a gapped one
+    # can hold half of two SEngines and still pass both parity checks.
+    if block != list(range(block[0], block[0] + len(block))):
+        raise RuntimeError(f"block must be contiguous to reduce SEngine coverage to edge alignment: {block}")
+    return block[0] % NC_PER_SENGINE == 0 and len(block) % NC_PER_SENGINE == 0
 
 
 class EventType(str, Enum):
@@ -264,7 +303,11 @@ class QueueEntry:
     omitted from the serialized dict while False. ``hold_cap`` is how long, in
     seconds, a held entry may keep a fully assembled region before it is
     reclaimed and the entry bumped to the tail (``COMMIT_WINDOW`` when None);
-    omitted while None.
+    omitted while None. ``hold_window`` is how long, in seconds, the entry's
+    cores stay locked once it commits (the lock timeout it polls with); the ETA
+    of callers queued behind it is computed from it. It is omitted while None,
+    which is also how an entry written by an older helper reads; ETA then
+    assumes the estimating caller's own window for that entry.
     """
 
     entry_id: str
@@ -276,6 +319,7 @@ class QueueEntry:
     ready: bool = False
     hold: bool = False
     hold_cap: int | None = None
+    hold_window: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to JSON-serializable dict (omits commit_deadline_ts when None)."""
@@ -295,6 +339,8 @@ class QueueEntry:
             result["hold"] = self.hold
         if self.hold_cap is not None:
             result["hold_cap"] = self.hold_cap
+        if self.hold_window is not None:
+            result["hold_window"] = self.hold_window
         return result
 
     @classmethod
@@ -310,6 +356,7 @@ class QueueEntry:
             ready=data.get("ready", False),
             hold=data.get("hold", False),
             hold_cap=data.get("hold_cap"),
+            hold_window=data.get("hold_window"),
         )
 
 
@@ -322,6 +369,11 @@ class LockState:
     physical_neuron_cores_lock_timeout: dict[str, int]  # core_id -> expiry timestamp
     queue: list[QueueEntry] = field(default_factory=list)  # FIFO waiters
     last_lnc_config_per_core: dict[int, int] = field(default_factory=dict)
+    # lnc_config of current holders, merged into last_lnc_config_per_core on a clean release.
+    staged_lnc_config_per_core: dict[int, int] = field(default_factory=dict)
+    # core_id -> entry id of the queue entry whose commit locked the core, set and cleared with the core's expiry. A
+    # lock written by a helper older than SCRIPT_VERSION 8 records none.
+    physical_neuron_cores_lock_owner: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def empty(cls, version: int) -> LockState:
@@ -343,6 +395,8 @@ class LockState:
             physical_neuron_cores_lock_timeout=data.get("physical_neuron_cores_lock_timeout", {}),
             queue=[QueueEntry.from_dict(e) for e in data.get("queue", [])],
             last_lnc_config_per_core={int(k): v for k, v in data.get("last_lnc_config_per_core", {}).items()},
+            staged_lnc_config_per_core={int(k): v for k, v in data.get("staged_lnc_config_per_core", {}).items()},
+            physical_neuron_cores_lock_owner=data.get("physical_neuron_cores_lock_owner", {}),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -357,6 +411,10 @@ class LockState:
             result["queue"] = [e.to_dict() for e in self.queue]
         if self.last_lnc_config_per_core:
             result["last_lnc_config_per_core"] = self.last_lnc_config_per_core
+        if self.staged_lnc_config_per_core:
+            result["staged_lnc_config_per_core"] = self.staged_lnc_config_per_core
+        if self.physical_neuron_cores_lock_owner:
+            result["physical_neuron_cores_lock_owner"] = self.physical_neuron_cores_lock_owner
         return result
 
     def is_draining(self, now: int) -> bool:
@@ -387,15 +445,17 @@ class LockState:
                 locked.append(int(core_id_str))
         return locked
 
-    def lock_cores(self, core_ids: list[int], expiry: int) -> None:
-        """Lock the given cores with expiry timestamp."""
+    def lock_cores(self, core_ids: list[int], expiry: int, *, owner: str) -> None:
+        """Lock the given cores until ``expiry`` for ``owner``, the entry id of the committing queue entry."""
         for c in core_ids:
             self.physical_neuron_cores_lock_timeout[str(c)] = expiry
+            self.physical_neuron_cores_lock_owner[str(c)] = owner
 
     def unlock_cores(self, core_ids: list[int]) -> None:
-        """Unlock the given cores."""
+        """Unlock the given cores and forget their owners."""
         for c in core_ids:
             self.physical_neuron_cores_lock_timeout.pop(str(c), None)
+            self.physical_neuron_cores_lock_owner.pop(str(c), None)
 
     def set_draining(self, expiry: int) -> None:
         """Enable drain mode with expiry timestamp."""
@@ -1036,6 +1096,15 @@ def _held_cap(entry: QueueEntry) -> int:
     return entry.hold_cap if entry.hold_cap is not None else COMMIT_WINDOW
 
 
+def _entry_hold_window(entry: QueueEntry, default: int) -> int:
+    """Seconds ``entry`` keeps its cores locked once it commits.
+
+    ``default`` applies when the entry recorded no window of its own, as an entry
+    written by an older helper does.
+    """
+    return entry.hold_window if entry.hold_window is not None else default
+
+
 def estimate_eta(
     state: LockState,
     request_cores: int,
@@ -1057,27 +1126,30 @@ def estimate_eta(
       - Live locks seed ``free_at`` from their expiry.
       - A queued entry's ``reserved_region`` is busy until it fully assembles
         (``max(free_at[c] for c in region)``, its latest core frees), plus the
-        entry's hold, plus ``hold_window`` for the commit. A ready entry
-        (including a ready entry that also holds) is committing, so its hold is
-        zero. A held, not-ready entry keeps the assembled region for its hold
-        cap (``COMMIT_WINDOW`` when absent) before committing; if its deadline
-        is already open (``commit_deadline_ts``) the hold ends at that deadline,
-        so the remaining cap is used rather than restarting a full cap.
+        entry's hold, plus the entry's lock hold window for the commit. A
+        ready entry (including a ready entry that also holds) is committing, so
+        its hold is zero. A held, not-ready entry keeps the assembled region for
+        its hold cap (``COMMIT_WINDOW`` when absent) before committing; if its
+        deadline is already open (``commit_deadline_ts``) the hold ends at that
+        deadline, so the remaining cap is used rather than restarting a full cap.
       - The FIFO walk SKIPS entries that already hold ``reserved_region`` (their
         block is in the seed -- placing them again would double-count) and
         entries that are neither ready nor held (W-lazy: a ready caller
         backfills past such an entry, so it does not delay the caller). Ready
         or held, unreserved entries are placed (``_is_placeable``) for their
-        hold (zero when ready) plus ``hold_window``; each is a FIFO/barrier
-        predecessor the caller must wait behind.
+        hold (zero when ready) plus their lock hold window; each is a
+        FIFO/barrier predecessor the caller must wait behind.
 
     Purity: ``now`` is injected and the function performs no ``time.time()``
     call and no I/O. ``state`` is treated as read-only -- the timeline is copied
     into a local list and only the copy is advanced. Deterministic given the
     same inputs.
 
-    ``hold_window`` is a parameter, not a constant: the uniform per-acquire max
-    hold is a hard cap and callers pass their own lock timeout.
+    Each entry commits for its own lock hold window (``QueueEntry.hold_window``,
+    recorded by ``poll``), so predecessors whose leases are longer or shorter
+    than the caller's are modelled individually. ``hold_window`` is the caller's
+    own lock timeout and is assumed only for an entry that recorded no window
+    (one written by an older helper).
 
     Two under-estimations are deliberately accepted,
     making the estimate optimistic:
@@ -1096,7 +1168,8 @@ def estimate_eta(
         request_cores: Number of cores the caller wants.
         now: Current unix timestamp (injected for determinism).
         total_cores: Total physical cores on the host.
-        hold_window: Uniform per-acquire max hold in seconds (the lock timeout).
+        hold_window: The caller's lock timeout in seconds; assumed as the commit
+            hold of any queued entry that recorded no ``hold_window``.
 
     Returns:
         Earliest unix timestamp at which ``request_cores`` cores are estimated
@@ -1117,7 +1190,8 @@ def estimate_eta(
     # Seed reservations as occupied. A region assembles when its latest core
     # frees (it MAY include still-locked cores it is waiting on). A held,
     # not-ready entry then keeps it for its hold cap (or until an already-open
-    # deadline) before committing; every entry finally holds for hold_window.
+    # deadline) before committing; every entry finally holds for its own lock
+    # hold window.
     for entry in state.queue:
         # ETA-only clamp: tolerate a reserved_region read from older or foreign
         # host state whose core ids may exceed THIS host's total_cores. ETA is
@@ -1134,7 +1208,7 @@ def estimate_eta(
             commit_at = max(assembled_at, entry.commit_deadline_ts)
         else:
             commit_at = assembled_at + _held_cap(entry)
-        busy_until = commit_at + hold_window
+        busy_until = commit_at + _entry_hold_window(entry, hold_window)
         for c in region:
             free_at[c] = max(free_at[c], busy_until)
 
@@ -1153,7 +1227,7 @@ def estimate_eta(
     # actually waits behind. Skip entries already holding reserved_region (in the
     # seed -- placing again would double-count) and entries that are neither
     # ready nor held (W-lazy: the caller backfills past them). A held entry
-    # keeps its cores for its hold cap before committing for hold_window.
+    # keeps its cores for its hold cap before committing for its lock hold window.
     for entry in state.queue:
         if entry.reserved_region:
             continue
@@ -1163,7 +1237,7 @@ def estimate_eta(
         if n <= 0 or n > total_cores:
             continue
         start = earliest_free(n)
-        occupy(n, start + _held_cap(entry) + hold_window)
+        occupy(n, start + _held_cap(entry) + _entry_hold_window(entry, hold_window))
 
     if request_cores > total_cores:
         # Cannot ever be satisfied on this host; best-effort optimism returns now.
@@ -1205,9 +1279,9 @@ def poll(
 
     Flow:
       1. Load state, refresh THIS caller's queue entry (readiness, last_seen,
-         request size) BEFORE running ``reconcile`` so cooperative placement uses
-         fresh readiness, then run ``reconcile(..., draining=draining)``,
-         collecting its transition events.
+         request size, hold window) BEFORE running ``reconcile`` so cooperative
+         placement uses fresh readiness, then run
+         ``reconcile(..., draining=draining)``, collecting its transition events.
       2. Not yet queued: append a tail ``QueueEntry`` carrying its readiness
          (ENQUEUE) and return IN_QUEUE (or DRAINING while draining) with
          position + worst-case ETA. A new entry never commits same-exec
@@ -1234,7 +1308,9 @@ def poll(
         locks_file: Path to locks.json
         total_cores: Total physical cores on the host
         num_physical: Number of contiguous physical cores requested
-        timeout_seconds: Lock hold window (also the ETA hold_window)
+        timeout_seconds: Lock hold window. Recorded as this caller's
+            ``QueueEntry.hold_window`` so callers queued behind it estimate their
+            wait with it, and assumed for entries ahead that recorded none
         version: Lock protocol version
         entry_id: Stable per-attempt queue identity for this caller
         ready: Whether the caller is ready to commit (false never grabs cores)
@@ -1269,6 +1345,10 @@ def poll(
         # Refresh the requested size so reconcile's packing, ETA, and commit all
         # use the current request rather than the stale enqueue-time value.
         existing.request_cores = num_physical
+        # Record the window this entry will lock its cores for, which the ETA of
+        # callers queued behind it reads; an entry written by an older helper
+        # gains it here.
+        existing.hold_window = timeout_seconds
 
     # Step 1: FIFO maintenance (prune/reclaim/bump/pack). While draining,
     # reconcile freezes the queue so no grants are handed out. The env var is
@@ -1314,11 +1394,39 @@ def poll(
     def _lock_and_save(block: list[int], event: str | EventType) -> LockResult:
         # Reuse acquire's expiry/lock/append_event mechanics for commit.
         expiry = now + timeout_seconds
-        state.lock_cores(block, expiry)
-        # Skip reset only when every allocated core previously ran at this lnc_config.
-        # Any LNC change (up or down) or first use (None) requires reset.
-        should_reset = not all(state.last_lnc_config_per_core.get(core) == lnc_config for core in block)
-        state.last_lnc_config_per_core.update(dict.fromkeys(block, lnc_config))
+        # The entry id is the lock's owner: a release names it, so one sent again cannot unlock a lock another caller
+        # has committed on the same cores since, even one that expires in the same second.
+        state.lock_cores(block, expiry, owner=entry_id)
+        # The failure this prevents (what cost two fleet hosts a physical core):
+        #
+        #   Cores 0 and 1 are one SEngine sharing one H2T DMA engine. Two lnc1 workers
+        #   each take one core. Worker A resets core 0: teardown is per-core, so the
+        #   driver tears down core 0's queue on the shared engine, but it declines to
+        #   re-run the engine's own init because that happens only on a reset covering
+        #   the WHOLE SEngine. The shared engine is now left un-initialized. Worker B
+        #   then takes core 1 and skips its reset, because core 1 by itself last ran at
+        #   this same lnc_config. B drives the engine in that state -> DMA completion
+        #   timeout -> both cores of the SEngine are unusable, and once wedged only a
+        #   device-level reset clears it.
+        #
+        # So skip only when the block covers every SEngine it touches AND every core in
+        # it last ran at THIS lnc_config. And a sub-SEngine reset must CLEAR its cores'
+        # history rather than record it -- recording is exactly what let B skip above.
+        # Clearing makes any later whole-SEngine block over that SEngine see the gap and
+        # reset; that reset covers the SEngine, so it does re-init the engine and keeps
+        # it out of the wedged state in the first place.
+        covers_whole_sengines = _covers_whole_sengines(block)
+        lnc_unchanged = all(state.last_lnc_config_per_core.get(core) == lnc_config for core in block)
+        should_reset = not (covers_whole_sengines and lnc_unchanged)
+
+        # The holder's lnc_config is only staged here; release merges it into the history
+        # if the run succeeded, so a holder that crashed (e.g. leaking the SEngine's H2D
+        # DMA queues) or never released leaves no history and the next holder resets.
+        for core in block:
+            state.last_lnc_config_per_core.pop(core, None)
+            state.staged_lnc_config_per_core.pop(core, None)
+        if covers_whole_sengines:
+            state.staged_lnc_config_per_core.update(dict.fromkeys(block, lnc_config))
         save_state(locks_file, state)
         _flush_reconcile_events()
         append_event(locks_file, event, caller_id, cores=block, expiry=expiry)
@@ -1336,6 +1444,7 @@ def poll(
             ready=ready,
             hold=hold,
             hold_cap=hold_cap_seconds,
+            hold_window=timeout_seconds,
         )
         state.queue.append(entry)
         position = len(state.queue) - 1
@@ -1407,7 +1516,8 @@ def probe(
         locks_file: Path to locks.json
         total_cores: Total physical cores on the host
         num_physical: Number of contiguous physical cores the caller wants
-        timeout_seconds: Lock hold window (also the ETA hold_window)
+        timeout_seconds: Lock hold window the caller would commit with; assumed
+            for queued entries that recorded none
         version: Lock protocol version
 
     Returns:
@@ -1493,40 +1603,54 @@ def release(
     version: int,
     caller_id: str | None = None,
     expected_expiry: int | None = None,
+    clean_exit: bool = True,
+    entry_id: str | None = None,
 ) -> LockResult:
     """Release previously acquired cores.
 
-    If expected_expiry is provided, only cores whose current expiry matches
-    will be released. Cores that have been reallocated (different expiry) are
-    skipped to prevent corrupting another caller's lock.
+    A listed core is unlocked only while the caller's commit still holds it: its expiry must be ``expected_expiry``
+    when one is given, and the entry id recorded when it was locked must be ``entry_id`` when one is given. Every other
+    listed core is skipped and left as it is: one released already, one whose lock expired and was taken by another
+    caller, or, for a release that names an entry id, one whose lock records no owner (as one written by a helper older
+    than SCRIPT_VERSION 8). A release that names both can be sent again safely: once applied, a repeat unlocks nothing,
+    even where another caller has since locked the same cores until the same second, which an expiry alone cannot tell
+    apart. A release that names neither unlocks every listed core.
 
     Args:
         locks_file: Path to locks.json
         core_ids: List of physical core IDs to release
         version: Lock protocol version
         caller_id: Optional caller identifier for event logging
-        expected_expiry: Expiry timestamp from the original acquire, used to
-            verify ownership before releasing.
+        expected_expiry: Expiry timestamp the commit returned
+        clean_exit: False when the run on the cores failed; their staged lnc_config
+            is then dropped instead of merged into the history.
+        entry_id: Queue identity the cores were committed under (the ``entry_id`` of the committing poll): the
+            release's idempotency token
 
     Returns:
-        LockResult with RELEASED status
+        LockResult with RELEASED status and, in ``cores``, the cores it unlocked
 
     """
     state = load_state(locks_file, version)
 
-    if expected_expiry is not None:
-        cores_to_unlock = []
-        skipped_cores = []
-        for core_id in core_ids:
-            current_expiry = state.physical_neuron_cores_lock_timeout.get(str(core_id))
-            if current_expiry == expected_expiry:
-                cores_to_unlock.append(core_id)
-            else:
-                skipped_cores.append(core_id)
-    else:
-        cores_to_unlock = core_ids
-        skipped_cores = []
+    cores_to_unlock: list[int] = []
+    skipped_cores: list[int] = []
+    for core_id in core_ids:
+        key = str(core_id)
+        # The entry id and the expiry together identify one commit: an entry never commits twice within one second, as
+        # a single host's entry commits once and a group commits a rolled-back entry again only on a later poll, at
+        # least one poll period after the commit it rolled back.
+        if expected_expiry is not None and state.physical_neuron_cores_lock_timeout.get(key) != expected_expiry:
+            skipped_cores.append(core_id)
+        elif entry_id is not None and state.physical_neuron_cores_lock_owner.get(key) != entry_id:
+            skipped_cores.append(core_id)
+        else:
+            cores_to_unlock.append(core_id)
 
+    for core_id in cores_to_unlock:
+        staged = state.staged_lnc_config_per_core.pop(core_id, None)
+        if staged is not None and clean_exit:
+            state.last_lnc_config_per_core[core_id] = staged
     state.unlock_cores(cores_to_unlock)
     save_state(locks_file, state)
 
@@ -1535,7 +1659,7 @@ def release(
     else:
         append_event(locks_file, EventType.RELEASE, caller_id, cores=cores_to_unlock)
 
-    return LockResult(status=LockStatus.RELEASED)
+    return LockResult(status=LockStatus.RELEASED, cores=cores_to_unlock)
 
 
 def drain(locks_file: str, timeout_seconds: int, version: int) -> LockResult:
@@ -1603,6 +1727,343 @@ def is_host_draining(locks_file: str, version: int) -> LockResult:
     if state.is_draining(now):
         return LockResult(status=LockStatus.DRAINING)
     return LockResult(status=LockStatus.UNDRAINED)
+
+
+# =============================================================================
+# Rendezvous checks: what a multi-node launch asks of each host before any capture runs. They touch no lock state.
+# =============================================================================
+
+# First argument that runs this file as the detached process serving a rendezvous listener (see rendezvous_listen_cli).
+RENDEZVOUS_LISTEN_COMMAND = "rendezvous-listen"
+
+# File beside the deployed helper that each rendezvous listener's error output is appended to.
+LISTENER_LOG_NAME = "rendezvous_listener.log"
+
+# Errors that say nothing about an address or an endpoint, since they need not recur: this host ran short of
+# descriptors, buffers or memory, or its resolver could not answer for the time being or hit a system error.
+_TRANSIENT_ERRNOS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
+_TRANSIENT_RESOLVER_ERRORS = frozenset(
+    getattr(socket, name) for name in ("EAI_AGAIN", "EAI_SYSTEM") if hasattr(socket, name)
+)
+
+# Errors an accept reports for a connection that failed before it was accepted, as one its peer aborted or one lost
+# with the network, and for a signal that interrupted it: the listener goes on accepting. Any other error, as when this
+# process is out of descriptors and the accept would fail again at once, ends the listener.
+_RETRYABLE_ACCEPT_ERRNOS = frozenset(
+    getattr(errno, name)
+    for name in (
+        "ECONNABORTED",
+        "EPROTO",
+        "ENETDOWN",
+        "ENOPROTOOPT",
+        "EHOSTDOWN",
+        "ENONET",
+        "EHOSTUNREACH",
+        "EOPNOTSUPP",
+        "ENETUNREACH",
+        "EINTR",
+    )
+    if hasattr(errno, name)
+)
+
+# The rendezvous listener processes this process started and has not yet seen end, oldest first (see
+# start_rendezvous_listener). The lock client loads this file afresh for every call, so the list is kept in a namespace
+# of its own in sys.modules, which every load of the file shares, rather than in this module's, which the next load
+# replaces.
+_LISTENER_CHILDREN_NAMESPACE = "_lock_helpers_rendezvous_listeners"
+_listener_children: list[Any] = vars(
+    sys.modules.setdefault(_LISTENER_CHILDREN_NAMESPACE, types.ModuleType(_LISTENER_CHILDREN_NAMESPACE))
+).setdefault("children", [])
+
+
+class LockHelperOutdatedError(Exception):
+    """Raised by the client when the lock helper deployed on a host has no rendezvous checks, as one of the same
+    version deployed before they were added to it does.
+
+    No check can pass on the host until the helper is redeployed, so the request ends here rather than being tried
+    again as for contention. ``host_id`` names the host, ``verb`` the check its helper lacks and ``helpers_file`` the
+    deployed helper, whose removal has the next run on the host deploy it again. Defined beside the checks so that the
+    client needs nothing but this file."""
+
+    def __init__(self, host_id: str, verb: str, helpers_file: str) -> None:
+        super().__init__(
+            f"The deployed lock helper on {host_id} lacks the rendezvous checks (it has no {verb}); it must be "
+            f"redeployed: remove {helpers_file} on {host_id} so that the next run there deploys it again"
+        )
+        self.host_id = host_id
+        self.verb = verb
+        self.helpers_file = helpers_file
+
+
+class CheckOutcome(Enum):
+    """What a rendezvous check found."""
+
+    OK = "OK"
+    # The address cannot be resolved here, no socket of its family can be opened, or it is not one of the host's own
+    # addresses: no port can ever be bound on it on this host.
+    ADDRESS_NOT_ASSIGNABLE = "ADDRESS_NOT_ASSIGNABLE"
+    # The bind failed otherwise, as while another socket holds the port.
+    IN_USE = "IN_USE"
+    # No connection to the endpoint could be opened.
+    CANNOT_CONNECT = "CANNOT_CONNECT"
+    # The check could not tell: it met an error that says nothing about the address or the endpoint and need not
+    # recur, or no time was left to try.
+    INCONCLUSIVE = "INCONCLUSIVE"
+
+
+@dataclass
+class CheckResult:
+    """Result of a rendezvous check: its outcome and, when the outcome is not OK, why."""
+
+    outcome: CheckOutcome
+    detail: str = ""
+    # True when a CANNOT_CONNECT comes of an attempt running out of time, or an address being left untried for want of
+    # it, rather than of the connection being refused.
+    timed_out: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to a JSON-serialisable dict; ``timed_out`` is sent only when True."""
+        result: dict[str, Any] = {"outcome": self.outcome.value, "detail": self.detail}
+        if self.timed_out:
+            result["timed_out"] = True
+        return result
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CheckResult:
+        """Parse a dict made by ``to_dict``."""
+        return cls(
+            outcome=CheckOutcome[data["outcome"]],
+            detail=data.get("detail", ""),
+            timed_out=data.get("timed_out", False),
+        )
+
+
+def _error_detail(error: BaseException) -> str:
+    return f"{type(error).__name__}: {error}"
+
+
+def _is_transient(error: BaseException) -> bool:
+    """Whether ``error`` is one that need not recur (see ``_TRANSIENT_ERRNOS``)."""
+    if isinstance(error, socket.gaierror):
+        return error.errno in _TRANSIENT_RESOLVER_ERRORS
+    return isinstance(error, OSError) and error.errno in _TRANSIENT_ERRNOS
+
+
+def _inconclusive(error: BaseException) -> CheckResult:
+    return CheckResult(CheckOutcome.INCONCLUSIVE, _error_detail(error))
+
+
+def _unusable_address(error: OSError | ValueError) -> CheckResult:
+    """The outcome of resolving an address, or opening a socket of its family, that raised ``error``: an address no
+    port can ever be bound on here, unless the error need not recur."""
+    if _is_transient(error):
+        return _inconclusive(error)
+    return CheckResult(CheckOutcome.ADDRESS_NOT_ASSIGNABLE, _error_detail(error))
+
+
+def _bind_failure(error: OSError) -> CheckResult:
+    """The outcome of a bind that raised ``error``: an address that is not the host's, or a port that is taken, unless
+    the error need not recur."""
+    if _is_transient(error):
+        return _inconclusive(error)
+    outcome = CheckOutcome.ADDRESS_NOT_ASSIGNABLE if error.errno == errno.EADDRNOTAVAIL else CheckOutcome.IN_USE
+    return CheckResult(outcome, _error_detail(error))
+
+
+def _stream_socket(address: str, port: int, net: Any) -> tuple[Any, Any]:
+    """A new stream socket of the family of the first address ``address`` resolves to, and that socket address.
+
+    Raises:
+        OSError, ValueError: ``address`` cannot be resolved (a name that cannot even be encoded for resolution raises a
+            ValueError), or no socket of its family can be opened.
+    """
+    family, kind, proto, _, sockaddr = net.getaddrinfo(address, port, 0, net.SOCK_STREAM)[0]
+    return net.socket(family, kind, proto), sockaddr
+
+
+def check_port_bindable(address: str, port: int, *, net: Any = socket) -> CheckResult:
+    """Whether ``port`` can be bound on ``address`` on this host right now.
+
+    Binds the port on a new socket of the address's family, then closes the socket, so nothing is left bound or
+    listening. Neither address nor port reuse is enabled, so the bind fails while any other socket holds the port: a
+    listener, a connection still closing, or a socket opened to share its port with others. ``address`` goes as
+    recorded: an IPv6 literal takes no brackets.
+
+    Returns ADDRESS_NOT_ASSIGNABLE when the address cannot be resolved, no socket of its family can be opened or it is
+    not one of the host's own, IN_USE when the bind failed otherwise, and INCONCLUSIVE when the check met an error that
+    need not recur, as when this host is out of descriptors or its resolver cannot answer for the time being, each with
+    the error as its detail.
+    """
+    try:
+        sock, sockaddr = _stream_socket(address, port, net)
+    except (OSError, ValueError) as e:
+        return _unusable_address(e)
+    try:
+        sock.setsockopt(net.SOL_SOCKET, net.SO_REUSEADDR, 0)
+        sock.bind(sockaddr)
+    except OSError as e:
+        return _bind_failure(e)
+    finally:
+        sock.close()
+    return CheckResult(CheckOutcome.OK)
+
+
+def _reap_ended_listeners() -> None:
+    """Reap each listener process this process started that has ended, and stop keeping it."""
+    _listener_children[:] = [child for child in _listener_children if child.poll() is None]
+
+
+def start_rendezvous_listener(
+    address: str,
+    port: int,
+    expected_peers: int,
+    lifetime_seconds: float,
+    helpers_file: str,
+    *,
+    net: Any = socket,
+    spawn: Callable[..., Any] = subprocess.Popen,
+    python: str = sys.executable,
+) -> CheckResult:
+    """Listen on ``port`` at ``address`` and hand the listener to a detached process that accepts connections on it
+    for ``lifetime_seconds`` at most (see ``serve_rendezvous``).
+
+    The socket is bound, with address reuse so that connections of an earlier rendezvous still closing do not hold the
+    port, and listening before this returns, so a failure to bind it is reported here, as ``check_port_bindable``
+    reports one. The process runs ``helpers_file`` with ``RENDEZVOUS_LISTEN_COMMAND`` in a session of its own, so it
+    outlives the session that started it. Of this process's descriptors it inherits only the listening socket and the
+    log its error output is appended to, ``LISTENER_LOG_NAME`` beside ``helpers_file``, so that a listener that fails
+    leaves why; its input and output go nowhere. This process then closes its copies of both and keeps the process
+    until it is seen to end: each call first reaps every listener process it started that has ended since.
+
+    Raises:
+        OSError: The process could not be started, or its log could not be opened; nothing is left listening.
+    """
+    _reap_ended_listeners()
+    try:
+        listener, sockaddr = _stream_socket(address, port, net)
+    except (OSError, ValueError) as e:
+        return _unusable_address(e)
+    try:
+        try:
+            listener.setsockopt(net.SOL_SOCKET, net.SO_REUSEADDR, 1)
+            listener.bind(sockaddr)
+            listener.listen(expected_peers)
+        except OSError as e:
+            return _bind_failure(e)
+        fd = listener.fileno()
+        with open(os.path.join(os.path.dirname(helpers_file), LISTENER_LOG_NAME), "a") as log:
+            child = spawn(
+                [python, helpers_file, RENDEZVOUS_LISTEN_COMMAND, str(fd), str(expected_peers), str(lifetime_seconds)],
+                pass_fds=(fd,),
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=log,
+                close_fds=True,
+            )
+        _listener_children.append(child)
+    finally:
+        listener.close()
+    return CheckResult(CheckOutcome.OK)
+
+
+def serve_rendezvous(
+    listener: Any, expected_peers: int, lifetime_seconds: float, *, clock: Callable[[], float] = time.monotonic
+) -> None:
+    """Accept connections on ``listener`` until ``expected_peers`` peers have connected or ``lifetime_seconds`` have
+    passed, then close it, so nothing is left listening.
+
+    A peer is the address a connection comes from, so one that connects again counts once. Each connection is closed
+    once its other end has closed it, so that the closing connection is left on the peer's side rather than holding
+    the port here, or sooner if the peer sends something or the listener's time runs out first. An accept that fails
+    for a connection that failed before it was accepted is followed by another (see ``_RETRYABLE_ACCEPT_ERRNOS``); any
+    other failure, as when this process is out of descriptors, ends the listener.
+    """
+    deadline = clock() + lifetime_seconds
+    peers: set[str] = set()
+    try:
+        while len(peers) < expected_peers:
+            left = deadline - clock()
+            if left <= 0:
+                break
+            listener.settimeout(left)
+            try:
+                peer, peer_address = listener.accept()
+            except OSError as e:
+                # The listener's time is up when the accept times out, which carries no errno.
+                if e.errno in _RETRYABLE_ACCEPT_ERRNOS:
+                    continue
+                break
+            peers.add(peer_address[0])
+            peer.settimeout(max(0.01, deadline - clock()))
+            try:
+                peer.recv(1)
+            except OSError:
+                pass
+            peer.close()
+    finally:
+        listener.close()
+
+
+def rendezvous_listen_cli(argv: list[str], *, net: Any = socket, exit_process: Callable[[int], Any] = os._exit) -> None:
+    """Entry point of the detached listener process: ``argv`` is the inherited listening socket's descriptor, the
+    number of peers expected and the seconds to listen at most. Serves the listener (see ``serve_rendezvous``) and
+    ends the process."""
+    listener = net.socket(fileno=int(argv[0]))
+    # The session the listener was started from may end while it serves.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    serve_rendezvous(listener, int(argv[1]), float(argv[2]))
+    exit_process(0)
+
+
+def check_rendezvous_reachable(
+    address: str, port: int, timeout_seconds: float, *, net: Any = socket, clock: Callable[[], float] = time.monotonic
+) -> CheckResult:
+    """Whether this host can open a connection to ``port`` at ``address``, closing it at once.
+
+    ``timeout_seconds`` bounds the whole check, the resolution of ``address`` included: each address it resolves to is
+    tried in turn, each attempt waiting for the other end no longer than what is left of that time, and once nothing is
+    left no further address is tried. Returns OK as soon as a connection opened, and ADDRESS_NOT_ASSIGNABLE when this
+    host cannot resolve ``address``. Returns INCONCLUSIVE when the check could not tell: it met an error that need not
+    recur, as when this host is out of descriptors or its resolver cannot answer for the time being, or the time was up
+    before any address was tried. Otherwise returns CANNOT_CONNECT with the last error as its detail; ``timed_out`` then
+    says whether any attempt ran out of time or an address was left untried for want of it.
+    """
+    deadline = clock() + timeout_seconds
+    try:
+        candidates = net.getaddrinfo(address, port, 0, net.SOCK_STREAM)
+    except (OSError, ValueError) as e:
+        return _unusable_address(e)
+    timed_out = False
+    last_error: OSError | None = None
+    for family, kind, proto, _, sockaddr in candidates:
+        left = deadline - clock()
+        if left <= 0:
+            timed_out = True
+            break
+        try:
+            sock = net.socket(family, kind, proto)
+        except OSError as e:
+            if _is_transient(e):
+                return _inconclusive(e)
+            last_error = e
+            continue
+        try:
+            sock.settimeout(left)
+            sock.connect(sockaddr)
+            return CheckResult(CheckOutcome.OK)
+        except OSError as e:
+            if _is_transient(e):
+                return _inconclusive(e)
+            timed_out = timed_out or isinstance(e, (TimeoutError, net.timeout))
+            last_error = e
+        finally:
+            sock.close()
+    if last_error is None:
+        return CheckResult(
+            CheckOutcome.INCONCLUSIVE, f"no address of {address} was tried in the {timeout_seconds:g}s the check had"
+        )
+    return CheckResult(CheckOutcome.CANNOT_CONNECT, _error_detail(last_error), timed_out=timed_out)
 
 
 def main(args: list[str]) -> LockResult:
@@ -1753,6 +2214,6 @@ def main(args: list[str]) -> LockResult:
 
 # Entry point for remote execution
 if __name__ == "__main__":
-    import sys
-
+    if sys.argv[1:2] == [RENDEZVOUS_LISTEN_COMMAND]:
+        rendezvous_listen_cli(sys.argv[2:])
     sys.exit(main(sys.argv[1:]).status.exit_code)

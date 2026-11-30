@@ -34,13 +34,13 @@ import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.core.moe_block.moe_block_tkg_torch import moe_block_tkg_torch_ref
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.moe_block.moe_block_tkg_torch import moe_block_tkg_torch_ref
+from nkilib.core.utils.common_types import (
     ActFnType,
     ExpertAffinityScaleMode,
     RouterActFnType,
 )
-from nkilib_src.nkilib.core.utils.torch_ref_wrapper import torch_ref_wrapper
+from nkilib.core.utils.torch_ref_wrapper import torch_ref_wrapper
 
 from test.integration.nkilib.core.moe_block.test_moe_block_tkg import generate_inputs
 from test.utils.mx_utils import pack64_gate_up_scale

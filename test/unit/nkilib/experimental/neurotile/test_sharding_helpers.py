@@ -18,12 +18,6 @@
 functions that return Python `slice` objects. NDSlice indexing converts
 those slices into Grid + Layout primitives; this file pins helper
 arithmetic only.
-
-NKI Beta 3 caveats relevant here:
-  - `runtime_scalar * 1` is rejected by the parser; the block helper
-    must skip the multiply when `owned == 1`.
-  - `slice()` constructed in body traces; module-level slice constants
-    do not (verified by /tmp/probe_typed_axis/).
 """
 
 import pytest

@@ -141,9 +141,9 @@ matmul_loop_nest(
 2. **PSUM auto-slice** — matmul_loop_nest slices PSUM to match actual tile sizes
 3. **n_packing** — groups N tiles into one bank at different column offsets; drain receives full bank
 
-## Parser Mode Compatibility
+## Stateful Callbacks
 
-For `--nki-compilation-mode=parser`, callbacks must be bound methods of NKIObject classes (no lambdas, no inner functions):
+Callbacks can use bound methods of NKIObject classes to carry state:
 
 ```python
 @dataclass

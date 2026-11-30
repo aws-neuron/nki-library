@@ -48,6 +48,7 @@ def depthwise_conv1d_implicit_gemm_torch_ref(
         dict[str, torch.Tensor]: {"output": tensor of shape [N, C, 1, Q]}
     """
     C = img_ref.shape[1]
-    padding_pytorch = (0, padding[1][0])
-    output = F.conv2d(img_ref, filter_ref, bias=None, stride=stride, padding=padding_pytorch, groups=C)
+    (H_pad_l, H_pad_r), (W_pad_l, W_pad_r) = padding
+    padded = F.pad(img_ref, (W_pad_l, W_pad_r, H_pad_l, H_pad_r))
+    output = F.conv2d(padded, filter_ref, bias=None, stride=stride, groups=C)
     return {"output": output}

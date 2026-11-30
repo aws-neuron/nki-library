@@ -15,14 +15,23 @@
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
 import logging
 import os
 import tempfile
+import threading
+import time
 from unittest.mock import MagicMock
 
-from test.utils import core_lock_client
-from test.utils.core_lock_client import dequeue, poll, probe
+import pytest
+
+from test.unit.test_core_lock_backends import InProcessExecutor
+from test.unit.test_remote_executor import FakeChannel
+from test.utils.core_lock import client as core_lock_client
+from test.utils.core_lock.client import dequeue, poll, probe
+from test.utils.remote_executor import RemoteExecutor, RemoteExecutorError
 from test.utils.scripts import remote_lock_scripts
 from test.utils.scripts.remote_lock_scripts import LockStatus
 
@@ -32,6 +41,31 @@ NUM_PHYSICAL = 4
 TIMEOUT = 60
 VERSION = 3
 LNC_CONFIG = 2
+
+
+class TestClientIsCopiedWithTheHelperAlone:
+    """The client file is copied into another package together with the helper's file and nothing else of this
+    package, so at module level it may import from this package only through ``scripts/``, and the errors it raises
+    are the helper's."""
+
+    def test_module_level_imports_from_this_package_come_only_from_the_helper(self) -> None:
+        module = ast.parse(inspect.getsource(core_lock_client))
+
+        relative_imports = sorted(
+            {
+                node.module or ""
+                for node in module.body
+                if isinstance(node, ast.ImportFrom) and node.level  # a module-level `from .x import y`
+            }
+        )
+
+        assert relative_imports == ["scripts.remote_lock_scripts"]
+
+    def test_the_outdated_helper_error_is_the_helpers_own(self) -> None:
+        from test.utils import exceptions  # noqa: PLC0415
+
+        assert core_lock_client.LockHelperOutdatedError is remote_lock_scripts.LockHelperOutdatedError
+        assert exceptions.LockHelperOutdatedError is remote_lock_scripts.LockHelperOutdatedError
 
 
 # =============================================================================
@@ -242,6 +276,29 @@ class TestDequeueWrapperUnit:
         assert kwargs["kwargs"] == {"caller_id": "gw2:test"}
 
 
+class TestReleaseWrapperUnit:
+    """Unit tests for the release() request and its response -> LockResult mapping."""
+
+    def test_release_sends_its_entry_id_only_when_given(self) -> None:
+        """A release without an entry id leaves it off the wire, so a helper that does not accept one still takes
+        the release; the cores the helper reports it unlocked come back in the result."""
+        executor = MagicMock()
+        executor.call_function.return_value = {"status": "RELEASED", "cores": [0, 1]}
+
+        result = core_lock_client.release(
+            executor, [0, 1, 2, 3], VERSION, caller_id="gw1", expected_expiry=1050, entry_id="entry-a"
+        )
+        _, with_entry = executor.call_function.call_args
+        core_lock_client.release(executor, [0, 1, 2, 3], VERSION, caller_id="gw1", expected_expiry=1050)
+        _, without_entry = executor.call_function.call_args
+
+        assert with_entry["command"] == "release"
+        assert with_entry["args"] == [core_lock_client.REMOTE_LOCKS_JSON, [0, 1, 2, 3], VERSION]
+        assert with_entry["kwargs"] == {"caller_id": "gw1", "expected_expiry": 1050, "entry_id": "entry-a"}
+        assert without_entry["kwargs"] == {"caller_id": "gw1", "expected_expiry": 1050}
+        assert (result.status, result.cores) == (LockStatus.RELEASED, [0, 1])
+
+
 class TestProbeWrapperUnit:
     """Unit tests for probe() response -> LockResult mapping."""
 
@@ -304,7 +361,7 @@ class _FakeExecutor:
         self._lock_file = lock_file
         self._locks_json = locks_json
 
-    def call_function(self, func, **kwargs):
+    def call_function(self, func, *, timeout: float | None = None, **kwargs):
         kwargs = dict(kwargs)
         kwargs["helpers_file"] = self._helpers_file
         kwargs["lock_file"] = self._lock_file
@@ -339,22 +396,71 @@ def test_poll_round_trip_enqueue_then_allocate(tmp_path) -> None:
     assert len(r2.cores) == NUM_PHYSICAL
 
 
+class _UnansweredLockHelperCalls(FakeChannel):
+    """A remote executor's channel whose server answers its ping but never a lock helper call. Like a paramiko
+    channel, a receive waits for an answer no longer than the channel's timeout, then raises ``TimeoutError``."""
+
+    def _serve(self, req):
+        if req["method"] != "exec_python":
+            super()._serve(req)
+
+    def recv(self, bufsize):
+        if not self._outbox:
+            threading.Event().wait(10 if self.timeout is None else self.timeout)
+            raise TimeoutError("timed out")
+        return super().recv(bufsize)
+
+
+class TestLockHelperCallDeadline:
+    """A lock helper call the host never answers fails once ``LOCK_RPC_TIMEOUT_SECONDS`` have passed, and the
+    executor drops the channel it was sent on."""
+
+    @pytest.mark.parametrize(
+        "lock_call",
+        [
+            pytest.param(
+                lambda executor: poll(
+                    executor, TOTAL_CORES, NUM_PHYSICAL, TIMEOUT, VERSION, "entry-1", True, LNC_CONFIG
+                ),
+                id="a_lock_verb",
+            ),
+            pytest.param(core_lock_client.initialize_and_deploy, id="the_helper_deploy"),
+        ],
+    )
+    def test_fails_at_the_deadline(self, monkeypatch, lock_call) -> None:
+        monkeypatch.setattr(core_lock_client, "LOCK_RPC_TIMEOUT_SECONDS", 0.2)
+        client = MagicMock()
+        client.is_active.return_value = True
+        client.open_channel.return_value = _UnansweredLockHelperCalls()
+        executor = RemoteExecutor(client)
+
+        started = time.monotonic()
+        with pytest.raises(RemoteExecutorError, match=r"within its 0\.2s deadline"):
+            lock_call(executor)
+
+        assert time.monotonic() - started < 5
+        assert executor.has_channel is False
+
+
 # =============================================================================
-# Protocol v3 cutover: drift guard + recreate-warning tests.
-# The two version sites (DEFAULT_LOCKING_PROTOCOL_VERSION and the default the
-# remote initializer would write) must move together and cannot diverge.
+# Drift guard + recreate-warning tests.
+# The version files the client creates (through the remote initializer and the
+# fabric recreate path) record this client's version in the legacy lock mode, so
+# creating one never declares a host locked through trn-lockd.
 # =============================================================================
+
+CREATED_VERSION_FILE = {
+    core_lock_client.MIN_CLIENT_VERSION_KEY: core_lock_client.DEFAULT_LOCKING_PROTOCOL_VERSION,
+    core_lock_client.LOCK_MODE_KEY: core_lock_client.LockMode.LEGACY.value,
+}
 
 
 class TestProtocolVersionDriftGuard:
-    """Build-time guard: both version sites are coupled."""
+    """Build-time guard: the file the remote initializer writes names this client's version, in the legacy mode."""
 
     def test_remote_initialize_default_derives_from_constant(self) -> None:
-        """The version initialize_and_deploy would write must equal the constant.
-
-        Capture the default_version_json passed into _remote_initialize and assert
-        it decodes to DEFAULT_LOCKING_PROTOCOL_VERSION, so the two sites cannot drift.
-        """
+        """Capture the default_version_json passed into _remote_initialize, and what initialize_and_deploy returns
+        when it is written, so that the created file and the constant cannot drift."""
         captured: dict = {}
 
         def fake_call_function(fn, **kwargs):
@@ -367,9 +473,10 @@ class TestProtocolVersionDriftGuard:
 
         returned = core_lock_client.initialize_and_deploy(executor)
 
-        written = json.loads(captured["default_version_json"])
-        assert written[core_lock_client.MIN_CLIENT_VERSION_KEY] == (core_lock_client.DEFAULT_LOCKING_PROTOCOL_VERSION)
-        assert returned == core_lock_client.DEFAULT_LOCKING_PROTOCOL_VERSION
+        assert json.loads(captured["default_version_json"]) == CREATED_VERSION_FILE
+        assert returned == core_lock_client.HostLockConfig(
+            version=core_lock_client.DEFAULT_LOCKING_PROTOCOL_VERSION, mode=core_lock_client.LockMode.LEGACY
+        )
 
 
 class TestGetHostLockingVersionRecreateWarns:
@@ -390,6 +497,7 @@ class TestGetHostLockingVersionRecreateWarns:
             version = core_lock_client.get_host_locking_version(mock_conn)
 
         assert version == core_lock_client.DEFAULT_LOCKING_PROTOCOL_VERSION
+        assert f"echo '{json.dumps(CREATED_VERSION_FILE)}'" in mock_conn.run.call_args_list[-1].args[0]
         assert any(
             "Recreating infra_version.json" in rec.message and rec.levelno == logging.WARNING for rec in caplog.records
         )
@@ -437,6 +545,93 @@ class TestGetHostLockingVersionRecreateWarns:
         assert any(
             "Recreating infra_version.json" in rec.message and rec.levelno == logging.WARNING for rec in caplog.records
         )
+
+
+class TestHostLockConfig:
+    """What a host's infra_version.json says: the version a client must support, and the lock mode."""
+
+    KEY = core_lock_client.MIN_CLIENT_VERSION_KEY
+    MODE = core_lock_client.LOCK_MODE_KEY
+    OWN = core_lock_client.DEFAULT_LOCKING_PROTOCOL_VERSION
+
+    @pytest.mark.parametrize(
+        ("data", "version", "mode"),
+        [
+            pytest.param({KEY: 8}, 8, core_lock_client.LockMode.LEGACY, id="no_mode_is_legacy"),
+            pytest.param({KEY: 9, MODE: "legacy"}, 9, core_lock_client.LockMode.LEGACY, id="legacy"),
+            pytest.param({KEY: 9, MODE: "trn-lockd"}, 9, core_lock_client.LockMode.TRN_LOCKD, id="trn_lockd"),
+            pytest.param({MODE: "trn-lockd"}, OWN, core_lock_client.LockMode.TRN_LOCKD, id="no_version_is_own"),
+            pytest.param({KEY: "9"}, OWN, core_lock_client.LockMode.LEGACY, id="version_not_an_integer"),
+            pytest.param({KEY: True}, OWN, core_lock_client.LockMode.LEGACY, id="version_a_boolean"),
+            pytest.param([9], OWN, core_lock_client.LockMode.LEGACY, id="not_an_object"),
+        ],
+    )
+    def test_parses_the_version_and_mode(self, data, version, mode) -> None:
+        assert core_lock_client.HostLockConfig.parse(data) == core_lock_client.HostLockConfig(
+            version=version, mode=mode
+        )
+
+    @pytest.mark.parametrize("mode", ["trn-lockd-v2", None, 1])
+    def test_an_unknown_mode_is_refused(self, mode) -> None:
+        with pytest.raises(core_lock_client.UnsupportedLockModeError, match="Please update your client"):
+            core_lock_client.HostLockConfig.parse({self.KEY: 9, self.MODE: mode})
+
+
+class TestReadHostLockConfig:
+    """The host's lock config is read without creating or changing anything on the host."""
+
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            pytest.param(None, None, id="missing"),
+            pytest.param("not valid json {{{", None, id="corrupted"),
+            pytest.param(json.dumps({"someOtherKey": 9}), {"someOtherKey": 9}, id="any_json"),
+        ],
+    )
+    def test_reads_the_file_and_changes_nothing(self, tmp_path, content, expected) -> None:
+        version_file = tmp_path / "infra_version.json"
+        if content is not None:
+            version_file.write_text(content)
+
+        data = core_lock_client._remote_read_version_file(str(version_file))
+
+        assert data == expected
+        assert sorted(p.name for p in tmp_path.iterdir()) == ([] if content is None else ["infra_version.json"])
+        if content is not None:
+            assert version_file.read_text() == content
+
+    def test_is_sent_for_the_hosts_version_file_and_parsed(self) -> None:
+        executor = MagicMock()
+        executor.call_function.return_value = {
+            core_lock_client.MIN_CLIENT_VERSION_KEY: 9,
+            core_lock_client.LOCK_MODE_KEY: "trn-lockd",
+        }
+
+        config = core_lock_client.read_host_lock_config(executor)
+
+        assert config == core_lock_client.HostLockConfig(version=9, mode=core_lock_client.LockMode.TRN_LOCKD)
+        executor.call_function.assert_called_once_with(
+            core_lock_client._remote_read_version_file,
+            timeout=core_lock_client.LOCK_RPC_TIMEOUT_SECONDS,
+            version_file=core_lock_client.REMOTE_VERSION_JSON,
+        )
+
+    def test_none_without_a_readable_file(self) -> None:
+        executor = MagicMock()
+        executor.call_function.return_value = None
+
+        assert core_lock_client.read_host_lock_config(executor) is None
+
+    def test_runs_as_shipped(self, tmp_path) -> None:
+        # The remote executor ships only the function's own source.
+        version_file = tmp_path / "infra_version.json"
+        version_file.write_text(json.dumps(CREATED_VERSION_FILE))
+
+        data = InProcessExecutor().call_function(
+            core_lock_client._remote_read_version_file, version_file=str(version_file)
+        )
+
+        assert data == CREATED_VERSION_FILE
 
 
 class TestRemoteInitializeDeployVersionGate:
@@ -506,12 +701,18 @@ class TestScriptVersionBumpGuard:
     def test_script_version_was_bumped_past_one(self) -> None:
         assert remote_lock_scripts.SCRIPT_VERSION > 1
 
-    def test_script_version_bumped_for_held_placement(self) -> None:
-        # Held placement (held entries get regions, poll gains hold_cap_seconds
-        # and reports assembled) redeploys the helper; the whole feature ships
-        # as one bump from 5. The lock-file protocol is unchanged.
-        assert remote_lock_scripts.SCRIPT_VERSION == 6
-        assert core_lock_client.DEFAULT_LOCKING_PROTOCOL_VERSION == 5
+    def test_script_version_bumped_with_the_trn_lockd_protocol(self) -> None:
+        # Version 9 is the first locking protocol whose clients lock a host through its trn-lockd when the host's
+        # infra_version.json names that lock mode; the helper keeps version 8's verbs, with each locked core recording
+        # the queue entry whose commit locked it, which a release names. Version 7 carried the per-entry hold window
+        # and the per-SEngine reset rule with release-staged lnc history.
+        assert remote_lock_scripts.SCRIPT_VERSION == 9
+
+    def test_the_locking_protocol_requires_the_helper_that_releases_by_entry_id(self) -> None:
+        # The protocol version is the version of the deployed helper it needs: one that records each lock's queue
+        # entry, which the lock client's releases name, and has the rendezvous check verbs the lock client calls.
+        assert core_lock_client.DEFAULT_LOCKING_PROTOCOL_VERSION == 9
+        assert core_lock_client.DEFAULT_LOCKING_PROTOCOL_VERSION == remote_lock_scripts.SCRIPT_VERSION
 
 
 class TestRemoteInitializeStaleRedeployIntegration:

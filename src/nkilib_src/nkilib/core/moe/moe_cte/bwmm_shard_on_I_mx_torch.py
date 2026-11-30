@@ -14,7 +14,7 @@
 
 """PyTorch reference for blockwise_mm_shard_intermediate_mx and _hybrid kernels."""
 
-from typing import Any, Optional
+from typing import Any
 
 import nki.language as nl
 import torch
@@ -31,10 +31,10 @@ def blockwise_mm_shard_intermediate_mx_torch_ref(
     down_proj_weight: torch.Tensor,
     token_position_to_id: torch.Tensor,
     block_to_expert: torch.Tensor,
-    gate_and_up_proj_bias: Optional[torch.Tensor] = None,
-    down_proj_bias: Optional[torch.Tensor] = None,
-    gate_up_proj_scale: Optional[torch.Tensor] = None,
-    down_proj_scale: Optional[torch.Tensor] = None,
+    gate_and_up_proj_bias: torch.Tensor | None = None,
+    down_proj_bias: torch.Tensor | None = None,
+    gate_up_proj_scale: torch.Tensor | None = None,
+    down_proj_scale: torch.Tensor | None = None,
     block_size: int = None,
     activation_function: ActFnType = ActFnType.SiLU,
     skip_dma: SkipMode = SkipMode(),
@@ -42,10 +42,10 @@ def blockwise_mm_shard_intermediate_mx_torch_ref(
     weight_dtype: Any = None,
     is_tensor_update_accumulating: bool = True,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.PRE_SCALE,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
     use_block128_scales: bool = False,
 ) -> dict:
     """PyTorch reference for blockwise_mm_shard_intermediate_mx. Signature matches kernel.
@@ -88,22 +88,22 @@ def blockwise_mm_shard_intermediate_mx_hybrid_torch_ref(
     down_proj_weight: torch.Tensor,
     token_position_to_id: torch.Tensor,
     block_to_expert: torch.Tensor,
-    gate_and_up_proj_bias: Optional[torch.Tensor] = None,
-    down_proj_bias: Optional[torch.Tensor] = None,
-    gate_up_proj_scale: Optional[torch.Tensor] = None,
-    down_proj_scale: Optional[torch.Tensor] = None,
+    gate_and_up_proj_bias: torch.Tensor | None = None,
+    down_proj_bias: torch.Tensor | None = None,
+    gate_up_proj_scale: torch.Tensor | None = None,
+    down_proj_scale: torch.Tensor | None = None,
     block_size: int = None,
-    num_static_block: Optional[int] = None,
+    num_static_block: int | None = None,
     activation_function: ActFnType = ActFnType.SiLU,
     skip_dma: SkipMode = SkipMode(),
     compute_dtype: Any = nl.bfloat16,
     weight_dtype: Any = None,
     is_tensor_update_accumulating: bool = True,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.POST_SCALE,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
     use_block128_scales: bool = False,
 ) -> dict:
     """PyTorch reference for blockwise_mm_shard_intermediate_mx_hybrid. Signature matches kernel.

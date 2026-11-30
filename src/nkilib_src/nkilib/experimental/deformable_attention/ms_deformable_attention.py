@@ -15,24 +15,69 @@
 """
 Multi-scale deformable attention kernel for NeuronCore.
 
-This kernel implements multi-scale deformable attention using indirect DMA transpose for efficient
-gathering of values from multiple feature pyramid levels.
+Routes each call to the kernel measured fastest for it: ms_deformable_attention_quad, ms_deformable_attention_indirect
+or, on trn3, ms_deformable_attention_sbuf_gather. Kernels installed separately can register with the router as extra backends (see
+_register_backend); a call runs on one only through an entry point that allows it.
 """
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from ...core.utils.allocator import SbufManager, sizeinbytes
 from ...core.utils.kernel_assert import kernel_assert
-from ...core.utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
-from ...core.utils.logging import get_logger
+from ...core.utils.kernel_helpers import get_verified_program_sharding_info
 
-INDEX_ALIGN = 16  # Turbo batched indirect scatter-add DGE indices require 16 byte alignment
-FP32_EXACT_INT_MAX = 1 << 24  # Largest integer exactly representable in fp32 (2**24)
+# Re-exported: they lived here before the indirect kernel moved to its own file.
+from .ms_deformable_attention_indirect import (  # noqa: F401
+    FP32_EXACT_INT_MAX,
+    INDEX_ALIGN,
+    MSDeformAttnConfig,
+    ms_deformable_attention_indirect,
+)
+from .ms_deformable_attention_quad import (
+    _MSDA_QUAD_NKI_SUPPORTED,
+    _TRN2_SBUF_BYTES,
+    _plan_ms_deformable_attention_quad,
+    ms_deformable_attention_quad,
+)
+from .ms_deformable_attention_sbuf_gather import _TRN3_SBUF_BYTES
+from .ms_deformable_attention_sbuf_gather import ms_deformable_attention_sbuf_gather as _sbuf_gather_kernel
+from .ms_deformable_attention_sbuf_gather import sbuf_gather_supported as _sbuf_gather_supported
+
+# The targets quad and the extra backends run on, by NeuronCore. Routing is the same on both: the crossovers below were
+# measured on trn2 and trn3, and every fit the router checks (quad's host-side plan, an extra backend's fit while tracing) uses
+# trn2's SBUF (_TRN2_SBUF_BYTES) on trn3 too, so trn3's larger SBUF sends no call anywhere trn2 would not. The kernels
+# then plan against the target's own SBUF while tracing; their plans only grow more permissive with more SBUF.
+# Only trn3 has the tensor indirection ms_deformable_attention_sbuf_gather gathers with: it takes the trn3 calls it
+# runs (see _builtin_backend), its fit planned against trn3's SBUF.
+_TARGETS = {nisa.nc_version.gen3: "trn2", nisa.nc_version.gen4: "trn3"}
+
+# The crossovers of _builtin_backend's rules, in samples of one head per level pixel or per query.
+# Rule 1: at LNC=2, unless the programs split the batches, each program loads a whole single level (the SBUF-gather
+# kernel) or builds its whole scratch (quad) for half the queries: with few samples per pixel, that load costs more
+# than the indirect kernel's gathers.
+_ONE_LEVEL_LNC2_MIN_SAMPLES_PER_PIXEL = 0.12
+# Rule 4: the indirect kernel packs up to about a thousand queries in one tile, so a single level whose queries fit one
+# tile costs it little per call: quad needs full gathers and more samples per pixel to win there. At LNC=2 without a
+# batch split, each program still builds quad's whole scratch for half the queries; with fewer than
+# _QUAD_DENSE_SAMPLES_PER_QUERY samples per query, the indirect kernel's half of the gathers is cheap enough that quad
+# needs more samples per pixel again (set on trn2; on trn3 it reaches only calls the SBUF-gather kernel does not run).
+_INDIRECT_ONE_TILE_QUERIES = 1024
+_QUAD_MIN_SAMPLES_PER_PIXEL_ONE_TILE = 0.12
+_QUAD_MIN_SAMPLES_PER_PIXEL_ONE_TILE_LNC2 = 0.2
+_QUAD_DENSE_SAMPLES_PER_QUERY = 64
+# Rule 5: quad pays per pixel to build its scratch and per sample to gather one row from it; the indirect kernel pays
+# per sample, four gathers each, and per query tile. Quad wins once enough samples share a pixel and enough fill its
+# gathers per query (on trn2 2-point calls already, at 16; on trn3 the indirect kernel kept those).
+_QUAD_MIN_SAMPLES_PER_PIXEL = 0.1
+_QUAD_FULL_SAMPLES_PER_QUERY = 32
+_QUAD_MIN_SAMPLES_PER_QUERY = {"trn2": 16}
+# Heads wider than this were not measured on quad; they stay on the indirect kernel unless they are float32, which only
+# quad runs.
+_QUAD_MAX_HEAD_CHANNELS = 64
 
 
 @nki.jit
@@ -50,7 +95,7 @@ def ms_deformable_attention(
     gather_method: str = "transpose",
 ) -> nl.NkiTensor:
     """
-    Multi-scale deformable attention kernel that uses indirect DMA transpose.
+    Multi-scale deformable attention, run on the kernel measured fastest for the call.
 
     Dimensions:
         B: Batch size
@@ -86,6 +131,16 @@ def ms_deformable_attention(
 
     Returns:
         output (nl.NkiTensor): Attention output in HBM, shape (B, N_q, N_h * C_h)
+
+    Notes:
+        On trn3 the calls ms_deformable_attention_sbuf_gather runs (8 heads x 32 bfloat16 channels, 1, 2, 4 or 8 points,
+        BLNC and BQHLP2, zeros padding, align_corners=False, levels that fit SBUF) run on it, but for a single level at
+        LNC=2 at very few samples per pixel. The others, and every call on trn2, run on the kernel measured fastest for
+        it (see _select_msda_backend):
+        ms_deformable_attention_quad from a few samples per pixel, for float32 values and where its gathers are full,
+        and ms_deformable_attention_indirect otherwise (few samples per query or per pixel, a single level whose
+        queries fit one of its query tiles, other targets, and whenever max_indices_per_indirect or gather_method is
+        set, as they apply to that kernel only).
 
     Pseudocode:
         # For each batch, query, and head:
@@ -133,11 +188,7 @@ def ms_deformable_attention(
                                 w_11 * attn_w * value[b, level_start_index[l] + x1_c*W_l + y1_c, h, :]
                             )
     """
-    # LNC sharding on Q dimension
-    _, lnc, shard_id = get_verified_program_sharding_info("ms_deformable_attention", (0, 1))
-
-    # Build config
-    cfg = _build_config(
+    return _route(
         value,
         spatial_shapes,
         level_start_index,
@@ -145,1256 +196,257 @@ def ms_deformable_attention(
         attention_weights,
         value_layout,
         sampling_locations_layout,
+        align_corners,
         padding_mode,
-        lnc,
-        shard_id,
         max_indices_per_indirect,
         gather_method,
+        allowed=(),
     )
-
-    # Extract config values
-    P_MAX = cfg.P_MAX
-    B, N_q, N_h, C_h = cfg.B, cfg.N_q, cfg.N_h, cfg.C_h
-    N_l, N_p = cfg.N_l, cfg.N_p
-    L = cfg.L
-    spatial_shapes = cfg.spatial_shapes
-    level_start_index = cfg.level_start_index
-    Q_pack = cfg.Q_pack
-    Q_tile = cfg.Q_tile
-    H_tile = cfg.H_tile
-    num_q_tiles = cfg.num_q_tiles
-    num_h_tiles = cfg.num_h_tiles
-    num_C_h_tiles = cfg.num_C_h_tiles
-    dtype = cfg.dtype
-    h_interleave = cfg.h_interleave
-    gather_interleave = cfg.gather_interleave
-    total_sbuf_req = cfg.total_sbuf
-    q_start_global = cfg.q_start_global
-    local_N_q = cfg.local_N_q
-
-    # Engine rotation state
-    data_copy_modulo = cfg.data_copy_scalar_modulo
-    index_copy_modulo = cfg.index_copy_scalar_modulo
-    scale_engine_modulo = cfg.scale_scalar_modulo
-    data_copy_engine_idx = 0
-    index_copy_engine_idx = 0
-    scale_engine_idx = 0
-
-    # Allocate output in HBM
-    output = nl.ndarray((B, N_q, N_h * C_h), dtype=dtype, buffer=nl.shared_hbm)
-
-    # Initialize SBUF manager
-    logger = get_logger("ms_deformable_attention")
-    sbm = SbufManager(0, total_sbuf_req, logger=logger)
-
-    num_snake_hbm_bufs = cfg.num_gather_bufs
-    snake_hbm_buf_idx = 0
-
-    # Pre-allocate the snake index HBM scratch space
-    if cfg.batched_indirect_gather and cfg.M_batch > 1:
-        snake_total_cols = Q_pack * N_h * N_l * (N_p * 4)
-        snake_ng_static = snake_total_cols // cfg.M_batch
-        snake_buf_elems_static = snake_ng_static * P_MAX * cfg.M_batch
-        snake_hbm = nl.ndarray((num_snake_hbm_bufs * snake_buf_elems_static,), dtype=nl.uint32, buffer=nl.private_hbm)
-
-    # ====================================================================
-    # Step 0: Per (head, level) base offsets into the flattened value rows
-    # ====================================================================
-    head_level_offset_tiles = []
-    for h_tile_idx in range(num_h_tiles):
-        h_start_tile = h_tile_idx * H_tile
-        h_actual_tile = min(h_start_tile + H_tile, N_h) - h_start_tile
-        hl_off_tile = sbm.alloc_heap((P_MAX, Q_pack * h_actual_tile, N_l, N_p), dtype=nl.uint32, buffer=nl.sbuf)
-        for level_idx in range(N_l):
-            if cfg.value_layout == "BLNC":
-                # memory order [L, N_h]: offset = level_start * N_h + h_global
-                level_head_base = level_start_index[level_idx] * N_h + h_start_tile
-                head_step = 1
-            else:  # BNLC, memory order [N_h, L]
-                level_head_base = h_start_tile * L + level_start_index[level_idx]
-                head_step = L
-            nisa.iota(
-                dst=hl_off_tile[:, :, level_idx, :],
-                pattern=[[0, Q_pack], [head_step * C_h, h_actual_tile], [0, N_p]],
-                offset=int(level_head_base * C_h),
-                channel_multiplier=0,
-            )
-        head_level_offset_tiles.append(hl_off_tile)
-
-    # Query tiles as (first query, partitions, queries per partition)
-    query_segments = []
-    n_groups = local_N_q // Q_pack
-    group_start = 0
-    while group_start < n_groups:
-        seg_parts = min(P_MAX, n_groups - group_start)
-        query_segments.append((group_start * Q_pack, seg_parts, Q_pack))
-        group_start = group_start + seg_parts
-    remainder_start = n_groups * Q_pack
-    remainder = local_N_q - remainder_start
-    rem_done = 0
-    while rem_done < remainder:
-        seg_parts = min(P_MAX, remainder - rem_done)
-        query_segments.append((remainder_start + rem_done, seg_parts, 1))
-        rem_done = rem_done + seg_parts
-
-    # Open H-tile scope
-    sbm.open_scope(interleave_degree=h_interleave, name="ms_deformable_attention_h_scope")
-
-    # Loop over batches
-    for batch_idx in range(B):
-        # Loop over queries
-        for q_start_local, q_actual, q_pack_tile in query_segments:
-            q_end_local = q_start_local + q_actual * q_pack_tile
-
-            # Calculate global query indices for reading from HBM
-            q_start = q_start_global + q_start_local
-            q_end = q_start_global + q_end_local
-
-            # Loop over head tiles
-            for h_tile_idx in range(num_h_tiles):
-                h_start = h_tile_idx * H_tile
-                h_end = min(h_start + H_tile, N_h)
-                h_actual = h_end - h_start
-
-                qh = q_pack_tile * h_actual
-
-                # ====================================================================
-                # Step 1: load x, y, attn_w from HBM
-                # ====================================================================
-                x = sbm.alloc_stack((q_actual, qh, N_l, N_p), dtype=nl.float32, buffer=nl.sbuf)
-                y = sbm.alloc_stack((q_actual, qh, N_l, N_p), dtype=nl.float32, buffer=nl.sbuf)
-                attn_w = sbm.alloc_stack((q_actual, qh, N_l, N_p), dtype=dtype, buffer=nl.sbuf)
-
-                # Load x and y
-                if cfg.sampling_locations_layout == "BQHLP2":
-                    # sampling_locations: (B, N_q, N_h, N_l, N_p, 2)
-                    xy = sbm.alloc_stack((q_actual, qh, N_l, N_p, 2), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.dma_copy(
-                        dst=xy,
-                        src=sampling_locations[batch_idx, q_start:q_end, h_start:h_end, :, :, :],
-                        dge_mode=nisa.dge_mode.none,
-                    )
-                    # Strided source views
-                    x_src = xy[:, :, :, :, 0]
-                    y_src = xy[:, :, :, :, 1]
-                else:
-                    # sampling_locations: (B, 2, N_q, N_h, N_l, N_p)
-                    nisa.dma_copy(
-                        dst=x,
-                        src=sampling_locations[batch_idx, 0, q_start:q_end, h_start:h_end, :, :],
-                        dge_mode=nisa.dge_mode.none,
-                    )
-                    nisa.dma_copy(
-                        dst=y,
-                        src=sampling_locations[batch_idx, 1, q_start:q_end, h_start:h_end, :, :],
-                        dge_mode=nisa.dge_mode.none,
-                    )
-                    # Contigious source views
-                    x_src = x
-                    y_src = y
-
-                # Load attn_w
-                nisa.dma_copy(
-                    dst=attn_w,
-                    src=attention_weights[batch_idx, q_start:q_end, h_start:h_end, :, :],
-                    dge_mode=nisa.dge_mode.none,
-                )
-
-                # ====================================================================
-                # Step 2: Scale coordinates by spatial dimensions based on align_corners
-                # ====================================================================
-                for level_idx in range(N_l):
-                    H_l, W_l = spatial_shapes[level_idx]
-                    if align_corners:
-                        # align_corners=True: [0,1] -> [0, W_l-1]
-                        x_scale, y_scale = float(W_l - 1), float(H_l - 1)
-                        x_shift, y_shift = None, None
-                    else:
-                        # align_corners=False: [0,1] -> [-0.5, W_l-0.5]
-                        x_scale, y_scale = float(W_l), float(H_l)
-                        x_shift, y_shift = -0.5, -0.5
-
-                    nisa.tensor_scalar(
-                        dst=x[:, :, level_idx, :],
-                        data=x_src[:, :, level_idx, :],
-                        op0=nl.multiply,
-                        operand0=x_scale,
-                        op1=None if x_shift == None else nl.add,
-                        operand1=x_shift,
-                        engine=_get_tensor_scalar_engine(scale_engine_idx + 2 * level_idx, scale_engine_modulo),
-                    )
-                    nisa.tensor_scalar(
-                        dst=y[:, :, level_idx, :],
-                        data=y_src[:, :, level_idx, :],
-                        op0=nl.multiply,
-                        operand0=y_scale,
-                        op1=None if y_shift == None else nl.add,
-                        operand1=y_shift,
-                        engine=_get_tensor_scalar_engine(scale_engine_idx + 2 * level_idx + 1, scale_engine_modulo),
-                    )
-
-                # ====================================================================
-                # Step 3: Compute bilinear coordinates x0, x1, y0, y1
-                # ====================================================================
-                hlp_total = qh * N_l * N_p
-
-                unclamped = sbm.alloc_stack((q_actual, 4, qh, N_l, N_p), dtype=nl.int32, buffer=nl.sbuf)
-                x0_unclamped = unclamped[:, 0]
-                x1_unclamped = unclamped[:, 1]
-                y0_unclamped = unclamped[:, 2]
-                y1_unclamped = unclamped[:, 3]
-
-                unclamped_hlp = unclamped.reshape((q_actual, 4, hlp_total))
-                x_hlp = x.reshape((q_actual, hlp_total))
-                y_hlp = y.reshape((q_actual, hlp_total))
-
-                round_trip = sbm.alloc_stack((q_actual, 2, hlp_total), dtype=nl.float32, buffer=nl.sbuf)
-                rounded_up = sbm.alloc_stack((q_actual, 2, hlp_total), dtype=nl.int32, buffer=nl.sbuf)
-
-                nisa.tensor_copy(
-                    dst=unclamped_hlp[:, 0],
-                    src=x_hlp,
-                    engine=_get_tensor_copy_engine(index_copy_engine_idx, index_copy_modulo),
-                )
-                nisa.tensor_copy(
-                    dst=unclamped_hlp[:, 2],
-                    src=y_hlp,
-                    engine=_get_tensor_copy_engine(index_copy_engine_idx + 1, index_copy_modulo),
-                )
-                index_copy_engine_idx += 2
-
-                nisa.tensor_copy(
-                    dst=round_trip,
-                    src=unclamped_hlp.slice(dim=1, start=0, end=3, step=2),
-                    engine=_get_tensor_copy_engine(index_copy_engine_idx, index_copy_modulo),
-                )
-                index_copy_engine_idx += 1
-                nisa.tensor_tensor(
-                    dst=rounded_up[:, 0],
-                    data1=round_trip[:, 0],
-                    data2=x_hlp,
-                    op=nl.greater,
-                    engine=nisa.engine.vector,
-                )
-                nisa.tensor_tensor(
-                    dst=rounded_up[:, 1],
-                    data1=round_trip[:, 1],
-                    data2=y_hlp,
-                    op=nl.greater,
-                    engine=nisa.engine.vector,
-                )
-                nisa.tensor_tensor(
-                    dst=unclamped_hlp.slice(dim=1, start=0, end=3, step=2),
-                    data1=unclamped_hlp.slice(dim=1, start=0, end=3, step=2),
-                    data2=rounded_up,
-                    op=nl.subtract,
-                    engine=nisa.engine.vector,
-                )
-                # x1 = x0 + 1 and y1 = y0 + 1 in one strided instruction
-                nisa.tensor_scalar(
-                    dst=unclamped_hlp.slice(dim=1, start=1, end=4, step=2),
-                    data=unclamped_hlp.slice(dim=1, start=0, end=3, step=2),
-                    op0=nl.add,
-                    operand0=1,
-                    engine=_get_tensor_scalar_engine(scale_engine_idx + 1, scale_engine_modulo),
-                )
-
-                frac_terms = sbm.alloc_stack((q_actual, qh, N_l, N_p, 4), dtype=nl.float32, buffer=nl.sbuf)
-                frac_hlp = frac_terms.reshape((q_actual, hlp_total, 4))
-                d_terms = frac_hlp.slice(dim=2, start=1, end=4, step=2)
-                one_minus_d_terms = frac_hlp.slice(dim=2, start=0, end=3, step=2)
-
-                nisa.tensor_tensor(
-                    dst=frac_hlp[:, :, 1],
-                    data1=x_hlp,
-                    data2=unclamped_hlp[:, 0],
-                    op=nl.subtract,
-                    engine=nisa.engine.vector,
-                )
-                nisa.tensor_tensor(
-                    dst=frac_hlp[:, :, 3],
-                    data1=y_hlp,
-                    data2=unclamped_hlp[:, 2],
-                    op=nl.subtract,
-                    engine=nisa.engine.vector,
-                )
-
-                clamped = sbm.alloc_stack((q_actual, 4, qh, N_l, N_p), dtype=nl.int32, buffer=nl.sbuf)
-                clamped_hlp = clamped.reshape((q_actual, 4, hlp_total))
-                x0_clamped = clamped[:, 0]
-                x1_clamped = clamped[:, 1]
-                y0_clamped = clamped[:, 2]
-                y1_clamped = clamped[:, 3]
-
-                for level_idx in range(N_l):
-                    H_l, W_l = spatial_shapes[level_idx]
-                    for coord in range(4):
-                        nisa.tensor_scalar(
-                            dst=clamped[:, coord, :, level_idx, :],
-                            data=unclamped[:, coord, :, level_idx, :],
-                            op0=nl.minimum,
-                            operand0=float(W_l - 1) if coord < 2 else float(H_l - 1),
-                            op1=nl.maximum,
-                            operand1=0.0,
-                        )
-
-                # ====================================================================
-                # Step 4: Compute fractional contributions: 1-dx, 1-dy
-                # ====================================================================
-                # dx and dy were already produced in Step 3 as a by-product of the floor;
-                # 1-dx and 1-dy fill the remaining two slots in one strided instruction.
-                nisa.tensor_scalar(
-                    dst=one_minus_d_terms,
-                    data=d_terms,
-                    op0=nl.multiply,
-                    operand0=-1.0,
-                    op1=nl.add,
-                    operand1=1.0,
-                    engine=nisa.engine.scalar,
-                )
-
-                # ====================================================================
-                # Step 4b: Mask out-of-bounds coordinates for padding_mode zeros
-                # ====================================================================
-                if padding_mode == "zeros":
-                    coord_in_bounds = sbm.alloc_stack((q_actual, hlp_total, 4), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.tensor_tensor(
-                        dst=coord_in_bounds,
-                        data1=clamped_hlp.permute((0, 2, 1)),
-                        data2=unclamped_hlp.permute((0, 2, 1)),
-                        op=nl.equal,
-                        engine=nisa.engine.vector,
-                    )
-                    nisa.tensor_tensor(
-                        dst=frac_hlp,
-                        data1=frac_hlp,
-                        data2=coord_in_bounds,
-                        op=nl.multiply,
-                        engine=nisa.engine.vector,
-                    )
-
-                # ====================================================================
-                # Step 5: Compute bilinear weights: w_00, w_01, w_10, w_11
-                # ====================================================================
-                combined_weights = sbm.alloc_stack((q_actual, qh, N_l, N_p, 4), dtype=nl.float32, buffer=nl.sbuf)
-                cw_hlp = combined_weights.reshape((q_actual, hlp_total, 4))
-                for y_sel in range(2):
-                    nisa.tensor_tensor(
-                        dst=cw_hlp.slice(dim=2, start=2 * y_sel, end=2 * y_sel + 2, step=1),
-                        data1=frac_hlp.slice(dim=2, start=0, end=2, step=1),
-                        data2=frac_hlp[:, :, 2 + y_sel].expand_dim(2).broadcast(2, 2),
-                        op=nl.multiply,
-                        engine=nisa.engine.vector,
-                    )
-
-                # ====================================================================
-                # Step 6: Compute flat indexes
-                # ====================================================================
-                flat_idx_all = sbm.alloc_stack(
-                    (q_actual, qh, N_l, N_p, 4), dtype=nl.uint32, buffer=nl.sbuf, align=INDEX_ALIGN
-                )
-
-                hl_off = head_level_offset_tiles[h_tile_idx]
-                row_stride = (N_h if cfg.value_layout == "BLNC" else 1) * C_h
-                x_term = sbm.alloc_stack((q_actual, 2, qh, N_p), dtype=nl.uint32, buffer=nl.sbuf)
-
-                for level_idx in range(N_l):
-                    H_l, W_l = spatial_shapes[level_idx]
-
-                    for x_sel in range(2):
-                        nisa.scalar_tensor_tensor(
-                            dst=x_term[:, x_sel, :, :],
-                            data=(x0_clamped if x_sel == 0 else x1_clamped)[:, :, level_idx, :],
-                            op0=nl.multiply,
-                            operand0=float(row_stride),
-                            op1=nl.add,
-                            operand1=hl_off[0:q_actual, 0:qh, level_idx, :],
-                        )
-
-                    # corner order is (y0x0, y0x1, y1x0, y1x1)
-                    for corner in range(4):
-                        y_clamped = y0_clamped if corner // 2 == 0 else y1_clamped
-                        nisa.scalar_tensor_tensor(
-                            dst=flat_idx_all[:, :, level_idx, :, corner],
-                            data=y_clamped[:, :, level_idx, :],
-                            op0=nl.multiply,
-                            operand0=float(W_l * row_stride),
-                            op1=nl.add,
-                            operand1=x_term[:, corner % 2, :, :],
-                        )
-
-                # ====================================================================
-                # Step 7: Fold in the attention weights
-                # ====================================================================
-                nisa.tensor_tensor(
-                    dst=cw_hlp,
-                    data1=cw_hlp,
-                    data2=attn_w.reshape((q_actual, hlp_total)).expand_dim(2).broadcast(2, 4),
-                    op=nl.multiply,
-                    engine=nisa.engine.vector,
-                )
-
-                # ====================================================================
-                # Step 8: Gather and accumulate
-                # ====================================================================
-                accum = sbm.alloc_stack((q_actual, q_pack_tile, h_actual, C_h), dtype=nl.float32, buffer=nl.sbuf)
-                accum_g = accum.reshape((q_actual, qh, C_h))
-                nisa.memset(dst=accum.reshape((q_actual, qh * C_h)), value=0.0)
-
-                value_flat_1d = value.reshape((B * L * N_h * C_h,))
-                batch_offset = batch_idx * L * N_h * C_h
-
-                sbm.open_scope(interleave_degree=gather_interleave, name="ms_deformable_attention_gather_scope")
-
-                total_corners = N_p * 4
-                cols_per_group_k = N_l * N_p * 4
-                min_C_h_P_MAX = min(C_h, P_MAX)
-
-                if cfg.batched_indirect_gather:
-                    num_cols = qh * N_l * total_corners
-                    M_batch = 1
-                    m_candidate = 1
-                    while m_candidate <= min(cfg.M_batch, num_cols):
-                        legal = cols_per_group_k % m_candidate == 0
-                        if m_candidate % cols_per_group_k == 0:
-                            legal = True
-                        if legal and num_cols % m_candidate == 0:
-                            M_batch = m_candidate
-                        m_candidate = m_candidate + 1
-
-                    flat_idx_cols = flat_idx_all.reshape((q_actual, num_cols))
-
-                    effective_q = P_MAX
-                    if q_actual < P_MAX:
-                        flat_idx_padded = sbm.alloc_stack(
-                            (P_MAX, num_cols), dtype=nl.uint32, buffer=nl.sbuf, align=INDEX_ALIGN
-                        )
-                        nisa.memset(dst=flat_idx_padded, value=0)
-                        nisa.tensor_copy(
-                            dst=flat_idx_padded[0:q_actual, :],
-                            src=flat_idx_cols,
-                            engine=_get_tensor_copy_engine(index_copy_engine_idx, index_copy_modulo),
-                        )
-                        index_copy_engine_idx += 1
-                        idx_2d = flat_idx_padded
-                    else:
-                        idx_2d = flat_idx_cols
-
-                    if M_batch == 1:
-                        idx_snake = idx_2d
-                    else:
-                        snake_ng = num_cols // M_batch
-                        snake_N = M_batch
-                        snake_buf_elems = snake_ng * effective_q * snake_N
-                        snake_buf_off = snake_hbm_buf_idx * snake_buf_elems
-                        snake_src_view = idx_2d[0:effective_q, 0:num_cols].reshape_dim(1, [snake_ng, snake_N])
-                        nisa.dma_copy(
-                            dst=snake_hbm.ap(
-                                [[snake_N, effective_q], [effective_q * snake_N, snake_ng], [1, snake_N]],
-                                offset=snake_buf_off,
-                            ),
-                            src=snake_src_view,
-                            dge_mode=nisa.dge_mode.hwdge,
-                        )
-                        idx_snake = sbm.alloc_stack((P_MAX, num_cols), dtype=nl.uint32, buffer=nl.sbuf, align=32)
-                        nisa.dma_transpose(
-                            dst=idx_snake,
-                            src=snake_hbm.ap(
-                                [[effective_q, snake_ng * snake_N], [1, effective_q]], offset=snake_buf_off
-                            ),
-                            axes=(1, 0),
-                        )
-
-                    num_runs = num_cols // M_batch
-
-                    cols_per_group = cols_per_group_k
-                    weights_col = combined_weights.reshape((q_actual, num_cols))
-
-                    sbm.open_scope(
-                        interleave_degree=cfg.num_gather_bufs,
-                        name="ms_deformable_attention_gather_run_scope",
-                    )
-                    for run in range(num_runs):
-                        c0 = run * M_batch
-                        NTOT = effective_q * M_batch
-                        idx_run = idx_snake[0:effective_q, c0 : c0 + M_batch]
-
-                        gathered_run_flat = sbm.alloc_stack(
-                            (P_MAX, M_batch * C_h), dtype=dtype, buffer=nl.sbuf, align=32
-                        )
-                        gathered_run = gathered_run_flat.reshape((P_MAX, M_batch, C_h))
-
-                        if cfg.gather_method == "transpose":
-                            gathered_cq = sbm.alloc_stack(
-                                (min_C_h_P_MAX, num_C_h_tiles, M_batch * P_MAX),
-                                dtype=dtype,
-                                buffer=nl.sbuf,
-                                align=32,
-                            )
-                            for c_tile_idx in range(num_C_h_tiles):
-                                c_start = c_tile_idx * P_MAX
-                                c_end = min(c_start + P_MAX, C_h)
-                                c_actual = c_end - c_start
-                                nisa.dma_transpose(
-                                    dst=gathered_cq[0:c_actual, c_tile_idx, :],
-                                    src=value_flat_1d.ap(
-                                        pattern=[[c_actual, NTOT], [1, c_actual]],
-                                        offset=c_start + batch_offset,
-                                        vector_offset=idx_run,
-                                        indirect_dim=0,
-                                    ),
-                                    axes=(1, 0),
-                                )
-                            gathered_cq_r = gathered_cq.reshape((min_C_h_P_MAX, num_C_h_tiles, P_MAX, M_batch))
-                            for m in range(M_batch):
-                                corner_ps = nl.ndarray((P_MAX, C_h), dtype=dtype, buffer=nl.psum)
-                                for c_tile_idx in range(num_C_h_tiles):
-                                    c_start = c_tile_idx * P_MAX
-                                    c_end = min(c_start + P_MAX, C_h)
-                                    c_actual = c_end - c_start
-                                    nisa.nc_transpose(
-                                        dst=corner_ps[:, c_start:c_end],
-                                        data=gathered_cq_r[0:c_actual, c_tile_idx, :, m],
-                                        engine=nisa.engine.tensor,
-                                    )
-                                nisa.tensor_copy(
-                                    dst=gathered_run[:, m, :],
-                                    src=corner_ps,
-                                    engine=_get_tensor_copy_engine(data_copy_engine_idx, data_copy_modulo),
-                                )
-                                data_copy_engine_idx += 1
-                        else:
-                            nisa.dma_copy(
-                                dst=gathered_run_flat[0:effective_q, :],
-                                src=value_flat_1d.ap(
-                                    pattern=[[C_h, NTOT], [1, C_h]],
-                                    offset=batch_offset,
-                                    vector_offset=idx_run,
-                                    indirect_dim=0,
-                                ),
-                            )
-
-                        weighted_run = sbm.alloc_stack((q_actual, M_batch, C_h), dtype=nl.float32, buffer=nl.sbuf)
-                        weights_run = weights_col[0:q_actual, c0 : c0 + M_batch].expand_dim(2).broadcast(2, C_h)
-                        nisa.tensor_tensor(
-                            dst=weighted_run,
-                            data1=gathered_run[0:q_actual, :, :],
-                            data2=weights_run,
-                            op=nl.multiply,
-                        )
-
-                        if M_batch <= cols_per_group:
-                            span = M_batch
-                            while span > 1:
-                                half = (span + 1) // 2
-                                tail = span - half
-                                nisa.tensor_tensor(
-                                    dst=weighted_run[0:q_actual, 0:tail, :],
-                                    data1=weighted_run[0:q_actual, 0:tail, :],
-                                    data2=weighted_run[0:q_actual, half:span, :],
-                                    op=nl.add,
-                                )
-                                span = half
-                            group_idx = c0 // cols_per_group
-                            nisa.tensor_tensor(
-                                dst=accum_g[0:q_actual, group_idx, :],
-                                data1=accum_g[0:q_actual, group_idx, :],
-                                data2=weighted_run[0:q_actual, 0, :],
-                                op=nl.add,
-                            )
-                        else:
-                            for m in range(M_batch):
-                                nisa.tensor_tensor(
-                                    dst=accum_g[0:q_actual, (c0 + m) // cols_per_group, :],
-                                    data1=accum_g[0:q_actual, (c0 + m) // cols_per_group, :],
-                                    data2=weighted_run[0:q_actual, m, :],
-                                    op=nl.add,
-                                )
-
-                        sbm.increment_section()
-
-                    sbm.close_scope()
-
-                else:
-                    # group_idx walks the packed (query, head) axis
-                    for group_idx in range(qh):
-                        for level_idx in range(N_l):
-                            flat_idx_all_reshaped = flat_idx_all.reshape((q_actual, qh, N_l, N_p * 4))
-
-                            if cfg.gather_method == "copy":
-                                effective_q = P_MAX
-                                block_idx = flat_idx_all_reshaped[:, group_idx, level_idx, :]
-                                idx_block = sbm.alloc_stack(
-                                    (P_MAX, total_corners), dtype=nl.uint32, buffer=nl.sbuf, align=INDEX_ALIGN
-                                )
-
-                                if q_actual < P_MAX:
-                                    nisa.memset(dst=idx_block, value=0)
-                                nisa.tensor_copy(
-                                    dst=idx_block[0:q_actual, :],
-                                    src=block_idx,
-                                    engine=_get_tensor_copy_engine(index_copy_engine_idx, index_copy_modulo),
-                                )
-                                index_copy_engine_idx += 1
-
-                                gathered_flat = sbm.alloc_stack(
-                                    (P_MAX, total_corners * C_h), dtype=dtype, buffer=nl.sbuf, align=32
-                                )
-                                gathered = gathered_flat.reshape((P_MAX, total_corners, C_h))
-                                NTOT = effective_q
-                                for corner_col in range(total_corners):
-                                    nisa.dma_copy(
-                                        dst=gathered[0:effective_q, corner_col, :],
-                                        src=value_flat_1d.ap(
-                                            pattern=[[C_h, NTOT], [1, C_h]],
-                                            offset=batch_offset,
-                                            vector_offset=idx_block[0:effective_q, corner_col : corner_col + 1],
-                                            indirect_dim=0,
-                                        ),
-                                    )
-
-                                for point_idx in range(N_p):
-                                    for corner_idx in range(4):
-                                        col = point_idx * 4 + corner_idx
-                                        gathered_corner = gathered[:, col, :]
-                                        if corner_idx % 2 == 0:
-                                            weighted = sbm.alloc_stack((q_actual, C_h), dtype=dtype, buffer=nl.sbuf)
-                                            nisa.tensor_scalar(
-                                                dst=weighted,
-                                                data=gathered_corner[0:q_actual, :],
-                                                operand0=combined_weights[
-                                                    :, group_idx, level_idx, point_idx, corner_idx
-                                                ],
-                                                op0=nl.multiply,
-                                            )
-                                            nisa.tensor_tensor(
-                                                dst=accum_g[0:q_actual, group_idx, :],
-                                                data1=accum_g[0:q_actual, group_idx, :],
-                                                data2=weighted,
-                                                op=nl.add,
-                                            )
-                                        else:
-                                            nisa.scalar_tensor_tensor(
-                                                dst=accum_g[0:q_actual, group_idx, :],
-                                                data=gathered_corner[0:q_actual, :],
-                                                op0=nl.multiply,
-                                                operand0=combined_weights[
-                                                    :, group_idx, level_idx, point_idx, corner_idx
-                                                ],
-                                                op1=nl.add,
-                                                operand1=accum_g[0:q_actual, group_idx, :],
-                                            )
-
-                                sbm.increment_section()
-                            else:
-                                gathered_all = sbm.alloc_stack(
-                                    (min_C_h_P_MAX, num_C_h_tiles, total_corners * P_MAX),
-                                    dtype=dtype,
-                                    buffer=nl.sbuf,
-                                    align=32,
-                                )
-
-                                vector_offset_view = None
-                                if q_actual < P_MAX:
-                                    flat_idx_padded = sbm.alloc_stack(
-                                        (P_MAX, total_corners), dtype=nl.uint32, buffer=nl.sbuf, align=INDEX_ALIGN
-                                    )
-                                    nisa.memset(dst=flat_idx_padded, value=0)
-
-                                    nisa.tensor_copy(
-                                        dst=flat_idx_padded[0:q_actual, :],
-                                        src=flat_idx_all_reshaped[:, group_idx, level_idx, :],
-                                        engine=_get_tensor_copy_engine(index_copy_engine_idx, index_copy_modulo),
-                                    )
-                                    index_copy_engine_idx += 1
-                                    vector_offset_view = flat_idx_padded
-                                else:
-                                    vector_offset_view = flat_idx_all_reshaped[:, group_idx, level_idx, :]
-
-                                for c_tile_idx in range(num_C_h_tiles):
-                                    c_start = c_tile_idx * P_MAX
-                                    c_end = min(c_start + P_MAX, C_h)
-                                    c_actual = c_end - c_start
-
-                                    nisa.dma_transpose(
-                                        dst=gathered_all[0:c_actual, c_tile_idx, :],
-                                        src=value_flat_1d.ap(
-                                            pattern=[[c_actual, total_corners * P_MAX], [1, c_actual]],
-                                            offset=c_start + batch_offset,
-                                            vector_offset=vector_offset_view,
-                                            indirect_dim=0,
-                                        ),
-                                        axes=(1, 0),
-                                    )
-
-                                gathered_reshaped = gathered_all.reshape((min_C_h_P_MAX, num_C_h_tiles, N_p, 4, P_MAX))
-
-                                for point_idx in range(N_p):
-                                    for corner_idx in range(4):
-                                        gathered_corner = nl.ndarray((P_MAX, C_h), dtype=dtype, buffer=nl.psum)
-
-                                        for c_tile_idx in range(num_C_h_tiles):
-                                            c_start = c_tile_idx * P_MAX
-                                            c_end = min(c_start + P_MAX, C_h)
-                                            c_actual = c_end - c_start
-
-                                            nisa.nc_transpose(
-                                                dst=gathered_corner[:, c_start:c_end],
-                                                data=gathered_reshaped[
-                                                    0:c_actual, c_tile_idx, point_idx, corner_idx, :
-                                                ],
-                                                engine=nisa.engine.tensor,
-                                            )
-
-                                        if corner_idx % 2 == 0:
-                                            weighted = sbm.alloc_stack((q_actual, C_h), dtype=dtype, buffer=nl.sbuf)
-
-                                            nisa.tensor_scalar(
-                                                dst=weighted,
-                                                data=gathered_corner[0:q_actual, :],
-                                                operand0=combined_weights[
-                                                    :, group_idx, level_idx, point_idx, corner_idx
-                                                ],
-                                                op0=nl.multiply,
-                                            )
-
-                                            nisa.tensor_tensor(
-                                                dst=accum_g[0:q_actual, group_idx, :],
-                                                data1=accum_g[0:q_actual, group_idx, :],
-                                                data2=weighted,
-                                                op=nl.add,
-                                            )
-                                        else:
-                                            nisa.scalar_tensor_tensor(
-                                                dst=accum_g[0:q_actual, group_idx, :],
-                                                data=gathered_corner[0:q_actual, :],
-                                                op0=nl.multiply,
-                                                operand0=combined_weights[
-                                                    :, group_idx, level_idx, point_idx, corner_idx
-                                                ],
-                                                op1=nl.add,
-                                                operand1=accum_g[0:q_actual, group_idx, :],
-                                            )
-
-                                sbm.increment_section()
-
-                sbm.close_scope()
-
-                # ====================================================================
-                # Step 10: Write accumulated results to HBM
-                # ====================================================================
-                output_flat = output.reshape((B * N_q * N_h * C_h,))
-                out_base = batch_idx * N_q * N_h * C_h + q_start * N_h * C_h
-                if N_h == 1:
-                    store_pattern = [[q_pack_tile * C_h, q_actual], [1, q_pack_tile * C_h]]
-                else:
-                    store_pattern = [
-                        [q_pack_tile * N_h * C_h, q_actual],
-                        [N_h * C_h, q_pack_tile],
-                        [1, C_h],
-                    ]
-                for head_idx in range(h_actual):
-                    h_global = h_start + head_idx
-                    nisa.dma_copy(
-                        dst=output_flat.ap(
-                            pattern=store_pattern,
-                            offset=out_base + h_global * C_h,
-                        ),
-                        src=accum[0:q_actual, :, head_idx, :],
-                        dge_mode=nisa.dge_mode.none,
-                    )
-
-                # Increment section for next h_tile
-                sbm.increment_section()
-
-                # Rotate to the next HBM snake buffer
-                snake_hbm_buf_idx = (snake_hbm_buf_idx + 1) % num_snake_hbm_bufs
-
-    sbm.close_scope()
-
-    return output
-
-
-def _get_tensor_copy_engine(idx: int, modulo: int) -> Any:
-    """Alternate tensor_copy between the Scalar and Vector engines for pipelining."""
-    return nisa.engine.scalar if idx % modulo == 0 else nisa.engine.vector
-
-
-def _get_tensor_scalar_engine(idx: int, modulo: int) -> Any:
-    """Alternate tensor_scalar between the Scalar and Vector engines for pipelining."""
-    return nisa.engine.scalar if idx % modulo == 0 else nisa.engine.vector
 
 
 @dataclass(frozen=True)
-class MSDeformAttnConfig(nl.NKIObject):
-    """Configuration for multi-scale deformable attention."""
+class _Backend:
+    """A kernel that registers with the router (see _register_backend). While tracing, a call allowed to run on it does
+    when prefers(call, builtin) holds and fits(...) accepts it against trn2's SBUF."""
 
-    # Input dimensions
-    B: int  # Batch size
-    N_q: int  # Number of queries (global)
-    N_h: int  # Number of heads
-    C_h: int  # Channels per head
-    N_l: int  # Number of levels
-    N_p: int  # Number of sampling points per query per head per level
-    L: int  # Total flattened spatial dimension (sum of H_i * W_i)
-
-    # Spatial information
-    spatial_shapes: tuple  # ((H_0, W_0), (H_1, W_1), ...)
-    level_start_index: tuple  # (0, H_0*W_0, H_0*W_0 + H_1*W_1, ...)
-
-    # Layout parameters
-    value_layout: str  # "BLNC" or "BNLC"
-    sampling_locations_layout: str  # "BQHLP2" or "B2QHLP"
-    padding_mode: str  # "zeros" or "border"
-
-    # Hardware constants
-    P_MAX: int  # Partition dimension size (128)
-    dtype: type  # Data type
-    dtype_size: int  # Size of dtype in bytes
-
-    # Sharding parameters
-    q_start_global: int  # Global query start index for this shard
-    local_N_q: int  # Number of queries for this shard
-
-    # Tiling parameters
-    Q_pack: int  # Queries packed per partition (free-dimension query packing)
-    Q_tile: int  # Queries per tile
-    H_tile: int  # Number of heads per tile
-    num_q_tiles: int  # Number of query tiles needed
-    num_h_tiles: int  # Number of head tiles needed
-    num_C_h_tiles: int  # Number of C_h tiles needed
-
-    # Memory parameters
-    h_interleave: int  # Interleave degree for h-scope
-    gather_interleave: int  # Interleave degree for gather-scope
-    h_scope_mem: int  # H-scope memory usage in bytes
-    gather_scope_mem: int  # Gather-scope memory usage in bytes
-    total_sbuf: int  # Total available SBUF in bytes
-
-    # Batched indirect gather
-    batched_indirect_gather: bool  # Whether batched indirect gather is enabled
-    max_indices_per_indirect: int  # Cap on indices (P_MAX*M_batch) per batched dma_transpose
-    M_batch: int  # Number of [P_MAX] gather columns batched per dma_transpose (>=1)
-    num_gather_bufs: int  # Distinct SBUF gather tiles
-    gather_method: str  # "transpose" (dma_transpose + flip) or "copy" (indirect dma_copy)
-
-    # Scalar/Vector engine rotation. One of every `modulo` instructions at a site goes to
-    # the Scalar engine and the rest to Vector; GpSimd is excluded so it stays free for
-    # indirect DMA descriptor generation. See _get_tensor_copy_engine.
-    data_copy_scalar_modulo: int  # PSUM -> SBUF gather result copies
-    index_copy_scalar_modulo: int  # uint32 index copies
-    scale_scalar_modulo: int  # coordinate/weight tensor_scalar ops
+    name: str
+    # Host-side: whether the backend runs the call and was measured faster on it than builtin, the kernel the router
+    # picks without extra backends ("quad", "indirect" or "sbuf_gather"), from the call's shapes and target.
+    prefers: Callable[["_MsdaCall", str], bool]
+    # While tracing: fits(value, spatial_shapes, level_start_index, sampling_locations, attention_weights,
+    # value_layout=, sampling_locations_layout=, align_corners=, padding_mode=, lnc=, sbuf_bytes=) -> bool
+    fits: Callable[..., bool]
+    # The kernel, called with the same tensors and routing arguments (without lnc and sbuf_bytes).
+    kernel: Callable[..., Any]
 
 
-def _calculate_h_scope_memory(
-    q_pack: int,
-    h_tile: int,
-    N_l: int,
-    N_p: int,
-    C_h: int,
-    dtype_size: int,
-    padding_mode: str,
-    sampling_locations_layout: str,
-) -> int:
-    """Calculate H-scope memory usage.
-
-    Args:
-        q_pack: Queries packed per partition
-        h_tile: Number of heads in tile
-        N_l: Number of levels
-        N_p: Number of sampling points per level
-        C_h: Channels per head
-        dtype_size: Size of data type in bytes
-        padding_mode: "zeros" or "border"
-        sampling_locations_layout: "BQHLP2" or "B2QHLP"
-
-    Returns:
-        H-scope memory usage in bytes PER PARTITION
-    """
-    mem = 0
-    base = q_pack * h_tile * N_l * N_p
-
-    # Step 1: Load x, y, attn_w
-    mem += base * 4  # x (float32)
-    mem += base * 4  # y (float32)
-    mem += base * dtype_size  # attn_w
-    if sampling_locations_layout == "BQHLP2":
-        mem += base * 2 * 4  # xy staging buffer (float32, x/y interleaved)
-
-    # Step 3: Bilinear coordinates
-    mem += base * 4 * 4  # unclamped, (x0, x1, y0, y1) in one block (int32)
-    mem += base * 4 * 4  # clamped, (x0, x1, y0, y1) in one block (int32)
-    mem += base * 4 * 4  # frac_terms, (1-dx, dx, 1-dy, dy) (float32)
-
-    # floor scratch: round_trip (float32) and rounded_up (int32), each (q, 2, base)
-    mem += 2 * base * 4
-    mem += 2 * base * 4
-
-    # Step 5: Bilinear weights (reused in place as the combined weights)
-    mem += base * 4 * 4  # combined_weights (float32)
-
-    # Step 6: Flat indices
-    mem += base * 4 * 4  # flat_idx_all (uint32)
-    mem += 2 * q_pack * h_tile * N_p * 4  # x_term (uint32)
-
-    # Step 4b: Padding mode "zeros" specific
-    if padding_mode == "zeros":
-        mem += base * 4 * 4  # coord_in_bounds (float32)
-
-    # Step 8: Output accumulator, (q_pack, h_tile, C_h)
-    mem += q_pack * h_tile * C_h * 4  # accum (float32)
-
-    return mem
+_BACKENDS: dict = {}
 
 
-def _calculate_gather_scope_memory(
-    q_pack: int,
-    h_tile: int,
-    N_l: int,
-    N_p: int,
-    C_h: int,
-    dtype_size: int,
-    P_MAX: int,
-    batched_indirect_gather: bool = False,
-    M_batch: int = 1,
-    num_gather_bufs: int = 1,
-    gather_method: str = "transpose",
-) -> int:
-    """Calculate gather-scope memory usage.
-
-    Args:
-        q_tile: Number of queries in tile
-        h_tile: Number of heads in tile
-        N_l: Number of levels
-        N_p: Number of sampling points per level
-        C_h: Channels per head
-        dtype_size: Size of data type in bytes
-        P_MAX: Partition dimension size
-        batched_indirect_gather: Whether the batched indirect gather path is used.
-        M_batch: Number of columns batched per indirect DMA.
-        num_gather_bufs: Number of SBUF gather tiles (batched path only).
-
-    Returns:
-        Gather-scope memory usage in bytes PER PARTITION
-    """
-    mem = 0
-
-    total_corners = N_p * 4
-    num_C_h_tiles = div_ceil(C_h, P_MAX)
-    num_cols = q_pack * h_tile * N_l * total_corners
-
-    if batched_indirect_gather:
-        # Per gather run, interleaved num_gather_bufs deep:
-        #   gathered_run_flat (P_MAX, M_batch * C_h)
-        #   gathered_cq       (C_h, num_C_h_tiles, M_batch * P_MAX)
-        #   weighted_run      (q_tile, M_batch, C_h) fp32
-        per_run = M_batch * C_h * dtype_size
-        if gather_method == "transpose":
-            per_run += num_C_h_tiles * M_batch * P_MAX * dtype_size
-        per_run += M_batch * C_h * 4
-        mem += num_gather_bufs * per_run
-
-        # flat_idx_padded, only when a tile does not fill every partition
-        mem += num_cols * 4
-        # idx_snake, only when the columns are snaked through HBM (M_batch > 1)
-        if M_batch > 1:
-            mem += num_cols * 4
-    else:
-        # gathered_all plus one index block
-        mem += num_C_h_tiles * total_corners * P_MAX * dtype_size
-        mem += total_corners * 4  # uint32
-        mem += N_p * 2 * C_h * dtype_size
-
-    return mem
+def _register_backend(backend: _Backend) -> None:
+    """Register an extra backend under backend.name, replacing one registered before under that name."""
+    _BACKENDS[backend.name] = backend
 
 
-def _build_config(
-    value: nl.NkiTensor,
-    spatial_shapes: tuple,
-    level_start_index: tuple,
-    sampling_locations: nl.NkiTensor,
-    attention_weights: nl.NkiTensor,
-    value_layout: str,
-    sampling_locations_layout: str,
-    padding_mode: str,
-    lnc: int,
-    shard_id: int,
-    max_indices_per_indirect: Optional[int] = None,
-    gather_method: str = "transpose",
-) -> MSDeformAttnConfig:
-    """Build configuration from input tensors with sharding.
-
-    Args:
-        value: Value tensor in either (B, L, N_h, C_h) or (B, N_h, L, C_h) layout
-        spatial_shapes: Spatial dimensions for each level
-        level_start_index: Start indices for each level
-        sampling_locations: Sampling coordinates in (B,N_q,N_h,N_l,N_p,2) or (B,2,N_q,N_h,N_l,N_p)
-        attention_weights: Attention weights
-        value_layout: "BLNC" for (B, L, N_h, C_h) or "BNLC" for (B, N_h, L, C_h)
-        sampling_locations_layout: "BQHLP2" or "B2QHLP"
-        padding_mode: "zeros" or "border"
-        lnc: Number of NeuronCores for sharding
-        shard_id: ID of this shard
-        max_indices_per_indirect: Cap on gather indices (P_MAX*M_batch) per batched gather; not None
-            enables the batched path, None disables it.
-
-    Returns:
-        MSDeformAttnConfig with sharding info
-    """
-    # Parse input dimensions
-    if value_layout == "BLNC":
-        B, L, N_h, C_h = value.shape
-    else:  # BNLC
-        B, N_h, L, C_h = value.shape
-
-    if sampling_locations_layout == "BQHLP2":
-        _, N_q, _, N_l, N_p, _ = sampling_locations.shape
-    else:  # B2QHLP
-        _, _, N_q, _, N_l, N_p = sampling_locations.shape
-
-    # Distribute queries across NeuronCores
-    queries_per_nc = div_ceil(N_q, lnc)
-    q_start_global = shard_id * queries_per_nc
-    q_end_global = min(q_start_global + queries_per_nc, N_q)
-    local_N_q = q_end_global - q_start_global
-
-    # Hardware constants
-    P_MAX = nl.tile_size.pmax
-    dtype = value.dtype
-    dtype_size = sizeinbytes(dtype)
-    RESERVED_SBUF = 1024
-    total_sbuf = nl.tile_size.total_available_sbuf_size - RESERVED_SBUF
-
-    kernel_assert(
-        L * N_h * C_h < FP32_EXACT_INT_MAX,
-        "ms_deformable_attention: L * N_h * C_h must be < 2**24 so flat value element offsets "
-        "stay exact on the fp32 compute datapath",
-    )
-
-    H_tile = N_h
-
-    # Prioritize h_interleave=2, then maximize gather_interleave
-    h_interleave = 2
-
-    num_h_tiles = div_ceil(N_h, H_tile)
-    num_C_h_tiles = div_ceil(C_h, P_MAX)
+def _route(
+    value,
+    spatial_shapes,
+    level_start_index,
+    sampling_locations,
+    attention_weights,
+    value_layout,
+    sampling_locations_layout,
+    align_corners,
+    padding_mode,
+    max_indices_per_indirect,
+    gather_method,
+    allowed: tuple,
+):
+    """The body of ms_deformable_attention, traced inside the calling kernel: route the call and run its kernel.
+    allowed names the registered extra backends the call may run on (see _register_backend); () allows none."""
+    # LNC sharding on Q dimension
+    _, lnc, _ = get_verified_program_sharding_info("ms_deformable_attention", (0, 1))
 
     kernel_assert(
         gather_method in ("transpose", "copy"),
         f"gather_method must be 'transpose' or 'copy', got {gather_method=}",
     )
-    batched_indirect_gather = max_indices_per_indirect != None
-
-    default_max_indices_per_indirect = 128
-    if max_indices_per_indirect == None:
-        max_indices_per_indirect = default_max_indices_per_indirect
-
-    cols_per_group = N_l * N_p * 4
-    M_batch_cap = max(1, max_indices_per_indirect // P_MAX) if batched_indirect_gather else 1
-    M_batch = 1
-
-    SBUF_FIT_RESERVE = 8192
-    MIN_GATHER_BUFS = 2
-    MIN_WITHIN_GROUP_M_BATCH = 8
-    q_pack_cap = local_N_q // P_MAX if local_N_q >= P_MAX else 1
-
-    Q_pack = 1
-    M_batch = 1
-    num_gather_bufs = 1
-
-    for search_pass in range(4):
-        allow_spanning = search_pass % 2 == 1
-        buf_floor = MIN_GATHER_BUFS if search_pass < 2 else 1
-        best_m = 0
-        best_bufs = 0
-        best_pack = 0
-
-        pack_candidate = 1
-        while pack_candidate <= q_pack_cap:
-            if True:
-                cand_h = _calculate_h_scope_memory(
-                    pack_candidate,
-                    H_tile,
-                    N_l,
-                    N_p,
-                    C_h,
-                    dtype_size,
-                    padding_mode,
-                    sampling_locations_layout,
-                )
-                cand_heap = num_h_tiles * pack_candidate * H_tile * N_l * N_p * 4
-                cand_total_cols = pack_candidate * H_tile * N_l * N_p * 4
-                gather_room = (total_sbuf - cand_heap - SBUF_FIT_RESERVE) // h_interleave - cand_h
-
-                m_candidate = 1
-                while m_candidate <= min(M_batch_cap, cand_total_cols):
-                    legal = cols_per_group % m_candidate == 0
-                    if allow_spanning and m_candidate % cols_per_group == 0:
-                        legal = True
-                    if legal and cand_total_cols % m_candidate == 0:
-                        for buf_candidate in [8, 7, 6, 5, 4, 3, 2, 1]:
-                            if buf_candidate < buf_floor:
-                                break
-                            cand_g = _calculate_gather_scope_memory(
-                                pack_candidate,
-                                H_tile,
-                                N_l,
-                                N_p,
-                                C_h,
-                                dtype_size,
-                                P_MAX,
-                                batched_indirect_gather,
-                                m_candidate,
-                                num_gather_bufs=buf_candidate,
-                                gather_method=gather_method,
-                            )
-                            if cand_g <= gather_room:
-                                better = m_candidate > best_m
-                                if m_candidate == best_m:
-                                    better = buf_candidate > best_bufs
-                                    if buf_candidate == best_bufs:
-                                        better = pack_candidate > best_pack
-                                if better:
-                                    best_m = m_candidate
-                                    best_bufs = buf_candidate
-                                    best_pack = pack_candidate
-                                break
-                    m_candidate = m_candidate + 1
-            pack_candidate = pack_candidate * 2
-
-        if best_m > 0 and (allow_spanning or best_m >= MIN_WITHIN_GROUP_M_BATCH):
-            Q_pack = best_pack
-            M_batch = best_m
-            num_gather_bufs = best_bufs
-            break
-
-    # Queries per tile, and the partition count a full tile uses
-    Q_tile = min(P_MAX * Q_pack, local_N_q) if local_N_q > 0 else P_MAX * Q_pack
-    num_q_tiles = div_ceil(local_N_q, Q_tile) if local_N_q > 0 else 0
-    total_gather_cols = Q_pack * H_tile * N_l * N_p * 4
-    scope_sbuf = total_sbuf - num_h_tiles * Q_pack * H_tile * N_l * N_p * 4
-
-    h_scope_mem = _calculate_h_scope_memory(
-        Q_pack, H_tile, N_l, N_p, C_h, dtype_size, padding_mode, sampling_locations_layout
-    )
-    gather_budget = (scope_sbuf - SBUF_FIT_RESERVE) // h_interleave - h_scope_mem
-    gather_scope_mem = _calculate_gather_scope_memory(
-        Q_pack,
-        H_tile,
-        N_l,
-        N_p,
-        C_h,
-        dtype_size,
-        P_MAX,
-        batched_indirect_gather,
-        M_batch,
-        num_gather_bufs=num_gather_bufs,
-        gather_method=gather_method,
-    )
-
-    use_batched_gather = batched_indirect_gather and M_batch >= 1
-
-    if use_batched_gather:
-        gather_interleave = 1
-    else:
-        num_gather_bufs = 1
-        gather_interleave = 2
-        gather_scope_mem = _calculate_gather_scope_memory(
-            Q_pack,
-            H_tile,
-            N_l,
-            N_p,
-            C_h,
-            dtype_size,
-            P_MAX,
-            False,
-            M_batch,
-            num_gather_bufs=1,
-            gather_method=gather_method,
-        )
-        gather_budget = (scope_sbuf - SBUF_FIT_RESERVE) // h_interleave - h_scope_mem
-        for candidate_interleave in [8, 7, 6, 5, 4, 3, 2]:
-            if gather_scope_mem <= gather_budget // candidate_interleave:
-                gather_interleave = candidate_interleave
-                break
-
-    default_data_copy_scalar_modulo = 3
-    default_index_copy_scalar_modulo = 3
-    default_scale_scalar_modulo = 1
-
-    # Log configuration
-    logger = get_logger("ms_deformable_attention")
-    logger.info(
-        "MSDeformAttnConfig: "
-        "B=" + str(B) + ", "
-        "N_q=" + str(N_q) + " (global), "
-        "local_N_q=" + str(local_N_q) + ", "
-        "q_start_global=" + str(q_start_global) + ", "
-        "N_h=" + str(N_h) + ", "
-        "C_h=" + str(C_h) + ", "
-        "N_l=" + str(N_l) + ", "
-        "N_p=" + str(N_p) + ", "
-        "L=" + str(L) + ", "
-        "value_layout=" + str(value_layout) + ", "
-        "sampling_locations_layout=" + str(sampling_locations_layout) + ", "
-        "padding_mode=" + str(padding_mode) + ", "
-        "P_MAX=" + str(P_MAX) + ", "
-        "dtype=" + str(dtype) + ", "
-        "dtype_size=" + str(dtype_size) + ", "
-        "Q_pack=" + str(Q_pack) + ", "
-        "Q_tile=" + str(Q_tile) + ", "
-        "H_tile=" + str(H_tile) + ", "
-        "num_q_tiles=" + str(num_q_tiles) + ", "
-        "num_h_tiles=" + str(num_h_tiles) + ", "
-        "num_C_h_tiles=" + str(num_C_h_tiles) + ", "
-        "h_interleave=" + str(h_interleave) + ", "
-        "gather_interleave=" + str(gather_interleave) + ", "
-        "h_scope_mem=" + str(h_scope_mem) + ", "
-        "gather_scope_mem=" + str(gather_scope_mem) + ", "
-        "total_sbuf=" + str(total_sbuf) + ", "
-        "lnc=" + str(lnc) + ", "
-        "batched_indirect_gather=" + str(batched_indirect_gather) + ", "
-        "max_indices_per_indirect=" + str(max_indices_per_indirect) + ", "
-        "M_batch=" + str(M_batch) + ", "
-        "num_gather_bufs=" + str(num_gather_bufs) + ", "
-        "use_batched_gather=" + str(use_batched_gather)
-    )
-
-    return MSDeformAttnConfig(
-        B=B,
+    target = _TARGETS.get(nisa.get_nc_version(), "other")
+    N_q, N_h, _, N_p = attention_weights.shape[1:]
+    call = _MsdaCall(
+        B=value.shape[0],
         N_q=N_q,
         N_h=N_h,
-        C_h=C_h,
-        N_l=N_l,
+        C_h=value.shape[3],
         N_p=N_p,
-        L=L,
-        spatial_shapes=spatial_shapes,
-        level_start_index=level_start_index,
+        spatial_shapes=tuple(tuple(shape) for shape in spatial_shapes),
         value_layout=value_layout,
         sampling_locations_layout=sampling_locations_layout,
+        align_corners=align_corners,
         padding_mode=padding_mode,
-        P_MAX=P_MAX,
-        dtype=dtype,
-        dtype_size=dtype_size,
-        q_start_global=q_start_global,
-        local_N_q=local_N_q,
-        Q_pack=Q_pack,
-        Q_tile=Q_tile,
-        H_tile=H_tile,
-        num_q_tiles=num_q_tiles,
-        num_h_tiles=num_h_tiles,
-        num_C_h_tiles=num_C_h_tiles,
-        h_interleave=h_interleave,
-        gather_interleave=gather_interleave,
-        h_scope_mem=h_scope_mem,
-        gather_scope_mem=gather_scope_mem,
-        total_sbuf=total_sbuf,
-        batched_indirect_gather=batched_indirect_gather,
-        max_indices_per_indirect=max_indices_per_indirect,
-        M_batch=M_batch,
-        num_gather_bufs=num_gather_bufs,
-        gather_method=gather_method,
-        data_copy_scalar_modulo=default_data_copy_scalar_modulo,
-        index_copy_scalar_modulo=default_index_copy_scalar_modulo,
-        scale_scalar_modulo=default_scale_scalar_modulo,
+        value_dtype=str(value.dtype),
+        loc_dtype=str(sampling_locations.dtype),
+        aw_dtype=str(attention_weights.dtype),
+        lnc=lnc,
+        target=target,
+        indirect_options=max_indices_per_indirect is not None or gather_method != "transpose",
     )
+    routed_args = dict(
+        value_layout=value_layout,
+        sampling_locations_layout=sampling_locations_layout,
+        align_corners=align_corners,
+        padding_mode=padding_mode,
+    )
+    tensors = (value, spatial_shapes, level_start_index, sampling_locations, attention_weights)
+    backend = _pick(call, allowed, tensors, routed_args)
+    if backend in ("quad", "indirect", "sbuf_gather"):
+        if backend == "quad":
+            return ms_deformable_attention_quad(*tensors, **routed_args)
+        if backend == "sbuf_gather":
+            return _sbuf_gather_kernel(*tensors, **routed_args)
+        return ms_deformable_attention_indirect(
+            *tensors, **routed_args, max_indices_per_indirect=max_indices_per_indirect, gather_method=gather_method
+        )
+    kernel_assert(
+        backend in allowed and backend in _BACKENDS,
+        f"ms_deformable_attention: backend {backend!r} was selected but is not allowed or not registered",
+    )
+    return _BACKENDS[backend].kernel(*tensors, **routed_args)
+
+
+def _pick(call: "_MsdaCall", allowed: tuple, tensors: tuple, routed_args: dict) -> str:
+    """The kernel _route runs: the router's own pick, computed once, unless an allowed extra backend prefers and fits
+    the call (see _select_msda_backend). Extra backends are not asked about calls with indirect options."""
+    builtin = None if call.indirect_options else _builtin_backend(call)
+    extra = None if builtin is None else _extra_backend(call, builtin, allowed, tensors, routed_args)
+    return _select_msda_backend(call, extra, builtin)
+
+
+def _extra_backend(call: "_MsdaCall", builtin: str, allowed: tuple, tensors: tuple, routed_args: dict) -> Optional[str]:
+    """The first allowed, registered extra backend that prefers this call over the router's own pick (builtin, from
+    _builtin_backend) and fits it against trn2's SBUF, else None. The fit (made while tracing) is asked only of backends
+    the preference chose. _pick does not ask about calls with indirect options."""
+    if call.target not in _TARGETS.values() or not allowed:
+        return None
+    for name in allowed:
+        backend = _BACKENDS.get(name)
+        if backend is not None and backend.prefers(call, builtin):
+            if backend.fits(*tensors, **routed_args, lnc=call.lnc, sbuf_bytes=_TRN2_SBUF_BYTES):
+                return name
+    return None
+
+
+@dataclass(frozen=True)
+class _MsdaCall:
+    """The parts of an ms_deformable_attention call that pick its kernel (see _select_msda_backend)."""
+
+    B: int
+    N_q: int
+    N_h: int
+    C_h: int
+    N_p: int
+    spatial_shapes: tuple
+    value_layout: str
+    sampling_locations_layout: str
+    align_corners: bool
+    padding_mode: str
+    value_dtype: str  # "bfloat16", "float16" or "float32"
+    loc_dtype: str
+    aw_dtype: str
+    lnc: int
+    target: str  # "trn2", "trn3" or "other" (see _TARGETS)
+    indirect_options: bool = (
+        False  # the caller set the indirect kernel's gather options (max_indices_per_indirect, gather_method)
+    )
+
+    @property
+    def pixels(self) -> int:
+        return sum(h * w for h, w in self.spatial_shapes)
+
+    @property
+    def samples_per_pixel(self) -> float:
+        """Samples of one head per level pixel: the work per element of the quad scratch."""
+        return self.N_q * self.N_p * len(self.spatial_shapes) / self.pixels
+
+
+def _quad_supports(call: _MsdaCall) -> bool:
+    """Whether ms_deformable_attention_quad accepts this call: the checks it makes while tracing (trn2 or trn3,
+    nki 0.7.0, layouts, padding, dtypes), its SBUF plan with trn2's SBUF (see _TARGETS), and a quad scratch below
+    2^24 rows."""
+    if (
+        call.target not in _TARGETS.values()
+        or not _MSDA_QUAD_NKI_SUPPORTED
+        or call.padding_mode not in ("zeros", "border")
+    ):
+        return False
+    if any(dt not in ("bfloat16", "float16", "float32") for dt in (call.value_dtype, call.loc_dtype, call.aw_dtype)):
+        return False
+    nbytes = {"bfloat16": 2, "float16": 2, "float32": 4}
+    plan = _plan_ms_deformable_attention_quad(
+        call.N_h,
+        call.C_h,
+        len(call.spatial_shapes),
+        call.N_p,
+        nbytes[call.value_dtype],
+        nbytes[call.loc_dtype],
+        nbytes[call.aw_dtype],
+        _TRN2_SBUF_BYTES,
+    )
+    scratch_rows = call.B * call.N_h * sum((h + 2) * (w + 2) for h, w in call.spatial_shapes)
+    return plan.ok and scratch_rows < FP32_EXACT_INT_MAX
+
+
+def _sbuf_gather_supports(call: _MsdaCall) -> bool:
+    """Whether ms_deformable_attention_sbuf_gather accepts this call: trn3, and the checks and SBUF plan it makes while
+    tracing (sbuf_gather_supported, with trn3's SBUF)."""
+    return call.target == "trn3" and _sbuf_gather_supported(
+        call.N_h,
+        call.C_h,
+        call.N_p,
+        call.spatial_shapes,
+        call.value_dtype,
+        call.loc_dtype,
+        call.aw_dtype,
+        call.value_layout,
+        call.sampling_locations_layout,
+        call.align_corners,
+        call.padding_mode,
+        _TRN3_SBUF_BYTES,
+    )
+
+
+def _select_msda_backend(call: _MsdaCall, extra: Optional[str], builtin: Optional[str] = None) -> str:
+    """The kernel that runs this call: the indirect kernel when the caller tuned its gather (max_indices_per_indirect,
+    gather_method), then an allowed extra backend that prefers and fits the call (see _extra_backend), else
+    _builtin_backend's pick (builtin, when the caller already has it)."""
+    if call.indirect_options:
+        return "indirect"
+    if extra is not None:
+        return extra
+    return builtin if builtin is not None else _builtin_backend(call)
+
+
+def _builtin_backend(call: _MsdaCall) -> str:
+    """The kernel ms_deformable_attention picks without extra backends, for a call without indirect options (those go to
+    the indirect kernel first, see _select_msda_backend), by five rules in order:
+
+    1. One level at LNC=2 without a batch split, below _ONE_LEVEL_LNC2_MIN_SAMPLES_PER_PIXEL (not float32): indirect.
+    2. On trn3, a call ms_deformable_attention_sbuf_gather runs: sbuf_gather.
+    3. A call quad does not run: indirect; float32 values: quad (the indirect kernel's default gather, a DMA transpose
+       of 2-byte elements, does not run them); heads wider than _QUAD_MAX_HEAD_CHANNELS channels: indirect.
+    4. One level whose queries fit one indirect query tile: quad from _QUAD_FULL_SAMPLES_PER_QUERY samples per query
+       and _QUAD_MIN_SAMPLES_PER_PIXEL_ONE_TILE per pixel (_QUAD_MIN_SAMPLES_PER_PIXEL_ONE_TILE_LNC2 at LNC=2 without a
+       batch split, below _QUAD_DENSE_SAMPLES_PER_QUERY samples per query), else indirect.
+    5. Otherwise quad from _QUAD_MIN_SAMPLES_PER_QUERY samples per query and _QUAD_MIN_SAMPLES_PER_PIXEL per pixel;
+       else indirect.
+    """
+    one_level = len(call.spatial_shapes) == 1
+    batch_split = call.lnc > 1 and call.B % call.lnc == 0
+    if (
+        one_level
+        and call.lnc > 1
+        and not batch_split
+        and call.value_dtype != "float32"
+        and call.samples_per_pixel < _ONE_LEVEL_LNC2_MIN_SAMPLES_PER_PIXEL
+    ):
+        return "indirect"
+    if _sbuf_gather_supports(call):
+        return "sbuf_gather"
+    if not _quad_supports(call):
+        return "indirect"
+    if call.value_dtype == "float32":
+        return "quad"
+    samples_per_query = call.N_h * call.N_p
+    if call.C_h > _QUAD_MAX_HEAD_CHANNELS:
+        return "indirect"
+    if one_level and call.N_q <= _INDIRECT_ONE_TILE_QUERIES:
+        min_samples_per_pixel = (
+            _QUAD_MIN_SAMPLES_PER_PIXEL_ONE_TILE_LNC2
+            if call.lnc > 1 and not batch_split and samples_per_query < _QUAD_DENSE_SAMPLES_PER_QUERY
+            else _QUAD_MIN_SAMPLES_PER_PIXEL_ONE_TILE
+        )
+        quad = samples_per_query >= _QUAD_FULL_SAMPLES_PER_QUERY and call.samples_per_pixel >= min_samples_per_pixel
+        return "quad" if quad else "indirect"
+    min_samples_per_query = _QUAD_MIN_SAMPLES_PER_QUERY.get(call.target, _QUAD_FULL_SAMPLES_PER_QUERY)
+    quad = samples_per_query >= min_samples_per_query and call.samples_per_pixel >= _QUAD_MIN_SAMPLES_PER_PIXEL
+    return "quad" if quad else "indirect"

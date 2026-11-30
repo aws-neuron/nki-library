@@ -19,8 +19,8 @@ from typing import final
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.pad.pad import pad
-from nkilib_src.nkilib.experimental.pad.pad_torch import pad_torch_ref
+from nkilib.experimental.pad.pad import pad
+from nkilib.experimental.pad.pad_torch import pad_torch_ref
 
 from test.utils.common_dataclasses import CompilerArgs, Platforms
 from test.utils.coverage_parametrized_tests import FilterResult

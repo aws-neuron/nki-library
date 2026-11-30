@@ -20,6 +20,7 @@ import nki.language as nl
 
 from ....core.utils.entry_trace import trace_kernel_entry
 from ....core.utils.kernel_assert import kernel_assert
+from ....core.utils.kernel_helpers import div_ceil
 from ....core.utils.tiled_range import TiledRange
 from . import F_MAX, P_MAX, MlaDecodeAttentionShape, get_mla_decode_attention_shape
 
@@ -84,16 +85,17 @@ def mla_decode_attention(
     q_absorbed_sbuf: nl.NkiTensor,  # [P_MAX, n_latent_tiles, n_tokens, n_heads] SBUF, feature-major
     q_pe_sbuf: nl.NkiTensor,  # [P_MAX, n_tokens, n_heads]                 SBUF, feature-major
     kv_cache: nl.NkiTensor,  # [n_blocks, 1, block_size, kv_row_dim]      paged, read only
-    kv_row_cur: nl.NkiTensor,  # [n_tokens, kv_row_dim]                     this step's cache row
+    kv_row_cur: nl.NkiTensor | None,  # [n_tokens, kv_row_dim]                     this step's cache row
     prior_rows: nl.NkiTensor,  # [P_MAX, n_tokens, n_prior_tiles] int32     gather order
     prior_key_pos: nl.NkiTensor,  # [P_MAX, n_tokens, n_prior_tiles] fp32      key-major positions
     prior_rows_natural: nl.NkiTensor,  # [P_MAX, n_tokens, n_prior_tiles] uint32    natural key order
     positions: nl.NkiTensor,  # [n_tokens] int32
-    out_absorb_w: nl.NkiTensor,  # [n_heads, v_head_dim, kv_lora_rank]        wkv_b value half
-    o_proj_w: nl.NkiTensor,  # [n_heads * v_head_dim, hidden]             per-rank o-projection
+    out_absorb_w: nl.NkiTensor | None,  # [n_heads, v_head_dim, kv_lora_rank]        wkv_b value half
+    o_proj_w: nl.NkiTensor | None,  # [n_heads * v_head_dim, hidden]             per-rank o-projection
     n_prior: int,
     softmax_scale: float,
-) -> nl.NkiTensor:
+    softmax_stats: bool = False,
+) -> nl.NkiTensor | tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Computes one DeepSeek-V3.2 MLA decode step's attention over the prior keys an indexer selected,
     then projects the result out of the cache's latent space and through the o-projection, returning
@@ -118,10 +120,11 @@ def mla_decode_attention(
         n_heads: Attention heads on this rank. Must be <= P_MAX.
         n_prior: Prior keys the indexer selected per token.
         n_keys: Keys scored per token, ``n_prior + 1``, the selected prior plus the current token.
+            ``n_prior`` with ``softmax_stats``.
         kv_lora_rank: LoRA rank of the KV path, and the width of a cache row's latent field. Must be
             a multiple of P_MAX and fit one PSUM bank.
         qk_rope_dim: Width of a cache row's ``k_pe`` field. Must be <= P_MAX.
-        v_head_dim: Per-head width the out-absorb produces. Must be <= P_MAX.
+        v_head_dim: Per-head width the out-absorb produces. Tiled by P_MAX in the out-absorb and o-projection.
         hidden: Model hidden width, which the o-projection emits.
         kv_row_dim: One cache row, ``qk_rope_dim + kv_lora_rank``.
         n_blocks, block_size: Paged KV cache geometry.
@@ -140,15 +143,23 @@ def mla_decode_attention(
             key, key-major. From ``build_prior_index``.
         prior_rows_natural: ``[P_MAX, n_tokens, n_prior_tiles]`` uint32. The same rows in natural key
             order, which is what the indirect ``dma_transpose`` needs. From ``build_prior_index``.
-        positions: ``[n_tokens]`` int32. This step's decode position per sequence.
+        positions: ``[n_tokens]`` int32. This step's decode position per sequence. A selected key is kept
+            only below it, so a softmax-stats rank that selected the current token passes its position + 1.
         out_absorb_w: ``[n_heads, v_head_dim, kv_lora_rank]``. The value half of ``wkv_b``, which maps
             a head's latent attention output back out into ``v_head_dim``.
         o_proj_w: ``[n_heads * v_head_dim, hidden]``. This rank's o-projection.
         n_prior: Prior keys the indexer selected per token.
         softmax_scale: Scale applied to the scores before masking and softmax.
+        softmax_stats: Return this rank's softmax partial over its selected keys, for a caller that merges the
+            ranks of a split latent cache before the out-absorb. ``kv_row_cur`` and both weights are then None,
+            and a selection slot the rank does not fill takes a position at or above ``positions[t]``.
 
     Returns:
-        ``[n_tokens, hidden]``, this rank's attention-block output before the cross-rank all-reduce.
+        ``[n_tokens, hidden]``, this rank's attention-block output before the cross-rank all-reduce. With
+        ``softmax_stats``, ``(latent_out, stats)`` in fp32: the softmax-normalized latent output
+        ``[n_tokens, n_heads, kv_lora_rank]``, and ``[2, n_tokens, n_heads]`` holding the scaled scores' max and
+        ``sum(exp(score - max))``. A token whose keys are all masked gets a max of at most -30000, so its merge
+        weight ``sum * exp(max - M)`` is 0; its other outputs are then finite but meaningless.
 
     Notes:
         Scores and softmax weights are held **key-major**: key ``tile * P_MAX + p`` of head ``h`` sits
@@ -184,14 +195,26 @@ def mla_decode_attention(
             x = softmax(scores, axis=-1) @ keys.kv_latent                  # [n_heads, kv_lora_rank]
             attn = einsum("hc,hdc->hd", x, out_absorb_w)                   # [n_heads, v_head_dim]
             output[token] = attn.reshape(n_heads * v_head_dim) @ o_proj_w
+
+        With softmax_stats, keys omit kv_row_cur[token] and the token ends at
+            latent_out[token], stats[:, token] = x, (max(scores), sum(exp(scores - max(scores))))
     """
 
     trace_kernel_entry("mla_decode_attention", locals())
 
-    shapes = get_mla_decode_attention_shape(kv_cache, positions, out_absorb_w, o_proj_w, n_prior)
     kernel_assert(
-        q_absorbed_sbuf.dtype == shapes.dtype,
-        f"q_absorbed_sbuf dtype {q_absorbed_sbuf.dtype} must match out_absorb_w dtype {shapes.dtype}",
+        (kv_row_cur == None) == (out_absorb_w == None) == (o_proj_w == None) == softmax_stats,
+        f"kv_row_cur and weights must be None with softmax_stats and given without, got softmax_stats={softmax_stats}"
+        f" (None: kv_row_cur={kv_row_cur == None}, out_absorb_w={out_absorb_w == None}, o_proj_w={o_proj_w == None})",
+    )
+    shapes = get_mla_decode_attention_shape(
+        kv_cache, positions, out_absorb_w, o_proj_w, n_prior, softmax_stats, q_absorbed_sbuf
+    )
+    # With softmax_stats, shapes.dtype is q_absorbed_sbuf's own, so the query is checked against the cache it scores.
+    expected_dtype, dtype_source = (kv_cache.dtype, "kv_cache") if softmax_stats else (shapes.dtype, "out_absorb_w")
+    kernel_assert(
+        q_absorbed_sbuf.dtype == expected_dtype,
+        f"q_absorbed_sbuf dtype {q_absorbed_sbuf.dtype} must match {dtype_source} dtype {expected_dtype}",
     )
 
     n_tokens, n_heads, dtype = shapes.n_tokens, shapes.n_heads, shapes.dtype
@@ -205,10 +228,13 @@ def mla_decode_attention(
     """
     dma_transposed_chunks = _DMA_TRANSPOSED_LATENT_CHUNKS if str(dtype) in ("bfloat16", "float16") else 0
 
-    output = nl.ndarray((n_tokens, shapes.hidden), dtype=dtype, buffer=nl.shared_hbm)
-
-    out_absorb_t_sbuf = _load_out_absorb_transposed(out_absorb_w, shapes)
-    o_proj_sbuf = _load_o_proj(o_proj_w, shapes)
+    if softmax_stats:
+        latent_out = nl.ndarray((n_tokens, n_heads, shapes.kv_lora_rank), dtype=nl.float32, buffer=nl.shared_hbm)
+        stats = nl.ndarray((2, n_tokens, n_heads), dtype=nl.float32, buffer=nl.shared_hbm)
+    else:
+        output = nl.ndarray((n_tokens, shapes.hidden), dtype=dtype, buffer=nl.shared_hbm)
+        out_absorb_t_sbuf = _load_out_absorb_transposed(out_absorb_w, shapes)
+        o_proj_sbuf = _load_o_proj(o_proj_w, shapes)
     positions_sbuf = _load_positions_broadcast(positions, shapes)
 
     """
@@ -226,7 +252,9 @@ def mla_decode_attention(
     token's chain, and the softmax group re-reads what the score phase gathered. One slot per group member is therefore
     both what the grouping needs and what keeps token t + 1's gather from waiting on token t's last matmul.
     """
-    group_capacity = min(_SOFTMAX_GROUP_SIZE, n_tokens)
+    # A group's softmax transposes its n_heads-wide columns onto partitions, so more than 32 heads shrink the group.
+    group_size_max = min(_SOFTMAX_GROUP_SIZE, P_MAX // n_heads)
+    group_capacity = min(group_size_max, n_tokens)
     key_rows_sbuf = nl.ndarray((P_MAX, group_capacity, n_key_tiles, kv_row_dim), dtype=dtype, buffer=nl.sbuf)
 
     latent_keys_sbuf = nl.ndarray(
@@ -252,11 +280,16 @@ def mla_decode_attention(
 
     # The latent attention output, transposed, for every token: [latent_tile, chunk, head, token] with
     # token innermost so the batched tail reads all tokens of one (head, chunk) as one slice.
-    latent_out_t_sbuf = nl.ndarray((P_MAX, n_latent_tiles * n_heads * n_tokens), dtype=dtype, buffer=nl.sbuf)
+    latent_out_t_sbuf, denom_sbuf = None, None
+    if softmax_stats:
+        # A softmax-stats call keeps every denominator for the merge instead.
+        denom_sbuf = nl.ndarray((1, n_tokens * n_heads), dtype=nl.float32, buffer=nl.sbuf)
+    else:
+        latent_out_t_sbuf = nl.ndarray((P_MAX, n_latent_tiles * n_heads * n_tokens), dtype=dtype, buffer=nl.sbuf)
 
-    for group_start in range(0, n_tokens, _SOFTMAX_GROUP_SIZE):
+    for group_start in range(0, n_tokens, group_size_max):
         # The last group is short when the group size does not divide n_tokens.
-        group_size = min(_SOFTMAX_GROUP_SIZE, n_tokens - group_start)
+        group_size = min(group_size_max, n_tokens - group_start)
 
         for token in range(group_start, group_start + group_size):
             slot = token - group_start
@@ -292,6 +325,7 @@ def mla_decode_attention(
         _group_neg_max(neg_max_sbuf, partition_max_sbuf, ones_row_sbuf, group_start, group_size, shapes)
         _group_exp_and_inv_denominator(
             weights_sbuf,
+            denom_sbuf,
             inv_denom_sbuf,
             partition_sum_sbuf,
             scores_sbuf,
@@ -305,8 +339,27 @@ def mla_decode_attention(
         # The weighted sum reuses what the score phase already gathered, so nothing is re-read.
         for token in range(group_start, group_start + group_size):
             _weighted_latent(
-                latent_out_t_sbuf, weights_sbuf, key_rows_sbuf, inv_denom_sbuf, token, token - group_start, shapes
+                latent_out_t_sbuf,
+                weights_sbuf,
+                key_rows_sbuf,
+                inv_denom_sbuf,
+                token,
+                token - group_start,
+                shapes,
+                latent_out_hbm=latent_out if softmax_stats else None,
             )
+
+    if softmax_stats:
+        # neg_max_sbuf holds each max negated, the same on every partition.
+        n_cols = n_tokens * n_heads
+        max_row_sbuf = nl.ndarray((1, n_cols), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(
+            dst=max_row_sbuf[0:1, 0:n_cols], data=neg_max_sbuf[0:1, 0:n_cols], op0=nl.multiply, operand0=-1.0
+        )
+        stats_rows = stats.reshape((2, n_cols))
+        nisa.dma_copy(dst=stats_rows[0:1, 0:n_cols], src=max_row_sbuf[0:1, 0:n_cols])
+        nisa.dma_copy(dst=stats_rows[1:2, 0:n_cols], src=denom_sbuf[0:1, 0:n_cols])
+        return latent_out, stats
 
     attn_sbuf = _out_absorb(latent_out_t_sbuf, out_absorb_t_sbuf, shapes)
     _o_proj(output, attn_sbuf, o_proj_sbuf, shapes)
@@ -321,6 +374,7 @@ def _load_out_absorb_transposed(out_absorb_w: nl.NkiTensor, shapes: MlaDecodeAtt
     Returns ``[P_MAX, n_latent_tiles * n_heads * v_head_dim]``, holding chunk ``chunk`` of head
     ``head`` at column ``(head * n_latent_tiles + chunk) * v_head_dim``. The weight does not depend on
     the token, and loading and re-transposing it per token cost ``n_tokens`` times the same work.
+    A ``v_head_dim`` wider than P_MAX loads and transposes in P_MAX-row tiles.
     """
 
     n_heads, v_head_dim, dtype = shapes.n_heads, shapes.v_head_dim, shapes.dtype
@@ -335,22 +389,24 @@ def _load_out_absorb_transposed(out_absorb_w: nl.NkiTensor, shapes: MlaDecodeAtt
                 latent_tile.size,
             )
 
-            head_chunk_sbuf = nl.ndarray((P_MAX, v_head_dim), dtype=dtype, buffer=nl.sbuf)
-            nisa.dma_copy(
-                dst=head_chunk_sbuf[0:v_head_dim, 0:latent_size],
-                src=out_absorb_w[head, 0:v_head_dim, latent_start:latent_end],
-            )
-
-            head_chunk_psum = nl.ndarray((P_MAX, P_MAX), dtype=dtype, buffer=nl.psum)
-            nisa.nc_transpose(
-                head_chunk_psum[0:latent_size, 0:v_head_dim], head_chunk_sbuf[0:v_head_dim, 0:latent_size]
-            )
-
             base = (head * n_latent_tiles + latent_tile.index) * v_head_dim
-            nisa.tensor_copy(
-                dst=out_absorb_t_sbuf[0:latent_size, base : base + v_head_dim],
-                src=head_chunk_psum[0:latent_size, 0:v_head_dim],
-            )
+
+            for v_tile in TiledRange(v_head_dim, P_MAX):
+                v_start, v_end, v_size = v_tile.start_offset, v_tile.end_offset, v_tile.size
+
+                head_chunk_sbuf = nl.ndarray((P_MAX, P_MAX), dtype=dtype, buffer=nl.sbuf)
+                nisa.dma_copy(
+                    dst=head_chunk_sbuf[0:v_size, 0:latent_size],
+                    src=out_absorb_w[head, v_start:v_end, latent_start:latent_end],
+                )
+
+                head_chunk_psum = nl.ndarray((P_MAX, P_MAX), dtype=dtype, buffer=nl.psum)
+                nisa.nc_transpose(head_chunk_psum[0:latent_size, 0:v_size], head_chunk_sbuf[0:v_size, 0:latent_size])
+
+                nisa.tensor_copy(
+                    dst=out_absorb_t_sbuf[0:latent_size, base + v_start : base + v_end],
+                    src=head_chunk_psum[0:latent_size, 0:v_size],
+                )
 
     return out_absorb_t_sbuf
 
@@ -359,18 +415,22 @@ def _load_o_proj(o_proj_w: nl.NkiTensor, shapes: MlaDecodeAttentionShape) -> nl.
     """
     Loads the o-projection weight as ``[v_head_dim, hidden]`` per head, the o-proj's moving operand.
 
-    Returns ``[P_MAX, n_heads * hidden]``. Like the out-absorb this is token-invariant, and re-loading
-    it per token cost 29.4 MB of redundant DMA at the production decode shape.
+    Returns ``[P_MAX, n_heads * n_v_tiles * hidden]``, one ``[v_tile, hidden]`` slab per head and
+    P_MAX-row tile of ``v_head_dim``. Like the out-absorb this is token-invariant, and re-loading it per
+    token cost 29.4 MB of redundant DMA at the production decode shape.
     """
 
-    n_heads, v_head_dim, hidden = shapes.n_heads, shapes.v_head_dim, shapes.hidden
+    n_heads, v_head_dim, hidden, n_v_tiles = shapes.n_heads, shapes.v_head_dim, shapes.hidden, shapes.n_v_tiles
 
-    o_proj_sbuf = nl.ndarray((P_MAX, n_heads * hidden), dtype=shapes.dtype, buffer=nl.sbuf)
+    o_proj_sbuf = nl.ndarray((P_MAX, n_heads * n_v_tiles * hidden), dtype=shapes.dtype, buffer=nl.sbuf)
     for head in range(n_heads):
-        nisa.dma_copy(
-            dst=o_proj_sbuf[0:v_head_dim, head * hidden : (head + 1) * hidden],
-            src=o_proj_w[head * v_head_dim : (head + 1) * v_head_dim, 0:hidden],
-        )
+        for v_tile in TiledRange(v_head_dim, P_MAX):
+            slab = head * n_v_tiles + v_tile.index
+            row_start = head * v_head_dim + v_tile.start_offset
+            nisa.dma_copy(
+                dst=o_proj_sbuf[0 : v_tile.size, slab * hidden : (slab + 1) * hidden],
+                src=o_proj_w[row_start : row_start + v_tile.size, 0:hidden],
+            )
 
     return o_proj_sbuf
 
@@ -414,7 +474,8 @@ def _gather_key_rows(
     which is what the weighted sum wants and what the score matmul transposes once.
 
     ``prior_rows`` is already in this gather's consumption order, so the token's slice is used as-is:
-    one indirect DMA covers every selected key rather than one per key tile.
+    one indirect DMA covers every selected key rather than one per key tile. A softmax-stats call has
+    no current row.
     """
 
     n_prior, kv_row_dim = shapes.n_prior, shapes.kv_row_dim
@@ -431,6 +492,8 @@ def _gather_key_rows(
         ),
         oob_mode=nisa.oob_mode.skip,
     )
+    if shapes.softmax_stats:
+        return
 
     # The current token is key n_prior, so it lands at partition n_prior % P_MAX of the tile that
     # index falls in, which is a tile the prior shares whenever n_prior is ragged.
@@ -459,10 +522,12 @@ def _transpose_keys_feature_major(
     multiple of P_MAX rather than merely at most P_MAX, and a 64-wide ``k_pe`` slice silently returns
     wrong numbers instead of failing, which production testing saw as an 87.9% relative difference.
 
-    The last key tile also always transposes here, for every chunk: the DMA gather only covers the
-    ``n_prior`` selected rows, so the current token's key always arrives token-major. When ``n_prior``
-    is ragged that tile straddles both paths and the PE rewrites the values the DMA already wrote,
-    which is redundant but not wrong, since both orders place a given key in the same column.
+    A key tile takes its leading chunks from the DMA only if it is a whole tile of prior keys. Any
+    other tile transposes here for every chunk: the one holding the current token's key, which the DMA
+    gather does not cover, and a softmax-stats call's ragged last tile, which the DMA does not transpose.
+    When the current key shares a ragged tile with prior keys, the PE rewrites the values the DMA
+    already wrote there, which is redundant but not wrong, since both orders place a given key in the
+    same column.
     """
 
     qk_rope_dim, n_keys = shapes.qk_rope_dim, shapes.n_keys
@@ -470,7 +535,7 @@ def _transpose_keys_feature_major(
 
     for key_tile in TiledRange(n_keys, P_MAX):
         key_start, key_end, key_size = key_tile.start_offset, key_tile.end_offset, key_tile.size
-        is_last_key_tile = key_tile.index == shapes.n_key_tiles - 1
+        is_whole_prior_tile = key_tile.index < shapes.n_prior // P_MAX
 
         pe_psum = nl.ndarray((P_MAX, P_MAX), dtype=shapes.dtype, buffer=nl.psum)
         nisa.nc_transpose(
@@ -485,7 +550,7 @@ def _transpose_keys_feature_major(
                 latent_tile.end_offset,
                 latent_tile.size,
             )
-            if latent_tile.index < dma_transposed_chunks and not is_last_key_tile:
+            if latent_tile.index < dma_transposed_chunks and is_whole_prior_tile:
                 continue
 
             k_pe_dim = shapes.kv_row_k_pe_dim
@@ -523,20 +588,25 @@ def _dma_transpose_prior_latent(
     assertion guarantees against. The hardware flattens the index table column-major, which is why the
     natural-order table is the one that yields destination column ``tile * P_MAX + p`` for key
     ``tile * P_MAX + p``, matching both the PE path's layout and ``prior_key_pos``'s order.
+
+    A softmax-stats call transposes whole tiles only, since an indirect ``dma_transpose`` takes 16-row
+    multiples, and leaves a ragged last tile to the PE.
     """
 
-    n_prior, k_pe_dim = shapes.n_prior, shapes.kv_row_k_pe_dim
-    latent_chunk_stride = shapes.latent_chunk_stride
+    k_pe_dim, latent_chunk_stride = shapes.kv_row_k_pe_dim, shapes.latent_chunk_stride
+    n_rows = shapes.n_prior - shapes.n_prior % P_MAX if shapes.softmax_stats else shapes.n_prior
+    if n_rows == 0:
+        return
 
     cache_rows = kv_cache.reshape((shapes.n_cache_rows, shapes.kv_row_dim))
     for chunk in range(dma_transposed_chunks):
         base = chunk * latent_chunk_stride
         nisa.dma_transpose(
-            dst=latent_keys_sbuf[0:P_MAX, base : base + n_prior],
+            dst=latent_keys_sbuf[0:P_MAX, base : base + n_rows],
             src=cache_rows.ap(
-                pattern=[[shapes.kv_row_dim, n_prior], [1, P_MAX]],
+                pattern=[[shapes.kv_row_dim, n_rows], [1, P_MAX]],
                 offset=k_pe_dim + chunk * P_MAX,
-                vector_offset=prior_rows_natural[0:P_MAX, token, 0 : shapes.n_prior_tiles],
+                vector_offset=prior_rows_natural[0:P_MAX, token, 0 : div_ceil(n_rows, P_MAX)],
                 indirect_dim=0,
             ),
             axes=(1, 0),
@@ -739,6 +809,7 @@ def _group_neg_max(
 
 def _group_exp_and_inv_denominator(
     weights_sbuf: nl.NkiTensor,
+    denom_sbuf: nl.NkiTensor | None,
     inv_denom_sbuf: nl.NkiTensor,
     partition_sum_sbuf: nl.NkiTensor,
     scores_sbuf: nl.NkiTensor,
@@ -751,9 +822,10 @@ def _group_exp_and_inv_denominator(
     """
     Exponentiates a group's scores and builds each token's reciprocal softmax denominator.
 
-    Writes the unnormalized weights and ``inv_denom_sbuf[0, token * n_heads + head]``. The denominator
-    is deliberately not applied here: folding it into the latent output afterwards touches
-    ``n_heads * kv_lora_rank`` values instead of the ``n_heads * n_keys`` weights.
+    Writes the unnormalized weights and ``inv_denom_sbuf[0, token * n_heads + head]``, and with
+    ``softmax_stats`` the denominator itself into ``denom_sbuf``. The denominator is deliberately not applied
+    here: folding it into the latent output afterwards touches ``n_heads * kv_lora_rank`` values instead of
+    the ``n_heads * n_keys`` weights.
 
     Computes ``weights = exp(scores - max)`` and ``inv_denom = 1 / sum(weights)``.
     """
@@ -786,20 +858,23 @@ def _group_exp_and_inv_denominator(
     nisa.tensor_copy(dst=sum_row_sbuf[0:1, 0:group_cols], src=sum_psum[0:1, 0:group_cols])
 
     nisa.reciprocal(inv_denom_sbuf[0:1, group_base : group_base + group_cols], sum_row_sbuf[0:1, 0:group_cols])
+    if shapes.softmax_stats:
+        nisa.tensor_copy(dst=denom_sbuf[0:1, group_base : group_base + group_cols], src=sum_row_sbuf[0:1, 0:group_cols])
 
 
 def _weighted_latent(
-    latent_out_t_sbuf: nl.NkiTensor,
+    latent_out_t_sbuf: nl.NkiTensor | None,
     weights_sbuf: nl.NkiTensor,
     key_rows_sbuf: nl.NkiTensor,
     inv_denom_sbuf: nl.NkiTensor,
     token: int,
     slot: int,
     shapes: MlaDecodeAttentionShape,
+    latent_out_hbm: nl.NkiTensor | None = None,
 ) -> None:
     """
     Sums one token's cached latents weighted by its softmax weights, then stashes the result
-    transposed for the batched tail.
+    transposed for the batched tail, or stores it to ``latent_out_hbm[token]`` in fp32 for a softmax-stats call.
 
     This contraction is over keys, so it wants the latent token-major, which is exactly how the gather
     already holds it: a cache row is ``[k_pe | kv_latent]``, so the latent is a column slice of
@@ -839,13 +914,19 @@ def _weighted_latent(
         nisa.tensor_copy(dst=inv_denom_col_sbuf[0:n_heads, 0:1], src=inv_denom_psum[0:n_heads, 0:1])
         inv_denom_operand = inv_denom_col_sbuf[0:n_heads, 0:1]
 
-    latent_out_sbuf = nl.ndarray((P_MAX, kv_lora_rank), dtype=dtype, buffer=nl.sbuf)
+    out_dtype = nl.float32 if shapes.softmax_stats else dtype
+    latent_out_sbuf = nl.ndarray((P_MAX, kv_lora_rank), dtype=out_dtype, buffer=nl.sbuf)
     nisa.tensor_scalar(
         dst=latent_out_sbuf[0:n_heads, 0:kv_lora_rank],
         data=latent_out_psum[0:n_heads, 0:kv_lora_rank],
         op0=nl.multiply,
         operand0=inv_denom_operand,
     )
+    if shapes.softmax_stats:
+        nisa.dma_copy(
+            dst=latent_out_hbm[token, 0:n_heads, 0:kv_lora_rank], src=latent_out_sbuf[0:n_heads, 0:kv_lora_rank]
+        )
+        return
 
     for latent_tile in TiledRange(kv_lora_rank, P_MAX):
         latent_start, latent_end, latent_size = latent_tile.start_offset, latent_tile.end_offset, latent_tile.size
@@ -872,38 +953,43 @@ def _out_absorb(
     """
     Projects every token's latent attention output back out of the cache's latent space.
 
-    Returns ``[P_MAX, n_tokens * n_heads]``, holding head ``head``'s output for all tokens at column
-    ``head * n_tokens``. This is the mirror of what the front-fold's absorb did to the query: the
-    query expands into latent space on the way in, the value contracts out of it on the way out.
+    Returns ``[P_MAX, n_tokens * n_heads * n_v_tiles]``, holding tile ``v_tile`` of head ``head``'s
+    output for all tokens at column ``(head * n_v_tiles + v_tile) * n_tokens``. This is the mirror of
+    what the front-fold's absorb did to the query: the query expands into latent space on the way in,
+    the value contracts out of it on the way out.
 
     Batched over tokens, which turns ``n_tokens`` matmuls of stationary width 1 into one of stationary
     width ``n_tokens`` per head and chunk. Computes ``attn = einsum("hc,hdc->hd", x, out_absorb_w)``.
     """
 
     n_tokens, n_heads = shapes.n_tokens, shapes.n_heads
-    v_head_dim, n_latent_tiles = shapes.v_head_dim, shapes.n_latent_tiles
+    v_head_dim, n_latent_tiles, n_v_tiles = shapes.v_head_dim, shapes.n_latent_tiles, shapes.n_v_tiles
 
-    attn_sbuf = nl.ndarray((P_MAX, n_tokens * n_heads), dtype=shapes.dtype, buffer=nl.sbuf)
+    attn_sbuf = nl.ndarray((P_MAX, n_tokens * n_heads * n_v_tiles), dtype=shapes.dtype, buffer=nl.sbuf)
     for head in range(n_heads):
-        attn_psum = nl.ndarray((P_MAX, n_tokens), dtype=nl.float32, buffer=nl.psum)
-        is_first_matmul = True
-        for latent_tile in TiledRange(shapes.kv_lora_rank, P_MAX):
-            latent_size = latent_tile.size
-            weight_base = (head * n_latent_tiles + latent_tile.index) * v_head_dim
-            latent_base = (latent_tile.index * n_heads + head) * n_tokens
+        for v_tile in TiledRange(v_head_dim, P_MAX):
+            v_start, v_end, v_size = v_tile.start_offset, v_tile.end_offset, v_tile.size
+            block = head * n_v_tiles + v_tile.index
 
-            nisa.nc_matmul(
-                dst=attn_psum[0:v_head_dim, 0:n_tokens],
-                stationary=out_absorb_t_sbuf[0:latent_size, weight_base : weight_base + v_head_dim],
-                moving=latent_out_t_sbuf[0:latent_size, latent_base : latent_base + n_tokens],
-                accumulate=not is_first_matmul,
+            attn_psum = nl.ndarray((P_MAX, n_tokens), dtype=nl.float32, buffer=nl.psum)
+            is_first_matmul = True
+            for latent_tile in TiledRange(shapes.kv_lora_rank, P_MAX):
+                latent_size = latent_tile.size
+                weight_base = (head * n_latent_tiles + latent_tile.index) * v_head_dim
+                latent_base = (latent_tile.index * n_heads + head) * n_tokens
+
+                nisa.nc_matmul(
+                    dst=attn_psum[0:v_size, 0:n_tokens],
+                    stationary=out_absorb_t_sbuf[0:latent_size, weight_base + v_start : weight_base + v_end],
+                    moving=latent_out_t_sbuf[0:latent_size, latent_base : latent_base + n_tokens],
+                    accumulate=not is_first_matmul,
+                )
+                is_first_matmul = False
+
+            nisa.tensor_copy(
+                dst=attn_sbuf[0:v_size, block * n_tokens : (block + 1) * n_tokens],
+                src=attn_psum[0:v_size, 0:n_tokens],
             )
-            is_first_matmul = False
-
-        nisa.tensor_copy(
-            dst=attn_sbuf[0:v_head_dim, head * n_tokens : (head + 1) * n_tokens],
-            src=attn_psum[0:v_head_dim, 0:n_tokens],
-        )
 
     return attn_sbuf
 
@@ -917,13 +1003,13 @@ def _o_proj(
     """
     Contracts every head's attention output through the o-projection and evicts the result.
 
-    Accumulates over heads into one PSUM bank per ``hidden`` tile, and is batched over tokens for the
-    same reason the out-absorb is. Computes ``output = attn.reshape(n_tokens, attn_packed_dim) @
-    o_proj_w``.
+    Accumulates over heads and P_MAX-row tiles of ``v_head_dim`` into one PSUM bank per ``hidden`` tile,
+    and is batched over tokens for the same reason the out-absorb is. Computes ``output =
+    attn.reshape(n_tokens, attn_packed_dim) @ o_proj_w``.
     """
 
     n_tokens, n_heads = shapes.n_tokens, shapes.n_heads
-    v_head_dim, hidden = shapes.v_head_dim, shapes.hidden
+    v_head_dim, hidden, n_v_tiles = shapes.v_head_dim, shapes.hidden, shapes.n_v_tiles
 
     out_sbuf = nl.ndarray((P_MAX, hidden), dtype=shapes.dtype, buffer=nl.sbuf)
     for hidden_tile in TiledRange(hidden, F_MAX):
@@ -936,13 +1022,15 @@ def _o_proj(
         o_psum = nl.ndarray((P_MAX, F_MAX), dtype=nl.float32, buffer=nl.psum)
         is_first_matmul = True
         for head in range(n_heads):
-            nisa.nc_matmul(
-                dst=o_psum[0:n_tokens, 0:hidden_size],
-                stationary=attn_sbuf[0:v_head_dim, head * n_tokens : (head + 1) * n_tokens],
-                moving=o_proj_sbuf[0:v_head_dim, head * hidden + hidden_start : head * hidden + hidden_end],
-                accumulate=not is_first_matmul,
-            )
-            is_first_matmul = False
+            for v_tile in TiledRange(v_head_dim, P_MAX):
+                block = head * n_v_tiles + v_tile.index
+                nisa.nc_matmul(
+                    dst=o_psum[0:n_tokens, 0:hidden_size],
+                    stationary=attn_sbuf[0 : v_tile.size, block * n_tokens : (block + 1) * n_tokens],
+                    moving=o_proj_sbuf[0 : v_tile.size, block * hidden + hidden_start : block * hidden + hidden_end],
+                    accumulate=not is_first_matmul,
+                )
+                is_first_matmul = False
 
         nisa.tensor_copy(dst=out_sbuf[0:n_tokens, hidden_start:hidden_end], src=o_psum[0:n_tokens, 0:hidden_size])
 

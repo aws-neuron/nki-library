@@ -28,14 +28,14 @@ import nki.language as nl
 import numpy as np
 import numpy.typing as npt
 import pytest
-from nkilib_src.nkilib.experimental.mla.deepseek.mla_common_cte import MlaPrecision, RopeLayout
-from nkilib_src.nkilib.experimental.sparse_attention_indexer import (
+from nkilib.experimental.mla.deepseek.mla_common_cte import MlaPrecision, RopeLayout
+from nkilib.experimental.sparse_attention_indexer import (
     sparse_attention_indexer_mx_bf16score,
 )
-from nkilib_src.nkilib.experimental.sparse_attention_indexer.sparse_attention_indexer_mx_bf16score_torch import (
+from nkilib.experimental.sparse_attention_indexer.sparse_attention_indexer_mx_bf16score_torch import (
     sparse_attention_indexer_mx_bf16score_torch_ref,
 )
-from nkilib_src.nkilib.experimental.sparse_attention_indexer.sparse_attention_indexer_utils import (
+from nkilib.experimental.sparse_attention_indexer.sparse_attention_indexer_utils import (
     NUM_TOPK_BATCHES,
     P_MAX,
     TOPK_QUERIES_PER_BATCH,
@@ -333,7 +333,13 @@ FAST_PARAM_NAMES = "n_heads, head_dim, dim, q_lora_rank, rope_head_dim, seqlen, 
 # so the configs below all use the V3 dim=7168.
 BF16SCORE_TEST_PARAMS = [
     pytest.param(128, 128, 7168, 1536, 64, 1024, 1, 0, False, 64,
-                 id="bf16score_v3_long"),
+                 id="bf16score_v3_long", marks=[
+        pytest.mark.fast,
+        pytest.mark.keep_fast(
+            reason="only fast row with 128 heads: largest SBUF peak of this kernel's fast rows, "
+            "16 Q-proj tiles over 8 PSUM banks"
+        ),
+    ]),
     pytest.param(64, 128, 7168, 1536, 64, 1024, 1, 0, False, 64,
                  id="bf16score_v3_h64"),
     pytest.param(128, 128, 7168, 1536, 64, 128, 1, 1920, False, 128,
@@ -341,7 +347,7 @@ BF16SCORE_TEST_PARAMS = [
     pytest.param(64, 128, 7168, 1536, 64, 128, 1, 1920, False, 2048,
                  id="bf16score_ds_real_h64_topk2k"),
     pytest.param(64, 128, 7168, 1536, 64, 128, 1, 8064, False, 2048,
-                 id="bf16score_ds_real_h64_skv8k"),
+                 id="bf16score_ds_real_h64_skv8k", marks=pytest.mark.fast),
     pytest.param(64, 128, 7168, 1536, 64, 128, 1, 16256, False, 2048,
                  id="bf16score_ds_real_h64_skv16k"),
     pytest.param(64, 128, 7168, 1536, 64, 64, 1, 4032, False, 2048,
@@ -381,7 +387,6 @@ BF16_PROJ_TEST_PARAMS = [
 class TestSparseAttentionIndexer:
     """MX-projection + BF16-score entry kernel with hardware topk."""
 
-    @pytest.mark.fast
     @pytest.mark.parametrize(
         "sai_entry",
         [
@@ -519,8 +524,13 @@ class TestSparseAttentionIndexer:
             rope_layout=rope_layout,
         )
 
-    @pytest.mark.fast
-    @pytest.mark.parametrize(BF16_PROJ_PARAM_NAMES, [BF16_PROJ_TEST_PARAMS[0], BF16_PROJ_TEST_PARAMS[3]])
+    @pytest.mark.parametrize(
+        BF16_PROJ_PARAM_NAMES,
+        [
+            pytest.param(*p.values, id=p.id, marks=pytest.mark.fast) if p.id == "glm_S64_Sglob4k" else p
+            for p in (BF16_PROJ_TEST_PARAMS[0], BF16_PROJ_TEST_PARAMS[3])
+        ],
+    )
     def test_indexer_bf16_proj_fast(
         self,
         test_manager: Orchestrator,
@@ -537,7 +547,7 @@ class TestSparseAttentionIndexer:
         index_topk,
         rope_layout,
     ):
-        """Fast lane: one DeepSeek-dims half-split case + one GLM interleaved case."""
+        """One DeepSeek-dims half-split case + one GLM interleaved case; the GLM case is in the fast set."""
         self._run_bf16score_case(
             test_manager,
             platform_target,

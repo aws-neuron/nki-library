@@ -24,8 +24,6 @@ These sub-kernels can be used by any algorithm that requires LNC-sharded gate/up
 including all-expert, selective-load, or custom MoE implementations.
 """
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -36,12 +34,12 @@ from ...utils.kernel_helpers import div_ceil, get_nl_act_fn_from_type
 
 # Shared MX constants
 from .projection_mx_constants import (
+    _PSUM_F_MAX,
+    _Q_HEIGHT,
     MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM,
     MIN_MATMULT_MX_P_DIM,
     SBUF_QUADRANT_SIZE,
     SCALE_P_ELEM_PER_QUADRANT,
-    _psum_fmax,
-    _q_height,
     _q_width,
     pad_to_valid_qmx_partitions,
 )
@@ -54,19 +52,19 @@ def gate_up_projection_mx(
     up_weight_sb: nl.NkiTensor,
     gate_weight_scale_sb: nl.NkiTensor,
     up_weight_scale_sb: nl.NkiTensor,
-    gate_bias_sb: Optional[nl.NkiTensor],
-    up_bias_sb: Optional[nl.NkiTensor],
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
+    gate_bias_sb: nl.NkiTensor | None,
+    up_bias_sb: nl.NkiTensor | None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
     hidden_act_fn: ActFnType = ActFnType.Swish,
-    activation_compute_dtype=nl.bfloat16,
-    gate_dequant_scale: Optional[nl.NkiTensor] = None,
-    up_dequant_scale: Optional[nl.NkiTensor] = None,
-    input_dequant_scale: Optional[nl.NkiTensor] = None,
-    input_quant_hbm: Optional[nl.NkiTensor] = None,
-    input_scale_hbm: Optional[nl.NkiTensor] = None,
+    activation_compute_dtype: nl.DType = nl.bfloat16,
+    gate_dequant_scale: nl.NkiTensor | None = None,
+    up_dequant_scale: nl.NkiTensor | None = None,
+    input_dequant_scale: nl.NkiTensor | None = None,
+    input_quant_hbm: nl.NkiTensor | None = None,
+    input_scale_hbm: nl.NkiTensor | None = None,
     is_software_quant: bool = False,
 ) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
@@ -139,7 +137,7 @@ def gate_up_projection_mx(
     )
 
     # Tiling strategies for T, I
-    TILE_T = min(_psum_fmax * 2 // _q_width, T)  # I_4 * TILE_T <= psum_fmax * 2 for bf16 PSUM
+    TILE_T = min(_PSUM_F_MAX * 2 // _q_width, T)  # I_4 * TILE_T <= psum_fmax * 2 for bf16 PSUM
     n_T256_tiles = div_ceil(T, TILE_T)
     n_total_I512_tiles = div_ceil(I_local, MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM)
     I_4, TILE_I = _q_width, nl.tile_size.pmax
@@ -153,7 +151,10 @@ def gate_up_projection_mx(
     up_static_dequant = up_dequant_scale if up_dequant_scale != None and not is_up_row_dequant else None
     act_fn = get_nl_act_fn_from_type(hidden_act_fn) if hidden_act_fn != None else None
     fold_gate_multiply = _is_gate_multiply_foldable(
-        up_dequant_scale, up_bias_sb, up_clamp_upper_limit, up_clamp_lower_limit
+        up_dequant_scale=up_dequant_scale,
+        up_bias_sb=up_bias_sb,
+        up_clamp_upper_limit=up_clamp_upper_limit,
+        up_clamp_lower_limit=up_clamp_lower_limit,
     )
 
     # Step 2: Allocate output buffers
@@ -165,8 +166,8 @@ def gate_up_projection_mx(
 
     # only memset in I padding case
     last_tile_I_size = I_local - (n_total_I512_tiles - 1) * MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM
-    last_I_pdim_sz = last_tile_I_size // _q_width
-    if last_I_pdim_sz < TILE_I:
+    last_I_pdim_size = last_tile_I_size // _q_width
+    if last_I_pdim_size < TILE_I:
         nisa.memset(dst=out_sb[...], value=0.0, engine=nisa.gpsimd_engine)
         nisa.memset(dst=out_quant_sb[...], value=0.0, engine=nisa.gpsimd_engine)
         nisa.memset(dst=out_scale_sb[...], value=0.0, engine=nisa.gpsimd_engine)
@@ -223,7 +224,7 @@ def gate_up_projection_mx(
             cur_tile_I_size = min(
                 MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM, I_local - tile_i * MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM
             )
-            cur_I_pdim_sz = cur_tile_I_size // _q_width
+            cur_I_pdim_size = cur_tile_I_size // _q_width
 
             """
             Evict PSUM, applying the dequant scales, bias, clamp and activation function in as few
@@ -234,21 +235,41 @@ def gate_up_projection_mx(
             Use strided access pattern to reorder from [TILE_I, I_4, TILE_T] to [TILE_I, TILE_T, I_4].
             """
             _evict_projection_tile(
-                dst=out_sb[:cur_I_pdim_sz, tile_i, tile_T_slice, :],
-                psum_access=out_psum_lst[tile_i].ap([[I_4 * TILE_T, cur_I_pdim_sz], [1, tile_T_actual], [TILE_T, I_4]]),
-                static_dequant_vec=gate_static_dequant[:cur_I_pdim_sz, :] if gate_static_dequant != None else None,
+                dst=out_sb[:cur_I_pdim_size, tile_i, tile_T_slice, :],
+                psum_access=out_psum_lst[tile_i].ap(
+                    [[I_4 * TILE_T, cur_I_pdim_size], [1, tile_T_actual], [TILE_T, I_4]]
+                ),
+                static_dequant_vec=gate_static_dequant[:cur_I_pdim_size, :] if gate_static_dequant != None else None,
                 row_w_dequant_ap=(
-                    _col_broadcast_access(gate_dequant_scale, cur_I_pdim_sz, tile_T_actual, I_4, tile_i)
+                    _col_broadcast_access(
+                        tensor=gate_dequant_scale,
+                        n_partitions=cur_I_pdim_size,
+                        n_tokens=tile_T_actual,
+                        i_4=I_4,
+                        tile_i=tile_i,
+                    )
                     if is_gate_row_dequant
                     else None
                 ),
                 row_in_dequant_ap=(
-                    _token_broadcast_access(input_dequant_scale, cur_I_pdim_sz, tile_T_actual, I_4, tile_T_offset)
+                    _token_broadcast_access(
+                        tensor=input_dequant_scale,
+                        n_partitions=cur_I_pdim_size,
+                        n_tokens=tile_T_actual,
+                        i_4=I_4,
+                        tile_T_offset=tile_T_offset,
+                    )
                     if is_gate_row_dequant
                     else None
                 ),
                 bias_ap=(
-                    _col_broadcast_access(gate_bias_sb, cur_I_pdim_sz, tile_T_actual, I_4, tile_i)
+                    _col_broadcast_access(
+                        tensor=gate_bias_sb,
+                        n_partitions=cur_I_pdim_size,
+                        n_tokens=tile_T_actual,
+                        i_4=I_4,
+                        tile_i=tile_i,
+                    )
                     if gate_bias_sb != None
                     else None
                 ),
@@ -310,7 +331,7 @@ def gate_up_projection_mx(
             cur_tile_I_size = min(
                 MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM, I_local - tile_i * MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM
             )
-            cur_I_pdim_sz = cur_tile_I_size // _q_width
+            cur_I_pdim_size = cur_tile_I_size // _q_width
 
             """
             Evict PSUM, applying the dequant scales, bias, clamp and the gate * up multiply in as few
@@ -326,29 +347,47 @@ def gate_up_projection_mx(
                 intermediate_tile_sb = nl.ndarray((TILE_I, 1, TILE_T, I_4), dtype=out_sb.dtype, buffer=nl.sbuf)
 
             _evict_projection_tile(
-                dst=out_sb[:cur_I_pdim_sz, tile_i, tile_T_slice, :],
-                psum_access=up_psum_lst[tile_i].ap([[I_4 * TILE_T, cur_I_pdim_sz], [1, tile_T_actual], [TILE_T, I_4]]),
-                static_dequant_vec=up_static_dequant[:cur_I_pdim_sz, :] if up_static_dequant != None else None,
+                dst=out_sb[:cur_I_pdim_size, tile_i, tile_T_slice, :],
+                psum_access=up_psum_lst[tile_i].ap(
+                    [[I_4 * TILE_T, cur_I_pdim_size], [1, tile_T_actual], [TILE_T, I_4]]
+                ),
+                static_dequant_vec=up_static_dequant[:cur_I_pdim_size, :] if up_static_dequant != None else None,
                 row_w_dequant_ap=(
-                    _col_broadcast_access(up_dequant_scale, cur_I_pdim_sz, tile_T_actual, I_4, tile_i)
+                    _col_broadcast_access(
+                        tensor=up_dequant_scale,
+                        n_partitions=cur_I_pdim_size,
+                        n_tokens=tile_T_actual,
+                        i_4=I_4,
+                        tile_i=tile_i,
+                    )
                     if is_up_row_dequant
                     else None
                 ),
                 row_in_dequant_ap=(
-                    _token_broadcast_access(input_dequant_scale, cur_I_pdim_sz, tile_T_actual, I_4, tile_T_offset)
+                    _token_broadcast_access(
+                        tensor=input_dequant_scale,
+                        n_partitions=cur_I_pdim_size,
+                        n_tokens=tile_T_actual,
+                        i_4=I_4,
+                        tile_T_offset=tile_T_offset,
+                    )
                     if is_up_row_dequant
                     else None
                 ),
                 bias_ap=(
-                    _col_broadcast_access(up_bias_sb, cur_I_pdim_sz, tile_T_actual, I_4, tile_i)
+                    _col_broadcast_access(
+                        tensor=up_bias_sb, n_partitions=cur_I_pdim_size, n_tokens=tile_T_actual, i_4=I_4, tile_i=tile_i
+                    )
                     if up_bias_sb != None
                     else None
                 ),
                 clamp_upper_limit=up_clamp_upper_limit,
                 clamp_lower_limit=up_clamp_lower_limit,
-                mul_operand=out_sb[:cur_I_pdim_sz, tile_i, tile_T_slice, :],
+                mul_operand=out_sb[:cur_I_pdim_size, tile_i, tile_T_slice, :],
                 scratch=(
-                    intermediate_tile_sb[:cur_I_pdim_sz, 0, :tile_T_actual, :] if intermediate_tile_sb != None else None
+                    intermediate_tile_sb[:cur_I_pdim_size, 0, :tile_T_actual, :]
+                    if intermediate_tile_sb != None
+                    else None
                 ),
             )
 
@@ -357,11 +396,11 @@ def gate_up_projection_mx(
             if not is_software_quant:
                 # Pad partition count to valid quantize_mx size {32, 64, 96, 128}.
                 # Extra zero-padded partitions are harmless: downstream weight is zero-padded.
-                qmx_I_pdim_sz = pad_to_valid_qmx_partitions(cur_I_pdim_sz)
+                qmx_I_pdim_size = pad_to_valid_qmx_partitions(cur_I_pdim_size)
                 nisa.quantize_mx(
-                    src=out_sb[:qmx_I_pdim_sz, tile_i, tile_T_slice, :],
-                    dst=out_quant_sb[:qmx_I_pdim_sz, tile_i, tile_T_slice],
-                    dst_scale=out_scale_sb[:qmx_I_pdim_sz, tile_i, tile_T_slice],
+                    src=out_sb[:qmx_I_pdim_size, tile_i, tile_T_slice, :],
+                    dst=out_quant_sb[:qmx_I_pdim_size, tile_i, tile_T_slice],
+                    dst_scale=out_scale_sb[:qmx_I_pdim_size, tile_i, tile_T_slice],
                 )
 
     if is_software_quant:
@@ -373,7 +412,7 @@ def gate_up_projection_mx(
 def load_gate_up_weight_scale_bias(
     weight: nl.NkiTensor,
     scale: nl.NkiTensor,
-    bias: Optional[nl.NkiTensor],
+    bias: nl.NkiTensor | None,
     expert_idx: int,
     gate_or_up_idx: int,
     H: int,
@@ -382,7 +421,7 @@ def load_gate_up_weight_scale_bias(
     I_offset: int,
     I_local_padded: int = 0,
     skip_scale_load: bool = False,
-) -> tuple[nl.NkiTensor, nl.NkiTensor, Optional[nl.NkiTensor]]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor | None]:
     """
     Load gate or up projection weight, scale, and bias (optional) for one expert using static DMA.
 
@@ -458,12 +497,13 @@ def load_gate_up_weight_scale_bias(
     Skipped when skip_scale_load=True (SW quant): caller passes a shared 2D [128, F] dummy tile directly.
     """
     if not skip_scale_load:
-        n_scale_partitions = TILE_H // _q_height
+        n_scale_partitions = TILE_H // _Q_HEIGHT
         n_quadrants_needed = div_ceil(n_scale_partitions, SCALE_P_ELEM_PER_QUADRANT)
 
         if needs_padding:
             nisa.memset(dst=scale_sb[...], value=0.0, engine=nisa.gpsimd_engine)
 
+        # Free-dim (I) elements of the scale tensor copied per DMA
         DMA_FREE_DIM_TILE = 1024
         n_I_tiles = div_ceil(I_local, DMA_FREE_DIM_TILE)
 
@@ -557,15 +597,15 @@ def _token_broadcast_access(
 def _evict_projection_tile(
     dst: nl.NkiTensor,
     psum_access: nl.NkiTensor,
-    static_dequant_vec: Optional[nl.NkiTensor] = None,
-    row_w_dequant_ap: Optional[nl.NkiTensor] = None,
-    row_in_dequant_ap: Optional[nl.NkiTensor] = None,
-    bias_ap: Optional[nl.NkiTensor] = None,
-    clamp_upper_limit: Optional[float] = None,
-    clamp_lower_limit: Optional[float] = None,
-    act_fn=None,
-    mul_operand: Optional[nl.NkiTensor] = None,
-    scratch: Optional[nl.NkiTensor] = None,
+    static_dequant_vec: nl.NkiTensor | None = None,
+    row_w_dequant_ap: nl.NkiTensor | None = None,
+    row_in_dequant_ap: nl.NkiTensor | None = None,
+    bias_ap: nl.NkiTensor | None = None,
+    clamp_upper_limit: float | None = None,
+    clamp_lower_limit: float | None = None,
+    act_fn: nl.Op | None = None,
+    mul_operand: nl.NkiTensor | None = None,
+    scratch: nl.NkiTensor | None = None,
 ) -> None:
     """
     Evict one projection PSUM tile to SBUF, computing
@@ -663,10 +703,10 @@ def _evict_projection_tile(
 
 
 def _is_gate_multiply_foldable(
-    up_dequant_scale: Optional[nl.NkiTensor],
-    up_bias_sb: Optional[nl.NkiTensor],
-    up_clamp_upper_limit: Optional[float],
-    up_clamp_lower_limit: Optional[float],
+    up_dequant_scale: nl.NkiTensor | None,
+    up_bias_sb: nl.NkiTensor | None,
+    up_clamp_upper_limit: float | None,
+    up_clamp_lower_limit: float | None,
 ) -> bool:
     """
     Whether the gate * up multiply can be folded into the up projection PSUM eviction instruction.
@@ -682,8 +722,8 @@ def _is_gate_multiply_foldable(
 
 def _clamp_tensor(
     tensor: nl.NkiTensor,
-    clamp_upper_limit: Optional[float],
-    clamp_lower_limit: Optional[float],
+    clamp_upper_limit: float | None,
+    clamp_lower_limit: float | None,
 ) -> None:
     """
     Apply optional clamping to a tensor in-place.
@@ -713,7 +753,7 @@ def _projection_matmul_mx(
     weight_scale_sb: nl.NkiTensor,
     input_quant_sb: nl.NkiTensor,
     input_scale_sb: nl.NkiTensor,
-    tile_T_slice,
+    tile_T_slice: nl.DynamicSlice,
     tile_T_actual: int,
     n_H512_tiles: int,
     n_total_I512_tiles: int,
@@ -737,7 +777,7 @@ def _projection_matmul_mx(
         n_total_I512_tiles (int): Number of I/512 tiles.
         I_local (int): Local intermediate dimension size.
         is_software_quant (bool): When True, weight_scale_sb is a 2D dummy tile indexed
-            as [:, :cur_I128_tile_sz] instead of the normal 3D [:, tile_h, slice].
+            as [:, :cur_I128_tile_size] instead of the normal 3D [:, tile_h, slice].
 
     Returns:
         None. Results are accumulated in-place into out_psum_lst buffers.
@@ -747,15 +787,15 @@ def _projection_matmul_mx(
             cur_tile_I_size = min(
                 MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM, I_local - tile_i * MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM
             )
-            cur_I128_tile_sz = cur_tile_I_size // _q_width
+            cur_I128_tile_size = cur_tile_I_size // _q_width
             for q_width_I_idx in range(_q_width):
-                weight_I_offset = tile_i * MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM + q_width_I_idx * cur_I128_tile_sz
-                weight_I_slice = nl.ds(weight_I_offset, cur_I128_tile_sz)
+                weight_I_offset = tile_i * MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM + q_width_I_idx * cur_I128_tile_size
+                weight_I_slice = nl.ds(weight_I_offset, cur_I128_tile_size)
                 nisa.nc_matmul_mx(
-                    dst=out_psum_lst[tile_i][:cur_I128_tile_sz, q_width_I_idx, :tile_T_actual],
+                    dst=out_psum_lst[tile_i][:cur_I128_tile_size, q_width_I_idx, :tile_T_actual],
                     stationary=weight_sb[:, tile_h, weight_I_slice],
                     moving=input_quant_sb[:, tile_h, tile_T_slice],
-                    stationary_scale=weight_scale_sb[:, :cur_I128_tile_sz]
+                    stationary_scale=weight_scale_sb[:, :cur_I128_tile_size]
                     if is_software_quant
                     else weight_scale_sb[:, tile_h, weight_I_slice],
                     moving_scale=input_scale_sb[:, tile_h, tile_T_slice],

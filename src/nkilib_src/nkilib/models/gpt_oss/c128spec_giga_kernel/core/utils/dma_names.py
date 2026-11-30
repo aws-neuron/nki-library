@@ -36,6 +36,9 @@ _scope: str | None = None
 # name -> how many times it has been requested in the current scope. A dict rather than a set
 # because repeats are disambiguated by index instead of rejected; see dma_name().
 _issued: dict[str, int] = {}
+# name -> NkiInstruction handle of every named op since the last scope reset, for the scheduling API
+# (filled and consumed by experimental/gpt_oss/spec_schedule.py).
+_handles: dict[str, object] = {}
 
 
 def set_dma_name_scope(scope: str | None) -> None:
@@ -48,6 +51,8 @@ def set_dma_name_scope(scope: str | None) -> None:
     global _scope
     _scope = scope
     _issued.clear()
+    if scope is None:
+        _handles.clear()
 
 
 def get_dma_name_scope() -> str | None:
@@ -100,3 +105,19 @@ def dma_name(base: str) -> str | None:
 # Non-DMA instructions take the same optional ``name=``; the c512 line names compute ops through this alias so the
 # same scope and duplicate handling apply (CR-302598650).
 inst_name = dma_name
+
+
+def record(name: str | None, handle):
+    """Remember ``handle`` (the NkiInstruction a nisa op returned) under ``name`` and return it.
+
+    ``name=None`` (naming off, or an unnamed op) records nothing, so call sites can wrap any op:
+    ``record(n, nisa.dma_copy(..., name=n))``. Handles live until the next scope reset.
+    """
+    if name is not None and handle is not None:
+        _handles[name] = handle
+    return handle
+
+
+def handles() -> dict[str, object]:
+    """The name -> handle table of the current trace, in trace order."""
+    return _handles

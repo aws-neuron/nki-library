@@ -80,7 +80,7 @@ def _mlp_tkg_row_mx_impl(
     inp_qtz_in: nl.NkiTensor = None,
     skip_norm: bool = False,
     skip_output_store: bool = False,
-    activation_op=None,
+    activation_op: nl.Op | None = None,
 ) -> list[nl.NkiTensor]:
     """
     MLP TKG kernel with ROW_MX (row-wise / dynamic) FP8 quantization.
@@ -408,7 +408,13 @@ def _mlp_tkg_row_mx_impl(
     )
 
     # Section 3: Gate Projection with MXFP
-    gate_bias_sb = load_gate_up_bias_mx(params.bias_params.gate_proj_bias_tensor, dims.I, _pmax, n_I512_tile, _q_width)
+    gate_bias_sb = load_gate_up_bias_mx(
+        bias_hbm=params.bias_params.gate_proj_bias_tensor,
+        I=dims.I,
+        _pmax=_pmax,
+        n_I512_tile=n_I512_tile,
+        _q_width=_q_width,
+    )
 
     gate_w_dequant_sb = mx_buf.gate_w_dequant_sb
 
@@ -436,7 +442,13 @@ def _mlp_tkg_row_mx_impl(
         )
 
     # Section 4: Up Projection with MXFP
-    up_bias_sb = load_gate_up_bias_mx(params.bias_params.up_proj_bias_tensor, dims.I, _pmax, n_I512_tile, _q_width)
+    up_bias_sb = load_gate_up_bias_mx(
+        bias_hbm=params.bias_params.up_proj_bias_tensor,
+        I=dims.I,
+        _pmax=_pmax,
+        n_I512_tile=n_I512_tile,
+        _q_width=_q_width,
+    )
 
     up_w_dequant_sb = mx_buf.up_w_dequant_sb
 
@@ -465,7 +477,9 @@ def _mlp_tkg_row_mx_impl(
     down_weights = params.down_proj_weights_tensor
     down_bias = params.bias_params.down_proj_bias_tensor
 
-    down_bias_sb = load_down_bias_mx(down_bias, dims.num_shards, dims.H1_shard, dims.H0, dims.shard_id)
+    down_bias_sb = load_down_bias_mx(
+        bias_hbm=down_bias, num_shards=dims.num_shards, H1_shard=dims.H1_shard, H0=dims.H0, shard_id=dims.shard_id
+    )
 
     # ROW_MX: row_quantization on intermediate
     inter_4d = intermediate_sb.reshape((_pmax, n_I512_tile, T_padded, _q_width))
@@ -610,7 +624,9 @@ def mlp_tkg_quad_fp8_row(
     tile_size = min(BS_TILE_SIZE, T)
 
     if params.store_output_in_sbuf or params.input_in_sbuf:
-        kernel_assert(T <= tile_size, "store_output_in_sbuf/input_in_sbuf requires BxS <= BS_TILE_SIZE")
+        kernel_assert(
+            T <= tile_size, f"store_output_in_sbuf/input_in_sbuf requires BxS <= BS_TILE_SIZE ({T=}, {tile_size=})"
+        )
 
     if not params.input_in_sbuf:
         hidden = params.hidden_tensor.reshape((T, H))
@@ -627,7 +643,7 @@ def mlp_tkg_quad_fp8_row(
     n_I_tiles = div_ceil(I, _I_TILE_SIZE)
 
     # Hardware-constant shorthands; match projection_mx_constants / mlp_parameters
-    _pmax = 128
+    _pmax = nl.tile_size.pmax
     _q_width = 4
     H_sharded = H // num_shards
     H1_shard = H_sharded // _pmax
@@ -711,10 +727,34 @@ def mlp_tkg_quad_fp8_row(
             mx_buf.up_w_dequant_sb = up_w_dequant_full[:, col_start:col_end]
 
         # Load gate/up/down weight slices for this I-tile
-        gate_w_sb = load_gate_up_weight(sbm, gate_w_hbm, i_tile, n_H512_tile_sharded, num_shards, shard_id, _pmax)
-        up_w_sb = load_gate_up_weight(sbm, up_w_hbm, i_tile, n_H512_tile_sharded, num_shards, shard_id, _pmax)
+        gate_w_sb = load_gate_up_weight(
+            sbm=sbm,
+            w_hbm=gate_w_hbm,
+            i_tile=i_tile,
+            n_H512_tile_sharded=n_H512_tile_sharded,
+            num_shards=num_shards,
+            shard_id=shard_id,
+            _pmax=_pmax,
+        )
+        up_w_sb = load_gate_up_weight(
+            sbm=sbm,
+            w_hbm=up_w_hbm,
+            i_tile=i_tile,
+            n_H512_tile_sharded=n_H512_tile_sharded,
+            num_shards=num_shards,
+            shard_id=shard_id,
+            _pmax=_pmax,
+        )
         down_w_sb = load_down_weight(
-            sbm, down_w_hbm, i_tile, H_sharded, num_shards, shard_id, original_I, _pmax, _q_width
+            sbm=sbm,
+            down_w_hbm=down_w_hbm,
+            i_tile=i_tile,
+            H_sharded=H_sharded,
+            num_shards=num_shards,
+            shard_id=shard_id,
+            original_I=original_I,
+            _pmax=_pmax,
+            _q_width=_q_width,
         )
         params.gate_proj_weights_tensor = gate_w_sb
         params.up_proj_weights_tensor = up_w_sb
@@ -755,9 +795,9 @@ def mlp_tkg_quad_fp8_row(
                 )
 
             _mlp_tkg_row_mx_impl(
-                params,
-                output_tensor_hbm,
-                output_stored_add_tensor_hbm,
+                params=params,
+                output_tensor_hbm=output_tensor_hbm,
+                output_stored_add_tensor_hbm=output_stored_add_tensor_hbm,
                 name_prefix=f"i{i_tile.index}_t{bxs_tile.index}_",
                 sbm=sbm,
                 mx_buf=mx_buf,

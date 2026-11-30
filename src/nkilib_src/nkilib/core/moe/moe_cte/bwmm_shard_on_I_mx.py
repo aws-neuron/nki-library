@@ -36,7 +36,7 @@ Key Features:
     - Supports both MXFP4 and MXFP8 weight quantization
 """
 
-from typing import Any, Optional
+from typing import Any
 
 import nki
 import nki.isa as nisa
@@ -44,10 +44,14 @@ import nki.language as nl
 
 from ...utils.common_types import ActFnType, ExpertAffinityScaleMode
 from ...utils.kernel_assert import kernel_assert
-from ...utils.kernel_helpers import get_nl_act_fn_from_type, get_program_sharding_info
+from ...utils.kernel_helpers import div_ceil, get_nl_act_fn_from_type, get_program_sharding_info
+from ...utils.logging import get_logger
 from ...utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 from .bwmm_shard_on_I import OutputTensors
 from .moe_cte_mx_utils import (
+    _P_MAX,
+    _Q_HEIGHT,
+    _Q_WIDTH,
     SBUF_QUADRANT_SIZE,
     BWMMMXConfigs,
     BWMMMXDimensionSizes,
@@ -55,10 +59,7 @@ from .moe_cte_mx_utils import (
     ProjConfig,
     SharedBuffers,
     _generate_expert_index_vector,
-    _pmax,
     _psum_fmax,
-    _q_height,
-    _q_width,
     apply_clamp,
     compute_hidden_index_vector,
     convert_to_mxfp_dtype,
@@ -70,11 +71,12 @@ from .moe_cte_mx_utils import (
 from .moe_cte_utils import (
     SkipMode,
     calculate_expert_affinities,
-    div_ceil,
     load_block_expert,
     load_token_indices,
     load_token_indices_dynamic_block,
 )
+
+logger = get_logger("bwmm_shard_on_I_mx")
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # MODULE CONSTANTS
@@ -85,6 +87,11 @@ USE_DMA_TRANSPOSE = False
 
 # Maximum block size supported
 MAX_BLOCK_SIZE = 1024
+
+# H tile size used for the down projection output when H is a multiple of it
+_LARGE_H_TILE_SIZE = 1024
+# H tile size used for the down projection output otherwise
+_SMALL_H_TILE_SIZE = 512
 # ═══════════════════════════════════════════════════════════════════════════════
 # KERNEL ENTRY POINT
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -98,21 +105,21 @@ def blockwise_mm_shard_intermediate_mx(
     down_proj_weight: nl.NkiTensor,
     token_position_to_id: nl.NkiTensor,
     block_to_expert: nl.NkiTensor,
-    gate_and_up_proj_bias: Optional[nl.NkiTensor] = None,
-    down_proj_bias: Optional[nl.NkiTensor] = None,
+    gate_and_up_proj_bias: nl.NkiTensor | None = None,
+    down_proj_bias: nl.NkiTensor | None = None,
     gate_up_proj_scale: nl.NkiTensor = None,
     down_proj_scale: nl.NkiTensor = None,
     block_size: int = None,
     activation_function: ActFnType = ActFnType.SiLU,
     skip_dma: SkipMode = SkipMode(),
-    compute_dtype=nl.bfloat16,
+    compute_dtype: nl.DType = nl.bfloat16,
     weight_dtype: Any = None,
     is_tensor_update_accumulating: bool = True,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.PRE_SCALE,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
     use_block128_scales: bool = False,
 ):
     """
@@ -157,6 +164,8 @@ def blockwise_mm_shard_intermediate_mx(
         activation_function (ActFnType): Activation function (default: SiLU).
         skip_dma (SkipMode): DMA skip configuration for debugging.
         compute_dtype: Compute data type (default: bfloat16).
+        weight_dtype: MXFP dtype (e.g. nl.float4_e2m1fn_x4 or nl.float8_e4m3fn_x4) that gate_up_proj_weight is
+            viewed as. If None, it is inferred from the weight tensor dtype (default: None).
         is_tensor_update_accumulating (bool): Accumulate for TopK > 1 (default: True).
         expert_affinities_scaling_mode (ExpertAffinityScaleMode): Affinity scaling mode.
         gate_clamp_upper_limit (float, optional): Upper clamp for gate projection.
@@ -251,25 +260,25 @@ def blockwise_mm_shard_intermediate_mx(
     down_proj_weight, _ = convert_to_mxfp_dtype(down_proj_weight, target_dtype)
 
     # Allocate reusable index vectors
-    p_gup_idx_vector = nl.ndarray((_pmax, 1), dtype=nl.float32, buffer=nl.sbuf, name="p_idx_vector")
+    p_gup_idx_vector = nl.ndarray((_P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf, name="p_idx_vector")
     nisa.memset(dst=p_gup_idx_vector, value=-1.0)
 
-    p_down_idx_vector = nl.ndarray((_pmax, 1), dtype=nl.float32, buffer=nl.sbuf, name="p_down_idx_vector")
+    p_down_idx_vector = nl.ndarray((_P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf, name="p_down_idx_vector")
     nisa.memset(dst=p_down_idx_vector, value=-1.0)
 
-    gup_scales_sb = nl.ndarray((_pmax, 2, prj_cfg.n_H512_tile, dims.I_lnc_sharded), dtype=nl.uint8, buffer=nl.sbuf)
+    gup_scales_sb = nl.ndarray((_P_MAX, 2, prj_cfg.n_H512_tile, dims.I_lnc_sharded), dtype=nl.uint8, buffer=nl.sbuf)
     nisa.memset(gup_scales_sb, value=0)
 
-    activation_bias = nl.ndarray((_pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
+    activation_bias = nl.ndarray((_P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(activation_bias, value=0)
 
     # Hoist [0, 1, 2, 3] H-fold offset vector once for all blocks. Used by compute_hidden_index_vector.
-    arange_4H = nl.ndarray((1, _q_width), dtype=nl.float32, buffer=nl.sbuf, name="arange_4H")
-    nisa.iota(arange_4H, [[1, _q_width]], offset=0)
+    arange_4H = nl.ndarray((1, _Q_WIDTH), dtype=nl.float32, buffer=nl.sbuf, name="arange_4H")
+    nisa.iota(arange_4H, [[1, _Q_WIDTH]], offset=0)
 
     # Create input tensor container
     inps = InputTensors(
-        hidden_states=hidden_states.reshape((T, _q_width, prj_cfg.n_H512_tile, _pmax)),
+        hidden_states=hidden_states.reshape((T, _Q_WIDTH, prj_cfg.n_H512_tile, _P_MAX)),
         gate_up_proj_weight=gate_up_proj_weight,
         gate_up_proj_scale=gate_up_proj_scale,
         gate_and_up_proj_bias=gate_and_up_proj_bias,
@@ -317,34 +326,42 @@ def blockwise_mm_shard_intermediate_mx(
     if not USE_DMA_TRANSPOSE:
         # if we use PE transpose, we need to load to block_hidden_states first, then transpose
         block_hidden_states = nl.ndarray(
-            (_pmax, dims.B // 32, prj_cfg.n_H512_tile, 16 * 8), dtype=configs.compute_dtype, buffer=nl.sbuf
+            (_P_MAX, dims.B // SBUF_QUADRANT_SIZE, prj_cfg.n_H512_tile, _P_MAX),
+            dtype=configs.compute_dtype,
+            buffer=nl.sbuf,
         )
         # zero memset in case of token skipping
         if skip_dma.skip_token:
             nisa.memset(block_hidden_states[:, :, :, :], value=0)
 
-    token_4_H_indices_on_p = nl.ndarray((_pmax, dims.B // 32), dtype=nl.int32, buffer=nl.sbuf)
+    token_4_H_indices_on_p = nl.ndarray((_P_MAX, dims.B // SBUF_QUADRANT_SIZE), dtype=nl.int32, buffer=nl.sbuf)
 
     block_hidden_states_T = nl.ndarray(
-        (_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32 * 4), dtype=configs.compute_dtype, buffer=nl.sbuf
+        (_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE * _Q_WIDTH),
+        dtype=configs.compute_dtype,
+        buffer=nl.sbuf,
     )
     # zero memset in case of token skipping
     if skip_dma.skip_token and USE_DMA_TRANSPOSE:
         nisa.memset(block_hidden_states_T[:, :, :, :], value=0)
 
-    hidden_qtz_sb = nl.ndarray((_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32), dtype=configs.qtz_dtype)
-    hidden_scale_sb = nl.ndarray((_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32), dtype=nl.uint8)
+    hidden_qtz_sb = nl.ndarray(
+        (_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE), dtype=configs.qtz_dtype
+    )
+    hidden_scale_sb = nl.ndarray(
+        (_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE), dtype=nl.uint8
+    )
 
-    block_old = nl.ndarray((_pmax, dims.n_B128_tiles, dims.H), dtype=block_hidden_states_T.dtype, buffer=nl.sbuf)
+    block_old = nl.ndarray((_P_MAX, dims.n_B128_tiles, dims.H), dtype=block_hidden_states_T.dtype, buffer=nl.sbuf)
     if skip_dma.skip_token:
         for b128_tile_idx in range(dims.n_B128_tiles):
-            nisa.memset(block_old[0:_pmax, b128_tile_idx, 0:H], value=0)
+            nisa.memset(block_old[0:_P_MAX, b128_tile_idx, 0:H], value=0)
 
     down_weight_qtz = nl.ndarray(
-        (_pmax, prj_cfg.n_total_I512_tile_lnc_sharded, prj_cfg.H), dtype=inps.down_proj_weight.dtype, buffer=nl.sbuf
+        (_P_MAX, prj_cfg.n_total_I512_tile_lnc_sharded, prj_cfg.H), dtype=inps.down_proj_weight.dtype, buffer=nl.sbuf
     )
     # Memset weight if input weight HBM does not pad on par dim
-    if dims.p_I != _pmax:
+    if dims.p_I != _P_MAX:
         nisa.memset(down_weight_qtz[:, prj_cfg.n_total_I512_tile_lnc_sharded - 1, :], value=0)
 
     # Allocate shared buffers
@@ -364,27 +381,33 @@ def blockwise_mm_shard_intermediate_mx(
 
     if USE_DMA_TRANSPOSE:
         load_hidden_states_mx(
-            inps,
-            dims,
-            configs.skip_dma,
+            inps=inps,
+            dims=dims,
+            skip_dma=configs.skip_dma,
             block_idx=0,
             block_hidden_states_T=buffers.block_hidden_states_T,
             use_dma_transpose=True,
         )
     else:
-        compute_hidden_index_vector(inps, buffers, 0, dims, configs.skip_dma, False)
+        compute_hidden_index_vector(
+            inps=inps, buffers=buffers, block_idx=0, dims=dims, skip_dma=configs.skip_dma, is_block_idx_dynamic=False
+        )
         load_hidden_states_mx(
-            inps,
-            dims,
-            configs.skip_dma,
+            inps=inps,
+            dims=dims,
+            skip_dma=configs.skip_dma,
             token_4_H_indices_on_p=buffers.token_4_H_indices_on_p,
             block_hidden_states=buffers.block_hidden_states,
             use_dma_transpose=False,
         )
-        sbuf_layout_adapter(buffers.block_hidden_states, buffers.block_hidden_states_T, dims)
+        sbuf_layout_adapter(src=buffers.block_hidden_states, dst=buffers.block_hidden_states_T, dims=dims)
 
-    buffers.hidden_qtz_sb = buffers.hidden_qtz_sb.reshape((_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32))
-    buffers.hidden_scale_sb = buffers.hidden_scale_sb.reshape((_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32))
+    buffers.hidden_qtz_sb = buffers.hidden_qtz_sb.reshape(
+        (_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE)
+    )
+    buffers.hidden_scale_sb = buffers.hidden_scale_sb.reshape(
+        (_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE)
+    )
 
     # Main computation loop
     for block_idx in nl.sequential_range(N):
@@ -420,23 +443,23 @@ def blockwise_mm_shard_intermediate_mx_hybrid(
     down_proj_weight: nl.NkiTensor,
     token_position_to_id: nl.NkiTensor,
     block_to_expert: nl.NkiTensor,
-    gate_and_up_proj_bias: Optional[nl.NkiTensor] = None,
-    down_proj_bias: Optional[nl.NkiTensor] = None,
+    gate_and_up_proj_bias: nl.NkiTensor | None = None,
+    down_proj_bias: nl.NkiTensor | None = None,
     gate_up_proj_scale: nl.NkiTensor = None,
     down_proj_scale: nl.NkiTensor = None,
     block_size: int = None,
-    num_static_block: Optional[int] = None,
+    num_static_block: int | None = None,
     # Meta parameters
     activation_function: ActFnType = ActFnType.SiLU,
     skip_dma: SkipMode = SkipMode(),
-    compute_dtype=nl.bfloat16,
+    compute_dtype: nl.DType = nl.bfloat16,
     weight_dtype: Any = None,
     is_tensor_update_accumulating: bool = True,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.POST_SCALE,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
     use_block128_scales: bool = False,
 ):
     """
@@ -483,6 +506,8 @@ def blockwise_mm_shard_intermediate_mx_hybrid(
         activation_function (ActFnType): Activation function (default: SiLU).
         skip_dma (SkipMode): DMA skip configuration.
         compute_dtype: Compute data type (default: bfloat16).
+        weight_dtype: MXFP dtype (e.g. nl.float4_e2m1fn_x4 or nl.float8_e4m3fn_x4) that gate_up_proj_weight is
+            viewed as. If None, it is inferred from the weight tensor dtype (default: None).
         is_tensor_update_accumulating (bool): Accumulate for TopK > 1 (default: True).
         expert_affinities_scaling_mode (ExpertAffinityScaleMode): Affinity scaling mode.
         gate_clamp_upper_limit (float, optional): Upper clamp for gate projection.
@@ -558,40 +583,41 @@ def blockwise_mm_shard_intermediate_mx_hybrid(
     if num_static_block is not None:
         NUM_STATIC_BLOCKS = num_static_block
         if num_static_block < T // B:
-            print("num_static_block is less than T//B, this may lead to performance degradation")
+            logger.warn("num_static_block is less than T//B, this may lead to performance degradation")
     else:
         NUM_STATIC_BLOCKS = (N - E) if (N - E) % num_shards == 0 else (N - E - 1)
 
     # Validate sharding requirements
     kernel_assert(
-        dims.num_shards == 2, "MXFP4/MXFP8 shard-on-I with dynamic control flow only works on TRN3 with 2 shards"
+        dims.num_shards == 2,
+        f"MXFP4/MXFP8 shard-on-I with dynamic control flow only works on TRN3 with 2 shards ({dims.num_shards=})",
     )
 
     # Convert weights to MXFP dtype (torch/xla passes weights as alternative dtypes)
     gate_up_proj_weight, target_dtype = convert_to_mxfp_dtype(gate_up_proj_weight, weight_dtype)
     down_proj_weight, _ = convert_to_mxfp_dtype(down_proj_weight, target_dtype)
 
-    print(f"_pmax: {_pmax}")
+    logger.debug(f"_P_MAX: {_P_MAX}")
     # Allocate reusable index vectors
-    p_gup_idx_vector = nl.ndarray((_pmax, 1), dtype=nl.float32, buffer=nl.sbuf, name="p_idx_vector")
+    p_gup_idx_vector = nl.ndarray((_P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf, name="p_idx_vector")
     nisa.memset(dst=p_gup_idx_vector, value=-1.0)
 
-    p_down_idx_vector = nl.ndarray((_pmax, 1), dtype=nl.float32, buffer=nl.sbuf, name="p_down_idx_vector")
+    p_down_idx_vector = nl.ndarray((_P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf, name="p_down_idx_vector")
     nisa.memset(dst=p_down_idx_vector, value=-1.0)
 
-    gup_scales_sb = nl.ndarray((_pmax, 2, prj_cfg.n_H512_tile, dims.I_lnc_sharded), dtype=nl.uint8, buffer=nl.sbuf)
+    gup_scales_sb = nl.ndarray((_P_MAX, 2, prj_cfg.n_H512_tile, dims.I_lnc_sharded), dtype=nl.uint8, buffer=nl.sbuf)
     nisa.memset(gup_scales_sb, value=0)
 
-    activation_bias = nl.ndarray((_pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
+    activation_bias = nl.ndarray((_P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(activation_bias, value=0)
 
     # Hoist [0, 1, 2, 3] H-fold offset vector once for all blocks. Used by compute_hidden_index_vector.
-    arange_4H = nl.ndarray((1, _q_width), dtype=nl.float32, buffer=nl.sbuf, name="arange_4H")
-    nisa.iota(arange_4H, [[1, _q_width]], offset=0)
+    arange_4H = nl.ndarray((1, _Q_WIDTH), dtype=nl.float32, buffer=nl.sbuf, name="arange_4H")
+    nisa.iota(arange_4H, [[1, _Q_WIDTH]], offset=0)
 
     # Create input tensor container
     inps = InputTensors(
-        hidden_states=hidden_states.reshape((T, _q_width, prj_cfg.n_H512_tile, _pmax)),
+        hidden_states=hidden_states.reshape((T, _Q_WIDTH, prj_cfg.n_H512_tile, _P_MAX)),
         gate_up_proj_weight=gate_up_proj_weight,
         gate_up_proj_scale=gate_up_proj_scale,
         gate_and_up_proj_bias=gate_and_up_proj_bias,
@@ -639,31 +665,39 @@ def blockwise_mm_shard_intermediate_mx_hybrid(
     block_hidden_states = None
     if not USE_DMA_TRANSPOSE:
         block_hidden_states = nl.ndarray(
-            (_pmax, dims.B // 32, prj_cfg.n_H512_tile, 16 * 8), dtype=configs.compute_dtype, buffer=nl.sbuf
+            (_P_MAX, dims.B // SBUF_QUADRANT_SIZE, prj_cfg.n_H512_tile, _P_MAX),
+            dtype=configs.compute_dtype,
+            buffer=nl.sbuf,
         )
         if skip_dma.skip_token:
             nisa.memset(block_hidden_states[:, :, :, :], value=0)
 
-    token_4_H_indices_on_p = nl.ndarray((_pmax, dims.B // 32), dtype=nl.int32, buffer=nl.sbuf)
+    token_4_H_indices_on_p = nl.ndarray((_P_MAX, dims.B // SBUF_QUADRANT_SIZE), dtype=nl.int32, buffer=nl.sbuf)
 
     block_hidden_states_T = nl.ndarray(
-        (_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32 * 4), dtype=configs.compute_dtype, buffer=nl.sbuf
+        (_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE * _Q_WIDTH),
+        dtype=configs.compute_dtype,
+        buffer=nl.sbuf,
     )
     if skip_dma.skip_token and USE_DMA_TRANSPOSE:
         nisa.memset(block_hidden_states_T[:, :, :, :], value=0)
 
-    hidden_qtz_sb = nl.ndarray((_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32), dtype=configs.qtz_dtype)
-    hidden_scale_sb = nl.ndarray((_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32), dtype=nl.uint8)
+    hidden_qtz_sb = nl.ndarray(
+        (_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE), dtype=configs.qtz_dtype
+    )
+    hidden_scale_sb = nl.ndarray(
+        (_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE), dtype=nl.uint8
+    )
 
-    block_old = nl.ndarray((_pmax, dims.n_B128_tiles, dims.H), dtype=block_hidden_states_T.dtype, buffer=nl.sbuf)
+    block_old = nl.ndarray((_P_MAX, dims.n_B128_tiles, dims.H), dtype=block_hidden_states_T.dtype, buffer=nl.sbuf)
     if skip_dma.skip_token:
         for b_tile_idx in range(dims.n_B128_tiles):
-            nisa.memset(block_old[0:_pmax, b_tile_idx, 0:H], value=0)
+            nisa.memset(block_old[0:_P_MAX, b_tile_idx, 0:H], value=0)
 
     down_weight_qtz = nl.ndarray(
-        (_pmax, prj_cfg.n_total_I512_tile_lnc_sharded, prj_cfg.H), dtype=inps.down_proj_weight.dtype, buffer=nl.sbuf
+        (_P_MAX, prj_cfg.n_total_I512_tile_lnc_sharded, prj_cfg.H), dtype=inps.down_proj_weight.dtype, buffer=nl.sbuf
     )
-    if dims.p_I != _pmax:
+    if dims.p_I != _P_MAX:
         nisa.memset(down_weight_qtz[:, prj_cfg.n_total_I512_tile_lnc_sharded - 1, :], value=0)
 
     buffers = SharedBuffers(
@@ -688,27 +722,38 @@ def blockwise_mm_shard_intermediate_mx_hybrid(
     if NUM_STATIC_BLOCKS > 0:
         if USE_DMA_TRANSPOSE:
             load_hidden_states_mx(
-                inps,
-                dims,
-                configs.skip_dma,
+                inps=inps,
+                dims=dims,
+                skip_dma=configs.skip_dma,
                 block_idx=0,
                 block_hidden_states_T=buffers.block_hidden_states_T,
                 use_dma_transpose=True,
             )
         else:
-            compute_hidden_index_vector(inps, buffers, 0, dims, configs.skip_dma, False)
+            compute_hidden_index_vector(
+                inps=inps,
+                buffers=buffers,
+                block_idx=0,
+                dims=dims,
+                skip_dma=configs.skip_dma,
+                is_block_idx_dynamic=False,
+            )
             load_hidden_states_mx(
-                inps,
-                dims,
-                configs.skip_dma,
+                inps=inps,
+                dims=dims,
+                skip_dma=configs.skip_dma,
                 token_4_H_indices_on_p=buffers.token_4_H_indices_on_p,
                 block_hidden_states=buffers.block_hidden_states,
                 use_dma_transpose=False,
             )
-            sbuf_layout_adapter(buffers.block_hidden_states, buffers.block_hidden_states_T, dims)
+            sbuf_layout_adapter(src=buffers.block_hidden_states, dst=buffers.block_hidden_states_T, dims=dims)
 
-        buffers.hidden_qtz_sb = buffers.hidden_qtz_sb.reshape((_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32))
-        buffers.hidden_scale_sb = buffers.hidden_scale_sb.reshape((_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32))
+        buffers.hidden_qtz_sb = buffers.hidden_qtz_sb.reshape(
+            (_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE)
+        )
+        buffers.hidden_scale_sb = buffers.hidden_scale_sb.reshape(
+            (_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE)
+        )
 
     # Static loop over non-padded blocks
     for block_idx in nl.sequential_range(NUM_STATIC_BLOCKS):
@@ -736,7 +781,7 @@ def blockwise_mm_shard_intermediate_mx_hybrid(
     # PHASE 2: DYNAMIC LOOP OVER POTENTIALLY PADDED BLOCKS
     # ═══════════════════════════════════════════════════════════════════════════════
 
-    # Switch to dynamic mode (uses nl.dynamic_range for data-dependent iteration)
+    # Switch to dynamic mode (uses nl.fori_loop for data-dependent iteration)
     configs.use_dynamic_while = True
 
     # Load conditions and compute total number of active blocks remaining
@@ -754,7 +799,7 @@ def blockwise_mm_shard_intermediate_mx_hybrid(
     nisa.memset(block_idx_sbuf, value=NUM_STATIC_BLOCKS)
 
     # Dynamic loop over remaining blocks
-    def _dynamic_block_body(_):
+    def _dynamic_block_body(_: nisa.VirtualRegister):
         next_block_idx_sbuf = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
         tmp_fp32 = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_scalar(
@@ -823,8 +868,8 @@ def check_kernel_compatibility_mx(dims: BWMMMXDimensionSizes, cfg: BWMMMXConfigs
 
 
 def compute_one_block_mx(
-    block_idx: int,
-    next_block_idx: int,
+    block_idx: nl.NkiTensor | int,
+    next_block_idx: nl.NkiTensor | int | None,
     buffers: SharedBuffers,
     dims: BWMMMXDimensionSizes,
     inps: InputTensors,
@@ -854,8 +899,8 @@ def compute_one_block_mx(
         10. Apply expert affinity scaling and accumulate to output
 
     Args:
-        block_idx (int): Current block index being processed.
-        next_block_idx (int): Next block index for prefetching (None if last block).
+        block_idx (nl.NkiTensor | int): Current block index being processed, an int for static blocks and an SBUF tensor for dynamic blocks.
+        next_block_idx (nl.NkiTensor | int | None): Next block index for prefetching (None if last block).
         buffers (SharedBuffers): Shared SBUF buffers for intermediate results.
         dims (BWMMMXDimensionSizes): Dimension configuration.
         inps (InputTensors): Input tensors (weights, hidden states, etc.).
@@ -876,46 +921,57 @@ def compute_one_block_mx(
     # Step 1: Load token indices and expert assignment
     if kernel_cfg.use_dynamic_while:
         token_indices = load_token_indices_dynamic_block(
-            inps.token_position_to_id, block_idx, dims.B, dims.n_B128_tiles, skip_dma=kernel_cfg.skip_dma
+            token_position_to_id=inps.token_position_to_id,
+            block_idx=block_idx,
+            B=dims.B,
+            NUM_TILES=dims.n_B128_tiles,
+            skip_dma=kernel_cfg.skip_dma,
         )
         block_expert = load_block_expert(inps.block_to_expert, block_idx)
     else:
-        token_indices = load_token_indices(inps.token_position_to_id, block_idx, dims.B, dims.n_B128_tiles)
+        token_indices = load_token_indices(
+            token_position_to_id=inps.token_position_to_id, block_idx=block_idx, B=dims.B, NUM_TILES=dims.n_B128_tiles
+        )
         block_expert = load_block_expert(inps.block_to_expert, block_idx)
 
     # Step 2 & 3: Prefetch and quantize hidden states
     if is_dynamic:
         # For dynamic blocks, load hidden states fresh each iteration to avoid
         # cross-iteration SBUF dependency issues with the compiler's while-loop handling.
-        # FIXME: We should reenable pre-load once this ticket is resolved: NKI-1582
+        # FIXME: Re-enable pre-load once the compiler's while-loop handling is fixed.
         load_and_quantize_hidden_states(
-            inps,
-            block_idx,
-            buffers,
-            dims,
-            kernel_cfg,
-            prj_cfg,
+            inps=inps,
+            block_idx=block_idx,
+            buffers=buffers,
+            dims=dims,
+            kernel_cfg=kernel_cfg,
+            prj_cfg=prj_cfg,
             is_block_idx_dynamic=True,
             use_dma_transpose=USE_DMA_TRANSPOSE,
         )
     else:
         if next_block_idx is not None:
             compute_hidden_index_vector(
-                inps, buffers, next_block_idx, dims, kernel_cfg.skip_dma, is_block_idx_dynamic=is_dynamic
+                inps=inps,
+                buffers=buffers,
+                block_idx=next_block_idx,
+                dims=dims,
+                skip_dma=kernel_cfg.skip_dma,
+                is_block_idx_dynamic=is_dynamic,
             )
         # quantize prefetched data. Note that online quantize can only quantize to fp8
         # only quantize here if it is a static block. for dynamic block we quantize immediately after fetching
-        quantize_block_hidden_state_T(buffers, prj_cfg, dims)
+        quantize_block_hidden_state_T(buffers=buffers, prj_cfg=prj_cfg, dims=dims)
 
-    buffers.hidden_qtz_sb = buffers.hidden_qtz_sb.reshape((_pmax, prj_cfg.n_H512_tile, dims.B))
-    buffers.hidden_scale_sb = buffers.hidden_scale_sb.reshape((_pmax, prj_cfg.n_H512_tile, dims.B))
+    buffers.hidden_qtz_sb = buffers.hidden_qtz_sb.reshape((_P_MAX, prj_cfg.n_H512_tile, dims.B))
+    buffers.hidden_scale_sb = buffers.hidden_scale_sb.reshape((_P_MAX, prj_cfg.n_H512_tile, dims.B))
 
     # Step 4: Load MXFP4/MXFP8 weights and scales for assigned expert
     gate_and_up_weights, gate_and_up_scales, gup_bias, gup_token_indices_on_p, gup_n_quadrants_needed = (
         load_gup_weights_scales_shard_on_intermediate_mx(
-            inps,
-            block_expert,
-            dims,
+            inps=inps,
+            block_expert=block_expert,
+            dims=dims,
             prj_cfg=prj_cfg,
             skip_dma=kernel_cfg.skip_dma,
             name_prefix=name_prefix,
@@ -924,12 +980,12 @@ def compute_one_block_mx(
     )
 
     down_scale_sb, down_bias_sb = load_down_proj_weights_shard_on_intermediate_mx(
-        inps,
-        block_expert,
-        buffers.down_weight_qtz,
-        dims,
-        prj_cfg,
-        kernel_cfg.skip_dma,
+        inps=inps,
+        block_expert=block_expert,
+        dst_weight=buffers.down_weight_qtz,
+        dims=dims,
+        prj_cfg=prj_cfg,
+        skip_dma=kernel_cfg.skip_dma,
         gup_token_indices_on_p=gup_token_indices_on_p,
         gup_n_quadrants_needed=gup_n_quadrants_needed,
         name_prefix=name_prefix,
@@ -937,19 +993,25 @@ def compute_one_block_mx(
     )
     down_bias_broadcasted = None
     if down_bias_sb is not None:
-        down_bias_broadcasted = nl.ndarray((_pmax, dims.H), dtype=down_bias_sb.dtype, buffer=nl.sbuf)
-    flatten_free_dim = prj_cfg.n_total_I512_tile_lnc_sharded * dims.B * _q_width
+        down_bias_broadcasted = nl.ndarray((_P_MAX, dims.H), dtype=down_bias_sb.dtype, buffer=nl.sbuf)
+    flatten_free_dim = prj_cfg.n_total_I512_tile_lnc_sharded * dims.B * _Q_WIDTH
 
     if is_dynamic:
         token_indices_2D = load_token_indices_dynamic_block(
-            inps.token_position_to_id, block_idx, dims.B, dims.n_B128_tiles, skip_dma=kernel_cfg.skip_dma
+            token_position_to_id=inps.token_position_to_id,
+            block_idx=block_idx,
+            B=dims.B,
+            NUM_TILES=dims.n_B128_tiles,
+            skip_dma=kernel_cfg.skip_dma,
         )
     else:
-        token_indices_2D = load_token_indices(inps.token_position_to_id, block_idx, dims.B, dims.n_B128_tiles)
+        token_indices_2D = load_token_indices(
+            token_position_to_id=inps.token_position_to_id, block_idx=block_idx, B=dims.B, NUM_TILES=dims.n_B128_tiles
+        )
 
     kernel_assert(
-        token_indices_2D.shape == (_pmax, dims.n_B128_tiles),
-        f"Expect token_indices_2D to have shape ({_pmax}, {dims.n_B128_tiles}), got {token_indices_2D.shape}",
+        token_indices_2D.shape == (_P_MAX, dims.n_B128_tiles),
+        f"Expect token_indices_2D to have shape ({_P_MAX}, {dims.n_B128_tiles}), got {token_indices_2D.shape}",
     )
     if kernel_cfg.scaling_mode == ExpertAffinityScaleMode.PRE_SCALE:
         kernel_assert(False, "PRE_SCALE mode not implemented")
@@ -957,11 +1019,13 @@ def compute_one_block_mx(
     # ═══════════════════════════════════════════════════════════════════════════
     # Step 5: GATE PROJECTION - hidden @ gate_weight + bias
     # ═══════════════════════════════════════════════════════════════════════════
-    gup_weights_reshaped = gate_and_up_weights.reshape((_pmax, 2 * prj_cfg.n_H512_tile, dims.I_lnc_sharded))
-    gup_scales_reshaped = gate_and_up_scales.reshape((_pmax, 2 * prj_cfg.n_H512_tile, dims.I_lnc_sharded))
+    gup_weights_reshaped = gate_and_up_weights.reshape((_P_MAX, 2 * prj_cfg.n_H512_tile, dims.I_lnc_sharded))
+    gup_scales_reshaped = gate_and_up_scales.reshape((_P_MAX, 2 * prj_cfg.n_H512_tile, dims.I_lnc_sharded))
     gate_bias_view = None
     if gup_bias:
-        gup_bias_reshaped = gup_bias.reshape((_pmax, dims.num_shards * prj_cfg.n_total_I512_tile_lnc_sharded, _q_width))
+        gup_bias_reshaped = gup_bias.reshape(
+            (_P_MAX, dims.num_shards * prj_cfg.n_total_I512_tile_lnc_sharded, _Q_WIDTH)
+        )
 
         # Slice bias without tensor_copy
         gate_bias_view = gup_bias_reshaped.slice(dim=1, start=0, end=prj_cfg.n_total_I512_tile_lnc_sharded)
@@ -975,13 +1039,13 @@ def compute_one_block_mx(
         cfg=prj_cfg,
     )
 
-    gate_proj_out_sb = gate_proj_out_sb.reshape((_pmax, flatten_free_dim))
+    gate_proj_out_sb = gate_proj_out_sb.reshape((_P_MAX, flatten_free_dim))
 
     # Apply optional clamping to gate projection output
     apply_clamp(
-        gate_proj_out_sb[0:_pmax, 0:flatten_free_dim],
-        kernel_cfg.gate_clamp_upper_limit,
-        kernel_cfg.gate_clamp_lower_limit,
+        tensor=gate_proj_out_sb[0:_P_MAX, 0:flatten_free_dim],
+        upper_limit=kernel_cfg.gate_clamp_upper_limit,
+        lower_limit=kernel_cfg.gate_clamp_lower_limit,
     )
 
     # ═══════════════════════════════════════════════════════════════════════════
@@ -1003,23 +1067,22 @@ def compute_one_block_mx(
         cfg=prj_cfg,
     )
 
-    up_proj_out_sb = up_proj_out_sb.reshape((_pmax, flatten_free_dim))
-    # clipping up
+    up_proj_out_sb = up_proj_out_sb.reshape((_P_MAX, flatten_free_dim))
     apply_clamp(
-        up_proj_out_sb[0:_pmax, 0:flatten_free_dim],
-        kernel_cfg.up_clamp_upper_limit,
-        kernel_cfg.up_clamp_lower_limit,
+        tensor=up_proj_out_sb[0:_P_MAX, 0:flatten_free_dim],
+        upper_limit=kernel_cfg.up_clamp_upper_limit,
+        lower_limit=kernel_cfg.up_clamp_lower_limit,
     )
     if next_block_idx is not None and not is_dynamic:
         """
         LOAD, TRANSPOSE HIDDEN STATES (static loops only)
-        FIXME: We should re-enable pre-load for dynamic loops as well once this ticket is resolved: NKI-1582
+        FIXME: Re-enable pre-load for dynamic loops as well once the compiler's while-loop handling is fixed.
         """
         if USE_DMA_TRANSPOSE:
             load_hidden_states_mx(
-                inps,
-                dims,
-                kernel_cfg.skip_dma,
+                inps=inps,
+                dims=dims,
+                skip_dma=kernel_cfg.skip_dma,
                 block_idx=next_block_idx,
                 block_hidden_states_T=buffers.block_hidden_states_T,
                 use_dma_transpose=True,
@@ -1029,9 +1092,9 @@ def compute_one_block_mx(
                 stream_shuffle_broadcast(src=down_bias_sb, dst=down_bias_broadcasted)
         else:
             load_hidden_states_mx(
-                inps,
-                dims,
-                kernel_cfg.skip_dma,
+                inps=inps,
+                dims=dims,
+                skip_dma=kernel_cfg.skip_dma,
                 token_4_H_indices_on_p=buffers.token_4_H_indices_on_p,
                 block_hidden_states=buffers.block_hidden_states,
                 use_dma_transpose=False,
@@ -1039,19 +1102,26 @@ def compute_one_block_mx(
             # TODO: Consider using PE broadcast instead of stream_shuffle_broadcast for better performance
             if down_bias_sb is not None:
                 stream_shuffle_broadcast(src=down_bias_sb, dst=down_bias_broadcasted)
-            sbuf_layout_adapter(buffers.block_hidden_states, buffers.block_hidden_states_T, dims)
+            sbuf_layout_adapter(src=buffers.block_hidden_states, dst=buffers.block_hidden_states_T, dims=dims)
 
-        buffers.hidden_qtz_sb = buffers.hidden_qtz_sb.reshape((_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32))
-        buffers.hidden_scale_sb = buffers.hidden_scale_sb.reshape((_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32))
+        buffers.hidden_qtz_sb = buffers.hidden_qtz_sb.reshape(
+            (_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE)
+        )
+        buffers.hidden_scale_sb = buffers.hidden_scale_sb.reshape(
+            (_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE)
+        )
 
     else:
         # TODO: Consider using PE broadcast instead of stream_shuffle_broadcast for better performance
         if down_bias_sb is not None:
             stream_shuffle_broadcast(src=down_bias_sb, dst=down_bias_broadcasted)
-        buffers.hidden_qtz_sb = buffers.hidden_qtz_sb.reshape((_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32))
-        buffers.hidden_scale_sb = buffers.hidden_scale_sb.reshape((_pmax, prj_cfg.n_H512_tile, dims.B // 32, 32))
+        buffers.hidden_qtz_sb = buffers.hidden_qtz_sb.reshape(
+            (_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE)
+        )
+        buffers.hidden_scale_sb = buffers.hidden_scale_sb.reshape(
+            (_P_MAX, prj_cfg.n_H512_tile, dims.B // SBUF_QUADRANT_SIZE, SBUF_QUADRANT_SIZE)
+        )
 
-    # activation
     """
     when activation function is silu,
     intermediate = silu(gate_proj) * up_proj
@@ -1062,24 +1132,23 @@ def compute_one_block_mx(
     (ie the framework should give the kernel up_bias + 1 instead of just bias)
     """
     nisa.activation(
-        dst=gate_proj_out_sb[0:_pmax, 0:flatten_free_dim],
+        dst=gate_proj_out_sb[0:_P_MAX, 0:flatten_free_dim],
         op=get_nl_act_fn_from_type(kernel_cfg.activation_function),
-        data=gate_proj_out_sb[0:_pmax, 0:flatten_free_dim],
+        data=gate_proj_out_sb[0:_P_MAX, 0:flatten_free_dim],
         scale=1.0,
         bias=inps.activation_bias,
     )
 
-    # intermediate state
-    intermediate_state_sb = nl.ndarray((_pmax, flatten_free_dim), dtype=nl.bfloat16, buffer=nl.sbuf)
+    intermediate_state_sb = nl.ndarray((_P_MAX, flatten_free_dim), dtype=nl.bfloat16, buffer=nl.sbuf)
 
     nisa.tensor_tensor(
-        intermediate_state_sb[:_pmax, :flatten_free_dim],
-        gate_proj_out_sb[:_pmax, :flatten_free_dim],
-        up_proj_out_sb[:_pmax, :flatten_free_dim],
+        intermediate_state_sb[:_P_MAX, :flatten_free_dim],
+        gate_proj_out_sb[:_P_MAX, :flatten_free_dim],
+        up_proj_out_sb[:_P_MAX, :flatten_free_dim],
         op=nl.multiply,
     )
     intermediate_state_sb = intermediate_state_sb.reshape(
-        (_pmax, prj_cfg.n_total_I512_tile_lnc_sharded, dims.B, _q_width)
+        (_P_MAX, prj_cfg.n_total_I512_tile_lnc_sharded, dims.B, _Q_WIDTH)
     )
 
     """
@@ -1096,25 +1165,39 @@ def compute_one_block_mx(
 
     if kernel_cfg.scaling_mode == ExpertAffinityScaleMode.POST_SCALE:
         expert_affinity = calculate_expert_affinities(
-            inps.expert_affinities_masked,
-            token_indices,
-            block_expert,
-            dims.E,
-            dims.n_B128_tiles,
-            nl.float32,
-            kernel_cfg.skip_dma,
+            expert_affinities_masked=inps.expert_affinities_masked,
+            token_indices=token_indices,
+            block_expert=block_expert,
+            E=dims.E,
+            NUM_TILES=dims.n_B128_tiles,
+            dtype=nl.float32,
+            skip_dma=kernel_cfg.skip_dma,
         )
     if kernel_cfg.is_tensor_update_accumulating:
         block_old = load_old_block(
-            outs.output, token_indices, dims.n_B128_tiles, kernel_cfg.compute_dtype, kernel_cfg.skip_dma
+            output=outs.output,
+            token_indices=token_indices,
+            NUM_TILES=dims.n_B128_tiles,
+            dtype=kernel_cfg.compute_dtype,
+            skip_dma=kernel_cfg.skip_dma,
         )
     else:
         block_old = None
     block_new_lnc_recv_sbuf_lst = accumulation_after_down_proj(
-        block_new, block_old, expert_affinity, dims, kernel_cfg, shard_id
+        block_new_lst=block_new,
+        block_old=block_old,
+        expert_affinity=expert_affinity,
+        dims=dims,
+        cfg=kernel_cfg,
+        shard_id=shard_id,
     )
     store_block_output_shard_over_block_size(
-        outs.output, block_new_lnc_recv_sbuf_lst, token_indices, dims, shard_id, kernel_cfg.skip_dma
+        output=outs.output,
+        block_new=block_new_lnc_recv_sbuf_lst,
+        token_indices=token_indices,
+        dims=dims,
+        shard_id=shard_id,
+        skip_dma=kernel_cfg.skip_dma,
     )
 
 
@@ -1173,7 +1256,7 @@ def load_gup_weights_scales_shard_on_intermediate_mx(
         return gup_weights_qtz_sb, gup_scales_sb, gup_bias_sb
     """
     gup_weights_qtz_sb = nl.ndarray(
-        (_pmax, 2, prj_cfg.n_H512_tile, dims.I_lnc_sharded), dtype=inps.gate_up_proj_weight.dtype, buffer=nl.sbuf
+        (_P_MAX, 2, prj_cfg.n_H512_tile, dims.I_lnc_sharded), dtype=inps.gate_up_proj_weight.dtype, buffer=nl.sbuf
     )
     # gate_up_proj_weight shape: (E, 128, 2, n_H512_tile, I)
     # We want to load expert[block_expert] -> shape (128, 2, n_H512_tile, I)
@@ -1212,21 +1295,21 @@ def load_gup_weights_scales_shard_on_intermediate_mx(
         I_shard = prj_cfg.I // 2  # I_lnc_sharded
         n_blocks = I_shard // SCALE_BLOCK  # I % 1024 == 0 -> I//2 multiple of 128
         n_block_offset = (I_shard * dims.shard_id) // SCALE_BLOCK
-        full_n_blocks = scale_shape[4]  # ceil(full I / 128)
+        full_n_blocks_I = scale_shape[4]  # ceil(full I / 128)
         n_quadrants = gup_n_quadrants_needed  # 128 // 32 = 4, one block-row per quadrant
 
         # Stage 1: DMA compact scales with partition broadcast only (4 rows per quadrant).
         compact_scales_sb = nl.ndarray(
-            (_pmax, 2, prj_cfg.n_H512_tile, n_blocks),
+            (_P_MAX, 2, prj_cfg.n_H512_tile, n_blocks),
             dtype=nl.uint8,
             buffer=nl.sbuf,
             name=f"{name_prefix}gup_scales_compact",
         )
         # gate_up_proj_scale[e] is contiguous over (4 block-rows, 2 gate/up,
-        # n_H512_tile, full_n_blocks); compute element strides for each axis.
-        blkrow_stride = scale_shape[2] * scale_shape[3] * full_n_blocks  # 2 * n_H512 * full_n_blocks
-        gu_stride = scale_shape[3] * full_n_blocks  # n_H512 * full_n_blocks
-        h512_stride = full_n_blocks
+        # n_H512_tile, full_n_blocks_I); compute element strides for each axis.
+        block_row_stride = scale_shape[2] * scale_shape[3] * full_n_blocks_I  # 2 * n_H512 * full_n_blocks_I
+        gate_up_stride = scale_shape[3] * full_n_blocks_I  # n_H512 * full_n_blocks_I
+        h512_stride = full_n_blocks_I
         for quad_idx in nl.affine_range(n_quadrants):
             nisa.dma_copy(
                 dst=compact_scales_sb[
@@ -1235,11 +1318,11 @@ def load_gup_weights_scales_shard_on_intermediate_mx(
                 src=inps.gate_up_proj_scale.ap(
                     pattern=[
                         [0, SCALE_P_PER_QUAD],  # partition broadcast: 1 source byte -> 4 rows
-                        [gu_stride, 2],  # gate/up
+                        [gate_up_stride, 2],  # gate/up
                         [h512_stride, prj_cfg.n_H512_tile],  # H512 tile (load sharded count)
                         [1, n_blocks],  # N block walk
                     ],
-                    offset=quad_idx * blkrow_stride + n_block_offset,
+                    offset=quad_idx * block_row_stride + n_block_offset,
                     scalar_offset=block_expert,
                     indirect_dim=0,
                 ),
@@ -1249,7 +1332,7 @@ def load_gup_weights_scales_shard_on_intermediate_mx(
 
         # Stage 2: vector-engine broadcast each block scale 128x along N into gup_scales_sb.
         src_view = compact_scales_sb.expand_dim(dim=4).broadcast(dim=4, size=SCALE_BLOCK)
-        dst_view = inps.gup_scales_sb[:_pmax, :2, : prj_cfg.n_H512_tile, :I_shard].reshape_dim(
+        dst_view = inps.gup_scales_sb[:_P_MAX, :2, : prj_cfg.n_H512_tile, :I_shard].reshape_dim(
             dim=3, shape=(n_blocks, SCALE_BLOCK)
         )
         nisa.tensor_copy(dst=dst_view, src=src_view)
@@ -1284,19 +1367,19 @@ def load_gup_weights_scales_shard_on_intermediate_mx(
         nisa.dma_copy(
             src=gup_scale_view.ap(
                 pattern=[
-                    [stride_dim0, _pmax],  # stride for dim 0 (uses full n_H512_tile)
+                    [stride_dim0, _P_MAX],  # stride for dim 0 (uses full n_H512_tile)
                     [full_n_H512_tile_scale * prj_cfg.I, 2],  # stride for gate/up dim (uses full n_H512_tile)
                     [prj_cfg.I, prj_cfg.n_H512_tile],  # stride for H512 tile (only load sharded count)
                     [1, prj_cfg.I // 2],  # stride for I dim
                 ],
                 offset=(prj_cfg.I // 2) * dims.shard_id,
                 vector_offset=token_indices_on_p.ap(
-                    [[1, _pmax], [1, 1]],
+                    [[1, _P_MAX], [1, 1]],
                     offset=0,
                 ),
                 indirect_dim=0,
             ),
-            dst=inps.gup_scales_sb[:_pmax, :2, : prj_cfg.n_H512_tile, : prj_cfg.I // 2],
+            dst=inps.gup_scales_sb[:_P_MAX, :2, : prj_cfg.n_H512_tile, : prj_cfg.I // 2],
             oob_mode=nisa.oob_mode.skip,
         )
 
@@ -1308,18 +1391,18 @@ def load_gup_weights_scales_shard_on_intermediate_mx(
     gup_bias_sb = None
     if inps.gate_and_up_proj_bias:
         gup_bias_sb = nl.ndarray(
-            (_pmax, 2, prj_cfg.n_I512_tile_lnc_sharded, _q_width),
+            (_P_MAX, 2, prj_cfg.n_I512_tile_lnc_sharded, _Q_WIDTH),
             dtype=inps.gate_and_up_proj_bias.dtype,
             buffer=nl.sbuf,
         )
 
-        if dims.I < _pmax * _q_width:  # when I<512, gate/up bias HBM is not padded so pad it here
+        if dims.I < _P_MAX * _Q_WIDTH:  # when I<512, gate/up bias HBM is not padded so pad it here
             nisa.memset(dst=gup_bias_sb[:, :, 0, :], value=0.0)
-            # gate_and_up_proj_bias shape: (E, I_par_dim, 2, n_total_I512_tile, _q_width) where I_par_dim = I//4
+            # gate_and_up_proj_bias shape: (E, I_par_dim, 2, n_total_I512_tile, _Q_WIDTH) where I_par_dim = I//4
             I_par_dim = dims.I // 4
-            bias_stride_dim0 = 2 * prj_cfg.n_total_I512_tile * _q_width  # stride for I_par_dim
-            bias_stride_dim1 = prj_cfg.n_total_I512_tile * _q_width  # stride for gate/up (2)
-            bias_stride_dim2 = _q_width  # stride for n_total_I512_tile
+            bias_stride_dim0 = 2 * prj_cfg.n_total_I512_tile * _Q_WIDTH  # stride for I_par_dim
+            bias_stride_dim1 = prj_cfg.n_total_I512_tile * _Q_WIDTH  # stride for gate/up (2)
+            bias_stride_dim2 = _Q_WIDTH  # stride for n_total_I512_tile
             static_offset = prj_cfg.n_I512_tile_lnc_sharded * bias_stride_dim2 * dims.shard_id
             nisa.dma_copy(
                 dst=gup_bias_sb[:I_par_dim, :, :, :],
@@ -1328,7 +1411,7 @@ def load_gup_weights_scales_shard_on_intermediate_mx(
                         [bias_stride_dim0, I_par_dim],
                         [bias_stride_dim1, 2],
                         [bias_stride_dim2, prj_cfg.n_I512_tile_lnc_sharded],
-                        [1, _q_width],
+                        [1, _Q_WIDTH],
                     ],
                     offset=static_offset,
                     scalar_offset=block_expert,
@@ -1338,18 +1421,18 @@ def load_gup_weights_scales_shard_on_intermediate_mx(
                 dge_mode=nisa.dge_mode.hwdge,
             )
         else:
-            # gate_and_up_proj_bias shape: (E, _pmax, 2, n_total_I512_tile, _q_width)
-            bias_stride_dim1 = 2 * prj_cfg.n_total_I512_tile * _q_width
-            bias_stride_dim2 = prj_cfg.n_total_I512_tile * _q_width
-            static_offset = _q_width * prj_cfg.n_I512_tile_lnc_sharded * dims.shard_id
+            # gate_and_up_proj_bias shape: (E, _P_MAX, 2, n_total_I512_tile, _Q_WIDTH)
+            bias_stride_dim1 = 2 * prj_cfg.n_total_I512_tile * _Q_WIDTH
+            bias_stride_dim2 = prj_cfg.n_total_I512_tile * _Q_WIDTH
+            static_offset = _Q_WIDTH * prj_cfg.n_I512_tile_lnc_sharded * dims.shard_id
             nisa.dma_copy(
                 dst=gup_bias_sb,
                 src=inps.gate_and_up_proj_bias.ap(
                     pattern=[
-                        [bias_stride_dim1, _pmax],
+                        [bias_stride_dim1, _P_MAX],
                         [bias_stride_dim2, 2],
-                        [_q_width, prj_cfg.n_I512_tile_lnc_sharded],
-                        [1, _q_width],
+                        [_Q_WIDTH, prj_cfg.n_I512_tile_lnc_sharded],
+                        [1, _Q_WIDTH],
                     ],
                     offset=static_offset,
                     scalar_offset=block_expert,
@@ -1447,10 +1530,10 @@ def load_down_proj_weights_shard_on_intermediate_mx(
 
     # Alloc and load weight scale, which needs zero padding in sbuf
     down_scale_sb = nl.ndarray(
-        (_pmax, prj_cfg.n_I512_tile_lnc_sharded, prj_cfg.H), dtype=inps.down_proj_scale.dtype, buffer=nl.sbuf
+        (_P_MAX, prj_cfg.n_I512_tile_lnc_sharded, prj_cfg.H), dtype=inps.down_proj_scale.dtype, buffer=nl.sbuf
     )  # original nl.uint8
     # Memset weight scale if input weight scale HBM does not pad on par dim
-    if dims.p_I != _pmax:
+    if dims.p_I != _P_MAX:
         nisa.memset(dst=down_scale_sb[:, prj_cfg.n_I512_tile_lnc_sharded - 1, :], value=0)
     kernel_assert(
         down_scale_sb.shape == (128, prj_cfg.n_I512_tile_lnc_sharded, prj_cfg.H), f"Got {down_scale_sb.shape}"
@@ -1466,21 +1549,21 @@ def load_down_proj_weights_shard_on_intermediate_mx(
         SCALE_P_PER_QUAD = 4  # scale rows materialized per SBUF quadrant
         n_blocks_H = prj_cfg.H // SCALE_BLOCK  # H % 512 == 0 -> multiple of 128
         full_n_blocks_H = scale_shape[3]  # ceil(full H / 128)
-        n_quadrants = _pmax // SBUF_QUADRANT_SIZE  # 4; p_I == 128 on shard-on-I path
+        n_quadrants = _P_MAX // SBUF_QUADRANT_SIZE  # 4; p_I == 128 on shard-on-I path
         kernel_assert(
-            dims.p_I == _pmax,
-            f"block-128 down scales require p_I == {_pmax} (I_TP multiple of 1024), got {dims.p_I}",
+            dims.p_I == _P_MAX,
+            f"block-128 down scales require p_I == {_P_MAX} (I_TP multiple of 1024), got {dims.p_I}",
         )
 
         # Stage 1: DMA compact scales with partition broadcast only (4 rows per quadrant).
         compact_scales_sb = nl.ndarray(
-            (_pmax, prj_cfg.n_I512_tile_lnc_sharded, n_blocks_H),
+            (_P_MAX, prj_cfg.n_I512_tile_lnc_sharded, n_blocks_H),
             dtype=nl.uint8,
             buffer=nl.sbuf,
             name=f"{name_prefix}down_scales_compact",
         )
         # down_proj_scale[e] strides over (4, n_total_I512_tile, full_n_blocks_H).
-        blkrow_stride = scale_shape[2] * full_n_blocks_H
+        block_row_stride = scale_shape[2] * full_n_blocks_H
         tile_stride = full_n_blocks_H
         tile_offset = prj_cfg.n_I512_tile_lnc_sharded * full_n_blocks_H * dims.shard_id
         for quad_idx in nl.affine_range(n_quadrants):
@@ -1496,7 +1579,7 @@ def load_down_proj_weights_shard_on_intermediate_mx(
                         [tile_stride, prj_cfg.n_I512_tile_lnc_sharded],  # I512 tile (sharded count)
                         [1, n_blocks_H],  # N block walk over H
                     ],
-                    offset=quad_idx * blkrow_stride + tile_offset,
+                    offset=quad_idx * block_row_stride + tile_offset,
                     scalar_offset=block_expert,
                     indirect_dim=0,
                 ),
@@ -1506,7 +1589,7 @@ def load_down_proj_weights_shard_on_intermediate_mx(
 
         # Stage 2: vector-engine broadcast each block scale 128x along H into down_scale_sb.
         src_view = compact_scales_sb.expand_dim(dim=3).broadcast(dim=3, size=SCALE_BLOCK)
-        dst_view = down_scale_sb[:_pmax, : prj_cfg.n_I512_tile_lnc_sharded, : prj_cfg.H].reshape_dim(
+        dst_view = down_scale_sb[:_P_MAX, : prj_cfg.n_I512_tile_lnc_sharded, : prj_cfg.H].reshape_dim(
             dim=2, shape=(n_blocks_H, SCALE_BLOCK)
         )
         nisa.tensor_copy(dst=dst_view, src=src_view)
@@ -1525,7 +1608,7 @@ def load_down_proj_weights_shard_on_intermediate_mx(
         """
 
         down_n_quadrants_needed, n_remaining_partition = divmod(dims.p_I, SBUF_QUADRANT_SIZE)
-        n_remaining_partition = n_remaining_partition // _q_height
+        n_remaining_partition = n_remaining_partition // _Q_HEIGHT
 
         # Reuse gup token indices if quadrants match, otherwise regenerate
         if gup_n_quadrants_needed is not None and gup_n_quadrants_needed == down_n_quadrants_needed:
@@ -1546,10 +1629,10 @@ def load_down_proj_weights_shard_on_intermediate_mx(
         # Use AP for dst to match src pattern and avoid issues with dynamic blocks
         nisa.dma_copy(
             src=down_scale_view.ap(
-                pattern=[[down_scale_stride_dim0, _pmax], [dims.H, prj_cfg.n_I512_tile_lnc_sharded], [1, prj_cfg.H]],
+                pattern=[[down_scale_stride_dim0, _P_MAX], [dims.H, prj_cfg.n_I512_tile_lnc_sharded], [1, prj_cfg.H]],
                 offset=static_offset,
                 vector_offset=token_indices_on_p.ap(
-                    [[1, _pmax], [1, 1]],
+                    [[1, _P_MAX], [1, 1]],
                     offset=0,
                 ),
                 indirect_dim=0,
@@ -1575,51 +1658,78 @@ def load_down_proj_weights_shard_on_intermediate_mx(
     return down_scale_sb, down_bias_sb
 
 
-def accumulation_after_down_proj(block_new_lst, block_old, expert_affinity, dims, cfg, shard_id):
-    N_B_TILES_OFFSET = dims.n_B128_tiles_sharded * shard_id
+def accumulation_after_down_proj(
+    block_new_lst: nl.NkiTensor,
+    block_old: list[nl.NkiTensor] | None,
+    expert_affinity: list[nl.NkiTensor] | None,
+    dims: BWMMMXDimensionSizes,
+    cfg: BWMMMXConfigs,
+    shard_id: int,
+):
+    """Combine down projection output across the two shards and apply expert affinity and the previous block output.
+
+    Each shard sends the tiles it does not own to the other rank with nisa.sendrecv and adds the received tiles
+    to its own tiles. It then optionally scales by expert affinity and adds the previous block output.
+
+    Args:
+        block_new_lst (nl.NkiTensor): Down projection output in SBUF. Indexed as [_P_MAX, tile, H] with tile covering all dims.n_B128_tiles tiles.
+        block_old (list[nl.NkiTensor] | None): Previous output tiles, each indexed as [_P_MAX, 0, H]. If None, nothing is added.
+        expert_affinity (list[nl.NkiTensor] | None): Per tile expert affinities, each indexed as [_P_MAX, 0]. If None, no scaling is applied.
+        dims (BWMMMXDimensionSizes): Dimension sizes. Uses n_B128_tiles_sharded and H.
+        cfg (BWMMMXConfigs): Kernel configuration. Uses io_dtype for the output tiles.
+        shard_id (int): Index of this shard, either 0 or 1. The other rank is 1 - shard_id.
+
+    Returns:
+        list[nl.NkiTensor]: dims.n_B128_tiles_sharded SBUF tensors of shape (_P_MAX, 1, H) with dtype cfg.io_dtype.
+        Tile i holds the sum of this shard's tile and the received tile, then block_old and expert_affinity are applied at tile index i + dims.n_B128_tiles_sharded * shard_id.
+
+    Notes:
+        Assumes exactly two shards, as the peer rank is computed as 1 - shard_id.
+    """
+    n_b_tiles_offset = dims.n_B128_tiles_sharded * shard_id
     block_new_lnc_recv_sbuf_lst = []
     for b_tile_idx in range(dims.n_B128_tiles_sharded):
-        block_new_lnc_recv_sbuf_lst.append(nl.ndarray((_pmax, 1, dims.H), dtype=cfg.io_dtype, buffer=nl.sbuf))
+        block_new_lnc_recv_sbuf_lst.append(nl.ndarray((_P_MAX, 1, dims.H), dtype=cfg.io_dtype, buffer=nl.sbuf))
     for b_shard_tile_idx in range(dims.n_B128_tiles_sharded):
         nisa.sendrecv(
-            src=block_new_lst[0:_pmax, b_shard_tile_idx + dims.n_B128_tiles_sharded * (1 - shard_id), 0 : dims.H],
-            dst=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_pmax, 0, 0 : dims.H],
+            src=block_new_lst[0:_P_MAX, b_shard_tile_idx + dims.n_B128_tiles_sharded * (1 - shard_id), 0 : dims.H],
+            dst=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_P_MAX, 0, 0 : dims.H],
             send_to_rank=(1 - shard_id),
             recv_from_rank=(1 - shard_id),
             pipe_id=0,
         )
 
         nisa.tensor_tensor(
-            data1=block_new_lst[0:_pmax, b_shard_tile_idx + N_B_TILES_OFFSET, 0 : dims.H],
-            data2=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_pmax, 0, 0 : dims.H],
+            data1=block_new_lst[0:_P_MAX, b_shard_tile_idx + n_b_tiles_offset, 0 : dims.H],
+            data2=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_P_MAX, 0, 0 : dims.H],
             op=nl.add,
-            dst=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_pmax, 0, 0 : dims.H],
+            dst=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_P_MAX, 0, 0 : dims.H],
         )
 
     for b_shard_tile_idx in range(dims.n_B128_tiles_sharded):
         if block_old != None:
             if expert_affinity != None:
                 nisa.scalar_tensor_tensor(
-                    data=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_pmax, 0, 0 : dims.H],
+                    data=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_P_MAX, 0, 0 : dims.H],
                     op0=nl.multiply,
-                    operand0=expert_affinity[b_shard_tile_idx + N_B_TILES_OFFSET][0:_pmax, 0],
+                    operand0=expert_affinity[b_shard_tile_idx + n_b_tiles_offset][0:_P_MAX, 0],
                     op1=nl.add,
-                    operand1=block_old[b_shard_tile_idx + N_B_TILES_OFFSET][0:_pmax, 0, 0 : dims.H],
-                    dst=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_pmax, 0, 0 : dims.H],
+                    operand1=block_old[b_shard_tile_idx + n_b_tiles_offset][0:_P_MAX, 0, 0 : dims.H],
+                    dst=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_P_MAX, 0, 0 : dims.H],
                 )
             else:
                 nisa.tensor_tensor(
-                    data1=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_pmax, 0, 0 : dims.H],
-                    data2=block_old[b_shard_tile_idx + N_B_TILES_OFFSET][0:_pmax, 0, 0 : dims.H],
+                    data1=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_P_MAX, 0, 0 : dims.H],
+                    data2=block_old[b_shard_tile_idx + n_b_tiles_offset][0:_P_MAX, 0, 0 : dims.H],
                     op=nl.add,
-                    dst=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_pmax, 0, 0 : dims.H],
+                    dst=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_P_MAX, 0, 0 : dims.H],
                 )
         else:
             if expert_affinity != None:
                 nisa.tensor_scalar(
-                    dst=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_pmax, 0, 0 : dims.H],
-                    data=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_pmax, 0, 0 : dims.H],
-                    operand0=expert_affinity[b_shard_tile_idx + N_B_TILES_OFFSET][0:_pmax, 0],
+                    dst=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_P_MAX, 0, 0 : dims.H],
+                    data=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:_P_MAX, 0, 0 : dims.H],
+                    operand0=expert_affinity[b_shard_tile_idx + n_b_tiles_offset][0:_P_MAX, 0],
                     op0=nl.multiply,
                 )
             else:
@@ -1629,7 +1739,13 @@ def accumulation_after_down_proj(block_new_lst, block_old, expert_affinity, dims
 
 
 def load_old_block(
-    output, token_indices, NUM_TILES, dtype, skip_dma: SkipMode = SkipMode(), shard_id=None, token_indices_offset=0
+    output: nl.NkiTensor,
+    token_indices: nl.NkiTensor,
+    NUM_TILES: int,
+    dtype: nl.DType,
+    skip_dma: SkipMode = SkipMode(),
+    shard_id: int | None = None,
+    token_indices_offset: int = 0,
 ):
     """Loads the partially computed output hidden states for the current block's token indices.
 
@@ -1643,39 +1759,34 @@ def load_old_block(
         token_indices_offset: Offset for token indices.
 
     Returns:
-        block_old_lst: List of tensors, each of shape (_pmax, H).
+        block_old_lst: List of tensors, each of shape (_P_MAX, H).
     """
     H = output.shape[-1]
 
     block_old_lst = []
     for tile_idx in range(NUM_TILES):
-        block_old_lst.append(nl.ndarray((_pmax, 1, H), dtype=dtype, buffer=nl.sbuf))
+        block_old_lst.append(nl.ndarray((_P_MAX, 1, H), dtype=dtype, buffer=nl.sbuf))
     for tile_idx in range(NUM_TILES):
         if skip_dma.skip_token:
-            nisa.memset(value=0, dst=block_old_lst[tile_idx][0:_pmax, :, 0:H])
+            nisa.memset(value=0, dst=block_old_lst[tile_idx][0:_P_MAX, :, 0:H])
 
-        block_token_mapping = nl.ndarray((_pmax, 1), dtype=token_indices.dtype, buffer=nl.sbuf)
+        block_token_mapping = nl.ndarray((_P_MAX, 1), dtype=token_indices.dtype, buffer=nl.sbuf)
         nisa.tensor_copy(
             dst=block_token_mapping,
-            src=token_indices[0:_pmax, token_indices_offset + tile_idx : token_indices_offset + tile_idx + 1],
+            src=token_indices[0:_P_MAX, token_indices_offset + tile_idx : token_indices_offset + tile_idx + 1],
         )
 
         if shard_id != None:
             """
             output shape: (num_shards, num_tokens, H)
-            Pattern: [[H, _pmax], [1, H]]
-            - First dimension (indirect): _pmax iterations with stride H (row stride)
-            - Second dimension: H iterations with stride 1 (within row)
             Offset: shard_id * num_tokens * H (to access the correct shard)
-            vector_offset: block_token_mapping (shape _pmax, 1)
-            indirect_dim: 0 (we're indirecting on the first dimension of the pattern)
             """
             num_tokens = output.shape[1]
 
             nisa.dma_copy(
-                dst=block_old_lst[tile_idx][0:_pmax, 0, 0:H],
+                dst=block_old_lst[tile_idx][0:_P_MAX, 0, 0:H],
                 src=output.ap(
-                    pattern=[[H, _pmax], [1, H]],
+                    pattern=[[H, _P_MAX], [1, H]],
                     offset=shard_id * num_tokens * H,
                     vector_offset=block_token_mapping,
                     indirect_dim=0,
@@ -1683,18 +1794,10 @@ def load_old_block(
                 oob_mode=nisa.oob_mode.skip if skip_dma.skip_token else nisa.oob_mode.error,
             )
         else:
-            """
-            output shape: (num_tokens, H)
-            Pattern: [[H, _pmax], [1, H]]
-            Offset: 0
-            vector_offset: block_token_mapping
-            indirect_dim: 0
-            """
-
             nisa.dma_copy(
-                dst=block_old_lst[tile_idx].reshape((_pmax, H))[0:_pmax, 0:H],
+                dst=block_old_lst[tile_idx].reshape((_P_MAX, H))[0:_P_MAX, 0:H],
                 src=output.ap(
-                    pattern=[[H, _pmax], [1, H]], offset=0, vector_offset=block_token_mapping, indirect_dim=0
+                    pattern=[[H, _P_MAX], [1, H]], offset=0, vector_offset=block_token_mapping, indirect_dim=0
                 ),
                 oob_mode=nisa.oob_mode.skip if skip_dma.skip_token else nisa.oob_mode.error,
             )
@@ -1703,13 +1806,13 @@ def load_old_block(
 
 
 def store_block_output_shard_over_block_size(
-    output,
-    block_new,
-    token_indices,
+    output: nl.NkiTensor,
+    block_new: list[nl.NkiTensor],
+    token_indices: nl.NkiTensor,
     dims: BWMMMXDimensionSizes,
-    shard_id,
+    shard_id: int,
     skip_dma: SkipMode = SkipMode(),
-    token_indices_offset=0,
+    token_indices_offset: int = 0,
 ):
     """
     Store the computed block output in the output tensor.
@@ -1730,17 +1833,17 @@ def store_block_output_shard_over_block_size(
     Returns:
         None: Stores results to output tensor in-place.
     """
-    N_B_TILES_OFFSET = dims.n_B128_tiles_sharded * shard_id
+    n_b_tiles_offset = dims.n_B128_tiles_sharded * shard_id
 
     for b_shard_tile_idx in range(dims.n_B128_tiles_sharded):
-        token_mapping = nl.ndarray((_pmax, 1), dtype=token_indices.dtype, buffer=nl.sbuf)
+        token_mapping = nl.ndarray((_P_MAX, 1), dtype=token_indices.dtype, buffer=nl.sbuf)
         nisa.tensor_copy(
             dst=token_mapping,
             src=token_indices[
-                0:_pmax,
-                token_indices_offset + b_shard_tile_idx + N_B_TILES_OFFSET : token_indices_offset
+                0:_P_MAX,
+                token_indices_offset + b_shard_tile_idx + n_b_tiles_offset : token_indices_offset
                 + b_shard_tile_idx
-                + N_B_TILES_OFFSET
+                + n_b_tiles_offset
                 + 1,
             ],
         )
@@ -1754,14 +1857,14 @@ def store_block_output_shard_over_block_size(
         nisa.dma_copy(
             dst=output.ap(
                 pattern=[
-                    [dims.H, _pmax],
+                    [dims.H, _P_MAX],
                     [1, dims.H],
                 ],
                 offset=shard_offset,
                 vector_offset=token_mapping,
                 indirect_dim=0,
             ),
-            src=block_new[b_shard_tile_idx].reshape((_pmax, dims.H))[0:_pmax, 0 : dims.H],
+            src=block_new[b_shard_tile_idx].reshape((_P_MAX, dims.H))[0:_P_MAX, 0 : dims.H],
             oob_mode=nisa.oob_mode.skip if skip_dma.skip_token else nisa.oob_mode.error,
         )
 
@@ -1771,7 +1874,7 @@ def gate_up_projection_mx_tp_shard_I(
     hidden_scale_sb: nl.NkiTensor,
     weight_qtz: nl.NkiTensor,
     weight_scale: nl.NkiTensor,
-    bias_sb: Optional[nl.NkiTensor],
+    bias_sb: nl.NkiTensor | None,
     cfg: ProjConfig,
 ) -> nl.NkiTensor:
     """
@@ -1780,38 +1883,54 @@ def gate_up_projection_mx_tp_shard_I(
         hidden (moving) [H, BxS] @ weight (stationary) [H, I] → [I, BxS].
 
     Further, the output will be in SBUF with swizzle layout for subsequent quantization, thus the output layout will
-    be: [sb_p, I // sb_p // _q_width, BxS, _q_width].
+    be: [sb_p, I // sb_p // _Q_WIDTH, BxS, _Q_WIDTH].
 
-    NOTE: In the shapes below, H has a tile size of 512 because it's the contraction size of mx_matmul (_pmax * _q_width).
+    NOTE: In the shapes below, H has a tile size of 512 because it's the contraction size of mx_matmul (_P_MAX * _Q_WIDTH).
 
-    :param hidden_qtz_sb: mxfp8_x4[_pmax, n_H512_tile, BxS] @ SB. Dim H is shuffled on _pmax.
-    :param hidden_scale_sb: uint8[_pmax, n_H512_tile, BxS] @ SB. Dim H is shuffled on _pmax. NOTE: pdim has holes
+    :param hidden_qtz_sb: mxfp8_x4[_P_MAX, n_H512_tile, BxS] @ SB. Dim H is shuffled on _P_MAX.
+    :param hidden_scale_sb: uint8[_P_MAX, n_H512_tile, BxS] @ SB. Dim H is shuffled on _P_MAX. NOTE: pdim has holes
     :param weight_qtz:
-        - mxfp4_x4/mxfp8_x4[_pmax, n_H512_tile, I] @ SB, or
-        - mxfp4_x4/mxfp8_x4[_pmax, n_H512_tile, I] @ HBM.
+        - mxfp4_x4/mxfp8_x4[_P_MAX, n_H512_tile, I] @ SB, or
+        - mxfp4_x4/mxfp8_x4[_P_MAX, n_H512_tile, I] @ HBM.
     :param weight_scale:
-        - uint8[_pmax, n_H512_tile, I] @ SB, or
-        - uint8[_pmax // _q_height, n_H512_tile, I] @ HBM.
-    :param bias_sb [OPTIONAL]: nl.NkiTensor of bf16[_pmax, n_I512_tile, _q_width] @ SB.
-    :return: bf16[_pmax, ceil(I / 512), BxS, _q_width] @ SB.
+        - uint8[_P_MAX, n_H512_tile, I] @ SB, or
+        - uint8[_P_MAX // _Q_HEIGHT, n_H512_tile, I] @ HBM.
+    :param bias_sb [OPTIONAL]: nl.NkiTensor of bf16[_P_MAX, n_I512_tile, _Q_WIDTH] @ SB.
+    :return: bf16[_P_MAX, ceil(I / 512), BxS, _Q_WIDTH] @ SB.
+
+    Args:
+        hidden_qtz_sb (nl.NkiTensor): Quantized hidden states in SBUF. Indexed as [:, h_tile_idx, BxS range].
+        hidden_scale_sb (nl.NkiTensor): uint8 scales for hidden_qtz_sb in SBUF.
+        weight_qtz (nl.NkiTensor): Quantized weights in SBUF or HBM. Must have shape (_P_MAX, cfg.n_H512_tile, I) where I is cfg.I_lnc_sharded.
+        weight_scale (nl.NkiTensor): uint8 weight scales. Must have shape (_P_MAX, cfg.n_H512_tile, I) in SBUF or (_P_MAX // _Q_HEIGHT, cfg.n_H512_tile, I) in HBM.
+        bias_sb (nl.NkiTensor | None): Optional bias. If given, it is added while copying the result out of PSUM.
+        cfg (ProjConfig): Projection configuration.
+
+    Returns:
+        nl.NkiTensor: bf16 SBUF tensor of shape (_P_MAX, cfg.n_total_I512_tile_lnc_sharded, BxS, _Q_WIDTH).
+        If cfg.dbg_hidden is set, returns (hidden_qtz_sb, hidden_scale_sb) instead.
+        If cfg.dbg_weight is set, returns the SBUF weight and scale tensors instead.
+
+    Notes:
+        The weight and weight_scale shapes listed above are checked with kernel_assert.
     """
     n_prgs, prg_id = cfg.n_prgs, cfg.prg_id
     H0, H1, H1, I, BxS = cfg.H0, cfg.H1, cfg.H1, cfg.I_lnc_sharded, cfg.BxS
 
-    BxS_tile_sz = min(BxS, _psum_fmax * 2 // _q_width)  # double psum elts because out is in bf16
-    n_BxS_tile = div_ceil(BxS, BxS_tile_sz)
+    BxS_tile_size = min(BxS, _psum_fmax * 2 // _Q_WIDTH)  # double psum elts because out is in bf16
+    n_BxS_tile = div_ceil(BxS, BxS_tile_size)
 
     # Either load weight_qtz from HBM to sbuf or directly use it if it is already in SBUF
     weight_qtz_sb = None
     if weight_qtz.buffer == nl.sbuf:
         kernel_assert(
-            weight_qtz.shape == (_pmax, cfg.n_H512_tile, I),
+            weight_qtz.shape == (_P_MAX, cfg.n_H512_tile, I),
             f"Expect weight_qtz in SBUF to be in shape ({H0}, {cfg.n_H512_tile}, {I}), got {weight_qtz.shape}",
         )
         weight_qtz_sb = weight_qtz
     else:
         kernel_assert(
-            weight_qtz.shape == (_pmax, cfg.n_H512_tile, I),
+            weight_qtz.shape == (_P_MAX, cfg.n_H512_tile, I),
             f"Expect weight_qtz in HBM to be in shape (128, {cfg.n_H512_tile}, {I}), got {weight_qtz.shape}",
         )
         # Load weight into [H0, cfg.n_H512_tile, I] NOTE: this is pre-quantized and each elt is mxfp_x4 (packed H)
@@ -1827,14 +1946,14 @@ def gate_up_projection_mx_tp_shard_I(
     weight_scale_sb = None
     if weight_scale.buffer == nl.sbuf:
         kernel_assert(
-            weight_scale.shape == (_pmax, cfg.n_H512_tile, I),
+            weight_scale.shape == (_P_MAX, cfg.n_H512_tile, I),
             f"Expect weight_scale in SBUF to have the shape of (128, {cfg.n_H512_tile}, {I}), got {weight_scale.shape}",
         )
         weight_scale_sb = weight_scale
     else:
         # Load weight scale into [H0, n_H512_tile, I] NOTE: we have 1 scale per 8(p)x4(f) tile, but still span across full pdim with gaps
         kernel_assert(
-            weight_scale.shape == (_pmax // _q_height, cfg.n_H512_tile, I),
+            weight_scale.shape == (_P_MAX // _Q_HEIGHT, cfg.n_H512_tile, I),
             f"Expect weight_scale in SBUF to have the shape of (16, {cfg.n_H512_tile}, {I}), got {weight_scale.shape}",
         )
         weight_scale_sb = nl.ndarray(weight_qtz_sb.shape, dtype=nl.uint8, buffer=nl.sbuf)
@@ -1853,84 +1972,80 @@ def gate_up_projection_mx_tp_shard_I(
     if cfg.dbg_weight:
         return weight_qtz_sb, weight_scale_sb
 
-    out_sb = nl.ndarray((_pmax, cfg.n_total_I512_tile_lnc_sharded, BxS, _q_width), dtype=nl.bfloat16, buffer=nl.sbuf)
+    out_sb = nl.ndarray((_P_MAX, cfg.n_total_I512_tile_lnc_sharded, BxS, _Q_WIDTH), dtype=nl.bfloat16, buffer=nl.sbuf)
 
     # Loop over BxS tiles (each of size 256)
     for bxs_tile_idx in range(n_BxS_tile):
-        # For the last iter, we may have less than BxS_tile_sz to work with
-        cur_BxS_tile_offset = bxs_tile_idx * BxS_tile_sz
-        cur_BxS_tile_sz = min(BxS_tile_sz, BxS - cur_BxS_tile_offset)
+        # For the last iter, we may have less than BxS_tile_size to work with
+        cur_BxS_tile_offset = bxs_tile_idx * BxS_tile_size
+        cur_BxS_tile_size = min(BxS_tile_size, BxS - cur_BxS_tile_offset)
 
         # Allocate and init output psum and sbuf. Note that there are cfg.n_total_I512_tile instances of out_psum
         out_psum_lst = []
         for i_tile_idx in range(cfg.n_total_I512_tile_lnc_sharded):
-            out_psum_lst.append(nl.ndarray((_pmax, _q_width, cur_BxS_tile_sz), dtype=nl.bfloat16, buffer=nl.psum))
+            out_psum_lst.append(nl.ndarray((_P_MAX, _Q_WIDTH, cur_BxS_tile_size), dtype=nl.bfloat16, buffer=nl.psum))
 
-        # Matmul compute, tiles on H, then I, then _q_width (4)
+        # Matmul compute, tiles on H, then I, then _Q_WIDTH (4)
         for h_tile_idx in range(cfg.n_H512_tile):
             for i_tile_idx in range(cfg.n_total_I512_tile_lnc_sharded):
-                cur_I512_tile_sz = min(512, I - i_tile_idx * 512)
+                cur_I512_tile_size = min(512, I - i_tile_idx * 512)
 
-                # Iterate _q_width number of I128 tiles, each uses 1/4 elts of an I512 tile (which may not be 512 for the last tile)
-                for i_mm_tile_idx in range(_q_width):
-                    cur_I128_tile_sz = cur_I512_tile_sz // 4
-                    weight_I_offset = i_tile_idx * 512 + i_mm_tile_idx * cur_I128_tile_sz
+                # Iterate _Q_WIDTH number of I128 tiles, each uses 1/4 elts of an I512 tile (which may not be 512 for the last tile)
+                for i_mm_tile_idx in range(_Q_WIDTH):
+                    cur_I128_tile_size = cur_I512_tile_size // _Q_WIDTH
+                    weight_I_offset = i_tile_idx * 512 + i_mm_tile_idx * cur_I128_tile_size
                     nisa.nc_matmul_mx(
-                        dst=out_psum_lst[i_tile_idx][:cur_I128_tile_sz, i_mm_tile_idx, :cur_BxS_tile_sz],
-                        stationary=weight_qtz_sb[:, h_tile_idx, weight_I_offset : weight_I_offset + cur_I128_tile_sz],
+                        dst=out_psum_lst[i_tile_idx][:cur_I128_tile_size, i_mm_tile_idx, :cur_BxS_tile_size],
+                        stationary=weight_qtz_sb[:, h_tile_idx, weight_I_offset : weight_I_offset + cur_I128_tile_size],
                         moving=hidden_qtz_sb[
-                            :, h_tile_idx, cur_BxS_tile_offset : cur_BxS_tile_offset + cur_BxS_tile_sz
+                            :, h_tile_idx, cur_BxS_tile_offset : cur_BxS_tile_offset + cur_BxS_tile_size
                         ],
                         stationary_scale=weight_scale_sb[
-                            :, h_tile_idx, weight_I_offset : weight_I_offset + cur_I128_tile_sz
+                            :, h_tile_idx, weight_I_offset : weight_I_offset + cur_I128_tile_size
                         ],
                         moving_scale=hidden_scale_sb[
-                            :, h_tile_idx, cur_BxS_tile_offset : cur_BxS_tile_offset + cur_BxS_tile_sz
+                            :, h_tile_idx, cur_BxS_tile_offset : cur_BxS_tile_offset + cur_BxS_tile_size
                         ],
                     )
 
         # Copy out psum to output sbuf NOTE: final tile may not use all partitions
         for i_tile_idx in range(cfg.n_total_I512_tile_lnc_sharded):
             # Last tile of psum may have less partitions to copy
-            cur_I_pdim_sz = min(_pmax, I // 4 - i_tile_idx * _pmax)
+            cur_I_pdim_size = min(_P_MAX, I // _Q_WIDTH - i_tile_idx * _P_MAX)
 
             """
             Copy output while adding bias if needed.
 
-            out_sb shape: [_pmax, cfg.n_total_I512_tile, BxS, _q_width]
-            out_psum shape: [_pmax, _q_width, BxS_tile_sz] (for each item in out_psum_lst)
+            out_sb shape: [_P_MAX, cfg.n_total_I512_tile, BxS, _Q_WIDTH]
+            out_psum shape: [_P_MAX, _Q_WIDTH, BxS_tile_size] (for each item in out_psum_lst)
             """
             if bias_sb is not None:
                 """
                 Use NkiTensor to slice and broadcast bias.
 
-                For combined gate+up: bias_t_shared_base_offset // _q_width gives starting tile index
+                For combined gate+up: bias_t_shared_base_offset // _Q_WIDTH gives starting tile index
                 For already-sliced: bias_t_shared_base_offset is 0
                 """
-                i_I512_offset = (cfg.bias_t_shared_base_offset // _q_width) + i_tile_idx
+                i_I512_offset = (cfg.bias_t_shared_base_offset // _Q_WIDTH) + i_tile_idx
 
-                bias_tile_view = bias_sb.slice(dim=0, start=0, end=cur_I_pdim_sz)
+                bias_tile_view = bias_sb.slice(dim=0, start=0, end=cur_I_pdim_size)
                 bias_tile_view = bias_tile_view.slice(dim=1, start=i_I512_offset, end=i_I512_offset + 1)
-                bias_tile_view = bias_tile_view.broadcast(dim=1, size=cur_BxS_tile_sz)
+                bias_tile_view = bias_tile_view.broadcast(dim=1, size=cur_BxS_tile_size)
 
                 nisa.tensor_tensor(
                     dst=out_sb[
-                        :cur_I_pdim_sz, i_tile_idx, cur_BxS_tile_offset : cur_BxS_tile_offset + cur_BxS_tile_sz, :
+                        :cur_I_pdim_size, i_tile_idx, cur_BxS_tile_offset : cur_BxS_tile_offset + cur_BxS_tile_size, :
                     ],
-                    data1=out_psum_lst[i_tile_idx].ap(
-                        [[_q_width * cur_BxS_tile_sz, cur_I_pdim_sz], [1, cur_BxS_tile_sz], [cur_BxS_tile_sz, _q_width]]
-                    ),  # strided read
+                    data1=out_psum_lst[i_tile_idx][:cur_I_pdim_size, :, :].permute((0, 2, 1)),  # strided read
                     data2=bias_tile_view,
                     op=nl.add,
                 )
             else:
                 nisa.tensor_copy(
                     dst=out_sb[
-                        :cur_I_pdim_sz, i_tile_idx, cur_BxS_tile_offset : cur_BxS_tile_offset + cur_BxS_tile_sz, :
+                        :cur_I_pdim_size, i_tile_idx, cur_BxS_tile_offset : cur_BxS_tile_offset + cur_BxS_tile_size, :
                     ],
-                    src=out_psum_lst[i_tile_idx].ap(
-                        [[_q_width * cur_BxS_tile_sz, cur_I_pdim_sz], [1, cur_BxS_tile_sz], [cur_BxS_tile_sz, _q_width]]
-                    ),  # strided read
+                    src=out_psum_lst[i_tile_idx][:cur_I_pdim_size, :, :].permute((0, 2, 1)),  # strided read
                 )
 
     return out_sb
@@ -1970,40 +2085,40 @@ def down_projection_mx_shard_I(
     """
     H, H0, H1, H1, I, BxS = cfg.H, cfg.H0, cfg.H1, cfg.H1, cfg.I, cfg.BxS
 
-    n_BxS_tile = div_ceil(BxS, _pmax)
-    BxS_tile_sz = _pmax
+    n_BxS_tile = div_ceil(BxS, _P_MAX)
+    BxS_tile_size = _P_MAX
 
     # Prep inputs
     inter_qtz, inter_qtz_scale, weight_qtz, weight_qtz_scale = _down_proj_prep_inter_and_weights(
-        inter_sb, weight, weight_scale, cfg
+        inter_sb=inter_sb, weight=weight, weight_scale=weight_scale, cfg=cfg
     )
 
     # Prepare bias broadcast if needed
     bias_broadcasted = None
     if bias_sb is not None:
         if bias_sb.shape[0] == 1:
-            bias_broadcasted = nl.ndarray((BxS_tile_sz, H), dtype=bias_sb.dtype, buffer=nl.sbuf)
+            bias_broadcasted = nl.ndarray((BxS_tile_size, H), dtype=bias_sb.dtype, buffer=nl.sbuf)
             stream_shuffle_broadcast(src=bias_sb, dst=bias_broadcasted)
         else:
             bias_broadcasted = bias_sb
 
     # Allocate output buffer
     if cfg.out_p_offset != 0:
-        out_sb = nl.ndarray((_pmax, n_BxS_tile, H), dtype=nl.bfloat16, buffer=nl.sbuf)
+        out_sb = nl.ndarray((_P_MAX, n_BxS_tile, H), dtype=nl.bfloat16, buffer=nl.sbuf)
         out_sb_p_start = cfg.out_p_offset
         out_sb_p_end = cfg.out_p_offset + BxS
     else:
-        out_sb = nl.ndarray((BxS_tile_sz, n_BxS_tile, H), dtype=nl.bfloat16, buffer=nl.sbuf)
+        out_sb = nl.ndarray((BxS_tile_size, n_BxS_tile, H), dtype=nl.bfloat16, buffer=nl.sbuf)
         out_sb_p_start = 0
-        out_sb_p_end = BxS_tile_sz
+        out_sb_p_end = BxS_tile_size
 
-    H__pmax = 1024 if H % 1024 == 0 else 512
+    H__pmax = _LARGE_H_TILE_SIZE if H % _LARGE_H_TILE_SIZE == 0 else _SMALL_H_TILE_SIZE
     n_H_tile_sharded = H // H__pmax
 
     for h_tile_idx in nl.affine_range(n_H_tile_sharded):
         for bxs_tile_idx in nl.affine_range(n_BxS_tile):
-            BxS_offset = bxs_tile_idx * BxS_tile_sz
-            curr_BxS = min(BxS_tile_sz, BxS - BxS_offset)
+            BxS_offset = bxs_tile_idx * BxS_tile_size
+            curr_BxS = min(BxS_tile_size, BxS - BxS_offset)
 
             psum_bank = nl.ndarray((curr_BxS, H__pmax), dtype=nl.bfloat16, buffer=nl.psum)
 
@@ -2069,27 +2184,27 @@ def _down_proj_prep_inter_and_weights(
         - for intermediate, reshape and quantize (and reshape back);
         - for weight, load from HBM into SBUF.
 
-    :param inter_sb: bf16[_pmax, n_I512_tile, BxS, 4] @ SB. Dim I is shuffled on 128.
-    :param weight: mxfp4_x4/mxfp8_x4[_pmax, ceil(I/512), H] @ HBM. NOTE: expect zero-padding.
-    :param weight_scale: mxfp4_x4/mxfp8_x4[_pmax // _q_height, ceil(I/512), H] @ HBM. NOTE: expect zero-padding.
+    :param inter_sb: bf16[_P_MAX, n_I512_tile, BxS, 4] @ SB. Dim I is shuffled on 128.
+    :param weight: mxfp4_x4/mxfp8_x4[_P_MAX, ceil(I/512), H] @ HBM. NOTE: expect zero-padding.
+    :param weight_scale: mxfp4_x4/mxfp8_x4[_P_MAX // _Q_HEIGHT, ceil(I/512), H] @ HBM. NOTE: expect zero-padding.
     :return:
-        1. (inter_qtz)        mxfp8_x4[_pmax, cfg.n_total_I512_tile, BxS]
-        2. (inter_qtz_scale)  uint8[_pmax, cfg.n_total_I512_tile, BxS]
-        3. (weight_qtz)       mxfp4_x4/mxfp8_x4[_pmax, cfg.n_total_I512_tile, H]
-        4. (weight_qtz_scale) uint8[_pmax, cfg.n_total_I512_tile, H]
+        1. (inter_qtz)        mxfp8_x4[_P_MAX, cfg.n_total_I512_tile, BxS]
+        2. (inter_qtz_scale)  uint8[_P_MAX, cfg.n_total_I512_tile, BxS]
+        3. (weight_qtz)       mxfp4_x4/mxfp8_x4[_P_MAX, cfg.n_total_I512_tile, H]
+        4. (weight_qtz_scale) uint8[_P_MAX, cfg.n_total_I512_tile, H]
     """
     H, I, BxS = cfg.H, cfg.I, cfg.BxS
-    p_I = _pmax if I > 512 else I // 4  # we do not pad I if I<512 to save HBM
+    p_I = _P_MAX if I > 512 else I // _Q_WIDTH  # we do not pad I if I<512 to save HBM
 
-    # Quantize inter_sb into mxfp4_x4/mxfp8_x4[_pmax, ceil(I/512), BxS] @ SB
+    # Quantize inter_sb into mxfp4_x4/mxfp8_x4[_P_MAX, ceil(I/512), BxS] @ SB
     # NOTE: when I%512 != 0, the final I512 tile of inter_sb will contain garbage. Also nc_matmul_mx requires 32/64/128
     # partitions input so all 128 partitions are used (which includes garbage). However, we memset the last tile
     # of weight_qtz and weight_qtz_scale such that the garbage does not matter.
-    inter_sb = inter_sb.reshape((_pmax, cfg.n_total_I512_tile_lnc_sharded * BxS * 4))  # flatten to 2D
-    inter_qtz = nl.ndarray((_pmax, cfg.n_total_I512_tile_lnc_sharded * BxS), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf)
+    inter_sb = inter_sb.reshape((_P_MAX, cfg.n_total_I512_tile_lnc_sharded * BxS * 4))  # flatten to 2D
+    inter_qtz = nl.ndarray((_P_MAX, cfg.n_total_I512_tile_lnc_sharded * BxS), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf)
     inter_qtz_scale = nl.ndarray(inter_qtz.shape, dtype=nl.uint8, buffer=nl.sbuf)
     nisa.quantize_mx(dst=inter_qtz, src=inter_sb, dst_scale=inter_qtz_scale)
-    inter_qtz = inter_qtz.reshape((_pmax, cfg.n_total_I512_tile_lnc_sharded, BxS))
+    inter_qtz = inter_qtz.reshape((_P_MAX, cfg.n_total_I512_tile_lnc_sharded, BxS))
     inter_qtz_scale = inter_qtz_scale.reshape(inter_qtz.shape)
 
     if cfg.dbg_hidden:
@@ -2101,42 +2216,46 @@ def _down_proj_prep_inter_and_weights(
     else:
         # Load weight into [I0, ceil(I/512), H] NOTE: this is pre-quantized and each elt is mxfp_x4 (packed I)
         weight_qtz = nl.ndarray(
-            (_pmax, cfg.n_total_I512_tile_lnc_sharded, H),
+            (_P_MAX, cfg.n_total_I512_tile_lnc_sharded, H),
             dtype=weight.dtype,
             buffer=nl.sbuf,
             name='down_w_qtz_sb',
         )
         # Memset weight if input weight HBM does not pad on par dim
-        if p_I != _pmax:
+        if p_I != _P_MAX:
             nisa.memset(dst=weight_qtz[:, cfg.n_total_I512_tile_lnc_sharded - 1, :], value=0.0)
 
-        kernel_assert(weight.shape == (p_I, cfg.n_total_I512_tile_lnc_sharded, H), "Incorrect weight shape")
+        kernel_assert(
+            weight.shape == (p_I, cfg.n_total_I512_tile_lnc_sharded, H),
+            f"Incorrect weight shape ({weight.shape=}, {p_I=}, {cfg.n_total_I512_tile_lnc_sharded=}, {H=})",
+        )
         nisa.dma_copy(src=weight[:, :, 0:H], dst=weight_qtz[:p_I, :, :], dge_mode=nisa.dge_mode.hwdge)
 
     # Check if weight scale is already in SBUF or needs to be loaded from HBM
     weight_qtz_scale = None
     if weight_scale.buffer == nl.sbuf:
         kernel_assert(
-            weight_scale.shape == (_pmax, cfg.n_total_I512_tile_lnc_sharded, H),
-            f"Expect weight_scale in SBUF to have the shape of ({_pmax}, {cfg.n_total_I512_tile_lnc_sharded}, {H}), got {weight_scale.shape}",
+            weight_scale.shape == (_P_MAX, cfg.n_total_I512_tile_lnc_sharded, H),
+            f"Expect weight_scale in SBUF to have the shape of ({_P_MAX}, {cfg.n_total_I512_tile_lnc_sharded}, {H}), got {weight_scale.shape}",
         )
         weight_qtz_scale = weight_scale
     else:
         # Load weight scale into [I0, ceil(I/512), H] NOTE: we have 1 scale per 8(p)x4(f) tile, but still span across full pdim with gaps
         weight_qtz_scale = nl.ndarray(weight_qtz.shape, dtype=nl.uint8, buffer=nl.sbuf, name="down_w_scale_sb")
         # Memset weight scale if input weight scale HBM does not pad on par dim
-        if p_I != _pmax:
+        if p_I != _P_MAX:
             nisa.memset(dst=weight_qtz_scale[:, cfg.n_total_I512_tile_lnc_sharded - 1, :], value=0)
 
         # Load 4 partitions of scales for every quadrant
-        n_quadrants_needed = _pmax // SBUF_QUADRANT_SIZE
+        n_quadrants_needed = _P_MAX // SBUF_QUADRANT_SIZE
         for quad_idx in range(n_quadrants_needed):
             kernel_assert(
-                weight_scale.shape == (p_I // _q_height, cfg.n_total_I512_tile_lnc_sharded, H), "Incorrect weight shape"
+                weight_scale.shape == (p_I // _Q_HEIGHT, cfg.n_total_I512_tile_lnc_sharded, H),
+                f"Incorrect weight shape ({weight_scale.shape=}, {p_I=}, {cfg.n_total_I512_tile_lnc_sharded=}, {H=})",
             )
             # Scalar DGE needs AP to access either exactly 1 partitions or multiple of 16 partitions
             for partition_idx in range(4):
-                if quad_idx * 4 + partition_idx < p_I // _q_height:
+                if quad_idx * 4 + partition_idx < p_I // _Q_HEIGHT:
                     nisa.dma_copy(
                         src=weight_scale[quad_idx * 4 + partition_idx : quad_idx * 4 + partition_idx + 1, :, 0:H],
                         dst=weight_qtz_scale[
@@ -2152,7 +2271,7 @@ def _down_proj_prep_inter_and_weights(
     return inter_qtz, inter_qtz_scale, weight_qtz, weight_qtz_scale
 
 
-def output_initialization(output, shard_id=None):
+def output_initialization(output: nl.NkiTensor, shard_id: int | None = None):
     """
     Zero initialize buffer at `output`. Required for accumulation (top K > 1).
 
@@ -2172,15 +2291,15 @@ def output_initialization(output, shard_id=None):
             H,
         ) = output.shape
 
-    for tile_idx in range(div_ceil(T, _pmax)):
-        zeros = nl.ndarray((_pmax, H), dtype=output.dtype, buffer=nl.sbuf)
+    for tile_idx in range(div_ceil(T, _P_MAX)):
+        zeros = nl.ndarray((_P_MAX, H), dtype=output.dtype, buffer=nl.sbuf)
         nisa.memset(zeros, value=0.0)
 
         if shard_id != None:
-            num_elements = min(_pmax, T - tile_idx * _pmax)
+            num_elements = min(_P_MAX, T - tile_idx * _P_MAX)
             nisa.dma_copy(
-                src=zeros[0:num_elements, 0:H], dst=output[shard_id, nl.ds(tile_idx * _pmax, num_elements), 0:H]
+                src=zeros[0:num_elements, 0:H], dst=output[shard_id, nl.ds(tile_idx * _P_MAX, num_elements), 0:H]
             )
         else:
-            num_elements = min(_pmax, T - tile_idx * _pmax)
-            nisa.dma_copy(src=zeros[0:num_elements, 0:H], dst=output[nl.ds(tile_idx * _pmax, num_elements), 0:H])
+            num_elements = min(_P_MAX, T - tile_idx * _P_MAX)
+            nisa.dma_copy(src=zeros[0:num_elements, 0:H], dst=output[nl.ds(tile_idx * _P_MAX, num_elements), 0:H])

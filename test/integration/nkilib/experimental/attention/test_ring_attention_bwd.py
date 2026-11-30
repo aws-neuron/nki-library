@@ -19,8 +19,8 @@ from typing import List, Optional
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.attention.ring_attention_bwd import ring_attention_spmd_bwd
-from nkilib_src.nkilib.experimental.attention.ring_attention_bwd_torch import (
+from nkilib.experimental.attention.ring_attention_bwd import ring_attention_spmd_bwd
+from nkilib.experimental.attention.ring_attention_bwd_torch import (
     _ring_attention_spmd_bwd_full,
     compute_per_rank_o_lse,
     ring_attention_spmd_bwd_torch_ref,

@@ -24,8 +24,8 @@ import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.core.max.cascaded_max_utils import predicated_folded_load, reduce, unfolded_store
-from nkilib_src.nkilib.core.utils.kernel_helpers import get_program_sharding_info
+from nkilib.core.max.cascaded_max_utils import predicated_folded_load, reduce, unfolded_store
+from nkilib.core.utils.kernel_helpers import get_program_sharding_info
 
 from test.utils.common_dataclasses import CompilerArgs, Platforms
 from test.utils.pytest_parametrize import pytest_parametrize

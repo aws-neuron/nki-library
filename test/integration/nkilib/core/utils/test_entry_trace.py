@@ -27,8 +27,8 @@ import dataclasses
 
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils import entry_trace
-from nkilib_src.nkilib.core.utils.logging import LogLevel
+from nkilib.core.utils import entry_trace
+from nkilib.core.utils.logging import LogLevel
 
 
 @dataclasses.dataclass

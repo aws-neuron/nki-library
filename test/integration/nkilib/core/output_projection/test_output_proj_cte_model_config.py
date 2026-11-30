@@ -29,7 +29,7 @@ import math
 
 from typing import TypedDict
 
-from nkilib_src.nkilib.core.utils.common_types import QuantizationType
+from nkilib.core.utils.common_types import QuantizationType
 
 MODELS = {
     "llama3_70b": {"n_q_heads": 64, "n_kv_heads": 8, "d_head": 128, "hidden": 8192, "bias": False},

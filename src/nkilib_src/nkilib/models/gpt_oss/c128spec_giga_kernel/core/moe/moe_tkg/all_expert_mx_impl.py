@@ -20,17 +20,6 @@ from typing import Optional, Union
 import nki
 import nki.isa as nisa
 import nki.language as nl
-from nki.isa import dge_mode, oob_mode
-
-# PROFILING HACK (opt-in): when set, keep all DLoC decision/condition-check overhead in the trace
-# but force the dynamic while-loop to run ZERO iterations (only the static block executes). With
-# fake/random profiling weights, token->expert routing is uneven, so one rank can be handed many
-# dynamic blocks and every other rank stalls at the EP collective waiting for it -- a load-imbalance
-# artifact of the fake weights, NOT the real distribution. With real weights and global T=512, each
-# expert sees ~T*K/E = 512*4/128 ~ 16 tokens, which fit the static block, so the dynamic loop is
-# effectively never entered. This gate makes the profile reflect that real, balanced, static-only
-# case while preserving the per-block condition-check cost that is always paid.
-_DLOC_SKIP_DYNAMIC_BLOCKS = bool(_os.environ.get("VLLM_NEURON_MEGA_DLOC_STATIC_ONLY"))
 
 from ...moe_block.moe_block_tkg_utils import _SBUF_USABLE_PER_PARTITION, _dtype_size
 from ...quantization.fp8_quantize import pre_combine_dequant_scales, row_quantization, static_quantization
@@ -61,6 +50,7 @@ from .all_expert_mx_utils import (
 from .down_projection_mx import (
     down_projection_mx,
     load_broadcast_down_weight_scale_bias,
+    store_blockwise_output_tile,
 )
 from .gate_up_projection_mx import (
     gate_up_projection_mx,
@@ -75,6 +65,17 @@ from .projection_mx_constants import (
     UP_FUSED_IDX,
     _q_width,
 )
+
+# Profiling convention, never set in serving: a non-empty VLLM_NEURON_MEGA_DLOC_STATIC_ONLY makes every expert's
+# dynamic loop run zero iterations, so only the static block executes and the tokens routed past it are dropped; the
+# routing and index work stays in the trace. Real routing overflows the static block on some ranks, so the output is
+# then wrong: use it for timing only.
+_DLOC_SKIP_DYNAMIC_BLOCKS = bool(_os.environ.get("VLLM_NEURON_MEGA_DLOC_STATIC_ONLY"))
+
+
+def _prequant_row_width(dims) -> int:
+    """Bytes per row of the pre-quantized input: H fp8 quant bytes, then H/4 MX scale bytes."""
+    return dims.H + dims.H // _q_width
 
 
 @nki.jit
@@ -689,6 +690,10 @@ def _all_expert_mx_dynamic_shard_on_I(
     around T=128-256, but the optimal threshold is model-dependent and should be tuned
     for peak performance.
 
+    Supported configuration (the spec GK's MoE call): pre-quantized 1-byte hidden_input with A2A-v DISABLED, one
+    local expert, LNC=1, one T tile per block, one static block and at least one dynamic block, output in HBM. Each
+    expert's blocks run in _compute_expert_blocks_pipelined.
+
     Args:
         input_tensors (AllExpertMXInputTensors): Tensor parameters.
         kernel_cfg (AllExpertMXKernelConfig): Scalar parameters.
@@ -698,9 +703,24 @@ def _all_expert_mx_dynamic_shard_on_I(
     Returns:
         nl.NkiTensor: Output tensor with MoE computation results.
     """
+    kernel_assert(
+        dynamism_cfg.all_to_all_v_strategy == MoEAllToAllVStrategy.DISABLED
+        and _dtype_size(input_tensors.hidden_input.dtype) == 1,
+        "DLoC shard-on-I supports only the pre-quantized (1-byte) input with A2A-v DISABLED",
+    )
+    kernel_assert(
+        dims.E_L == 1 and dims.n_prgs == 1,
+        f"DLoC shard-on-I supports only one local expert at LNC=1, got E_L={dims.E_L}, LNC={dims.n_prgs}",
+    )
+    kernel_assert(
+        dynamism_cfg.blk_n_T_tiles == 1 and dynamism_cfg.n_static_blocks == 1 and dynamism_cfg.n_dynamic_blocks >= 1,
+        "DLoC shard-on-I supports only one T tile per block, one static block and at least one dynamic block, got "
+        f"{dynamism_cfg.blk_n_T_tiles} T tiles, {dynamism_cfg.n_static_blocks} static and "
+        f"{dynamism_cfg.n_dynamic_blocks} dynamic blocks",
+    )
+    kernel_assert(not kernel_cfg.output_in_sbuf, "DLoC shard-on-I scatters each block's rows to an HBM output")
 
-    # Step 1: Prepare buffers shared across all experts
-    # Step 1.1: Memset output to 0, using u32 memset for 2x perf
+    # Step 1: Memset output to 0, using u32 memset for 2x perf
     # FIXME[perf]: When we have K=1 or E_L=1, we can skip K reduction and reduce I on-chip.
     _, n_prgs, prg_id = get_verified_program_sharding_info()
     # uint32-per-output-row: derived from the output dtype's byte width so the memset covers
@@ -725,189 +745,314 @@ def _all_expert_mx_dynamic_shard_on_I(
                     offset=t_tile * dims.tile_T * H_u32,
                     dtype=nl.uint32,
                 ),
-                dge_mode=dge_mode.none,
+                dge_mode=nisa.dge_mode.none,
                 name=dma_name(f"dloc_i_output_zero_t{t_tile}"),
             )
 
-    # Step 1.2: Arange [0, 1, 2, 3] for token indices broadcast, when input is not prequantized
-    if dynamism_cfg.all_to_all_v_strategy == MoEAllToAllVStrategy.DISABLED:
-        arange_4H = nl.ndarray((1, _q_width), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.iota(arange_4H, [[1, _q_width]], offset=0, name=inst_name("dloc_i_arange_iota"))
+    # Step 2: Find the tokens routed to the local expert (partition 0 of the routing result)
+    expert_idx = 0
+    routed_token_indices_with_count_sb, dynamic_decision_sb = _find_expert_routed_tokens(
+        input_tensors=input_tensors,
+        kernel_cfg=kernel_cfg,
+        dims=dims,
+        dynamism_cfg=dynamism_cfg,
+        expert_4_tile_idx=0,
+    )
+
+    # Step 3: Load the gate weight, allocate the up/down weight buffers and load their scale/bias. The up/down weight
+    # DMAs are issued by _compute_expert_blocks_pipelined, which orders them against the routing DMAs.
+    weights = _load_expert(
+        input_tensors=input_tensors,
+        kernel_cfg=kernel_cfg,
+        dims=dims,
+        expert_idx=expert_idx,
+        skip_weight_dma=True,
+    )
+    local_routed_token_indices_with_count_sb = nl.ndarray(
+        (dims.pmax, dynamism_cfg.T_plus_1), dtype=nl.int32, buffer=nl.sbuf
+    )
+    nisa.tensor_copy(
+        local_routed_token_indices_with_count_sb[0, :],
+        routed_token_indices_with_count_sb[0, :],
+        name=inst_name(f"dloc_i_local_routed_copy_e{expert_idx}"),
+    )
+
+    # Step 4: Move the dynamic blocks' index vector to HBM, so that each dynamic block's indices can be indirect
+    # reloaded
+    n_static_tokens = dynamism_cfg.n_static_blocks * dynamism_cfg.block_size
+    n_dynamic_tokens = dynamism_cfg.n_dynamic_blocks * dynamism_cfg.block_size
+    dynamic_block_token_indices_hbm = nl.ndarray(
+        (1, n_dynamic_tokens),
+        dtype=routed_token_indices_with_count_sb.dtype,
+        buffer=nl.private_hbm,
+        name=inst_name(f'dynamic_block_token_indices_hbm_e{expert_idx}'),
+    )
+    nisa.dma_copy(
+        src=local_routed_token_indices_with_count_sb[0, nl.ds(n_static_tokens, n_dynamic_tokens)],
+        dst=dynamic_block_token_indices_hbm[0, :],
+        dge_mode=nisa.dge_mode.none,
+        name=dma_name(f"dloc_i_dyn_block_indices_store_e{expert_idx}"),
+    )
+    dynamic_block_token_indices_hbm = dynamic_block_token_indices_hbm.reshape(
+        (dynamism_cfg.n_dynamic_blocks, dynamism_cfg.block_size)
+    )
+
+    # Step 5: Number of dynamic iterations = count of active dynamic blocks. The decision flags are monotonic (1 for
+    # blocks [0, count), 0 after), so their sum is the count.
+    dyn_iter_count_sb = nl.ndarray((1, 1), dtype=dynamic_decision_sb.dtype, buffer=nl.sbuf)
+    nisa.tensor_reduce(
+        dyn_iter_count_sb,
+        nl.add,
+        dynamic_decision_sb[0:1, :],
+        axis=1,
+        name=inst_name(f"dloc_i_dyn_iter_count_reduce_e{expert_idx}"),
+    )
+    dynamic_iteration_count_reg = nisa.register_alloc()
+    if _DLOC_SKIP_DYNAMIC_BLOCKS:
+        # PROFILING HACK: force zero dynamic iterations (static-only) while keeping the
+        # count/index overhead traced. See the module note.
+        _dloc_zero_sb = nl.ndarray((1, 1), dtype=dynamic_decision_sb.dtype, buffer=nl.sbuf)
+        nisa.memset(_dloc_zero_sb, 0, name=inst_name(f"dloc_i_dyn_skip_zero_memset_e{expert_idx}"))
+        nisa.register_load(src=_dloc_zero_sb[0, 0], dst=dynamic_iteration_count_reg)
     else:
-        arange_4H = None
+        nisa.register_load(src=dyn_iter_count_sb[0, 0], dst=dynamic_iteration_count_reg)
 
-    # Step 1.3: When using A2A-v, copy token indices from input buffer to output buffer
-    if dynamism_cfg.all_to_all_v_strategy == MoEAllToAllVStrategy.PACK_OUTPUT_ROWS:
-        # When packing output rows, indices are copied with indirection, during index mapping
-        output_indices_hbm = _build_output_indices(input_tensors, dims, dynamism_cfg)
-    elif dynamism_cfg.all_to_all_v_strategy == MoEAllToAllVStrategy.PRESERVE_ROW_ORDER:
-        # When preserving row order, direct copy with sharding on T
-        T_local = dims.T // dims.n_prgs
-        T_offset = dims.prg_id * T_local
-        num_input_fp8_cols = input_tensors.hidden_input.shape[1]
-        input_int32_view = (
-            input_tensors.hidden_input.slice(dim=0, start=T_offset, end=T_offset + T_local)
-            .slice(dim=1, start=num_input_fp8_cols - FP8_PER_INT32, end=num_input_fp8_cols)
-            .view(nl.bfloat16)
-        )
-        output_int32_view = input_tensors.output.slice(dim=0, start=T_offset, end=T_offset + T_local).slice(
-            dim=1, start=dims.H, end=dims.H + BF16_PER_INT32
-        )
-        nisa.dma_copy(
-            src=input_int32_view,
-            dst=output_int32_view,
-            dge_mode=dge_mode.none,
-            name=dma_name("dloc_i_preserve_row_order_copy"),
-        )
-        output_indices_hbm = None
-    else:
-        output_indices_hbm = None
-
-    # Process experts in groups of 4 to vectorize the _find_expert_routed_tokens
-    for expert_grp in range(div_ceil(dims.E_L, 4)):
-        # Step 2.2: (Vectorized) Find indices of tokens routed to current expert group
-        # partition 0, 32, 64, 96 contains the results for experts 0-3 respectively.
-        routed_token_indices_with_count_sb, dynamic_decision_sb = _find_expert_routed_tokens(
-            input_tensors=input_tensors,
-            kernel_cfg=kernel_cfg,
-            dims=dims,
-            dynamism_cfg=dynamism_cfg,
-            expert_4_tile_idx=expert_grp,
-        )
-
-        # Step 2: Compute expert MLPs sequentially
-        for expert_idx_local in nl.sequential_range(min(4, dims.E_L - 4 * expert_grp)):
-            expert_idx = 4 * expert_grp + expert_idx_local
-            # Step 2.1: Load gate fully + allocate up/down buffers and load their scale/bias. The
-            # up/down WEIGHT DMAs are deferred to the compute sites below (via _dma_expert_weights)
-            # so the dynamic-block weight load runs only when the loop executes (and uses DGE, which
-            # is the only DMA queue allowed inside a fori_loop body).
-            weights = _load_expert(
-                input_tensors=input_tensors,
-                kernel_cfg=kernel_cfg,
-                dims=dims,
-                expert_idx=expert_idx,
-                skip_weight_dma=True,
-            )
-            local_routed_token_indices_with_count_sb = nl.ndarray(
-                (dims.pmax, dynamism_cfg.T_plus_1), dtype=nl.int32, buffer=nl.sbuf
-            )
-            nisa.tensor_copy(
-                local_routed_token_indices_with_count_sb[0, :],
-                routed_token_indices_with_count_sb[expert_idx_local * 32, :],
-                name=inst_name(f"dloc_i_local_routed_copy_e{expert_idx}"),
-            )
-
-            # Step 2.4: Compute dynamic blocks FIRST (moved ahead of the static block).
-            # Static and dynamic blocks of an expert write disjoint token positions (static = the
-            # first n_static_tokens, dynamic = the rest), so the order between them is numerically
-            # neutral.
-            # Step 2.4.1: Move index vector to HBM, so that each dynamic block's indices can be indirect reloaded
-            n_static_tokens = dynamism_cfg.n_static_blocks * dynamism_cfg.block_size
-            n_dynamic_tokens = dynamism_cfg.n_dynamic_blocks * dynamism_cfg.block_size
-            dynamic_block_token_indices_hbm = nl.ndarray(
-                (1, n_dynamic_tokens),
-                dtype=routed_token_indices_with_count_sb.dtype,
-                buffer=nl.private_hbm,
-                name=inst_name(f'dynamic_block_token_indices_hbm_e{expert_idx}'),
-            )
-            nisa.dma_copy(
-                src=local_routed_token_indices_with_count_sb[0, nl.ds(n_static_tokens, n_dynamic_tokens)],
-                dst=dynamic_block_token_indices_hbm[0, :],
-                dge_mode=dge_mode.none,
-                name=dma_name(f"dloc_i_dyn_block_indices_store_e{expert_idx}"),
-            )
-            dynamic_block_token_indices_hbm = dynamic_block_token_indices_hbm.reshape(
-                (dynamism_cfg.n_dynamic_blocks, dynamism_cfg.block_size)
-            )
-
-            # Step 2.4.2: Number of dynamic iterations for this expert = count of active dynamic
-            # blocks. The decision flags are monotonic (1 for blocks [0, count), 0 after), so their
-            # sum is the count and a count-based fori_loop is equivalent to the old
-            # `while dynamic_decision[idx]`. Mirrors _all_expert_mx_dynamic_shard_on_E.
-            dyn_iter_count_sb = nl.ndarray((1, 1), dtype=dynamic_decision_sb.dtype, buffer=nl.sbuf)
-            nisa.tensor_reduce(
-                dyn_iter_count_sb,
-                nl.add,
-                dynamic_decision_sb[expert_idx_local * 32 : expert_idx_local * 32 + 1, :],
-                axis=1,
-                name=inst_name(f"dloc_i_dyn_iter_count_reduce_e{expert_idx}"),
-            )
-            dynamic_iteration_count_reg = nisa.register_alloc()
-            if _DLOC_SKIP_DYNAMIC_BLOCKS:
-                # PROFILING HACK: force zero dynamic iterations (static-only) while keeping the
-                # count/index overhead traced. See the module note.
-                _dloc_zero_sb = nl.ndarray((1, 1), dtype=dynamic_decision_sb.dtype, buffer=nl.sbuf)
-                nisa.memset(_dloc_zero_sb, 0, name=inst_name(f"dloc_i_dyn_skip_zero_memset_e{expert_idx}"))
-                nisa.register_load(src=_dloc_zero_sb[0, 0], dst=dynamic_iteration_count_reg)
-            else:
-                nisa.register_load(src=dyn_iter_count_sb[0, 0], dst=dynamic_iteration_count_reg)
-
-            # Step 2.4.3: Dynamic loop over dynamic blocks. A count-based fori_loop (not a
-            # data-dependent while): the loop condition is `idx < count` with idx and count both
-            # register-engine values, so there is NO per-iteration SBUF decision read. That removes
-            # the compute-engine (TensorCopyDynamicSrc) -> register-engine (load_register) edge that
-            # fed the loop CompareAndBranch and made it a cross-engine sync-descendent, which left a
-            # SyncInfo on the branch -> neuronx-cc NCC_IEIL008 at expand_inst_late.
-            def _dynamic_block_body(dynamic_block_idx):
-                # Load up/down weights INSIDE the loop (via HW DGE) so the DMA runs only when the
-                # dynamic loop executes. HW DGE routes through a DGE queue, permitted in a fori_loop
-                # body (a static input-queue DMA is not -- NCC_ISQI001). Buffers were allocated
-                # outside the loop by _load_expert(skip_weight_dma=True).
-                _dma_expert_weights(
-                    input_tensors=input_tensors,
-                    dims=dims,
-                    weights=weights,
-                    expert_idx=expert_idx,
-                    dma_dge_mode=nisa.dge_mode.hwdge,
-                    name_suffix="_dyn",
-                )
-                _compute_block(
-                    input_tensors=input_tensors,
-                    kernel_cfg=kernel_cfg,
-                    dims=dims,
-                    dynamism_cfg=dynamism_cfg,
-                    weights=weights,
-                    output_local=input_tensors.output,
-                    routed_token_indices=dynamic_block_token_indices_hbm,
-                    arange_4H=arange_4H,
-                    expert_idx=expert_idx,
-                    block_idx=dynamic_block_idx,
-                    is_dynamic_block=True,
-                    output_indices_hbm=output_indices_hbm,
-                )
-
-            nl.fori_loop(0, dynamic_iteration_count_reg, _dynamic_block_body)
-
-            # Load up/down weights for the static blocks (always runs; static block is outside the
-            # fori_loop so a plain static DMA is fine). Writes the same shared buffers.
-            _dma_expert_weights(
-                input_tensors=input_tensors,
-                dims=dims,
-                weights=weights,
-                expert_idx=expert_idx,
-                dma_dge_mode=nisa.dge_mode.none,
-                name_suffix="_static",
-            )
-
-            # Step 2.3: Compute static blocks (now after the dynamic loop)
-            for static_block_idx in nl.sequential_range(dynamism_cfg.n_static_blocks):
-                _compute_block(
-                    input_tensors=input_tensors,
-                    kernel_cfg=kernel_cfg,
-                    dims=dims,
-                    dynamism_cfg=dynamism_cfg,
-                    weights=weights,
-                    output_local=input_tensors.output,
-                    routed_token_indices=local_routed_token_indices_with_count_sb,
-                    arange_4H=arange_4H,
-                    expert_idx=expert_idx,
-                    block_idx=static_block_idx,
-                    is_dynamic_block=False,
-                    output_indices_hbm=output_indices_hbm,
-                )
+    # Step 6: The dynamic blocks, then the static block. They write disjoint token rows (static = the first
+    # n_static_tokens, dynamic = the rest), so their order is numerically neutral.
+    _compute_expert_blocks_pipelined(
+        input_tensors=input_tensors,
+        kernel_cfg=kernel_cfg,
+        dims=dims,
+        dynamism_cfg=dynamism_cfg,
+        weights=weights,
+        expert_idx=expert_idx,
+        local_routed_token_indices_with_count_sb=local_routed_token_indices_with_count_sb,
+        dynamic_block_token_indices_hbm=dynamic_block_token_indices_hbm,
+        dynamic_iteration_count_reg=dynamic_iteration_count_reg,
+    )
 
     return input_tensors.output
+
+
+def _compute_expert_blocks_pipelined(
+    input_tensors,
+    kernel_cfg,
+    dims,
+    dynamism_cfg,
+    weights,
+    expert_idx,
+    local_routed_token_indices_with_count_sb,
+    dynamic_block_token_indices_hbm,
+    dynamic_iteration_count_reg,
+):
+    """Compute the local expert: its dynamic blocks in a loop pipelined one block ahead, then its static block.
+
+    Runs in the configuration that _all_expert_mx_dynamic_shard_on_I checks: pre-quantized input, A2A-v DISABLED, one
+    local expert, LNC=1, one T tile per block, one static block and at least one dynamic block.
+
+    - The up/down weights load once, before the loop, into the buffers every block shares. The down load issues
+      first; the up load is fenced behind the store of the next-block index rows, which reads the routing result, so
+      it does not compete with the routing DMAs. With one dynamic block there is no next-block index store, and both
+      loads issue together.
+    - The static block's indices, gather, transposes and affinities load before the loop; its matmuls and its normal
+      store run after the loop.
+    - A prologue gathers and transposes dynamic block 0. Iteration k computes block k from the loop-carried input
+      buffers, gathers the rows of block k + 1 while block k computes, and transposes them into the same buffers after
+      the gate/up matmuls of block k.
+    - Iteration k stores the output of block k - 1 (iteration 0 stores nothing), so that store runs in parallel with
+      the matmuls of block k; one store after the loop writes the last dynamic block. Both use
+      store_blockwise_output_tile, the store down_projection_mx issues for a block it does not defer.
+
+    Every block runs the arithmetic of _compute_block, so the output is bitwise identical to computing the blocks one
+    after another.
+    """
+    block_size = dynamism_cfg.block_size
+    n_static_tokens = dynamism_cfg.n_static_blocks * block_size
+    n_dynamic_tokens = dynamism_cfg.n_dynamic_blocks * block_size
+    H_pack = _prequant_row_width(dims)
+
+    # Index rows of the NEXT block: row k holds the tokens of dynamic block k+1. The last row is
+    # all -1, so the prefetch of the last iteration gathers nothing.
+    next_block_token_indices_hbm = nl.ndarray(
+        (1, n_dynamic_tokens),
+        dtype=local_routed_token_indices_with_count_sb.dtype,
+        buffer=nl.private_hbm,
+        name=inst_name(f"next_block_token_indices_hbm_e{expert_idx}"),
+    )
+    if dynamism_cfg.n_dynamic_blocks > 1:
+        # The down load can run early. The up load must not start before the routing result exists:
+        # the index store reads the routed indices, and no_reorder keeps the up load after it.
+        _dma_expert_down_weight(input_tensors, dims, weights, expert_idx)
+        with nl.no_reorder():
+            nisa.dma_copy(
+                src=local_routed_token_indices_with_count_sb[
+                    0, nl.ds(n_static_tokens + block_size, n_dynamic_tokens - block_size)
+                ],
+                dst=next_block_token_indices_hbm[0, nl.ds(0, n_dynamic_tokens - block_size)],
+                dge_mode=nisa.dge_mode.none,
+                name=dma_name(f"next_block_indices_store_e{expert_idx}"),
+            )
+            _dma_expert_up_weight(input_tensors, dims, weights, expert_idx)
+    neg1_sb = nl.ndarray((1, block_size), dtype=local_routed_token_indices_with_count_sb.dtype, buffer=nl.sbuf)
+    nisa.memset(neg1_sb, NONZERO_WITH_COUNT_PAD_VAL, name=inst_name(f"next_block_indices_pad_memset_e{expert_idx}"))
+    nisa.dma_copy(
+        src=neg1_sb[0, :],
+        dst=next_block_token_indices_hbm[0, nl.ds(n_dynamic_tokens - block_size, block_size)],
+        dge_mode=nisa.dge_mode.none,
+        name=dma_name(f"next_block_indices_pad_store_e{expert_idx}"),
+    )
+    next_block_token_indices_hbm = next_block_token_indices_hbm.reshape((dynamism_cfg.n_dynamic_blocks, block_size))
+    if dynamism_cfg.n_dynamic_blocks == 1:
+        # One dynamic block: no next-block index store to fence behind, so both weight loads issue here.
+        _dma_expert_up_weight(input_tensors, dims, weights, expert_idx)
+        _dma_expert_down_weight(input_tensors, dims, weights, expert_idx)
+
+    # Static block inputs, before the loop: the input part of _compute_block. The matmuls and the store run after the
+    # loop.
+    s_tag = f"e{expert_idx}_b0"
+    s_idx_T_sb = _get_block_token_indices_T(
+        dynamism_cfg,
+        local_routed_token_indices_with_count_sb,
+        block_idx=0,
+        is_dynamic_block=False,
+        name_tag=s_tag,
+    )
+    s_quant_sb, s_scale_sb = _layout_adapter_prequant_mx_hbm(
+        input_tensors=input_tensors,
+        dims=dims,
+        dynamism_cfg=dynamism_cfg,
+        input_indices_T_sb=s_idx_T_sb,
+        name_tag=s_tag,
+    )
+    s_aff_sb = _load_block_expert_affinities(
+        input_tensors=input_tensors,
+        dims=dims,
+        dynamism_cfg=dynamism_cfg,
+        token_position_to_id_T_sb=s_idx_T_sb,
+        expert_idx=expert_idx,
+        name_tag=s_tag,
+    )
+    # Loop-carried output of the previous dynamic block and its token indices. Before the loop they hold
+    # zeros and -1, so the store of iteration 0 (and the post-loop store when the loop runs zero times)
+    # writes nothing.
+    out_prev_sb = nl.ndarray(
+        (dynamism_cfg.blk_tile_T, dynamism_cfg.blk_n_T_tiles, dims.H),
+        dtype=kernel_cfg.activation_compute_dtype,
+        buffer=nl.sbuf,
+    )
+    prev_idx_T_sb = nl.ndarray((dynamism_cfg.blk_tile_T, dynamism_cfg.blk_n_T_tiles), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.memset(out_prev_sb, 0, engine=nisa.vector_engine, name=inst_name(f"prev_block_out_memset_e{expert_idx}"))
+    nisa.memset(prev_idx_T_sb, NONZERO_WITH_COUNT_PAD_VAL, name=inst_name(f"prev_block_idx_memset_e{expert_idx}"))
+
+    def _store_prev_block(name_tag):
+        store_blockwise_output_tile(
+            out_sb=out_prev_sb,
+            out_hbm=input_tensors.output,
+            token_position_to_id_T=prev_idx_T_sb,
+            H=dims.H,
+            n_T_tiles=dynamism_cfg.blk_n_T_tiles,
+            tile_t=0,
+            tile_T_actual=dynamism_cfg.blk_tile_T,
+            name_base=name_tag,
+        )
+
+    # Loop-carried input buffers.
+    packed_sb = nl.ndarray((dynamism_cfg.blk_tile_T, H_pack), dtype=input_tensors.hidden_input.dtype, buffer=nl.sbuf)
+    in_quant_sb = nl.ndarray((dims.tile_H, dims.n_H512_tiles, block_size), dtype=FP8X4_TP_VIEW_DTYPE, buffer=nl.sbuf)
+    in_scale_sb = nl.ndarray((dims.tile_H, dims.n_H512_tiles, block_size), dtype=UINT8_TP_VIEW_DTYPE, buffer=nl.sbuf)
+    input_quant_x4_dtype = MXFP8_UNPACKED_PACKED_MAP[input_tensors.hidden_input.dtype]
+
+    # Prologue: dynamic block 0 = static-indexed block n_static_blocks of the SBUF index vector.
+    first_tag = f"e{expert_idx}_first"
+    first_idx_T_sb = _get_block_token_indices_T(
+        dynamism_cfg,
+        local_routed_token_indices_with_count_sb,
+        block_idx=dynamism_cfg.n_static_blocks,
+        is_dynamic_block=False,
+        name_tag=first_tag,
+    )
+    _prequant_block_gather(input_tensors, dims, dynamism_cfg, first_idx_T_sb, packed_sb, 0, first_tag)
+    _prequant_block_transpose(dims, dynamism_cfg, packed_sb, in_quant_sb, in_scale_sb, 0, first_tag)
+
+    def _dynamic_block_body(dynamic_block_idx):
+        tag = f"e{expert_idx}_bdyn"
+        next_tag = f"e{expert_idx}_next"
+        # Write the previous dynamic block while this block computes.
+        _store_prev_block(f"e{expert_idx}_prev")
+        # This block's token indices (affinity load + output scatter).
+        idx_T_sb = _get_block_token_indices_T(
+            dynamism_cfg,
+            dynamic_block_token_indices_hbm,
+            dynamic_block_idx,
+            is_dynamic_block=True,
+            name_tag=tag,
+        )
+        expert_affinities_masked_sb = _load_block_expert_affinities(
+            input_tensors=input_tensors,
+            dims=dims,
+            dynamism_cfg=dynamism_cfg,
+            token_position_to_id_T_sb=idx_T_sb,
+            expert_idx=expert_idx,
+            name_tag=tag,
+        )
+        # Prefetch: the next block's token rows into packed_sb, while this block computes.
+        next_idx_T_sb = _get_block_token_indices_T(
+            dynamism_cfg,
+            next_block_token_indices_hbm,
+            dynamic_block_idx,
+            is_dynamic_block=True,
+            name_tag=next_tag,
+        )
+        _prequant_block_gather(input_tensors, dims, dynamism_cfg, next_idx_T_sb, packed_sb, 0, next_tag)
+
+        nisa.memset(out_prev_sb, 0, engine=nisa.vector_engine, name=inst_name(f"block_output_memset_{tag}"))
+        _compute_expert_mlp(
+            input_quant=in_quant_sb.view(input_quant_x4_dtype),
+            input_scale=in_scale_sb.view(MX_SCALE_DTYPE),
+            weights=weights,
+            kernel_cfg=kernel_cfg,
+            expert_affinities_masked=expert_affinities_masked_sb,
+            output_sb=out_prev_sb,
+            output_hbm=input_tensors.output,
+            expert_idx=expert_idx,
+            is_first_expert=True,
+            is_last_expert=True,
+            sharding_strategy=dims.sharding_strategy,
+            token_position_to_id_T=idx_T_sb,
+            name_base=tag,
+            defer_blockwise_store=True,
+        )
+        nisa.tensor_copy(dst=prev_idx_T_sb, src=idx_T_sb, name=inst_name(f"prev_block_idx_copy_{tag}"))
+        # The next block's inputs. The writes wait for the gate/up matmuls of this block.
+        _prequant_block_transpose(dims, dynamism_cfg, packed_sb, in_quant_sb, in_scale_sb, 0, next_tag)
+
+    # A count-based fori_loop, not a data-dependent while: the loop index and the count are both register values, so
+    # no per-iteration SBUF decision read feeds the loop branch (that cross-engine edge fails to compile, NCC_IEIL008).
+    nl.fori_loop(0, dynamic_iteration_count_reg, _dynamic_block_body)
+    # The last dynamic block when the loop ran at least once; otherwise nothing.
+    _store_prev_block(f"e{expert_idx}_last")
+    # Static block compute on the prefetched inputs, with its normal store.
+    s_out_sb = nl.ndarray(
+        (dynamism_cfg.blk_tile_T, dynamism_cfg.blk_n_T_tiles, dims.H),
+        dtype=kernel_cfg.activation_compute_dtype,
+        buffer=nl.sbuf,
+    )
+    nisa.memset(s_out_sb, 0, engine=nisa.vector_engine, name=inst_name(f"block_output_memset_{s_tag}"))
+    _compute_expert_mlp(
+        input_quant=s_quant_sb,
+        input_scale=s_scale_sb,
+        weights=weights,
+        kernel_cfg=kernel_cfg,
+        expert_affinities_masked=s_aff_sb,
+        output_sb=s_out_sb,
+        output_hbm=input_tensors.output,
+        expert_idx=expert_idx,
+        is_first_expert=True,
+        is_last_expert=True,
+        sharding_strategy=dims.sharding_strategy,
+        token_position_to_id_T=s_idx_T_sb,
+        name_base=s_tag,
+    )
 
 
 def _all_expert_mx_dynamic_shard_on_E(
@@ -964,7 +1109,7 @@ def _all_expert_mx_dynamic_shard_on_E(
                     offset=t_tile * dims.tile_T * (dims.H // 2),
                     dtype=nl.uint32,
                 ),
-                dge_mode=dge_mode.none,
+                dge_mode=nisa.dge_mode.none,
                 name=dma_name(f"dloc_e_output_zero_t{t_tile}"),
             )
     nisa.core_barrier(input_tensors.output, cores=[0, 1], name=inst_name("dloc_e_core_barrier"))
@@ -996,7 +1141,7 @@ def _all_expert_mx_dynamic_shard_on_E(
         nisa.dma_copy(
             src=input_int32_view,
             dst=output_int32_view,
-            dge_mode=dge_mode.none,
+            dge_mode=nisa.dge_mode.none,
             name=dma_name("dloc_e_preserve_row_order_copy"),
         )
         output_indices_hbm = None
@@ -1082,7 +1227,7 @@ def _all_expert_mx_dynamic_shard_on_E(
             nisa.dma_copy(
                 src=local_routed_token_indices_with_count_sb[0, nl.ds(n_static_tokens, n_dynamic_tokens)],
                 dst=dynamic_block_token_indices_hbm[0, :],
-                dge_mode=dge_mode.none,
+                dge_mode=nisa.dge_mode.none,
                 name=dma_name(f"dloc_e_dyn_block_indices_store_e{global_expert_idx}"),
             )
             dynamic_block_token_indices_hbm = dynamic_block_token_indices_hbm.reshape(
@@ -1170,7 +1315,7 @@ def _build_output_indices(input_tensors, dims, dynamism_cfg):
         .reshape_dim(dim=1, shape=(dims.T, BF16_PER_INT32))
         .slice(dim=0, start=0, end=1)
     )  # shape (1, T, BF16_PER_INT32) bf16
-    nisa.dma_copy(src=src_view, dst=dst_view, dge_mode=dge_mode.none, name=dma_name("build_out_idx_token_load"))
+    nisa.dma_copy(src=src_view, dst=dst_view, dge_mode=nisa.dge_mode.none, name=dma_name("build_out_idx_token_load"))
 
     # Step 2.2: Find routed token indices using NonzeroWithCount
     nisa.nonzero_with_count(
@@ -1214,8 +1359,8 @@ def _build_output_indices(input_tensors, dims, dynamism_cfg):
                 indirect_dim=0,
             ),
             # When a token is not routed to a given expert, vector_offset[token] = -1 and we skip DMA
-            oob_mode=oob_mode.skip,
-            dge_mode=dge_mode.swdge,
+            oob_mode=nisa.oob_mode.skip,
+            dge_mode=nisa.dge_mode.swdge,
             name=dma_name(f"build_out_idx_scatter_t{tile_T_idx}"),
         )
 
@@ -1249,8 +1394,8 @@ def _build_output_indices(input_tensors, dims, dynamism_cfg):
                     indirect_dim=0,
                 ),
                 dst=token_idx_tile_sb,
-                oob_mode=oob_mode.skip,
-                dge_mode=dge_mode.swdge,
+                oob_mode=nisa.oob_mode.skip,
+                dge_mode=nisa.dge_mode.swdge,
                 name=dma_name(f"build_out_idx_gather_gt{global_tile_idx}"),
             )
             # Spill token indices into contiguous rows in output
@@ -1514,7 +1659,7 @@ def _get_block_token_position_to_id(
     return token_position_to_id_4_H_T_sb, token_position_to_id_T_sb
 
 
-def _get_block_token_position_to_id_a2av(
+def _get_block_token_indices_T(
     dynamism_cfg,
     routed_token_indices,
     block_idx,
@@ -1522,10 +1667,10 @@ def _get_block_token_position_to_id_a2av(
     name_tag=None,
 ):
     """
-    Build token position-to-ID mapping vector for a specific block (A2A-v variant).
+    Build the transposed token-index vector of one block, for its indirect row loads and its output scatter.
 
-    Like _get_block_token_position_to_id but only creates the T-dimension index vector
-    (no 4_H broadcast), since A2A-v loads the concatenated buffer without interleaved T * 4_H layout.
+    Unlike _get_block_token_position_to_id, it builds no 4_H broadcast index: the A2A-v buffer and the pre-quantized
+    DLoC input are gathered by token row, without the interleaved T * 4_H layout.
 
     Args:
         dynamism_cfg (AllExpertMXDynamismConfig): Dynamism parameters.
@@ -1557,7 +1702,7 @@ def _get_block_token_position_to_id_a2av(
             ),
             dst=token_position_to_id_sb,
             dge_mode=nisa.dge_mode.hwdge,
-            name=dma_name(f"block_pos_id_a2av_indices_load_{name_tag}"),
+            name=dma_name(f"block_indices_t_load_{name_tag}"),
         )
     else:
         token_position_to_id_sb = routed_token_indices[
@@ -1570,12 +1715,12 @@ def _get_block_token_position_to_id_a2av(
         nisa.nc_transpose(
             data=token_position_to_id_sb[0, nl.ds(dynamism_cfg.blk_tile_T * tile_out, dynamism_cfg.blk_tile_T)],
             dst=token_position_to_id_T_psum[:, tile_out],
-            name=inst_name(f"block_pos_id_a2av_transpose_{name_tag}_t{tile_out}"),
+            name=inst_name(f"block_indices_t_transpose_{name_tag}_t{tile_out}"),
         )
     nisa.tensor_copy(
         src=token_position_to_id_T_psum[...],
         dst=token_position_to_id_T_sb[...],
-        name=inst_name(f"block_pos_id_a2av_copy_{name_tag}"),
+        name=inst_name(f"block_indices_t_copy_{name_tag}"),
     )
     token_position_to_id_T_sb = token_position_to_id_T_sb.view(nl.int32)
 
@@ -1657,7 +1802,7 @@ def _layout_adapter_qmx_hbm(
                 ),
                 dst=input_sb[:, t32_tile_idx, :, :],
                 # When a token is not routed to a given expert, vector_offset[token] = -1 and we skip DMA
-                oob_mode=oob_mode.skip,
+                oob_mode=nisa.oob_mode.skip,
                 dge_mode=nisa.dge_mode.swdge,
                 name=dma_name(f"qmx_block_gather_{name_tag}_t{t32_tile_idx}"),
             )
@@ -1762,7 +1907,7 @@ def _layout_adapter_a2av_hbm(
             ),
             dst=input_concat_tile_sb,
             # When a token is not routed to a given expert, vector_offset[token] = -1 and we skip DMA
-            oob_mode=oob_mode.skip,
+            oob_mode=nisa.oob_mode.skip,
             dge_mode=nisa.dge_mode.swdge,
             name=dma_name(f"a2av_block_gather_{name_tag}_t{tile_T_idx}"),
         )
@@ -1892,14 +2037,11 @@ def _layout_adapter_prequant_mx_hbm(
     """
     # H_pack is the packed row pitch (quant H fp8 cols + scale H/4 u8 cols). H is a multiple of
     # 512 so H_pack is a multiple of 4 -> already 4B-aligned for the f8->f32 transpose reinterpret.
-    H_pack = dims.H + dims.H // _q_width
+    H_pack = _prequant_row_width(dims)
     kernel_assert(
         H_pack % FP8_PER_FP32 == 0,
         f"H_pack ({H_pack}) must be a multiple of {FP8_PER_FP32} for the prequant MX transpose",
     )
-    # Row pitch of hidden_input: H_pack for a plain [T, H_pack] buffer, or the full packed width
-    # dims.H_concat when affinities are packed after quant/scale (fused EP-AllGather output).
-    row_pitch = dims.H_concat if dynamism_cfg.prequant_packed_affinity else H_pack
     input_quant_x4_dtype = MXFP8_UNPACKED_PACKED_MAP[input_tensors.hidden_input.dtype]
 
     input_quant_sb = nl.ndarray(
@@ -1920,96 +2062,133 @@ def _layout_adapter_prequant_mx_hbm(
             dtype=input_tensors.hidden_input.dtype,
             buffer=nl.sbuf,
         )
-        nisa.dma_copy(
-            src=input_tensors.hidden_input.ap(
-                pattern=[[row_pitch, dynamism_cfg.blk_tile_T], [1, H_pack]],
-                offset=0,
-                vector_offset=input_indices_T_sb.ap(
-                    pattern=[[dynamism_cfg.blk_n_T_tiles, dynamism_cfg.blk_tile_T], [1, 1]],
-                    offset=tile_T_idx,
-                ),
-                indirect_dim=0,
-            ),
-            dst=input_packed_tile_sb,
-            # When a token is not routed to a given expert, vector_offset[token] = -1 and we skip DMA
-            oob_mode=oob_mode.skip,
-            dge_mode=nisa.dge_mode.swdge,
-            name=dma_name(f"prequant_block_gather_{name_tag}_t{tile_T_idx}"),
+        _prequant_block_gather(
+            input_tensors,
+            dims,
+            dynamism_cfg,
+            input_indices_T_sb,
+            input_packed_tile_sb,
+            tile_T_idx,
+            f"{name_tag}_t{tile_T_idx}",
         )
-
-        # Step 2: Transpose input_quant from [T, H/512 * 128_H * 4_H] to [128_H, H/512, T] with 4_H
-        # packed in dtype. Reinterpret f8 -> f32 (PE transpose does not allow f8x4).
-        n_H512_fp32_tiles_per_group = nl.tile_size.psum_fmax // dims.tile_H
-        n_H512_fp32_groups = div_ceil(dims.n_H512_tiles, n_H512_fp32_tiles_per_group)
-        for H512_group_idx in range(n_H512_fp32_groups):
-            n_H512_tiles_actual = min(
-                n_H512_fp32_tiles_per_group, dims.n_H512_tiles - (n_H512_fp32_tiles_per_group * H512_group_idx)
-            )
-            input_quant_tile_psum = nl.ndarray(
-                (dims.tile_H, n_H512_tiles_actual, dynamism_cfg.blk_tile_T), dtype=nl.float32, buffer=nl.psum
-            )
-            for H512_tile_idx in range(n_H512_tiles_actual):
-                global_H512_tile_idx = H512_group_idx * n_H512_fp32_tiles_per_group + H512_tile_idx
-                nisa.nc_transpose(
-                    data=input_packed_tile_sb.ap(
-                        pattern=[[H_pack // FP8_PER_FP8X4, dynamism_cfg.blk_tile_T], [1, dims.tile_H]],
-                        offset=global_H512_tile_idx * dims.tile_H,
-                        dtype=FP8X4_TP_VIEW_DTYPE,
-                    ),
-                    dst=input_quant_tile_psum[:, H512_tile_idx, :],
-                    name=inst_name(f"prequant_quant_transpose_{name_tag}_t{tile_T_idx}_h{global_H512_tile_idx}"),
-                )
-            nisa.tensor_copy(
-                src=input_quant_tile_psum,
-                dst=input_quant_sb[
-                    :,
-                    nl.ds(H512_group_idx * n_H512_fp32_tiles_per_group, n_H512_tiles_actual),
-                    nl.ds(tile_T_idx * dynamism_cfg.blk_tile_T, dynamism_cfg.blk_tile_T),
-                ],
-                name=inst_name(f"prequant_quant_copy_{name_tag}_t{tile_T_idx}_g{H512_group_idx}"),
-            )
-
-        # Step 3: Transpose input_scale from [T, H/512 * 128_H] to [128_H, H/512, T]. The scale
-        # occupies cols [H : H+H/4] of the packed row. Reinterpret u8 -> f8_e5 (PE transpose does
-        # not allow u8).
-        fp8_transpose_interleave = FP8_PER_BF16
-        n_H512_fp8_tiles_per_group = nl.tile_size.psum_fmax * BF16_PER_FP32 // dims.tile_H
-        n_H512_fp8_groups = div_ceil(dims.n_H512_tiles, n_H512_fp8_tiles_per_group)
-        for H512_group_idx in range(n_H512_fp8_groups):
-            n_H512_tiles_actual = min(
-                n_H512_fp8_tiles_per_group, dims.n_H512_tiles - (n_H512_fp8_tiles_per_group * H512_group_idx)
-            )
-            input_scale_tile_psum = nl.ndarray(
-                (dims.tile_H, n_H512_tiles_actual, dynamism_cfg.blk_tile_T, fp8_transpose_interleave),
-                dtype=UINT8_TP_VIEW_DTYPE,
-                buffer=nl.psum,
-            )
-            for H512_tile_idx in range(n_H512_tiles_actual):
-                global_H512_tile_idx = H512_group_idx * n_H512_fp8_tiles_per_group + H512_tile_idx
-                nisa.nc_transpose(
-                    data=input_packed_tile_sb.ap(
-                        pattern=[[H_pack, dynamism_cfg.blk_tile_T], [1, dims.tile_H]],
-                        offset=dims.H + global_H512_tile_idx * dims.tile_H,
-                        dtype=UINT8_TP_VIEW_DTYPE,
-                    ),
-                    dst=input_scale_tile_psum[:, H512_tile_idx, :, 0],
-                    name=inst_name(f"prequant_scale_transpose_{name_tag}_t{tile_T_idx}_h{global_H512_tile_idx}"),
-                )
-            nisa.tensor_copy(
-                src=input_scale_tile_psum[:, :, :, 0],
-                dst=input_scale_sb[
-                    :,
-                    nl.ds(H512_group_idx * n_H512_fp8_tiles_per_group, n_H512_tiles_actual),
-                    nl.ds(tile_T_idx * dynamism_cfg.blk_tile_T, dynamism_cfg.blk_tile_T),
-                ],
-                name=inst_name(f"prequant_scale_copy_{name_tag}_t{tile_T_idx}_g{H512_group_idx}"),
-            )
+        # Steps 2 and 3: transpose the quant and scale columns into [128_H, H/512, T].
+        _prequant_block_transpose(
+            dims,
+            dynamism_cfg,
+            input_packed_tile_sb,
+            input_quant_sb,
+            input_scale_sb,
+            tile_T_idx,
+            f"{name_tag}_t{tile_T_idx}",
+        )
 
     # Reinterpret quantized hidden states to f8x4 and u8
     input_quant_sb = input_quant_sb.view(input_quant_x4_dtype)
     input_scale_sb = input_scale_sb.view(MX_SCALE_DTYPE)
 
     return input_quant_sb, input_scale_sb
+
+
+def _prequant_block_gather(input_tensors, dims, dynamism_cfg, input_indices_T_sb, packed_sb, tile_T_idx, name_tag):
+    """Indirect-gather the packed [blk_tile_T, H_pack] rows of T tile ``tile_T_idx`` of a block into packed_sb.
+
+    Row pitch: H_pack for a plain [T, H_pack] buffer, or the full packed width dims.H_concat when
+    affinities are packed after quant/scale (fused EP-AllGather output). Tokens with index -1 are
+    skipped (nisa.oob_mode.skip), so their rows keep the old contents of packed_sb; the matmuls compute
+    those columns too, but the output scatter skips them.
+    """
+    H_pack = _prequant_row_width(dims)
+    row_pitch = dims.H_concat if dynamism_cfg.prequant_packed_affinity else H_pack
+    nisa.dma_copy(
+        src=input_tensors.hidden_input.ap(
+            pattern=[[row_pitch, dynamism_cfg.blk_tile_T], [1, H_pack]],
+            offset=0,
+            vector_offset=input_indices_T_sb.ap(
+                pattern=[[dynamism_cfg.blk_n_T_tiles, dynamism_cfg.blk_tile_T], [1, 1]],
+                offset=tile_T_idx,
+            ),
+            indirect_dim=0,
+        ),
+        dst=packed_sb,
+        # When a token is not routed to a given expert, vector_offset[token] = -1 and we skip DMA
+        oob_mode=nisa.oob_mode.skip,
+        dge_mode=nisa.dge_mode.swdge,
+        name=dma_name(f"prequant_block_gather_{name_tag}"),
+    )
+
+
+def _prequant_block_transpose(dims, dynamism_cfg, packed_sb, input_quant_sb, input_scale_sb, tile_T_idx, name_tag):
+    """Transpose one gathered T tile (packed_sb) into T tile ``tile_T_idx`` of the [128_H, H/512, T] quant and
+    scale buffers."""
+    H_pack = _prequant_row_width(dims)
+
+    # Step 2: Transpose input_quant from [T, H/512 * 128_H * 4_H] to [128_H, H/512, T] with 4_H
+    # packed in dtype. Reinterpret f8 -> f32 (PE transpose does not allow f8x4).
+    n_H512_fp32_tiles_per_group = nl.tile_size.psum_fmax // dims.tile_H
+    n_H512_fp32_groups = div_ceil(dims.n_H512_tiles, n_H512_fp32_tiles_per_group)
+    for H512_group_idx in range(n_H512_fp32_groups):
+        n_H512_tiles_actual = min(
+            n_H512_fp32_tiles_per_group, dims.n_H512_tiles - (n_H512_fp32_tiles_per_group * H512_group_idx)
+        )
+        input_quant_tile_psum = nl.ndarray(
+            (dims.tile_H, n_H512_tiles_actual, dynamism_cfg.blk_tile_T), dtype=nl.float32, buffer=nl.psum
+        )
+        for H512_tile_idx in range(n_H512_tiles_actual):
+            global_H512_tile_idx = H512_group_idx * n_H512_fp32_tiles_per_group + H512_tile_idx
+            nisa.nc_transpose(
+                data=packed_sb.ap(
+                    pattern=[[H_pack // FP8_PER_FP8X4, dynamism_cfg.blk_tile_T], [1, dims.tile_H]],
+                    offset=global_H512_tile_idx * dims.tile_H,
+                    dtype=FP8X4_TP_VIEW_DTYPE,
+                ),
+                dst=input_quant_tile_psum[:, H512_tile_idx, :],
+                name=inst_name(f"prequant_quant_transpose_{name_tag}_h{global_H512_tile_idx}"),
+            )
+        nisa.tensor_copy(
+            src=input_quant_tile_psum,
+            dst=input_quant_sb[
+                :,
+                nl.ds(H512_group_idx * n_H512_fp32_tiles_per_group, n_H512_tiles_actual),
+                nl.ds(tile_T_idx * dynamism_cfg.blk_tile_T, dynamism_cfg.blk_tile_T),
+            ],
+            name=inst_name(f"prequant_quant_copy_{name_tag}_g{H512_group_idx}"),
+        )
+
+    # Step 3: Transpose input_scale from [T, H/512 * 128_H] to [128_H, H/512, T]. The scale
+    # occupies cols [H : H+H/4] of the packed row. Reinterpret u8 -> f8_e5 (PE transpose does
+    # not allow u8).
+    fp8_transpose_interleave = FP8_PER_BF16
+    n_H512_fp8_tiles_per_group = nl.tile_size.psum_fmax * BF16_PER_FP32 // dims.tile_H
+    n_H512_fp8_groups = div_ceil(dims.n_H512_tiles, n_H512_fp8_tiles_per_group)
+    for H512_group_idx in range(n_H512_fp8_groups):
+        n_H512_tiles_actual = min(
+            n_H512_fp8_tiles_per_group, dims.n_H512_tiles - (n_H512_fp8_tiles_per_group * H512_group_idx)
+        )
+        input_scale_tile_psum = nl.ndarray(
+            (dims.tile_H, n_H512_tiles_actual, dynamism_cfg.blk_tile_T, fp8_transpose_interleave),
+            dtype=UINT8_TP_VIEW_DTYPE,
+            buffer=nl.psum,
+        )
+        for H512_tile_idx in range(n_H512_tiles_actual):
+            global_H512_tile_idx = H512_group_idx * n_H512_fp8_tiles_per_group + H512_tile_idx
+            nisa.nc_transpose(
+                data=packed_sb.ap(
+                    pattern=[[H_pack, dynamism_cfg.blk_tile_T], [1, dims.tile_H]],
+                    offset=dims.H + global_H512_tile_idx * dims.tile_H,
+                    dtype=UINT8_TP_VIEW_DTYPE,
+                ),
+                dst=input_scale_tile_psum[:, H512_tile_idx, :, 0],
+                name=inst_name(f"prequant_scale_transpose_{name_tag}_h{global_H512_tile_idx}"),
+            )
+        nisa.tensor_copy(
+            src=input_scale_tile_psum[:, :, :, 0],
+            dst=input_scale_sb[
+                :,
+                nl.ds(H512_group_idx * n_H512_fp8_tiles_per_group, n_H512_tiles_actual),
+                nl.ds(tile_T_idx * dynamism_cfg.blk_tile_T, dynamism_cfg.blk_tile_T),
+            ],
+            name=inst_name(f"prequant_scale_copy_{name_tag}_g{H512_group_idx}"),
+        )
 
 
 def _load_block_expert_affinities(
@@ -2051,7 +2230,7 @@ def _load_block_expert_affinities(
             # Always use 0 for innermost dim because we load 1x expert's affinities at a time
             dst=expert_affinities_masked_sb[:, tile_T, 0],
             # When a token is not routed to a given expert, vector_offset[token] = -1 and we skip DMA
-            oob_mode=oob_mode.skip,
+            oob_mode=nisa.oob_mode.skip,
             dge_mode=nisa.dge_mode.swdge,
             name=dma_name(f"block_affinity_load_{name_tag}_t{tile_T}"),
         )
@@ -2059,22 +2238,14 @@ def _load_block_expert_affinities(
     return expert_affinities_masked_sb
 
 
-def _dma_expert_weights(
+def _dma_expert_up_weight(
     input_tensors: AllExpertMXInputTensors,
     dims: AllExpertMXDimensions,
     weights: ExpertWeightsSBUF,
     expert_idx: int,
-    dma_dge_mode,
-    name_suffix: str = "",
 ) -> None:
-    """Issue the up + down projection WEIGHT DMAs into the pre-allocated SBUF buffers
-    (weights.up_weight_sb / weights.down_weight_sb). The buffers + their scale/bias must already be
-    set up by _load_expert(skip_weight_dma=True); this defers only the weight DMA to the compute
-    site so it can run conditionally (inside the dynamic loop) and/or via DGE. dma_dge_mode selects
-    the DMA path (e.g. nisa.dge_mode.hwdge inside a fori_loop, nisa.dge_mode.none for a static block).
-    Mirrors the weight-load slicing in load_gate_up_weight_scale_bias / load_broadcast_down_weight_scale_bias.
-    """
-    # --- up projection weight (fused gate_up, UP_FUSED_IDX) ---
+    """Issue the up projection weight DMA (static DMA) into weights.up_weight_sb, which _load_expert(skip_weight_dma=True)
+    allocated with its scale and bias. Mirrors the weight slicing of load_gate_up_weight_scale_bias."""
     I_buf = dims.I_local_padded if dims.I_local_padded > 0 else dims.I_local
     needs_padding = I_buf > dims.I_local
     up_view = (
@@ -2085,11 +2256,20 @@ def _dma_expert_weights(
     nisa.dma_copy(
         src=up_view,
         dst=weights.up_weight_sb[:, :, : dims.I_local] if needs_padding else weights.up_weight_sb[...],
-        dge_mode=dma_dge_mode,
-        name=dma_name(f"gu_w_load_e{expert_idx}_{UP_FUSED_IDX}{name_suffix}"),
+        dge_mode=nisa.dge_mode.none,
+        name=dma_name(f"gu_w_load_e{expert_idx}_{UP_FUSED_IDX}"),
     )
 
-    # --- down projection weight ---
+
+def _dma_expert_down_weight(
+    input_tensors: AllExpertMXInputTensors,
+    dims: AllExpertMXDimensions,
+    weights: ExpertWeightsSBUF,
+    expert_idx: int,
+) -> None:
+    """Issue the down projection weight DMA (static DMA) into weights.down_weight_sb, which
+    _load_expert(skip_weight_dma=True) allocated with its scale and bias. Mirrors the weight slicing of
+    load_broadcast_down_weight_scale_bias."""
     I_p_in_hbm = input_tensors.down_weights.shape[1]
     down_view = input_tensors.down_weights.select(dim=0, index=expert_idx).slice(
         dim=1, start=dims.tile_start, end=dims.tile_start + dims.n_I512_tiles_local
@@ -2099,8 +2279,8 @@ def _dma_expert_weights(
         dst=weights.down_weight_sb[:I_p_in_hbm, :, :]
         if I_p_in_hbm < nl.tile_size.pmax
         else weights.down_weight_sb[...],
-        dge_mode=dma_dge_mode,
-        name=dma_name(f"down_w_load_e{expert_idx}{name_suffix}"),
+        dge_mode=nisa.dge_mode.none,
+        name=dma_name(f"down_w_load_e{expert_idx}"),
     )
 
 
@@ -2116,7 +2296,7 @@ def _load_expert(
 
     When skip_weight_dma=True, the up and down projection WEIGHT DMAs are skipped (their SBUF
     buffers are still allocated and scale/bias are still loaded); the caller issues the up/down
-    weight DMAs later at the compute site via _dma_expert_weights. The gate weight is always
+    weight DMAs later via _dma_expert_up_weight and _dma_expert_down_weight. The gate weight is always
     loaded here.
 
     When LNC=2, the loaded input_tensors are sharded on I dimension (tile-based sharding).
@@ -2261,6 +2441,7 @@ def _compute_expert_mlp(
     T_physical: int = None,
     down_in_scale_sb: nl.NkiTensor = None,
     name_base: str | None = None,
+    defer_blockwise_store: bool = False,
 ) -> nl.NkiTensor:
     """
     Compute expert MLP for one block of input.
@@ -2282,6 +2463,8 @@ def _compute_expert_mlp(
         input_dequant_scale_sb (nl.NkiTensor): Optional input dequantization scales for ROW_MX mode.
         is_software_quant (bool): When True, weight scales are 2D [128, F] dummy tiles indexed
             as [:, :slice] instead of the normal 3D [:, tile_idx, slice].
+        defer_blockwise_store (bool): Leave the block's bf16 output in output_sb and skip its HBM store
+            (see down_projection_mx); the caller stores it later.
     Returns:
         output_sb: Output tensor in SBUF.
     """
@@ -2441,6 +2624,7 @@ def _compute_expert_mlp(
         is_software_quant=is_software_quant,
         T_physical=T_physical,
         name_base=_op_ns,
+        defer_blockwise_store=defer_blockwise_store,
     )
 
     return output_sb
@@ -2546,7 +2730,7 @@ def _compute_block(
 
     else:
         # Build token_position_to_id vector for load for this block
-        token_position_to_id_T_sb = _get_block_token_position_to_id_a2av(
+        token_position_to_id_T_sb = _get_block_token_indices_T(
             dynamism_cfg=dynamism_cfg,
             routed_token_indices=routed_token_indices,
             block_idx=block_idx,
@@ -2585,8 +2769,8 @@ def _compute_block(
                     ),
                     dst=spill_indices_sb[:, tile_T_idx : tile_T_idx + 1],
                     # When a token is not routed to a given expert, vector_offset[token] = -1 and we skip DMA
-                    oob_mode=oob_mode.skip,
-                    dge_mode=dge_mode.swdge,
+                    oob_mode=nisa.oob_mode.skip,
+                    dge_mode=nisa.dge_mode.swdge,
                     name=dma_name(f"block_spill_indices_load_{_block_tag}_t{tile_T_idx}"),
                 )
             token_position_to_id_T_sb = spill_indices_sb
@@ -2596,7 +2780,7 @@ def _compute_block(
     output_shape = (dynamism_cfg.blk_tile_T, dynamism_cfg.blk_n_T_tiles, dims.H + H_pad)
     output_sb = nl.ndarray(output_shape, dtype=kernel_cfg.activation_compute_dtype, buffer=nl.sbuf)
     # Zero output buffer to prevent uninitialized SBUF memory from leaking to HBM
-    # for unrouted token positions via the indirect DMA scatter (oob_mode.skip does
+    # for unrouted token positions via the indirect DMA scatter (nisa.oob_mode.skip does
     # not fully suppress writes when the source is a sub-tensor view).
     nisa.memset(output_sb, 0, engine=nisa.vector_engine, name=inst_name(f"block_output_memset_{_block_tag}"))
 

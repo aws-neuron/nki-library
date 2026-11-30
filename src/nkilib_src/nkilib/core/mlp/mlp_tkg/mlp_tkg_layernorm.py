@@ -14,8 +14,6 @@
 
 """LayerNorm kernel optimized for token generation (decoding) phase with efficient sharding and memory management."""
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -38,10 +36,10 @@ def layernorm_tkg(
     gamma: nl.NkiTensor,
     output: nl.NkiTensor,
     hidden_scale: float,
-    beta: Optional[nl.NkiTensor] = None,
+    beta: nl.NkiTensor | None = None,
     eps: float = 1e-6,
     hidden_dim_tp: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     """
     LayerNorm implementation optimized for inference token generation (decoding) phase.
@@ -68,7 +66,7 @@ def layernorm_tkg(
     _H0 = nl.tile_size.pmax
     kernel_assert(len(output.shape) in (2, 3), f"output must be 2D or 3D, got {len(output.shape)}D")
     kernel_assert(output.shape[0] == _H0, f"output partition dim must be {_H0}, got {output.shape[0]}")
-    kernel_assert((output.buffer == nl.sbuf), "output should be in sbuf")
+    kernel_assert((output.buffer == nl.sbuf), f"output should be in sbuf ({output.buffer=})")
 
     if not sbm:  # pragma: no branch - sole caller always passes sbm (non-None), sbm-None arc dead
         sbm = SbufManager(
@@ -162,13 +160,13 @@ def layernorm_tkg(
 def _layernorm_tkg_th(
     input: nl.NkiTensor,
     gamma: nl.NkiTensor,
-    beta: Optional[nl.NkiTensor],
+    beta: nl.NkiTensor | None,
     output: nl.NkiTensor,
     hidden_scale: float,
     eps: float = 1e-6,
     hidden_dim_tp: bool = False,
     shard_on_h: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     """
     LayerNorm in [T, H] layout (T on partition dim, H on free dim).
@@ -380,13 +378,13 @@ def _layernorm_tkg_th(
 def _layernorm_tkg_ht(
     input: nl.NkiTensor,
     gamma: nl.NkiTensor,
-    beta: Optional[nl.NkiTensor],
+    beta: nl.NkiTensor | None,
     output: nl.NkiTensor,
     hidden_scale: float,
     eps: float = 1e-6,
     hidden_dim_tp: bool = False,
     shard_on_h: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     """
     LayerNorm in [H, T] layout (H on partition dim, T on free dim).

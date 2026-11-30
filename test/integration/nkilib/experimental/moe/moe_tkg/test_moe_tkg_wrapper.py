@@ -16,8 +16,8 @@ from typing import Optional
 
 import nki.isa as nisa
 import nki.language as nl
-from nkilib_src.nkilib.core.moe import moe_tkg
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.moe import moe_tkg
+from nkilib.core.utils.common_types import (
     ActFnType,
     ExpertAffinityScaleMode,
 )

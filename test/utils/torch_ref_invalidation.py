@@ -21,16 +21,20 @@ stale golden, masking real kernel bugs.
 
 This module computes a ``dep_hash`` over the full source of every in-package
 module the reference transitively imports, discovered by a static AST import
-walk starting from the reference function's own module file. Any edit to any
-reached module changes the hash. It deliberately over-invalidates (an unrelated
+walk starting from the modules that define the reference's code. They come
+from the functions' own code, not from the __module__ functools.wraps copies
+onto a wrapper (see _reference_code). Any edit to any reached module changes
+the hash. It deliberately over-invalidates (an unrelated
 edit in a shared module busts the cache) — over-invalidation costs a recompute,
 never a wrong golden.
 
 Third-party dependencies whose math affects the golden (the neuron_dtypes C
-extensions that pack/unpack MX x4, plus ml_dtypes/numpy/torch) are NOT reached
-by the source walk — they are captured separately by ``dependency_version_hash``
-(C-extension .so bytes + library version strings), which the cache encodes in the
-S3 path, mirroring how the NEFF cache encodes ``neuronxcc.__version__``.
+extensions that pack/unpack MX x4, plus ml_dtypes/numpy/torch/scipy/nki) are NOT
+reached by the source walk — they are captured separately by
+``dependency_version_hash`` (C-extension .so bytes + library version strings),
+which the cache encodes in the S3 path, the way the NEFF cache encodes
+``neuronxcc.__version__`` in its own. The compiler is deliberately NOT part of
+that fingerprint (point 5 below), so a golden stays cached across compiler builds.
 
 REFERENCE PURITY CONTRACT
 -------------------------
@@ -60,8 +64,15 @@ golden (the worst failure for a validation cache, since a broken kernel passes):
      external data files.
   4. Impurity: unseeded RNG, env vars, wall-clock, or any global mutable state
      that affects numerics. A reference must be deterministic in its kwargs.
+  5. The compiler (neuronxcc, including the legacy neuronxcc.nki namespace). Each
+     compiler build has a new version, and keying on it started the cache over
+     with every build, so the version hash leaves it out (see _VERSION_LIBS). A
+     reference MUST NOT import or use anything from neuronxcc. The purity scan
+     declines one whose numeric source imports it; test modules are not scanned
+     (see _NUMERIC_SOURCE_PREFIXES), so a test-module reference that used it could
+     serve a golden computed under another compiler build.
 
-When adding a new cached reference, re-confirm the four points above hold for its
+When adding a new cached reference, re-confirm the five points above hold for its
 full transitive call graph.
 """
 
@@ -74,7 +85,8 @@ import logging
 import os
 import sys
 import textwrap
-from typing import Callable
+import types
+from typing import Any, Callable
 
 log = logging.getLogger(__name__)
 
@@ -86,9 +98,12 @@ _PKG_PREFIXES = ("nkilib_src", "nkilib", "test")
 # reached by the in-package source walk. Captured by the version hash
 # (dependency_version_hash), which the cache encodes in the S3 path so a bump
 # re-namespaces the cache. ml_dtypes underlies the MX x4 dtypes; numpy/torch/scipy
-# do reference math; neuronxcc supplies MX quantization helpers; nki the custom
-# fp8 dtypes.
-_VERSION_LIBS = ("ml_dtypes", "numpy", "torch", "scipy", "neuronxcc", "nki")
+# do reference math; nki the custom fp8 dtypes (its wheel also ships neuron_dtypes,
+# pinned by its .so bytes). neuronxcc is deliberately absent (purity contract point
+# 5): no reference uses the compiler, and each compiler build has a new version.
+# As it is absent from _PINNED_TOP_LEVEL too, the purity scan declines a reference
+# whose numeric source imports it, instead of serving a golden of another build.
+_VERSION_LIBS = ("ml_dtypes", "numpy", "torch", "scipy", "nki")
 
 # Third-party top-level packages a reference may import and still be cacheable,
 # because their numerics are pinned. Derived from _VERSION_LIBS plus neuron_dtypes
@@ -118,17 +133,59 @@ def _module_file(module_name: str) -> str | None:
     return None
 
 
-def _resolve_relative(base_module: str, node: ast.ImportFrom) -> str | None:
-    """Resolve a ``from . import x`` / ``from ..y import z`` to an absolute module."""
+def _resolve_relative(base_module: str, node: ast.ImportFrom, is_package: bool = False) -> str | None:
+    """Resolve a ``from . import x`` / ``from ..y import z`` to an absolute module.
+
+    Level 1 is the package that holds base_module, or base_module itself when it is a package
+    (its ``__init__.py``).
+    """
     if node.level == 0:
         return node.module
     parts = base_module.split(".")
+    if is_package:
+        parts.append("__init__")
     base = parts[: -node.level] if node.level <= len(parts) else []
     return ".".join(base + ([node.module] if node.module else []))
 
 
 def _in_pkg(module_name: str) -> bool:
     return any(module_name == p or module_name.startswith(p + ".") for p in _PKG_PREFIXES)
+
+
+def _is_kernel_library_name(module_name: str) -> bool:
+    return any(module_name == p or module_name.startswith(p + ".") for p in ("nkilib", "nkilib_src"))
+
+
+def _swapped_to_this_package() -> bool:
+    """Whether nkilib is this package's nkilib_src.nkilib, as the compiler's copy of nkilib arranges.
+
+    Equal sys.modules entries alone are not enough: an alias that maps nkilib_src.nkilib onto the
+    compiler-bundled nkilib makes them equal too.
+    """
+    standalone = sys.modules.get("nkilib_src.nkilib")
+    return (
+        standalone is not None
+        and sys.modules.get("nkilib") is standalone
+        and getattr(standalone, "__name__", None) == "nkilib_src.nkilib"
+    )
+
+
+def _canonical_module_name(module_name: str) -> str:
+    """Return the name a kernel library module runs under, so a key names each module once.
+
+    A loaded module is named by its __name__. When this package is installed, each nkilib.X is
+    the module that runs as nkilib_src.nkilib.X, and the modules X imports relatively load only
+    under that name, so walking from it reaches them and the key does not depend on which name a
+    test used. With only the compiler-bundled library, nkilib.X is its own module.
+    """
+    if not _is_kernel_library_name(module_name):
+        return module_name
+    loaded_name = getattr(sys.modules.get(module_name), "__name__", None)
+    if isinstance(loaded_name, str):
+        return loaded_name
+    if (module_name == "nkilib" or module_name.startswith("nkilib.")) and _swapped_to_this_package():
+        return "nkilib_src." + module_name
+    return module_name
 
 
 def _transitive_module_files(root_module: str) -> dict[str, str]:
@@ -138,7 +195,7 @@ def _transitive_module_files(root_module: str) -> dict[str, str]:
     stack = [root_module]
     files: dict[str, str] = {}
     while stack:
-        mod = stack.pop()
+        mod = _canonical_module_name(stack.pop())
         if mod in seen:
             continue
         seen.add(mod)
@@ -146,6 +203,7 @@ def _transitive_module_files(root_module: str) -> dict[str, str]:
         if not path:
             continue
         files[mod] = path
+        is_package = os.path.basename(path) == "__init__.py"
         try:
             with open(path, encoding="utf-8") as f:
                 tree = ast.parse(f.read())
@@ -153,7 +211,7 @@ def _transitive_module_files(root_module: str) -> dict[str, str]:
             continue
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
-                target = _resolve_relative(mod, node)
+                target = _resolve_relative(mod, node, is_package)
                 if target and _in_pkg(target):
                     stack.append(target)
                     # also enqueue submodule targets imported by name
@@ -190,6 +248,7 @@ def _purity_violation(files: dict[str, str]) -> str | None:
       1. An import of a top-level package that is neither in-package (hashed) nor a
          version-pinned dep (namespaced by the version hash) nor stdlib — its
          source/version is in no key, so an edit there could serve a stale golden.
+         neuronxcc is one (see _VERSION_LIBS).
       2. A dynamic import (importlib.import_module / __import__) — target
          unresolvable, so its source can't be hashed.
       3. A file read (open / np.load / np.fromfile / ...) — file contents are in no
@@ -239,15 +298,25 @@ def _purity_violation(files: dict[str, str]) -> str | None:
 
 
 @functools.lru_cache(maxsize=128)
-def dependency_hash(root_module: str) -> str | None:
+def dependency_hash(*root_modules: str) -> str | None:
     """SHA-256 over the full source of every in-package module transitively
-    imported from root_module. Returns a 16-hex-char digest, or None if the
-    reference is unsafe to cache: any reached module's source can't be read (a
-    placeholder there would freeze the hash and stop tracking edits), or a static
-    purity scan finds an out-of-allowlist import, a dynamic import, or a file read
-    (see _purity_violation). Cached per module (module set is stable within a
-    process)."""
-    files = _transitive_module_files(root_module)
+    imported from the root modules (a reference's code can span several, see
+    _reference_code). Returns a 16-hex-char digest, or None if the reference is
+    unsafe to cache: a root's source wasn't found, any reached module's source
+    can't be read (a placeholder there would freeze the hash and stop tracking
+    edits), or a static purity scan finds an out-of-allowlist import, a dynamic
+    import, or a file read (see _purity_violation). Cached per set of roots
+    (module set is stable within a process)."""
+    if not root_modules:
+        return None
+    files: dict[str, str] = {}
+    for root_module in root_modules:
+        reached = _transitive_module_files(root_module)
+        if _canonical_module_name(root_module) not in reached:
+            # Hashing the rest without the root would serve the golden after an edit to the root.
+            log.debug("torch-ref cache: declining to cache — the source of %s was not found", root_module)
+            return None
+        files.update(reached)
     violation = _purity_violation(files)
     if violation is not None:
         log.debug("torch-ref cache: declining to cache — %s", violation)
@@ -266,6 +335,93 @@ def dependency_hash(root_module: str) -> str | None:
     return h.hexdigest()[:16]
 
 
+# The qualified name of torch_ref_wrapper's numpy<->torch adapter (in either copy of the library).
+_TORCH_REF_ADAPTER_QUALNAME = "torch_ref_wrapper.<locals>.wrapped"
+
+
+def _is_torch_ref_adapter(fn: object) -> bool:
+    """Whether fn is torch_ref_wrapper's adapter, which only converts the kwargs and calls the
+    reference it wraps. It is recognized by its code: functools.wraps copies the
+    _torch_ref_cache_options the adapter publishes onto any function that wraps it."""
+    code = getattr(fn, "__code__", None)
+    return isinstance(code, types.CodeType) and code.co_qualname == _TORCH_REF_ADAPTER_QUALNAME
+
+
+def _reference_code(torch_ref_fn: Callable) -> tuple[list[types.FunctionType], list[functools.partial]]:
+    """Return the functions whose code a reference runs, outermost first, and the partials that
+    bind their arguments.
+
+    functools.wraps copies __module__ and __qualname__ from the object it wraps, so a reference
+    can carry another module's name. A test's wrapper decorated with functools.wraps(<@nki.jit
+    kernel>), to take the kernel's signature, reports the kernel's nki.framework.kernel, and
+    torch_ref_wrapper over a functools.partial reports functools. A wrapper of another function
+    reports that function's module, though its own code runs too. So follow the reference down
+    __wrapped__, a partial to its func and a bound method to its function, and collect every
+    function on the way except torch_ref_wrapper's adapter: a function's __code__ and __globals__
+    are its own, whatever wraps copied. Stop at an object that isn't Python code, such as the
+    kernel above, which only lends its signature. The list is empty when the reference reaches
+    no Python function, such as a builtin or a callable object; callers then fall back to
+    __module__.
+    """
+    functions: list[types.FunctionType] = []
+    partials: list[functools.partial] = []
+    current: object = torch_ref_fn
+    for _ in range(64):  # bounds a __wrapped__ cycle
+        if isinstance(current, functools.partial):
+            partials.append(current)
+            current = current.func
+        elif isinstance(current, types.MethodType):
+            current = current.__func__
+        elif isinstance(current, types.FunctionType):
+            if not _is_torch_ref_adapter(current):
+                functions.append(current)
+            current = getattr(current, "__wrapped__", None)
+        else:
+            break
+    return functions, partials
+
+
+def _reference_modules(torch_ref_fn: Callable) -> tuple[str, ...]:
+    """The modules that define the reference's code (see _reference_code), outermost first, else
+    its __module__."""
+    functions, _ = _reference_code(torch_ref_fn)
+    names: list[str] = []
+    for function in functions:
+        name = function.__globals__.get("__name__")
+        if isinstance(name, str) and name not in names:
+            names.append(name)
+    if names:
+        return tuple(names)
+    fallback = getattr(torch_ref_fn, "__module__", None)
+    return (fallback,) if isinstance(fallback, str) else ()
+
+
+def _callable_name(obj: Any) -> str:
+    """A callable's defining module and qualified name, from its code when it has any."""
+    code = getattr(obj, "__code__", None)
+    module = (getattr(obj, "__globals__", None) or {}).get("__name__") or getattr(obj, "__module__", None)
+    qualname = code.co_qualname if code is not None else getattr(obj, "__qualname__", type(obj).__qualname__)
+    return f"{module}.{qualname}"
+
+
+def ref_qualname(torch_ref_fn: Callable) -> str:
+    """The reference's qualified name for the cache key: the __qualname__ of the outermost function
+    of its code (see _reference_code), so a functools.partial is named after its function rather
+    than the adapter around it; else its own __qualname__."""
+    functions, _ = _reference_code(torch_ref_fn)
+    if functions:
+        return functions[0].__qualname__
+    return getattr(torch_ref_fn, "__qualname__", "torch_ref")
+
+
+def ref_partial_bindings(torch_ref_fn: Callable) -> list[dict[str, Any]]:
+    """The arguments that each functools.partial on the way to the reference's code binds, with
+    the callable it binds them to (see _reference_code). They change the golden but are not in
+    its kwargs, so the cache folds them into its key; empty when the reference has no partial."""
+    _, partials = _reference_code(torch_ref_fn)
+    return [{"func": _callable_name(p.func), "args": p.args, "keywords": dict(p.keywords)} for p in partials]
+
+
 def _side_effect_writes(torch_ref_fn: Callable) -> list[str]:
     """Return the distinct captured variables a reference writes into by subscript — the
     comparator-visible side effect that makes it unsafe to cache. Empty list means none
@@ -278,15 +434,26 @@ def _side_effect_writes(torch_ref_fn: Callable) -> list[str]:
     raises KeyError. Declining to cache such a reference (recompute every run) keeps the
     stash firing — the fail-closed choice, matching mark_uncacheable's manual opt-out.
 
-    Detection is static and unwraps functools.wraps layers to reach the real closure. It
-    targets the subscript-store form (``holder[k] = v``) because that is how every stash
-    in this codebase is written; other mutation forms (holder.append(...), an aliased or
-    helper-driven write) can evade it, so mark_uncacheable remains the explicit override.
-    A miss here only reverts to needing that decorator, never serves a stale golden.
+    Detection is static and parses each function of the reference's code (see
+    _reference_code). It targets the subscript-store form (``holder[k] = v``) because
+    that is how every stash in this codebase is written; other mutation forms
+    (holder.append(...), an aliased or helper-driven write) can evade it, so
+    mark_uncacheable remains the explicit override. A miss here only reverts to needing
+    that decorator, never serves a stale golden.
     """
-    # inspect.unwrap peels the functools.wraps layers torch_ref_wrapper adds, so we parse the
-    # inner closure's own body (where any stash lives), not the numpy<->torch adapter's.
-    fn = inspect.unwrap(torch_ref_fn)
+    # Any function of the reference's own code can hold a stash: not torch_ref_wrapper's
+    # numpy<->torch adapter, nor a kernel that only lends its signature.
+    functions, _ = _reference_code(torch_ref_fn)
+    captured: list[str] = []
+    for fn in functions:
+        for name in _captured_subscript_writes(fn):
+            if name not in captured:
+                captured.append(name)
+    return captured
+
+
+def _captured_subscript_writes(fn: types.FunctionType) -> list[str]:
+    """The captured variables one function writes into by subscript (see _side_effect_writes)."""
     try:
         # dedent because these refs are nested in test methods -> getsource returns indented text
         # that ast.parse would reject.
@@ -344,10 +511,11 @@ def _side_effect_writes(torch_ref_fn: Callable) -> list[str]:
 
 
 def ref_dependency_hash(torch_ref_fn: Callable) -> str | None:
-    """Dependency hash for a torch_ref function, over its module's full transitive
-    in-package import graph. Returns None (uncacheable -> recompute) when the reference
-    is unsafe to cache: its module can't be resolved to a .py file, its transitive source
-    fails the purity scan, or it has a comparator-visible side effect (see
+    """Dependency hash for a torch_ref function, over the full transitive in-package import
+    graphs of the modules that define its code (see _reference_code), which can differ from
+    the __module__ functools.wraps copied. Returns None (uncacheable -> recompute) when the
+    reference is unsafe to cache: a module can't be resolved to a .py file, its transitive
+    source fails the purity scan, or it has a comparator-visible side effect (see
     _side_effect_writes).
 
     Without the module the transitive import graph is invisible, so a body-only
@@ -361,11 +529,11 @@ def ref_dependency_hash(torch_ref_fn: Callable) -> str | None:
         captured = ", ".join(repr(name) for name in side_effects)
         log.debug("torch-ref cache: declining to cache — writes captured %s by subscript", captured)
         return None
-    module_name = getattr(torch_ref_fn, "__module__", None)
-    if module_name and _module_file(module_name):
+    roots = _reference_modules(torch_ref_fn)
+    if roots and all(_module_file(root) for root in roots):
         # dependency_hash also runs the purity scan (points 1-3) and returns None
         # if the reference is unsafe to cache.
-        return dependency_hash(module_name)
+        return dependency_hash(*roots)
     log.debug(
         "torch-ref cache: module for %r unresolvable; declining to cache (fail-closed)",
         getattr(torch_ref_fn, "__qualname__", torch_ref_fn),
@@ -398,7 +566,8 @@ def _neuron_dtypes_so_paths() -> list[str]:
 def dependency_version_hash() -> str:
     """Fingerprint the environment whose change would alter golden numerics:
     the Python interpreter minor version, the neuron_dtypes C-extension .so bytes,
-    plus ml_dtypes/numpy/torch/scipy/neuronxcc/nki versions.
+    plus ml_dtypes/numpy/torch/scipy/nki versions. Not the neuronxcc version: no
+    reference uses the compiler (see _VERSION_LIBS).
 
     Encoded by the cache in the S3 path so any dependency bump or C-extension
     rebuild produces a fresh namespace (a clean miss, never a stale golden).

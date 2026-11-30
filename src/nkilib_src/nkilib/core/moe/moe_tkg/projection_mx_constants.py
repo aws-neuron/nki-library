@@ -25,7 +25,7 @@ NUM_QUADRANTS_IN_SBUF = 4
 SBUF_QUADRANT_SIZE = 32
 
 # Trn3 quantization block shape for MXFP4/8
-_q_height = 8
+_Q_HEIGHT = 8
 _q_width = 4
 
 # MX general dtype mapping
@@ -71,10 +71,10 @@ MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM = 512  # 128P x 4F
 # Gate/up indices
 GATE_FUSED_IDX, UP_FUSED_IDX = 0, 1
 
-# Constants for projections (the new NKI FE will implicitly set values to -1 if we use nl API, so hardcode here)
-_pmax = 128  # sbuf max partition dim
-_psum_fmax = 512  # psum max free dim (elts in fp32)
-_psum_bmax = 8  # psum max bank dim
+# Constants for projections
+_pmax = nl.tile_size.pmax  # sbuf max partition dim
+_PSUM_F_MAX = nl.tile_size.psum_bank_fmax  # psum max free dim (elts in fp32)
+_PSUM_BMAX = 8  # psum max bank dim
 
 
 @dataclass
@@ -158,11 +158,11 @@ class ProjConfig(nl.NKIObject):
             self.r_I512_tile // _q_width
         )  # num partitions for remainder I512 tile (set to fill consec. 4-elt seq on the free dim)
 
-        self.BxS_tile_sz = min(self.BxS, _psum_fmax * 2 // _q_width)  # double psum elts because out is in bf16
+        self.BxS_tile_sz = min(self.BxS, _PSUM_F_MAX * 2 // _q_width)  # double psum elts because out is in bf16
 
         # H tile size for down projection based on matmul_mx constraints
         # Use 2x psum_fmax (1024) if H_sharded is divisible, else use psum_fmax (512)
-        self.H_tile_size = 2 * _psum_fmax if self.H_sharded % (2 * _psum_fmax) == 0 else _psum_fmax
+        self.H_tile_size = 2 * _PSUM_F_MAX if self.H_sharded % (2 * _PSUM_F_MAX) == 0 else _PSUM_F_MAX
         self.n_H_tile_sharded = self.H_sharded // self.H_tile_size
 
         if self.force_lnc1:

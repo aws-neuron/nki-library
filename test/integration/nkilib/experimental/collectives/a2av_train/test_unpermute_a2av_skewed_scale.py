@@ -17,8 +17,8 @@ import ml_dtypes
 import numpy as np
 import pytest
 from nki.collectives import ReplicaGroup
-from nkilib_src.nkilib.experimental.collectives.a2av_train import unpermute_a2av
-from nkilib_src.nkilib.experimental.collectives.a2av_train.unpermute_a2av_torch import (
+from nkilib.experimental.collectives.a2av_train import unpermute_a2av
+from nkilib.experimental.collectives.a2av_train.unpermute_a2av_torch import (
     unpermute_a2av_torch_ref,
 )
 

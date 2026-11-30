@@ -20,6 +20,8 @@ import nki.language as nl
 
 from ...core.utils.kernel_assert import kernel_assert
 from ...core.utils.kernel_helpers import div_ceil
+from ...core.utils.logging import get_logger
+from .grouped_conv2d_kernels import _depthwise_conv1d_grouped_compute, _grouped_1d_wins
 
 
 @nki.jit
@@ -44,7 +46,11 @@ def depthwise_conv1d_implicit_gemm(
     im2col via offset-based loading. Tiles on S dimension for S > 128. Optimized for
     TRN2 platform with LNC2 sharding on channel dimension. Supports arbitrary stride values.
 
-    TODO: Specify intended usage range (e.g., typical kernel sizes S, input widths W, channel counts C)
+    On trn2, calls with C >= 128, S <= 512, Q >= 16 and one dtype for input and filters whose tiles fit in SBUF run
+    instead on a one-row diagonal path with 128 channels per matmul; every other call runs the implicit GEMM above.
+
+    TODO: Specify the intended usage range of the implicit GEMM (e.g., typical kernel sizes S, input widths W,
+    channel counts C)
 
     Dimensions:
         N: Batch size
@@ -70,6 +76,9 @@ def depthwise_conv1d_implicit_gemm(
         output (nl.NkiTensor): [N, C, 1, Q], Convolution output on HBM where Q = (W + W_pad_l + W_pad_r - S) // stride_w + 1
 
     Notes:
+        - The one-row diagonal path is grouped_conv2d's (_depthwise_conv1d_grouped_compute in
+          grouped_conv2d_kernels.py: one matmul per tap, each channel's row loaded once), chosen by _grouped_1d_wins;
+          its result is equal up to the summation order of the fp32 PSUM accumulation.
         - Only supports stride_h=1, stride_w can be any positive integer
         - Only supports zero padding
         - Requires C to be divisible by NUM_SHARDS (2)
@@ -97,6 +106,11 @@ def depthwise_conv1d_implicit_gemm(
                                 input_tiles[s_tile_idx][:, q_start:q_start+Q_TILE]
                             )
     """
+    kernel_assert(tuple(padding[0]) == (0, 0), f"Only zero H padding is supported, got H padding={tuple(padding[0])}")
+    kernel_assert(
+        in_perm is None and kern_perm is None and out_perm is None,
+        f"in_perm, kern_perm and out_perm are not supported, got {in_perm}, {kern_perm}, {out_perm}",
+    )
     W_padding_l, W_padding_r = padding[1]
     stride_h, stride_w = stride
     kernel_assert(stride_h == 1, f"Only stride_h=1 is supported, got stride_h={stride_h}")
@@ -119,6 +133,11 @@ def depthwise_conv1d_implicit_gemm(
         feature_group_count == C,
         f"Only depthwise convolution is supported (feature_group_count must equal C={C}), got {feature_group_count}",
     )
+    # The route is trn2 (NeuronCore-v3) only because _grouped_1d_wins's thresholds come from trn2 measurements of
+    # both kernels and the diagonal path has run on trn2 hardware only; other targets keep the implicit GEMM below.
+    if nisa.get_nc_version() == nisa.nc_version.gen3 and _grouped_1d_wins(img_ref, filter_ref, padding, stride):
+        get_logger("depthwise_conv1d").info("diagonal path (_depthwise_conv1d_grouped_compute), see _grouped_1d_wins")
+        return _depthwise_conv1d_grouped_compute(img_ref, filter_ref, padding, stride)
 
     """
     Calculate tiling parameters for depthwise convolution.
@@ -144,6 +163,7 @@ def depthwise_conv1d_implicit_gemm(
     S_TILE = min(S, P_MAX)
     Q_TILE = min(Q, F_MAX)
     NUM_SHARDS = nl.num_programs()
+    kernel_assert(C % NUM_SHARDS == 0, f"C={C} must be divisible by the number of shards={NUM_SHARDS}")
     C_per_shard = C // NUM_SHARDS
     C_TILE = min(C_per_shard, P_MAX)
     num_s_tiles = div_ceil(S, S_TILE)

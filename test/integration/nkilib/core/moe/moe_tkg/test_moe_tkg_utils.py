@@ -18,7 +18,7 @@ from typing import Callable
 import neuron_dtypes as dt
 import nki.language as nl
 import numpy as np
-from nkilib_src.nkilib.core.utils.common_types import (
+from nkilib.core.utils.common_types import (
     DtypeMode,
     ExpertAffinityScaleMode,
     MoEAllToAllVStrategy,

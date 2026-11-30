@@ -36,7 +36,7 @@ import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 import pytest
-from nkilib_src.nkilib.core.utils.allocator import (
+from nkilib.core.utils.allocator import (
     BufferManager,
     SbufManager,
     align_to,
@@ -44,7 +44,7 @@ from nkilib_src.nkilib.core.utils.allocator import (
     num_elts,
     sizeinbytes,
 )
-from nkilib_src.nkilib.core.utils.logging import get_logger
+from nkilib.core.utils.logging import get_logger
 
 from test.utils.common_dataclasses import CompilerArgs
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata

@@ -18,7 +18,7 @@ import ml_dtypes
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.foreach.foreach_elementwise import (
+from nkilib.experimental.foreach.foreach_elementwise import (
     add_scalar_kernel,
     add_tensor_kernel,
     addcdiv_kernel,
@@ -32,7 +32,7 @@ from nkilib_src.nkilib.experimental.foreach.foreach_elementwise import (
     sub_scalar_kernel,
     sub_tensor_kernel,
 )
-from nkilib_src.nkilib.experimental.foreach.foreach_elementwise_torch import (
+from nkilib.experimental.foreach.foreach_elementwise_torch import (
     add_scalar_torch_ref,
     add_tensor_torch_ref,
     addcdiv_torch_ref,

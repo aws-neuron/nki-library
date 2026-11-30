@@ -26,7 +26,7 @@ Config format: {ModelTestType: [[lnc, is_all_expert, batch, seqlen, hidden, hidd
 """
 
 import nki.language as nl
-from nkilib_src.nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, QuantizationType, RouterActFnType
+from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, QuantizationType, RouterActFnType
 from test.utils.common_dataclasses import ModelTestType, Platforms
 
 _TRN3_ONLY = {Platforms.TRN3, Platforms.TRN3_A0}

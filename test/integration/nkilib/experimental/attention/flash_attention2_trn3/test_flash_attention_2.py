@@ -16,8 +16,8 @@
 import ml_dtypes
 import numpy as np
 import pytest
-from nkilib_src.nkilib.experimental.attention import flash_attention2_trn3 as kernel_mod
-from nkilib_src.nkilib.experimental.attention.flash_attention2_trn3 import flash_attention_2_torch as refs
+from nkilib.experimental.attention import flash_attention2_trn3 as kernel_mod
+from nkilib.experimental.attention.flash_attention2_trn3 import flash_attention_2_torch as refs
 
 from test.utils.common_dataclasses import CompilerArgs, Platforms
 from test.utils.pytest_parametrize import pytest_parametrize
@@ -167,7 +167,7 @@ class TestNeurotileFlashAttention2:
     @pytest_parametrize(
         "q_fill, k_fill, std",
         [
-            # Simulator sums instead of maxing on activate2's chained reduce (NKI-2608). Passes on hardware.
+            # Known simulator issue: it sums instead of maxing on activate2's chained reduce. Passes on hardware.
             pytest.param(
                 5.0,
                 5.0,

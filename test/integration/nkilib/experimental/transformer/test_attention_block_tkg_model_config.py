@@ -21,7 +21,7 @@ if _os.environ.get("SKIP_MODEL_TESTS"):
 Attention Block TKG model configuration data
 """
 
-from nkilib_src.nkilib.core.utils.common_types import QuantizationType
+from nkilib.core.utils.common_types import QuantizationType
 from test.integration.nkilib.experimental.transformer.test_attention_block_tkg_utils import AttnBlkTestConfig
 from test.utils.common_dataclasses import ModelTestType, Platforms
 

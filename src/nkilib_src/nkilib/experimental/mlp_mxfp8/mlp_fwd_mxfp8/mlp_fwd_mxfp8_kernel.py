@@ -39,7 +39,10 @@ def mlp_forward_mxfp8_nki(
     and ``[I, H]``. Setting both weight descriptors to F_BY_K accepts
     ``[I, 2, H]`` and ``[H, I]`` for DMA transpose loading. With scales,
     packed MXFP8 weights use forward layouts
-    ``[2*H/4, I]`` and ``[I/4, H]``. The returned checkpoint has shape
+    ``[2*H/4, I]`` and ``[I/4, H]``. The quantization scheme is
+    ``config.gate_up_config`` / ``config.down_config`` ``quant_scheme``
+    (_1x32 by default; set both to WRAPX for WRAPX); packed weights must be
+    swizzled with it, and weight descriptors must carry it. The returned checkpoint has shape
     ``[2, 2, T/2, I]`` and feeds
     :func:`mlp_backward_mxfp8_nki`.
 

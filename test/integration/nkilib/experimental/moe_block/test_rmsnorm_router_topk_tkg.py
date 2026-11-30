@@ -23,9 +23,9 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from nkilib_src.nkilib.core.utils.common_types import QuantizationType, RouterActFnType
-from nkilib_src.nkilib.experimental.moe_block.rmsnorm_router_topk_tkg import rmsnorm_router_topk_tkg
-from nkilib_src.nkilib.experimental.moe_block.rmsnorm_router_topk_tkg_torch import rmsnorm_router_topk_tkg_torch_ref
+from nkilib.core.utils.common_types import QuantizationType, RouterActFnType
+from nkilib.experimental.moe_block.rmsnorm_router_topk_tkg import rmsnorm_router_topk_tkg
+from nkilib.experimental.moe_block.rmsnorm_router_topk_tkg_torch import rmsnorm_router_topk_tkg_torch_ref
 
 from test.utils.common_dataclasses import (
     CompilerArgs,
@@ -241,14 +241,28 @@ TEST_CASES = [
 ]
 # fmt: on
 
+# Test ids of TEST_CASES rows that are not marked fast.
+_FULL_ONLY_IDS = frozenset(
+    {
+        "b-256_s-1_h-3072_e-128_k-4_bias-1_idt-bfloat16_rdt-bfloat16_qt-NONE_rf-SIGMOID_ha-2880",
+        "b-1_s-1_h-3072_e-128_k-4_bias-1_idt-float16_rdt-bfloat16_qt-MX_rf-SIGMOID_ha-None",
+        "b-2_s-1_h-3072_e-128_k-4_bias-1_idt-float16_rdt-bfloat16_qt-MX_rf-SIGMOID_ha-None",
+        "b-4_s-1_h-3072_e-128_k-4_bias-1_idt-float16_rdt-bfloat16_qt-MX_rf-SIGMOID_ha-None",
+        "b-16_s-1_h-3072_e-128_k-4_bias-1_idt-float16_rdt-bfloat16_qt-MX_rf-SIGMOID_ha-None",
+        "b-16_s-1_h-3072_e-128_k-4_bias-1_idt-float16_rdt-bfloat16_qt-MX_rf-SIGMOID_ha-2880",
+    }
+)
+ALL_TEST_CASES = [
+    pytest.param(*p.values, marks=pytest.mark.fast) if _make_test_id(p) not in _FULL_ONLY_IDS else p for p in TEST_CASES
+]
+
 
 @pytest_test_metadata(name="RMSNorm Router TopK TKG")
 @pytest_marks(["rmsnorm", "router_topk", "moe", "tkg"])
 @final
 class TestRmsNormRouterTopkTkg:
-    @pytest.mark.fast
     @pytest.mark.parametrize("lnc", [1, 2], ids=["lnc-1", "lnc-2"])
-    @pytest.mark.parametrize(PARAMS, TEST_CASES, ids=[_make_test_id(p) for p in TEST_CASES])
+    @pytest.mark.parametrize(PARAMS, ALL_TEST_CASES, ids=[_make_test_id(p) for p in ALL_TEST_CASES])
     def test_rmsnorm_router_topk_tkg(
         self,
         test_manager: Orchestrator,

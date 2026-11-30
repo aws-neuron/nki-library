@@ -15,6 +15,8 @@
 """Unit tests for CollectiveUnitTestFramework and SimDistRunner multi-pass logic."""
 
 import importlib
+import logging
+import re
 from unittest.mock import MagicMock, patch
 
 import nkilib_src.nkilib.experimental.collectives.distributed_adapter as canonical_adapter_mod
@@ -25,6 +27,7 @@ import torch.distributed as dist
 from nki.collectives import ReplicaGroup
 from nkilib_src.nkilib.experimental.collectives.distributed_adapter import get_pg, get_rank
 
+from test.unit.fetched_weights_fakes import executed_kernel_args, make_bound_test_manager, make_record
 from test.utils.common_dataclasses import (
     CompilerArgs,
     CustomValidator,
@@ -48,6 +51,7 @@ _VENDORED_DIST_ADAPTER_MODULES = [
     "nkilib_src.nkilib.models.gpt_oss.c128_giga_kernel.experimental.collectives.distributed_adapter",
     "nkilib_src.nkilib.models.gpt_oss.c128spec_giga_kernel.experimental.collectives.distributed_adapter",
     "nkilib_src.nkilib.models.gpt_oss.c512_giga_kernel.experimental.collectives.distributed_adapter",
+    "nkilib_src.nkilib.models.gpt_oss.draft_giga_kernel.experimental.collectives.distributed_adapter",
 ]
 
 
@@ -188,8 +192,7 @@ class TestCollectiveUnitTestFramework:
         )
         framework.run_test(test_config=None, compiler_args=compiler_args, output_keys=["out"], rtol=0.01, atol=0.02)
 
-        mock_manager.execute.assert_called_once()
-        kernel_args = mock_manager.execute.call_args[0][0]
+        kernel_args = executed_kernel_args(mock_manager)
         assert kernel_args.kernel_func is kernel
         assert kernel_args.compiler_input is compiler_args
         assert isinstance(kernel_args.kernel_input, PerRankLazyInputGenerator)
@@ -219,7 +222,7 @@ class TestCollectiveUnitTestFramework:
         )
         framework.run_test(test_config=None, compiler_args=MagicMock(), output_keys=["out"])
 
-        kernel_args = mock_manager.execute.call_args[0][0]
+        kernel_args = executed_kernel_args(mock_manager)
         assert hasattr(kernel_args.kernel_input, "base_input")
         np.testing.assert_array_equal(kernel_args.kernel_input.base_input["a"], rank0["a"])
 
@@ -244,10 +247,9 @@ class TestCollectiveUnitTestFramework:
             collective_ranks=2,
         )
         framework.run_test(test_config=None, compiler_args=MagicMock(), output_keys=["out"])
-        mock_manager.execute.assert_called_once()
 
         # Verify the filtered input generator works correctly
-        kernel_args = mock_manager.execute.call_args[0][0]
+        kernel_args = executed_kernel_args(mock_manager)
         filtered = kernel_args.kernel_input.for_rank(0)
         assert "a" in filtered
         assert "output.must_alias_input" in filtered
@@ -274,7 +276,7 @@ class TestCollectiveUnitTestFramework:
         )
         framework.run_test(test_config=None, compiler_args=MagicMock(), output_keys=["out"])
 
-        kernel_args = mock_manager.execute.call_args[0][0]
+        kernel_args = executed_kernel_args(mock_manager)
         golden_gen = kernel_args.validation_args.golden_output
         # Rank 0: a=1.0 -> out=2.0
         np.testing.assert_array_equal(golden_gen.for_rank(0)["out"], [2.0])
@@ -303,7 +305,7 @@ class TestCollectiveUnitTestFramework:
             test_config=None, compiler_args=MagicMock(), output_keys=["out"], inference_args=custom_inference
         )
 
-        kernel_args = mock_manager.execute.call_args[0][0]
+        kernel_args = executed_kernel_args(mock_manager)
         assert kernel_args.inference_args is custom_inference
 
     def test_run_test_default_inference_args(self):
@@ -325,7 +327,7 @@ class TestCollectiveUnitTestFramework:
         )
         framework.run_test(test_config=None, compiler_args=MagicMock(), output_keys=["out"])
 
-        kernel_args = mock_manager.execute.call_args[0][0]
+        kernel_args = executed_kernel_args(mock_manager)
         assert kernel_args.inference_args.collective_ranks == 4
 
     def test_run_test_collector_with_metadata(self):
@@ -391,7 +393,7 @@ class TestCollectiveUnitTestFramework:
             test_config=None, compiler_args=MagicMock(), output_keys=["out"], custom_comparator=comparator
         )
 
-        kernel_args = mock_manager.execute.call_args[0][0]
+        kernel_args = executed_kernel_args(mock_manager)
         golden_gen = kernel_args.validation_args.golden_output
         result_r0 = golden_gen.for_rank(0)
         result_r1 = golden_gen.for_rank(1)
@@ -400,6 +402,92 @@ class TestCollectiveUnitTestFramework:
         np.testing.assert_array_equal(received[1], [6.0])
         assert isinstance(result_r0["out"], CustomValidatorWithOutputTensorData)
         assert isinstance(result_r1["out"], CustomValidatorWithOutputTensorData)
+
+
+class TestFetchedWeightValidation:
+    """A collective test whose weights come from a fetched-weight store compares no outputs.
+
+    The arrays its input generator returns for those weights only stand in for them, so a golden computed from the
+    arrays would be wrong. The test takes the path of a profiling-only run, which computes no golden and does not scan
+    the inputs of the other ranks.
+    """
+
+    @staticmethod
+    def _reference_that_must_not_run(x):
+        raise AssertionError("the reference must not run for a test whose weights come from a store")
+
+    @staticmethod
+    def _framework(manager, torch_ref=None):
+        """Return a two-rank framework on ``manager``, and the list of the ranks its input generator is asked for.
+
+        The input of rank r is ``[r]``. Unless ``torch_ref`` is given, the reference returns its input as ``out``.
+        """
+        asked: list[int] = []
+
+        def kernel(x):
+            return x
+
+        def copying_reference(x):
+            return {"out": x.copy()}
+
+        def input_gen(rank_id):
+            asked.append(rank_id)
+            return {"x": np.array([float(rank_id)], dtype=np.float32)}
+
+        framework = CollectiveUnitTestFramework(
+            test_manager=manager,
+            kernel_entry=kernel,
+            torch_ref=copying_reference if torch_ref is None else torch_ref,
+            per_rank_input_generator=input_gen,
+            collective_ranks=2,
+        )
+        return framework, asked
+
+    def test_a_bound_store_runs_no_golden_and_asks_only_for_the_inputs_of_rank_0(self):
+        manager = make_bound_test_manager(make_record(rank_count=2))
+        framework, asked = self._framework(manager, self._reference_that_must_not_run)
+
+        framework.run_test(test_config=None, compiler_args=MagicMock(), output_keys=["out"])
+
+        assert executed_kernel_args(manager).validation_args is None
+        assert asked == [0]
+
+    @pytest.mark.parametrize("with_comparator", [False, True], ids=["reference", "custom_comparator"])
+    def test_a_bound_store_warns_that_validation_is_skipped_and_names_a_comparator_it_drops(
+        self, caplog, with_comparator
+    ):
+        record = make_record(rank_count=2)
+        framework, _ = self._framework(make_bound_test_manager(record), self._reference_that_must_not_run)
+        run_kwargs = {"custom_comparator": lambda rank, golden: {}} if with_comparator else {}
+
+        with caplog.at_level(logging.INFO):
+            framework.run_test(test_config=None, compiler_args=MagicMock(), output_keys=["out"], **run_kwargs)
+
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(record.label in line and "skip" in line.lower() for line in warnings), caplog.messages
+        assert any("custom_comparator" in line for line in warnings) is with_comparator, caplog.messages
+
+    def test_golden_only_with_a_bound_store_raises_and_names_the_store(self):
+        record = make_record(rank_count=2)
+        manager = make_bound_test_manager(record)
+        manager.execute.side_effect = AssertionError("a test that only asks for the golden must not execute")
+        framework, _ = self._framework(manager, self._reference_that_must_not_run)
+
+        with pytest.raises(ValueError, match=re.escape(record.label)) as raised:
+            framework.run_test(test_config=None, compiler_args=MagicMock(), output_keys=["out"], golden_only=True)
+
+        assert "golden_only" in str(raised.value)
+
+    def test_golden_only_returns_the_golden_of_each_rank_when_no_store_is_bound(self):
+        manager = MagicMock()
+        manager.execute.side_effect = AssertionError("a test that only asks for the golden must not execute")
+        framework, _ = self._framework(manager)
+
+        golden = framework.run_test(test_config=None, compiler_args=MagicMock(), output_keys=["out"], golden_only=True)
+
+        assert sorted(golden) == [0, 1]
+        np.testing.assert_array_equal(golden[0]["out"], [0.0])
+        np.testing.assert_array_equal(golden[1]["out"], [1.0])
 
 
 class TestRunTorchRefsParallel:
@@ -505,7 +593,7 @@ class TestRunTorchRefsParallel:
         )
         framework.run_test(test_config=None, compiler_args=MagicMock(), output_keys=["out"])
 
-        kernel_args = mock_manager.execute.call_args[0][0]
+        kernel_args = executed_kernel_args(mock_manager)
         golden_gen = kernel_args.validation_args.golden_output
         # all_reduce sum: rank0=1+2=3, rank1=1+2=3
         np.testing.assert_array_equal(golden_gen.for_rank(0)["out"], [3.0])
@@ -542,7 +630,7 @@ class TestRunTorchRefsParallel:
             mock_run.assert_not_called()
 
             # Only when golden is requested
-            kernel_args = mock_manager.execute.call_args[0][0]
+            kernel_args = executed_kernel_args(mock_manager)
             golden_gen = kernel_args.validation_args.golden_output
             golden_gen.for_rank(0)
             mock_run.assert_called_once()
@@ -579,7 +667,7 @@ class TestRunTorchRefsParallel:
             mock_run.assert_not_called()
 
             # validation_args should be None in compile-only mode (no golden gen needed)
-            kernel_args = mock_manager.execute.call_args[0][0]
+            kernel_args = executed_kernel_args(mock_manager)
             assert kernel_args.validation_args is None
 
     def test_profile_only_skips_rank_scans_and_golden_inputs(self, tmp_path):
@@ -614,7 +702,7 @@ class TestRunTorchRefsParallel:
         )
 
         assert calls == [0]
-        kernel_args = mock_manager.execute.call_args[0][0]
+        kernel_args = executed_kernel_args(mock_manager)
         assert kernel_args.validation_args is None
         assert kernel_args.kernel_input.input_artifacts_directory == str(tmp_path)
 
