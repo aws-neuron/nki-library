@@ -19,7 +19,8 @@ of per-GEMM blocking strategies for the Qwen3-235B per-expert forward shape
 (H=4096, E=1, top_k=1) at both tensor-parallel degrees and runs every config
 through the same three-metric MXFP8 validator so a numerically-wrong config can
 never win. Run it on the shared fleet with perf collection to read the per-config
-inference time and pick the fastest strategy.
+inference time and pick the fastest strategy:
+
 
 There are ten sweep methods over the same blocking grids, differing only in TP
 degree and how the operands are loaded/quantized:
@@ -51,8 +52,10 @@ with per-config inference time / MFU) to pick the fastest strategy; do NOT pass
 ``--metric-output file`` without ``--output-directory`` (the collector errors).
 
 Scope (per the current tuning target):
-  * Fixed sequence length 8192, block_size in {2048, 4096} -> N in {4, 2} blocks,
-    both >= num_shards(2) so every LNC2 core owns whole blocks.
+  * One block per run (tokens == block_size in {2048, 4096}), split across both
+    LNC2 cores: the config cache stores single-block times keyed by the rows each
+    core runs, so these entries serve blocks of 1024 and 2048 rows per core, i.e.
+    multi-block calls at block_size 1024 and 2048.
   * Two TP degrees: TP1 (intermediate unsharded, I_TP=1536) and TP2 (I_TP=768).
   * Each GEMM phase is swept INDEPENDENTLY over its own block-tile counts, so a
     (gate/up, down) pair is a cross product, and each phase carries its own
@@ -82,19 +85,23 @@ Scope (per the current tuning target):
     configs; this sweep sets both phases to the same value. It does not interact
     with the SBUF filter (spilled tiles land in ``private_hbm``), so both values
     multiply the same filtered candidate set.
-  * ``reuse_spilled_weights`` is swept jointly with ``spill_reload`` as the pairs
-    {(1,1), (1,0), (0,0)} -- config-level, and meaningless without spilling, so
-    (0,1) is dropped. It also only matters when a core owns >1 block: each of the 2
-    LNC2 cores takes (8192 // block_size) / 2 blocks, so B=2048 (N=4) reuses but
-    B=4096 (N=2) does not (its reuse-on cells are dropped). Net grid growth is 1.5x
-    at B=2048 and 1x at B=4096.
+  * ``reuse_spilled_weights`` only matters when a core owns >1 block, which a
+    single block never does, so every cell keeps the kernel default (on, ``ru1``)
+    that callers' configs, and so the cache lookup, carry.
+  * The matmul feature ratios are crossed in {None, 0.5, 1} only where they take
+    effect, as in the matmul autotune: ``psum_copy_in_ratio`` on phases whose FP32
+    accumulator spans K blocks (in practice gate/up with k=4), and
+    ``strided_copy_swizzle_1x32_ratio`` only on the K_BY_F 1x32 methods (the loader
+    ratio selects only for unswizzled BF16 K-by-F operands). PSUM copy-in is swept
+    only with the strided loader off. Ratio cells append ``_psum<r>`` /
+    ``_strided<r>`` to the id; ``-k "not psum and not strided"`` selects the base grid.
 
 Test id encodes the spill flag and the per-phase tiling, e.g.
 ``tp2_B2048_sr1_ru1_gu_tn256_m8n3k4_l8x3_dn_m8n4k2_l8x2``:
   * ``tp``               : tp1 (I_TP=1536) or tp2 (I_TP=768).
-  * ``B``                : block_size (tokens = 8192, fixed).
+  * ``B``                : block_size (tokens = block_size).
   * ``sr``               : spill_reload (0/1), applied to both phases.
-  * ``ru``               : reuse_spilled_weights (0/1), applied to both phases.
+  * ``ru``               : reuse_spilled_weights, always the default 1.
   * ``gu_tn``            : gate/up tile_n (the I_TP-axis tile size).
   * ``gu_m/n/k``         : gate/up TILES_IN_BLOCK_M / _N / _K (M=B, N=I_TP, K=H).
   * ``gu_l<M>x<N>``      : gate/up TILES_IN_LOAD_M x TILES_IN_LOAD_N.
@@ -109,10 +116,8 @@ method (forward-natural raw BF16, backward-natural K_BY_F raw BF16, or
 pre-quantized MXFP8 x4).
 
 Checkpoint policy for these benchmarks: only the gate/up activation is saved, in
-the DIRECT (token-major [.., B, I_TP]) layout, so its store is a plain DMA with
-no PE transpose; the scaled intermediate is not saved (the backward recomputes
-it). This isolates the FFN + gate/up-store cost from the transposed-checkpoint
-work, so the numbers are NOT directly comparable to a TRANSPOSED-checkpoint run.
+the token-major [.., B, I_TP] layout, so its store is a plain DMA. The scaled
+intermediate is not saved because the backward recomputes it.
 
 NOTE: The SBUF filter bounds a block's static residency; it does not guarantee
 compilation. block_size=4096 + fast_dma_transpose has a known partial-F-load-tile
@@ -124,6 +129,7 @@ roughly half the grid was expected to fail on state-buffer allocation.
 
 import functools
 import math
+import os
 from dataclasses import dataclass
 from itertools import product
 from typing import final
@@ -132,33 +138,35 @@ import nki.language as nl
 import numpy as np
 import pytest
 import torch
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import (
-    MatmulMxfp8KernelConfig,
-    _fits_sbuf,
-    _max_tiles_for_dgt,
-)
-from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_constants import (
+from nkilib_src.nkilib.experimental.matmul_mxfp8._matmul_mxfp8_constants import (
     BYTES_PER_DTYPE,
     PRECISION_FP32,
     SBUF_LIMIT_BYTES,
     TILE_SIZE_P_MAX_LOGICAL,
 )
-from nkilib_src.nkilib.experimental.mlp_mxfp8.common_utils import (
+from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import (
+    MatmulMxfp8KernelConfig,
+    _fits_sbuf,
+    _max_tiles_for_dgt,
+)
+from nkilib_src.nkilib.experimental.mlp_mxfp8._common_utils import (
     L_TILE_K,
     MAX_TILES_IN_LOAD_M,
     TILE_M,
 )
+from nkilib_src.nkilib.experimental.moe_mxfp8 import _best_config_cache
 from nkilib_src.nkilib.experimental.moe_mxfp8.fwd.blockwise_mm_forward_mxfp8 import (
     blockwise_mm_fwd_mxfp8,
 )
 from nkilib_src.nkilib.experimental.moe_mxfp8.fwd.blockwise_mm_forward_mxfp8_torch import (
     blockwise_mm_fwd_mxfp8_torch_ref,
 )
-from nkilib_src.nkilib.experimental.moe_mxfp8.moe_mxfp8_checkpoint_config import (
-    CheckpointLayout,
-    checkpoint_block_dims,
-)
+from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import QuantScheme
 
+from test.integration.nkilib.experimental.moe_mxfp8.config_sweep_utils import (
+    emit_cache_candidate,
+    record_cache_candidate,
+)
 from test.integration.nkilib.experimental.moe_mxfp8.mxfp8_moe_fwd_test_utils import (
     build_mxfp8_moe_fwd_inputs,
 )
@@ -178,11 +186,10 @@ bfloat16 = nl.bfloat16
 # Sequence length is fixed; block_size and the per-phase tiling vary.
 # ============================================================================
 HIDDEN = 4096  # H
-SEQ_LEN = 8192  # tokens (fixed)
 EXPERT = 1
 TOP_K = 1
 
-# block_size in {2048, 4096} -> N = tokens // block_size in {4, 2}; both cores busy.
+# One block of block_size tokens, halved across both cores.
 _BLOCK_SIZES = [2048, 4096]
 
 # (label, I_TP): TP1 leaves the intermediate unsharded (moe_intermediate_size=1536);
@@ -191,9 +198,12 @@ _TP_CONFIGS = [("tp1", 1536), ("tp2", 768)]
 
 # spill_reload is per-phase; this sweep applies one value to both phases. True first
 # so each config's default lands next to its ablation in the report.
-# reuse_spilled_weights carries the quantized weight spill buffers across blocks;
-# meaningful only when spilling, so (spill off, reuse on) is dropped (3x grid, not 4x).
-_SPILL_REUSE_OPTIONS = [(True, True), (True, False), (False, False)]
+# reuse_spilled_weights carries the quantized weight spill buffers across blocks, so it
+# is a no-op for a single block; it keeps the default the lookup's caller presets carry.
+_SPILL_REUSE_OPTIONS = [(True, True), (False, True)]
+
+# Matmul feature-ratio values; None leaves the knob at the kernel default.
+_FEATURE_RATIOS = [None, 0.5, 1.0]
 
 
 @dataclass
@@ -210,7 +220,7 @@ def _halves(total):
 
 
 # SBUF-fit parameters for the per-phase capacity filter below. These mirror
-# ``generate_autotune_candidates`` exactly: the permissive mxfp8 k_bytes=2, an
+# ``_generate_autotune_candidates`` exactly: the permissive mxfp8 k_bytes=2, an
 # fp32 accumulator, and the 1.5 multiplier that accounts for the kernel reusing
 # SBUF across loop iterations (the static estimate is conservative).
 #
@@ -303,6 +313,11 @@ def _phase_config(M, K, N, tile_n, bm, bn, bk, lm, ln) -> MatmulMxfp8KernelConfi
     )
 
 
+def _uses_psum_copy_in(phase):
+    """Whether psum_copy_in_ratio can affect a phase: its FP32 accumulator spans K blocks."""
+    return phase.TILES_IN_BLOCK_K > 1 and phase.K > L_TILE_K * phase.TILES_IN_BLOCK_K
+
+
 def _gate_up_variants(B, H, I_TP):
     """Per-phase configs for gate/up (M=B, N=I_TP, K=H) over the [1, 1/2] grid.
 
@@ -364,7 +379,7 @@ def _down_variants(B, H, I_TP):
     return variants
 
 
-def _generate_sweep_params(tp, I_TP):
+def _generate_sweep_params(tp, I_TP, strided_ratios=(None,)):
     """Enumerate one TP degree's per-GEMM [1, 1/2] tiling grid over the block sizes.
 
     gate/up and down are swept independently, so each param is the cross product of
@@ -377,23 +392,28 @@ def _generate_sweep_params(tp, I_TP):
     spill_reload, and the effective per-phase tiles) so it serializes into
     ``--metric-output`` as one column per knob; the test rebuilds the two
     ``MatmulMxfp8KernelConfig``s from those ints via ``_phase_config``.
+
+    ``strided_ratios`` is the strided-copy loader grid; only the K_BY_F 1x32 methods
+    pass ratios, since the loader ignores every other operand form.
     """
     params = []
     for B in _BLOCK_SIZES:
         gate_up_variants = _gate_up_variants(B, HIDDEN, I_TP)
         down_variants = _down_variants(B, HIDDEN, I_TP)
-        # Reuse needs >1 block per core; at B=4096 (N=2) each core owns one, so drop
-        # the reuse-on cells there instead of emitting no-op duplicates.
-        reuses_across_blocks = (SEQ_LEN // B) // 2 > 1
-        spill_reuse_options = [(sr, ru) for sr, ru in _SPILL_REUSE_OPTIONS if reuses_across_blocks or not ru]
         for gu, dn in product(gate_up_variants, down_variants):
-            for spill_reload, reuse_spilled_weights in spill_reuse_options:
+            psum_ratios = _FEATURE_RATIOS if _uses_psum_copy_in(gu) or _uses_psum_copy_in(dn) else [None]
+            ratio_pairs = [(None, strided) for strided in strided_ratios if strided is not None] + [
+                (psum, None) for psum in psum_ratios
+            ]
+            for (spill_reload, reuse_spilled_weights), (psum, strided) in product(_SPILL_REUSE_OPTIONS, ratio_pairs):
                 test_id = (
                     f"{tp}_B{B}_sr{int(spill_reload)}_ru{int(reuse_spilled_weights)}"
                     f"_gu_tn{gu.tile_n}_m{gu.TILES_IN_BLOCK_M}n{gu.TILES_IN_BLOCK_N}k{gu.TILES_IN_BLOCK_K}"
                     f"_l{gu.TILES_IN_LOAD_M}x{gu.TILES_IN_LOAD_N}"
                     f"_dn_m{dn.TILES_IN_BLOCK_M}n{dn.TILES_IN_BLOCK_N}k{dn.TILES_IN_BLOCK_K}"
                     f"_l{dn.TILES_IN_LOAD_M}x{dn.TILES_IN_LOAD_N}"
+                    + (f"_psum{psum:g}" if psum is not None else "")
+                    + (f"_strided{strided:g}" if strided is not None else "")
                 )
                 params.append(
                     pytest.param(
@@ -414,6 +434,8 @@ def _generate_sweep_params(tp, I_TP):
                             "dn_bk": dn.TILES_IN_BLOCK_K,
                             "dn_lm": dn.TILES_IN_LOAD_M,
                             "dn_ln": dn.TILES_IN_LOAD_N,
+                            "psum_copy_in_ratio": psum,
+                            "strided_copy_swizzle_1x32_ratio": strided,
                         },
                         id=test_id,
                     )
@@ -422,9 +444,12 @@ def _generate_sweep_params(tp, I_TP):
 
 
 # One param list per TP degree so tp1 and tp2 run as separate test methods
-# (each selectable/reportable on its own).
+# (each selectable/reportable on its own). The K_BY_F 1x32 methods also cross the
+# strided-copy loader ratio.
 _TP1_SWEEP_PARAMS = _generate_sweep_params("tp1", 1536)
 _TP2_SWEEP_PARAMS = _generate_sweep_params("tp2", 768)
+_TP1_KBYF_SWEEP_PARAMS = _generate_sweep_params("tp1", 1536, strided_ratios=_FEATURE_RATIOS)
+_TP2_KBYF_SWEEP_PARAMS = _generate_sweep_params("tp2", 768, strided_ratios=_FEATURE_RATIOS)
 
 
 # ============================================================================
@@ -436,6 +461,13 @@ _TP2_SWEEP_PARAMS = _generate_sweep_params("tp2", 768)
 @final
 class TestMoeMxfp8FwdQwen3BlockingSweep:
     """Blocking/tiling sweep for the MXFP8 MoE forward on the Qwen3-235B TP1/TP2 shapes."""
+
+    @pytest.fixture(autouse=True)
+    def _empty_config_cache(self, monkeypatch):
+        # Cache recording requires empty tables; the committed cache is restored after each case.
+        if os.environ.get("NKILIB_MXFP8_CACHE_SWEEP") == "1":
+            monkeypatch.setattr(_best_config_cache, "_MOE_FWD_CONFIG_CACHE", {})
+            monkeypatch.setattr(_best_config_cache, "_MOE_BWD_CONFIG_CACHE", {})
 
     @staticmethod
     def _n_blocks(tokens, block_size):
@@ -462,7 +494,9 @@ class TestMoeMxfp8FwdQwen3BlockingSweep:
         dn_bk,
         dn_lm,
         dn_ln,
-        use_1x32_pe_swizzle=False,
+        psum_copy_in_ratio=None,
+        strided_copy_swizzle_1x32_ratio=None,
+        quant_scheme=QuantScheme.WRAPX,
         prequantize_weights=False,
         weights_k_by_f=False,
     ):
@@ -470,13 +504,10 @@ class TestMoeMxfp8FwdQwen3BlockingSweep:
         assert not (prequantize_weights and weights_k_by_f), (
             "K_BY_F selects raw BF16 weights and cannot be combined with pre-quantized MXFP8 weights"
         )
-        T = SEQ_LEN
+        T = block_size
         H, I_TP = HIDDEN, intermediate
-        # Benchmark checkpoint policy: save the gate/up activation in the DIRECT
-        # (token-major [.., B, I_TP]) layout so the store is a plain DMA with no PE
-        # transpose. (The scaled intermediate is no longer emitted at all.)
+        # Benchmark checkpoint policy: save the gate/up activation token-major.
         save_gate_up_proj_act = True
-        gate_up_proj_act_layout = CheckpointLayout.DIRECT
 
         # Rebuild the per-phase configs from the serialized (effective) tiles.
         # down tile_n is always 512 (H axis); gate/up tile_n is the swept I_TP-axis knob.
@@ -484,6 +515,10 @@ class TestMoeMxfp8FwdQwen3BlockingSweep:
             gate_up=_phase_config(block_size, H, I_TP, gu_tile_n, gu_bm, gu_bn, gu_bk, gu_lm, gu_ln),
             down=_phase_config(block_size, I_TP, H, 512, dn_bm, dn_bn, dn_bk, dn_lm, dn_ln),
         )
+        for phase in (blocking.gate_up, blocking.down):
+            if _uses_psum_copy_in(phase):
+                phase.psum_copy_in_ratio = psum_copy_in_ratio
+            phase.strided_copy_swizzle_1x32_ratio = strided_copy_swizzle_1x32_ratio
 
         build_kwargs = {
             "tokens": T,
@@ -502,14 +537,13 @@ class TestMoeMxfp8FwdQwen3BlockingSweep:
             # K_BY_F raw weights require the PE-transpose family and therefore cannot
             # use fast_dma_transpose. Pre-quantized weights support either activation
             # load mode and are swizzled accordingly by the input builder.
-            "fast_dma_transpose": not use_1x32_pe_swizzle and not weights_k_by_f,
-            "use_1x32_pe_swizzle": use_1x32_pe_swizzle,
+            "fast_dma_transpose": quant_scheme == QuantScheme.WRAPX and not weights_k_by_f,
+            "quant_scheme": quant_scheme,
             "prequantize_weights": prequantize_weights,
             "weights_k_by_f": weights_k_by_f,
             "bias": False,
             "clamp_limits": None,
             "save_gate_up_proj_act": save_gate_up_proj_act,
-            "gate_up_proj_act_layout": gate_up_proj_act_layout,
             "single_expert_dense": True,
         }
 
@@ -527,13 +561,13 @@ class TestMoeMxfp8FwdQwen3BlockingSweep:
                 return blockwise_mm_fwd_mxfp8_torch_ref(**kwargs)
 
             def input_gen(_):
-                return kernel_inputs
+                return record_cache_candidate(test_manager, kernel_inputs)
 
             torch_ref = torch_ref_wrapper(_pq_torch_ref)
         else:
 
             def input_gen(_):
-                return build_mxfp8_moe_fwd_inputs(**build_kwargs)
+                return record_cache_candidate(test_manager, build_mxfp8_moe_fwd_inputs(**build_kwargs))
 
             torch_ref = torch_ref_wrapper(blockwise_mm_fwd_mxfp8_torch_ref)
 
@@ -542,7 +576,7 @@ class TestMoeMxfp8FwdQwen3BlockingSweep:
         }
         N_blocks = self._n_blocks(T, block_size)
         if save_gate_up_proj_act:
-            gate_up_ckpt_shape = (N_blocks, 2) + checkpoint_block_dims(gate_up_proj_act_layout, I_TP, block_size)
+            gate_up_ckpt_shape = (N_blocks, 2, block_size, I_TP)
             output_shapes["gate_up_proj_act_checkpoint_T"] = (gate_up_ckpt_shape, bfloat16)
 
         def output_tensors(kernel_input):
@@ -563,6 +597,7 @@ class TestMoeMxfp8FwdQwen3BlockingSweep:
             ),
             custom_comparator=make_moe_validated_comparator(output_shapes),
         )
+        emit_cache_candidate(test_manager)
 
     @pytest.mark.parametrize("sweep_config", _TP1_SWEEP_PARAMS)
     def test_moe_mxfp8_fwd_qwen3_235B_tp1_blocking_sweep(
@@ -597,7 +632,7 @@ class TestMoeMxfp8FwdQwen3BlockingSweep:
         self._run(
             test_manager=test_manager,
             platform_target=platform_target,
-            use_1x32_pe_swizzle=True,
+            quant_scheme=QuantScheme._1x32,
             **sweep_config,
         )
 
@@ -611,7 +646,7 @@ class TestMoeMxfp8FwdQwen3BlockingSweep:
         self._run(
             test_manager=test_manager,
             platform_target=platform_target,
-            use_1x32_pe_swizzle=True,
+            quant_scheme=QuantScheme._1x32,
             **sweep_config,
         )
 
@@ -621,7 +656,7 @@ class TestMoeMxfp8FwdQwen3BlockingSweep:
     # path, so sweep it with the intended 1x32 activation load. Keeping the same TP1
     # and TP2 grids as the forward-natural 1x32 methods gives a direct performance
     # comparison and finds the best blocking config for each deployment shape.
-    @pytest.mark.parametrize("sweep_config", _TP1_SWEEP_PARAMS)
+    @pytest.mark.parametrize("sweep_config", _TP1_KBYF_SWEEP_PARAMS)
     def test_moe_mxfp8_fwd_qwen3_235B_tp1_kbyf_1x32_blocking_sweep(
         self,
         test_manager: Orchestrator,
@@ -632,11 +667,11 @@ class TestMoeMxfp8FwdQwen3BlockingSweep:
             test_manager=test_manager,
             platform_target=platform_target,
             weights_k_by_f=True,
-            use_1x32_pe_swizzle=True,
+            quant_scheme=QuantScheme._1x32,
             **sweep_config,
         )
 
-    @pytest.mark.parametrize("sweep_config", _TP2_SWEEP_PARAMS)
+    @pytest.mark.parametrize("sweep_config", _TP2_KBYF_SWEEP_PARAMS)
     def test_moe_mxfp8_fwd_qwen3_235B_tp2_kbyf_1x32_blocking_sweep(
         self,
         test_manager: Orchestrator,
@@ -647,7 +682,7 @@ class TestMoeMxfp8FwdQwen3BlockingSweep:
             test_manager=test_manager,
             platform_target=platform_target,
             weights_k_by_f=True,
-            use_1x32_pe_swizzle=True,
+            quant_scheme=QuantScheme._1x32,
             **sweep_config,
         )
 
@@ -704,7 +739,7 @@ class TestMoeMxfp8FwdQwen3BlockingSweep:
             test_manager=test_manager,
             platform_target=platform_target,
             prequantize_weights=True,
-            use_1x32_pe_swizzle=True,
+            quant_scheme=QuantScheme._1x32,
             **sweep_config,
         )
 
@@ -719,6 +754,20 @@ class TestMoeMxfp8FwdQwen3BlockingSweep:
             test_manager=test_manager,
             platform_target=platform_target,
             prequantize_weights=True,
-            use_1x32_pe_swizzle=True,
+            quant_scheme=QuantScheme._1x32,
             **sweep_config,
         )
+
+
+@pytest.mark.fast
+def test_feature_ratios_crossed_only_where_effective():
+    """PSUM cells need a K-split gate/up; strided cells only on K_BY_F and never with PSUM."""
+    for params, kbyf in ((_TP1_SWEEP_PARAMS, False), (_TP1_KBYF_SWEEP_PARAMS, True)):
+        cells = [p.values[0] for p in params]
+        assert any(c["psum_copy_in_ratio"] is not None for c in cells)
+        assert any(c["strided_copy_swizzle_1x32_ratio"] is not None for c in cells) == kbyf
+        for c in cells:
+            if c["psum_copy_in_ratio"] is not None:
+                assert c["gu_bk"] < HIDDEN // L_TILE_K and c["strided_copy_swizzle_1x32_ratio"] is None
+    base_ids = {p.id for p in _TP1_SWEEP_PARAMS if "psum" not in p.id}
+    assert base_ids == {p.id for p in _TP1_KBYF_SWEEP_PARAMS if "psum" not in p.id and "strided" not in p.id}

@@ -211,7 +211,7 @@ def router_topk(
             x_H, T = x.shape
         elif x_hbm_layout == XHBMLayout_T_H__1:  # [T,H]
             T, x_H = x.shape
-        else:
+        else:  # pragma: no cover - arg validation; x_hbm_layout asserted to be 0 or 1 above
             kernel_assert(False, f"Unsupported x_hbm_layout: {x_hbm_layout}. Expected 0,1")
 
         kernel_assert(x_H == H, f"x shape {x.shape} has an H: {x_H}) that mismatches w's H {H}. w.shape: {w.shape}")
@@ -283,8 +283,7 @@ def router_topk(
     num_t_tiles = kernel_helpers.div_ceil(
         T_local, ST_F_MAX
     )  # returns minimum value of 1 (i.e. we will have at least 1 tile)
-    num_t_whole_tiles = T_local // ST_F_MAX
-    t_remainder = T_local % ST_F_MAX
+    num_t_whole_tiles, t_remainder = divmod(T_local, ST_F_MAX)
     t_tile_size = T_local if (T_local < ST_F_MAX) else ST_F_MAX  # Used when num_t_tiles==1 (i.e. not tiling)
 
     # Check that input data types match
@@ -723,7 +722,9 @@ def router_topk(
                 )
         else:
             # For SBUF output, copy router_indexes_topk_sb to expert_index
-            if num_t_tiles == 1:
+            # SBUF expert_index caps T at the 128-partition max, so num_t_tiles is always 1
+            # here; the num_t_tiles>1 arc is unreachable for this path.
+            if num_t_tiles == 1:  # pragma: no branch
                 router_indexes_topk_sb = router_indexes_topk_sb.reshape((t_p_dim, k))
             nisa.tensor_copy(src=router_indexes_topk_sb, dst=expert_index)
     elif not skip_store_expert_index:
@@ -776,7 +777,7 @@ def router_topk(
                 # (expert_affinities_eager_out provided) tiles the store over T, so any T is fine.
                 kernel_assert(
                     (not return_eager_affi or expert_affinities_eager_out is not None or (T <= PE_COLUMN_TILE_128)),
-                    "return_eager_affi without an HBM output (SBUF [T,k]) requires T <= 128",
+                    f"return_eager_affi without an HBM output (SBUF [T,k]) requires T <= 128 ({T=})",
                 )
                 # Compute complete activation, optionally preserving intermediates
                 compute_activation(
@@ -936,7 +937,9 @@ def router_topk(
                 # Now multiply with the mask to select the affinities we want in the topK positions
                 if pipeline_enable_act1:
                     # ACT1 path: activation already computed on full tensor (expert_affinities_full_sb)
-                    if pipeline_enable_norm:
+                    # Reaching the scatter on the ACT1 path requires pipeline_enable_scatter, which for
+                    # ACT1 means (act1 and norm) -> pipeline_enable_norm is always True here.
+                    if pipeline_enable_norm:  # pragma: no branch
                         # Apply L1 normalization in-place: scale by 1/sum(topk_affinities)
                         nisa.tensor_scalar(
                             dst=expert_affinities_full_sb[:t_tile_size, t_tile_idx, :],
@@ -963,7 +966,7 @@ def router_topk(
                 if expert_affin_in_sb:
                     kernel_assert(
                         T <= PE_COLUMN_TILE_128,
-                        "If expert_affin_in_sb, then T must be <=128",
+                        f"If expert_affin_in_sb, then T must be <=128 ({T=})",
                     )
                     if shard_on_tokens:
                         # With shard_on_tokens, local data copy is deferred until after sendrecv
@@ -1160,7 +1163,7 @@ def router_topk(
         elif shard_on_tokens:
             kernel_assert(
                 T <= PE_COLUMN_TILE_128,
-                "If return_eager_affi with shard_on_tokens, then T must be <=128",
+                f"If return_eager_affi with shard_on_tokens, then T must be <=128 ({T=})",
             )
             expert_affinities_topk_full = nl.ndarray((T, k), dtype=nl.float32, buffer=nl.sbuf)
             eager_affi_send = nl.ndarray((T_sendrecv_size, k), dtype=nl.float32, buffer=nl.sbuf)
@@ -1216,7 +1219,7 @@ def router_topk(
     return outputs
 
 
-def _hbm_tiled_store_view(tensor, T_offset, num_t_whole_tiles, t_p_dim):
+def _hbm_tiled_store_view(tensor: nl.NkiTensor, T_offset: int, num_t_whole_tiles: int, t_p_dim: int):
     """Create a native NkiTensor view for tiled HBM store: slice -> reshape -> permute.
 
     Transforms tensor[T, X] to view compatible with SBUF layout [t_p_dim, num_tiles, X].
@@ -1232,7 +1235,9 @@ def _hbm_tiled_store_view(tensor, T_offset, num_t_whole_tiles, t_p_dim):
     )
 
 
-def _hbm_remainder_store_view(tensor, T_offset, num_t_whole_tiles, t_p_dim, t_remainder):
+def _hbm_remainder_store_view(
+    tensor: nl.NkiTensor, T_offset: int, num_t_whole_tiles: int, t_p_dim: int, t_remainder: int
+):
     """Create a native NkiTensor view for remainder HBM store: slice -> expand_dim.
 
     Shape transformations:
@@ -1249,7 +1254,9 @@ def _hbm_remainder_store_view(tensor, T_offset, num_t_whole_tiles, t_p_dim, t_re
     ).expand_dim(dim=1)
 
 
-def router_topk_input_x_load(x: nl.NkiTensor, hbm_layout=XHBMLayout_H_T__0, sb_layout=XSBLayout_tp2013__1):
+def router_topk_input_x_load(
+    x: nl.NkiTensor, hbm_layout: int = XHBMLayout_H_T__0, sb_layout: int = XSBLayout_tp2013__1
+):
     """
     Load input tensor x from HBM to SBUF with specified layout transformations.
 
@@ -1305,19 +1312,21 @@ def router_topk_input_x_load(x: nl.NkiTensor, hbm_layout=XHBMLayout_H_T__0, sb_l
         - Layout 3: H-tiles arranged in dim-1, T in dim-2
     """
     # Input validation
-    if hbm_layout not in (XHBMLayout_H_T__0, XHBMLayout_T_H__1):
+    if hbm_layout not in (XHBMLayout_H_T__0, XHBMLayout_T_H__1):  # pragma: no cover - arg validation
         kernel_assert(
             False, f"router_topk_input_x_load only hbm_layout=0,1 are supported. Specified layout value: {hbm_layout}"
         )
 
-    if sb_layout not in (0, 1, 2, 3):
+    if sb_layout not in (0, 1, 2, 3):  # pragma: no cover - arg validation
         kernel_assert(
             False,
             f"router_topk_input_x_load only sb_layout=0,1,2,3 are supported. Specified layout value: {sb_layout}",
         )
 
     # Check for unsupported layout combinations
-    if hbm_layout == XHBMLayout_H_T__0 and sb_layout != XSBLayout__128_Hdiv128_T__3:
+    if (
+        hbm_layout == XHBMLayout_H_T__0 and sb_layout != XSBLayout__128_Hdiv128_T__3
+    ):  # pragma: no cover - arg validation
         kernel_assert(False, f"hbm_layout=0 only supports sb_layout=3, got sb_layout={sb_layout}")
     if hbm_layout == XHBMLayout_T_H__1 and sb_layout not in [
         XSBLayout_tp102__0,
@@ -1530,14 +1539,14 @@ def router_topk_input_x_load(x: nl.NkiTensor, hbm_layout=XHBMLayout_H_T__0, sb_l
             dst=x_sb,
         )
 
-    else:
+    else:  # pragma: no cover - arg validation; all supported layout combinations handled above
         # Should never reach here.
         kernel_assert(False, f"Combination of hbm_layout {hbm_layout} and sb_layout {sb_layout} not supported.")
 
     return x_sb
 
 
-def router_topk_input_w_load(w: nl.NkiTensor, x_sb_layout):
+def router_topk_input_w_load(w: nl.NkiTensor, x_sb_layout: int):
     """
     Load weight tensor w from HBM to SBUF with layout matching x tensor.
 
@@ -1567,7 +1576,7 @@ def router_topk_input_w_load(w: nl.NkiTensor, x_sb_layout):
 
     w_sb = None
 
-    if x_sb_layout not in [0, 1, 2, 3]:
+    if x_sb_layout not in [0, 1, 2, 3]:  # pragma: no cover - arg validation
         kernel_assert(
             False,
             f"router_topk_input_w_load only x_sb_layout=0,1,2,3 are supported. Specified layout value: {x_sb_layout}",
@@ -1778,15 +1787,15 @@ def router_topk_input_w_load(w: nl.NkiTensor, x_sb_layout):
 
 
 def compute_activation(
-    dst_tensor,
-    input_tensor,
+    dst_tensor: nl.NkiTensor,
+    input_tensor: nl.NkiTensor,
     t_tile: tiled_range.TiledRangeIterator,
-    act_fn,
-    negmax_sb=None,
-    exp_sum_sb=None,
-    complete_activation=False,
-    return_intermediates=False,
-    input_dtype=nl.float32,
+    act_fn: RouterActFnType,
+    negmax_sb: nl.NkiTensor | None = None,
+    exp_sum_sb: nl.NkiTensor | None = None,
+    complete_activation: bool = False,
+    return_intermediates: bool = False,
+    input_dtype: nl.DType = nl.float32,
 ) -> None:
     """
     Compute activation function intermediates and optionally complete activation result.

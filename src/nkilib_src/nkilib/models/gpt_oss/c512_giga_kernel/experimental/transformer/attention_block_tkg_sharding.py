@@ -32,6 +32,7 @@ from nki.collectives import ReplicaGroup
 
 from ...core.attention.attention_tkg import _s_active_bqh_tile_transpose_broadcast
 from ...core.utils.allocator import SbufManager
+from ...core.utils.dma_names import dma_name, inst_name
 from ...core.utils.kernel_assert import kernel_assert
 from ...core.utils.kernel_helpers import div_ceil
 
@@ -191,11 +192,11 @@ def _KVDP_attention_input_collectives(
     # through HBM. Stage K to HBM once, then do a single dynamic-AP DMA from the strided
     # HBM view directly into SBUF.
     K_full = nl.ndarray((d_head, B * kv_heads * S_tkg), dtype=kv_dtype, buffer=nl.shared_hbm, name="K_full")
-    nisa.dma_copy(K_full, K_tkg_sb)
+    nisa.dma_copy(K_full, K_tkg_sb, name=dma_name("kvdp_in_k_stage_store"))
 
     K_full_view = (K_full.reshape((d_head, KVDP, B_attn * kv_heads * S_tkg))).select(dim=1, index=dynamic_KVDP_rank_sb)
     K_tkg_sb_out = sbm.alloc_stack((d_head, B_attn * kv_heads * S_tkg), dtype=kv_dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=K_tkg_sb_out, src=K_full_view)
+    nisa.dma_copy(dst=K_tkg_sb_out, src=K_full_view, name=dma_name("kvdp_in_k_batch_slice_load"))
 
     # ========== V: slice batch ==========
     # (B, kv_heads=1, S_tkg, d_head) -> (KVDP, B_attn, kv_heads=1, S_tkg, d_head) -> select -> (B_attn, kv_heads=1, S_tkg, d_head)
@@ -205,7 +206,7 @@ def _KVDP_attention_input_collectives(
     V_tkg_hbm_out = nl.ndarray(
         V_tkg_hbm_batch_slice_view.shape, dtype=kv_dtype, buffer=nl.shared_hbm, name="V_tkg_hbm_out"
     )
-    nisa.dma_copy(dst=V_tkg_hbm_out, src=V_tkg_hbm_batch_slice_view)
+    nisa.dma_copy(dst=V_tkg_hbm_out, src=V_tkg_hbm_batch_slice_view, name=dma_name("kvdp_in_v_batch_slice"))
 
     return Q_tkg_sb_out, K_tkg_sb_out, V_tkg_hbm_out
 
@@ -299,7 +300,9 @@ def _KVDP_attention_output_collectives(
     # When B_attn*kv_heads*S_tkg > pmax, V stays on HBM (cache update handles this via V_tkg_hbm).
     if B_attn * kv_heads * S_tkg <= nl.tile_size.pmax:
         V_tkg_sb = nl.ndarray((B_attn * kv_heads * S_tkg, d_head), dtype=V_tkg_hbm.dtype, buffer=nl.sbuf)
-        nisa.dma_copy(V_tkg_sb, V_tkg_hbm.reshape((B_attn * kv_heads * S_tkg, d_head)))
+        nisa.dma_copy(
+            V_tkg_sb, V_tkg_hbm.reshape((B_attn * kv_heads * S_tkg, d_head)), name=dma_name("kvdp_out_v_to_sbuf")
+        )
     else:
         V_tkg_sb = None
 
@@ -349,23 +352,33 @@ def _KVDP_Q_input_all_to_all(Q_tkg_sb, q_heads, d_head, KVDP, B, B_attn, S_tkg, 
         # tensor_copy materializes the rearranged view into contiguous SBUF memory for nc_transpose
         Q_tkg_sb_rearranged = nl.ndarray((d_head, q_heads * B * S_tkg), dtype=dtype, buffer=nl.sbuf)
         Q_tkg_sb_view = Q_tkg_sb.reshape((d_head, KVDP, B_attn, q_heads, S_tkg)).permute((0, 1, 3, 2, 4))
-        nisa.tensor_copy(Q_tkg_sb_rearranged, Q_tkg_sb_view)
+        nisa.tensor_copy(Q_tkg_sb_rearranged, Q_tkg_sb_view, name=inst_name("kvdp_in_a2a_q_rearrange"))
         # Tiled transpose + dma_copy: (d, KVDP*q*B_attn*S) -> (KVDP*q*B_attn*S, d) -> HBM
         tile_sz = nl.tile_size.pmax
         Q_src_hbm_flat = Q_src_hbm.reshape((nBS, d_head))
         for t_start in range(0, nBS, tile_sz):
             t_size = min(tile_sz, nBS - t_start)
             Q_psum = nl.ndarray((t_size, d_head), dtype=dtype, buffer=nl.psum)
-            nisa.nc_transpose(Q_psum, Q_tkg_sb_rearranged[:, nl.ds(t_start, t_size)])
+            nisa.nc_transpose(
+                Q_psum,
+                Q_tkg_sb_rearranged[:, nl.ds(t_start, t_size)],
+                name=inst_name(f"kvdp_in_a2a_q_transpose_t{t_start}"),
+            )
             Q_tile_sb = nl.ndarray((t_size, d_head), dtype=dtype, buffer=nl.sbuf)
             # Copy PSUM -> SBUF
-            nisa.tensor_copy(Q_tile_sb, Q_psum)
-            nisa.dma_copy(Q_src_hbm_flat[nl.ds(t_start, t_size), :], Q_tile_sb)
+            nisa.tensor_copy(Q_tile_sb, Q_psum, name=inst_name(f"kvdp_in_a2a_q_transpose_copy_t{t_start}"))
+            nisa.dma_copy(
+                Q_src_hbm_flat[nl.ds(t_start, t_size), :],
+                Q_tile_sb,
+                name=dma_name(f"kvdp_in_a2a_q_transpose_store_t{t_start}"),
+            )
 
     # Step 3: dma_copy SBUF -> HBM (q_heads == 1 only; q>1 fused in tiled loop above)
     if q_heads == 1:
         Q_src_hbm_view = Q_src_hbm.reshape((KVDP, d_head, B_attn * S_tkg)).permute((1, 0, 2))
-        nisa.dma_copy(Q_src_hbm_view, Q_tkg_sb.reshape((d_head, KVDP, B_attn * S_tkg)))
+        nisa.dma_copy(
+            Q_src_hbm_view, Q_tkg_sb.reshape((d_head, KVDP, B_attn * S_tkg)), name=dma_name("kvdp_in_a2a_q_store")
+        )
 
     # Step 4: all_to_all
     Q_dst_hbm = nl.ndarray(Q_src_hbm.shape, dtype=dtype, buffer=nl.shared_hbm, name="Q_a2a_dst")
@@ -378,10 +391,14 @@ def _KVDP_Q_input_all_to_all(Q_tkg_sb, q_heads, d_head, KVDP, B, B_attn, S_tkg, 
         # the (d, B_attn, q_attn, S) layout the downstream kernel expects.
         Q_tkg_sb_qBS = sbm.alloc_stack((d_head, nBS), dtype=dtype, buffer=nl.sbuf)
         Q_hbm_native = Q_dst_hbm.reshape((q_heads_attn, d_head, B_attn, S_tkg)).permute((1, 0, 2, 3))
-        nisa.dma_copy(Q_tkg_sb_qBS.reshape((d_head, q_heads_attn, B_attn, S_tkg)), Q_hbm_native)
+        nisa.dma_copy(
+            Q_tkg_sb_qBS.reshape((d_head, q_heads_attn, B_attn, S_tkg)),
+            Q_hbm_native,
+            name=dma_name("kvdp_in_a2a_q_load"),
+        )
 
         Q_sbuf_rearranged = Q_tkg_sb_qBS.reshape((d_head, q_heads_attn, B_attn, S_tkg)).permute((0, 2, 1, 3))
-        nisa.tensor_copy(Q_tkg_sb_out, Q_sbuf_rearranged)
+        nisa.tensor_copy(Q_tkg_sb_out, Q_sbuf_rearranged, name=inst_name("kvdp_in_a2a_q_out_rearrange"))
     else:
         # Step 6-7: dma_copy + tiled transpose + rearrange (q_heads > 1)
         Q_hbm_src = Q_dst_hbm.reshape((nBS, d_head))
@@ -390,13 +407,19 @@ def _KVDP_Q_input_all_to_all(Q_tkg_sb, q_heads, d_head, KVDP, B, B_attn, S_tkg, 
         for t_start in range(0, nBS, tile_sz):
             t_size = min(tile_sz, nBS - t_start)
             Q_tile_sb = nl.ndarray((t_size, d_head), dtype=dtype, buffer=nl.sbuf)
-            nisa.dma_copy(Q_tile_sb, Q_hbm_src[nl.ds(t_start, t_size), :])
+            nisa.dma_copy(
+                Q_tile_sb, Q_hbm_src[nl.ds(t_start, t_size), :], name=dma_name(f"kvdp_in_a2a_q_load_t{t_start}")
+            )
             Q_psum = nl.ndarray((d_head, t_size), dtype=dtype, buffer=nl.psum)
-            nisa.nc_transpose(Q_psum, Q_tile_sb)
-            nisa.tensor_copy(Q_transposed[:, nl.ds(t_start, t_size)], Q_psum)
+            nisa.nc_transpose(Q_psum, Q_tile_sb, name=inst_name(f"kvdp_in_a2a_q_out_transpose_t{t_start}"))
+            nisa.tensor_copy(
+                Q_transposed[:, nl.ds(t_start, t_size)],
+                Q_psum,
+                name=inst_name(f"kvdp_in_a2a_q_out_transpose_copy_t{t_start}"),
+            )
         # Rearrange: (d, q_attn, B_attn, S) -> (d, B_attn, q_attn, S)
         Q_view = Q_transposed.reshape((d_head, q_heads_attn, B_attn, S_tkg)).permute((0, 2, 1, 3))
-        nisa.tensor_copy(Q_tkg_sb_out, Q_view)
+        nisa.tensor_copy(Q_tkg_sb_out, Q_view, name=inst_name("kvdp_in_a2a_q_out_rearrange"))
 
     return Q_tkg_sb_out
 
@@ -437,7 +460,7 @@ def _KVDP_Q_input_all_gather_slice(
         # Optimized path for q_heads=1: no transpose needed
         # SBUF -> HBM for collectives
         Q_hbm = nl.ndarray((d_head, B * q_heads * S_tkg), dtype=dtype, buffer=nl.shared_hbm, name="Q_hbm")
-        nisa.dma_copy(Q_hbm, Q_tkg_sb)
+        nisa.dma_copy(Q_hbm, Q_tkg_sb, name=dma_name("kvdp_in_ags_q_store"))
         # all_gather on dim=0: (d_head, B*S_tkg) -> (q_heads_attn*d_head, B*S_tkg) where q_heads_attn=KVDP*1
         Q_gathered_hbm = nl.ndarray(
             (q_heads_attn * d_head, B * S_tkg), dtype=dtype, buffer=nl.shared_hbm, name="Q_gathered_hbm"
@@ -453,7 +476,11 @@ def _KVDP_Q_input_all_gather_slice(
             .permute((1, 2, 0, 3))
         )
         Q_tkg_sb_out = sbm.alloc_stack((d_head, B_attn * q_heads_attn * S_tkg), dtype=dtype, buffer=nl.sbuf)
-        nisa.dma_copy(Q_tkg_sb_out.reshape((d_head, B_attn, q_heads_attn, S_tkg)), Q_gathered_view)
+        nisa.dma_copy(
+            Q_tkg_sb_out.reshape((d_head, B_attn, q_heads_attn, S_tkg)),
+            Q_gathered_view,
+            name=dma_name("kvdp_in_ags_q_slice_load"),
+        )
     else:
         # General path: transpose to get q_heads on dim=0 for all_gather
         # Transpose Q to HBM: (d_head, B*q_heads*S) -> (q_heads, B, S_tkg, d_head)
@@ -463,7 +490,7 @@ def _KVDP_Q_input_all_gather_slice(
         #   (d_head, B, q_heads, S) -> (d_head, q_heads, B, S)
         Q_tkg_sb_rearranged = nl.ndarray((d_head, q_heads * B * S_tkg), dtype=dtype, buffer=nl.sbuf)
         Q_tkg_sb_view = Q_tkg_sb.reshape((d_head, B, q_heads, S_tkg)).permute((0, 2, 1, 3))
-        nisa.tensor_copy(Q_tkg_sb_rearranged, Q_tkg_sb_view)
+        nisa.tensor_copy(Q_tkg_sb_rearranged, Q_tkg_sb_view, name=inst_name("kvdp_in_ags_q_rearrange"))
         # Tiled transpose + dma_copy: (d_head, q_heads*B*S) -> (q_heads*B*S, d_head) -> HBM
         tile_sz = nl.tile_size.pmax
         Q_hbm = nl.ndarray((q_heads, B, S_tkg, d_head), dtype=dtype, buffer=nl.shared_hbm, name="Q_hbm")
@@ -471,12 +498,20 @@ def _KVDP_Q_input_all_gather_slice(
         for t_start in range(0, nBS, tile_sz):
             t_size = min(tile_sz, nBS - t_start)
             Q_psum = nl.ndarray((t_size, d_head), dtype=dtype, buffer=nl.psum)
-            nisa.nc_transpose(Q_psum, Q_tkg_sb_rearranged[:, nl.ds(t_start, t_size)])
+            nisa.nc_transpose(
+                Q_psum,
+                Q_tkg_sb_rearranged[:, nl.ds(t_start, t_size)],
+                name=inst_name(f"kvdp_in_ags_q_transpose_t{t_start}"),
+            )
             Q_tile_sb = nl.ndarray((t_size, d_head), dtype=dtype, buffer=nl.sbuf)
             # Copy PSUM -> SBUF
-            nisa.tensor_copy(Q_tile_sb, Q_psum)
+            nisa.tensor_copy(Q_tile_sb, Q_psum, name=inst_name(f"kvdp_in_ags_q_transpose_copy_t{t_start}"))
             # SBUF -> HBM with target shape (q_heads, B, S_tkg, d_head) for collectives
-            nisa.dma_copy(Q_hbm_flat[nl.ds(t_start, t_size), :], Q_tile_sb)
+            nisa.dma_copy(
+                Q_hbm_flat[nl.ds(t_start, t_size), :],
+                Q_tile_sb,
+                name=dma_name(f"kvdp_in_ags_q_transpose_store_t{t_start}"),
+            )
 
         # all_gather Q on head dim: (q_heads, B, S_tkg, d_head) -> (KVDP*q_heads, B, S_tkg, d_head)
         Q_gathered_hbm = nl.ndarray(
@@ -508,7 +543,7 @@ def _KVDP_Q_input_all_gather_slice(
         Q_sliced_hbm = nl.ndarray(
             Q_gathered_hbm_batch_slice_view.shape, dtype=dtype, buffer=nl.shared_hbm, name="Q_sliced_hbm"
         )
-        nisa.dma_copy(dst=Q_sliced_hbm, src=Q_gathered_hbm_batch_slice_view)
+        nisa.dma_copy(dst=Q_sliced_hbm, src=Q_gathered_hbm_batch_slice_view, name=dma_name("kvdp_in_ags_q_batch_slice"))
 
         # dma_copy + tiled transpose: (q_heads_attn, B_attn, S_tkg, d_head) -> (d_head, B_attn*q_heads_attn*S_tkg)
         tile_sz = nl.tile_size.pmax
@@ -517,15 +552,21 @@ def _KVDP_Q_input_all_gather_slice(
         for t_start in range(0, nBS, tile_sz):
             t_size = min(tile_sz, nBS - t_start)
             Q_tile_sb = nl.ndarray((t_size, d_head), dtype=dtype, buffer=nl.sbuf)
-            nisa.dma_copy(Q_tile_sb, Q_sliced_flat[nl.ds(t_start, t_size), :])
+            nisa.dma_copy(
+                Q_tile_sb, Q_sliced_flat[nl.ds(t_start, t_size), :], name=dma_name(f"kvdp_in_ags_q_load_t{t_start}")
+            )
             Q_psum = nl.ndarray((d_head, t_size), dtype=dtype, buffer=nl.psum)
-            nisa.nc_transpose(Q_psum, Q_tile_sb)
+            nisa.nc_transpose(Q_psum, Q_tile_sb, name=inst_name(f"kvdp_in_ags_q_out_transpose_t{t_start}"))
             # PSUM -> SBUF
-            nisa.tensor_copy(Q_tkg_sb_out[:, nl.ds(t_start, t_size)], Q_psum)
+            nisa.tensor_copy(
+                Q_tkg_sb_out[:, nl.ds(t_start, t_size)],
+                Q_psum,
+                name=inst_name(f"kvdp_in_ags_q_out_transpose_copy_t{t_start}"),
+            )
         # Rearrange: (d_head, q_heads_attn, B_attn, S_tkg) -> (d_head, B_attn, q_heads_attn, S_tkg)
         Q_tkg_sb_rearranged_out = sbm.alloc_stack((d_head, B_attn * q_heads_attn * S_tkg), dtype=dtype, buffer=nl.sbuf)
         Q_out_view = Q_tkg_sb_out.reshape((d_head, q_heads_attn, B_attn, S_tkg)).permute((0, 2, 1, 3))
-        nisa.tensor_copy(Q_tkg_sb_rearranged_out, Q_out_view)
+        nisa.tensor_copy(Q_tkg_sb_rearranged_out, Q_out_view, name=inst_name("kvdp_in_ags_q_out_rearrange"))
         Q_tkg_sb_out = Q_tkg_sb_rearranged_out
 
     return Q_tkg_sb_out
@@ -559,7 +600,7 @@ def _KVDP_attn_output_all_to_all(attn_sb, q_heads, d_head, KVDP, B_attn, S_tkg, 
     # Rearrange in SBUF: (d, B_attn, q_heads_attn, S) -> (d, q_heads_attn, B_attn, S)
     attn_sb_rearranged = nl.ndarray((d_head, B_attn * q_heads_attn * S_tkg), dtype=dtype, buffer=nl.sbuf)
     attn_sb_view = attn_sb.reshape((d_head, B_attn, q_heads_attn, S_tkg)).permute((0, 2, 1, 3))
-    nisa.tensor_copy(attn_sb_rearranged, attn_sb_view)
+    nisa.tensor_copy(attn_sb_rearranged, attn_sb_view, name=inst_name("kvdp_out_a2a_rearrange"))
 
     # Tiled transpose + dma_copy to HBM: (d, q_attn*B_attn*S) -> (q_attn*B_attn*S, d) -> HBM
     tile_sz = nl.tile_size.pmax
@@ -568,10 +609,16 @@ def _KVDP_attn_output_all_to_all(attn_sb, q_heads, d_head, KVDP, B_attn, S_tkg, 
     for t_start in range(0, nBS, tile_sz):
         t_size = min(tile_sz, nBS - t_start)
         psum_t = nl.ndarray((t_size, d_head), dtype=dtype, buffer=nl.psum)
-        nisa.nc_transpose(psum_t, attn_sb_rearranged[:, nl.ds(t_start, t_size)])
+        nisa.nc_transpose(
+            psum_t, attn_sb_rearranged[:, nl.ds(t_start, t_size)], name=inst_name(f"kvdp_out_a2a_transpose_t{t_start}")
+        )
         attn_tile_sb = nl.ndarray((t_size, d_head), dtype=dtype, buffer=nl.sbuf)
-        nisa.tensor_copy(attn_tile_sb, psum_t)
-        nisa.dma_copy(attn_src_flat[nl.ds(t_start, t_size), :], attn_tile_sb)
+        nisa.tensor_copy(attn_tile_sb, psum_t, name=inst_name(f"kvdp_out_a2a_transpose_copy_t{t_start}"))
+        nisa.dma_copy(
+            attn_src_flat[nl.ds(t_start, t_size), :],
+            attn_tile_sb,
+            name=dma_name(f"kvdp_out_a2a_transpose_store_t{t_start}"),
+        )
 
     # all_to_all on dim 0
     attn_dst = nl.ndarray((q_heads_attn, B_attn, d_head, S_tkg), dtype=dtype, buffer=nl.shared_hbm, name="attn_a2a_dst")
@@ -583,15 +630,21 @@ def _KVDP_attn_output_all_to_all(attn_sb, q_heads, d_head, KVDP, B_attn, S_tkg, 
     for t_start in range(0, nBS, tile_sz):
         t_size = min(tile_sz, nBS - t_start)
         attn_tile = nl.ndarray((t_size, d_head), dtype=dtype, buffer=nl.sbuf)
-        nisa.dma_copy(attn_tile, attn_dst_flat[nl.ds(t_start, t_size), :])
+        nisa.dma_copy(
+            attn_tile, attn_dst_flat[nl.ds(t_start, t_size), :], name=dma_name(f"kvdp_out_a2a_load_t{t_start}")
+        )
         psum = nl.ndarray((d_head, t_size), dtype=dtype, buffer=nl.psum)
-        nisa.nc_transpose(psum, attn_tile)
-        nisa.tensor_copy(attn_transposed_back[:, nl.ds(t_start, t_size)], psum)
+        nisa.nc_transpose(psum, attn_tile, name=inst_name(f"kvdp_out_a2a_out_transpose_t{t_start}"))
+        nisa.tensor_copy(
+            attn_transposed_back[:, nl.ds(t_start, t_size)],
+            psum,
+            name=inst_name(f"kvdp_out_a2a_out_transpose_copy_t{t_start}"),
+        )
 
     # Rearrange: (d, KVDP, q_heads, B_attn, S) -> (d, KVDP, B_attn, q_heads, S) = (d, B, q_heads, S)
     attn_final_sb = nl.ndarray((d_head, nBS), dtype=dtype, buffer=nl.sbuf)
     attn_view = attn_transposed_back.reshape((d_head, KVDP, q_heads, B_attn, S_tkg)).permute((0, 1, 3, 2, 4))
-    nisa.tensor_copy(attn_final_sb, attn_view)
+    nisa.tensor_copy(attn_final_sb, attn_view, name=inst_name("kvdp_out_a2a_final_rearrange"))
     return attn_final_sb
 
 
@@ -637,10 +690,16 @@ def _KVDP_attn_output_all_gather_slice(
     for t_start in range(0, nBS, tile_sz):
         t_size = min(tile_sz, nBS - t_start)
         psum_t = nl.ndarray((t_size, d_head), dtype=dtype, buffer=nl.psum)
-        nisa.nc_transpose(psum_t, attn_sb[:, nl.ds(t_start, t_size)])
+        nisa.nc_transpose(
+            psum_t, attn_sb[:, nl.ds(t_start, t_size)], name=inst_name(f"kvdp_out_ags_transpose_t{t_start}")
+        )
         attn_tile_sb = nl.ndarray((t_size, d_head), dtype=dtype, buffer=nl.sbuf)
-        nisa.tensor_copy(attn_tile_sb, psum_t)
-        nisa.dma_copy(attn_hbm_flat[nl.ds(t_start, t_size), :], attn_tile_sb)
+        nisa.tensor_copy(attn_tile_sb, psum_t, name=inst_name(f"kvdp_out_ags_transpose_copy_t{t_start}"))
+        nisa.dma_copy(
+            attn_hbm_flat[nl.ds(t_start, t_size), :],
+            attn_tile_sb,
+            name=dma_name(f"kvdp_out_ags_transpose_store_t{t_start}"),
+        )
 
     # all_gather on batch dim
     attn_gathered = nl.ndarray(
@@ -653,7 +712,7 @@ def _KVDP_attn_output_all_gather_slice(
         dim=1, index=dynamic_KVDP_rank_sb
     )
     attn_sliced = nl.ndarray(attn_gathered_head_slice_view.shape, dtype=dtype, buffer=nl.shared_hbm, name="attn_sliced")
-    nisa.dma_copy(dst=attn_sliced, src=attn_gathered_head_slice_view)
+    nisa.dma_copy(dst=attn_sliced, src=attn_gathered_head_slice_view, name=dma_name("kvdp_out_ags_head_slice"))
 
     # dma_copy + tiled transpose back to SBUF: (B*q*S, d) -> (d, B*q*S)
     attn_final_sb = sbm.alloc_stack((d_head, nBS), dtype=dtype, buffer=nl.sbuf)
@@ -661,10 +720,16 @@ def _KVDP_attn_output_all_gather_slice(
     for t_start in range(0, nBS, tile_sz):
         t_size = min(tile_sz, nBS - t_start)
         attn_tile = nl.ndarray((t_size, d_head), dtype=dtype, buffer=nl.sbuf)
-        nisa.dma_copy(attn_tile, attn_sliced_flat[nl.ds(t_start, t_size), :])
+        nisa.dma_copy(
+            attn_tile, attn_sliced_flat[nl.ds(t_start, t_size), :], name=dma_name(f"kvdp_out_ags_load_t{t_start}")
+        )
         psum = nl.ndarray((d_head, t_size), dtype=dtype, buffer=nl.psum)
-        nisa.nc_transpose(psum, attn_tile)
-        nisa.tensor_copy(attn_final_sb[:, nl.ds(t_start, t_size)], psum)
+        nisa.nc_transpose(psum, attn_tile, name=inst_name(f"kvdp_out_ags_out_transpose_t{t_start}"))
+        nisa.tensor_copy(
+            attn_final_sb[:, nl.ds(t_start, t_size)],
+            psum,
+            name=inst_name(f"kvdp_out_ags_out_transpose_copy_t{t_start}"),
+        )
 
     return attn_final_sb
 
@@ -715,7 +780,7 @@ def _CP_attention_input_collectives(
     if q_heads == 1:
         # Optimized path: no transpose needed, all_gather on d_head dim
         Q_hbm = nl.ndarray((d_head, B * S_tkg), dtype=dtype, buffer=nl.shared_hbm, name="Q_hbm_cp")
-        nisa.dma_copy(Q_hbm, Q_tkg_sb)
+        nisa.dma_copy(Q_hbm, Q_tkg_sb, name=dma_name("cp_in_q_store"))
         Q_gathered_hbm = nl.ndarray(
             (q_heads_attn * d_head, B * S_tkg), dtype=dtype, buffer=nl.shared_hbm, name="Q_gathered_hbm_cp"
         )
@@ -726,7 +791,11 @@ def _CP_attention_input_collectives(
         Q_gathered_view = Q_gathered_hbm.reshape((q_heads_attn, d_head, B, S_tkg)).rearrange(
             ("H", "d", "B", "S"), ("d", "B", "H", "S"), {}
         )
-        nisa.dma_copy(Q_tkg_sb_out.reshape((d_head, B, q_heads_attn, S_tkg)), Q_gathered_view)
+        nisa.dma_copy(
+            Q_tkg_sb_out.reshape((d_head, B, q_heads_attn, S_tkg)),
+            Q_gathered_view,
+            name=dma_name("cp_in_q_gathered_load"),
+        )
     else:
         # General path: transpose to get q_heads on dim=0 for all_gather
         kernel_assert(d_head <= nl.tile_size.pmax, f"d_head must be <= {nl.tile_size.pmax}, got {d_head}")
@@ -737,15 +806,17 @@ def _CP_attention_input_collectives(
         # Rearrange q_heads to first dim of free dim: (d, B, H, S) -> (d, H, B, S)
         Q_rearranged = nl.ndarray((d_head, q_heads * B * S_tkg), dtype=dtype, buffer=nl.sbuf)
         Q_view = Q_tkg_sb.reshape((d_head, B, q_heads, S_tkg)).rearrange(("d", "B", "H", "S"), ("d", "H", "B", "S"), {})
-        nisa.tensor_copy(Q_rearranged, Q_view)
+        nisa.tensor_copy(Q_rearranged, Q_view, name=inst_name("cp_in_q_rearrange"))
         # Transpose: (d, H*B*S) -> (H*B*S, d)
         Q_psum = nl.ndarray((q_heads * B * S_tkg, d_head), dtype=dtype, buffer=nl.psum)
-        nisa.nc_transpose(Q_psum, Q_rearranged)
+        nisa.nc_transpose(Q_psum, Q_rearranged, name=inst_name("cp_in_q_transpose"))
         Q_transposed = nl.ndarray((q_heads * B * S_tkg, d_head), dtype=dtype, buffer=nl.sbuf)
-        nisa.tensor_copy(Q_transposed, Q_psum)
+        nisa.tensor_copy(Q_transposed, Q_psum, name=inst_name("cp_in_q_transpose_copy"))
         # SBUF -> HBM for all_gather
         Q_hbm = nl.ndarray((q_heads, B, S_tkg, d_head), dtype=dtype, buffer=nl.shared_hbm, name="Q_hbm_cp")
-        nisa.dma_copy(Q_hbm.reshape((q_heads * B * S_tkg, d_head)), Q_transposed)
+        nisa.dma_copy(
+            Q_hbm.reshape((q_heads * B * S_tkg, d_head)), Q_transposed, name=dma_name("cp_in_q_transpose_store")
+        )
 
         # all_gather on head dim
         Q_gathered_hbm = nl.ndarray(
@@ -756,14 +827,18 @@ def _CP_attention_input_collectives(
         # Load back to SBUF with transpose: (H*B*S, d) -> (d, B*H*S)
         Q_tkg_sb_out = sbm.alloc_stack((d_head, B * q_heads_attn * S_tkg), dtype=dtype, buffer=nl.sbuf)
         Q_load = nl.ndarray((q_heads_attn * B * S_tkg, d_head), dtype=dtype, buffer=nl.sbuf)
-        nisa.dma_copy(Q_load, Q_gathered_hbm.reshape((q_heads_attn * B * S_tkg, d_head)))
+        nisa.dma_copy(
+            Q_load,
+            Q_gathered_hbm.reshape((q_heads_attn * B * S_tkg, d_head)),
+            name=dma_name("cp_in_q_gathered_transposed_load"),
+        )
         Q_psum2 = nl.ndarray((d_head, q_heads_attn * B * S_tkg), dtype=dtype, buffer=nl.psum)
-        nisa.nc_transpose(Q_psum2, Q_load)
+        nisa.nc_transpose(Q_psum2, Q_load, name=inst_name("cp_in_q_out_transpose"))
         # Rearrange (d, H, B, S) -> (d, B, H, S)
         Q_psum_view = Q_psum2.reshape((d_head, q_heads_attn, B, S_tkg)).rearrange(
             ('d', 'H', 'B', 'S'), ('d', 'B', 'H', 'S'), {}
         )
-        nisa.tensor_copy(Q_tkg_sb_out, Q_psum_view)
+        nisa.tensor_copy(Q_tkg_sb_out, Q_psum_view, name=inst_name("cp_in_q_out_rearrange"))
 
     return Q_tkg_sb_out
 
@@ -920,8 +995,8 @@ def _cp_gather_correct_and_scale_to_hbm(
     # ========== 1. Fused all_gather of stats across CP ranks (tile layout) ==========
     # Concatenate max and sum on free dim for a single collective
     local_stats_sb = sbm.alloc_stack((s_active_bqh_tile, 2 * n_bsq_tiles), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(local_stats_sb[:, :n_bsq_tiles], softmax_max)
-    nisa.tensor_copy(local_stats_sb[:, n_bsq_tiles:], softmax_sum)
+    nisa.tensor_copy(local_stats_sb[:, :n_bsq_tiles], softmax_max, name=inst_name("cp_stats_max_pack"))
+    nisa.tensor_copy(local_stats_sb[:, n_bsq_tiles:], softmax_sum, name=inst_name("cp_stats_sum_pack"))
 
     local_stats_hbm = nl.ndarray(
         (1, s_active_bqh_tile, 2 * n_bsq_tiles_full), dtype=nl.float32, buffer=nl.shared_hbm, name="cp_local_stats"
@@ -934,12 +1009,18 @@ def _cp_gather_correct_and_scale_to_hbm(
         The all_gather synchronizes both NCs before reading.
         """
         own_offset = atp.bs_prg_id * n_bsq_tiles
-        nisa.dma_copy(local_stats_hbm[0, :, nl.ds(own_offset, n_bsq_tiles)], local_stats_sb[:, :n_bsq_tiles])
         nisa.dma_copy(
-            local_stats_hbm[0, :, nl.ds(n_bsq_tiles_full + own_offset, n_bsq_tiles)], local_stats_sb[:, n_bsq_tiles:]
+            local_stats_hbm[0, :, nl.ds(own_offset, n_bsq_tiles)],
+            local_stats_sb[:, :n_bsq_tiles],
+            name=dma_name("cp_stats_max_store"),
+        )
+        nisa.dma_copy(
+            local_stats_hbm[0, :, nl.ds(n_bsq_tiles_full + own_offset, n_bsq_tiles)],
+            local_stats_sb[:, n_bsq_tiles:],
+            name=dma_name("cp_stats_sum_store"),
         )
     else:
-        nisa.dma_copy(local_stats_hbm[0], local_stats_sb)
+        nisa.dma_copy(local_stats_hbm[0], local_stats_sb, name=dma_name("cp_stats_store"))
 
     all_stats_hbm = nl.ndarray(
         (CP, s_active_bqh_tile, 2 * n_bsq_tiles_full), dtype=nl.float32, buffer=nl.shared_hbm, name="cp_all_stats"
@@ -955,19 +1036,47 @@ def _cp_gather_correct_and_scale_to_hbm(
 
     global_max_reduce_op = nl.minimum if max_negated else nl.maximum
     global_max_sb = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
-    nisa.dma_copy(global_max_sb, all_stats_hbm[0, :, nc_offset : nc_offset + n_bsq_tiles])
+    nisa.dma_copy(
+        global_max_sb,
+        all_stats_hbm[0, :, nc_offset : nc_offset + n_bsq_tiles],
+        name=dma_name("cp_stats_global_max_init_load"),
+    )
     for rank_idx in nl.static_range(1, CP):
         rank_max = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(rank_max, all_stats_hbm[rank_idx, :, nc_offset : nc_offset + n_bsq_tiles])
-        nisa.tensor_tensor(dst=global_max_sb, data1=global_max_sb, data2=rank_max, op=global_max_reduce_op)
+        nisa.dma_copy(
+            rank_max,
+            all_stats_hbm[rank_idx, :, nc_offset : nc_offset + n_bsq_tiles],
+            name=dma_name(f"cp_stats_rank_max_load_r{rank_idx}"),
+        )
+        nisa.tensor_tensor(
+            dst=global_max_sb,
+            data1=global_max_sb,
+            data2=rank_max,
+            op=global_max_reduce_op,
+            name=inst_name(f"cp_stats_global_max_r{rank_idx}"),
+        )
 
     # Local correction: exp(local_max - global_max)
     local_correction = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
     if max_negated:
-        nisa.tensor_tensor(dst=local_correction, data1=global_max_sb, data2=softmax_max, op=nl.subtract)
+        nisa.tensor_tensor(
+            dst=local_correction,
+            data1=global_max_sb,
+            data2=softmax_max,
+            op=nl.subtract,
+            name=inst_name("cp_local_correction_sub"),
+        )
     else:
-        nisa.tensor_tensor(dst=local_correction, data1=softmax_max, data2=global_max_sb, op=nl.subtract)
-    nisa.activation(dst=local_correction, op=nl.exp, data=local_correction, scale=1.0)
+        nisa.tensor_tensor(
+            dst=local_correction,
+            data1=softmax_max,
+            data2=global_max_sb,
+            op=nl.subtract,
+            name=inst_name("cp_local_correction_sub"),
+        )
+    nisa.activation(
+        dst=local_correction, op=nl.exp, data=local_correction, scale=1.0, name=inst_name("cp_local_correction_exp")
+    )
 
     """
     Global sum = sum_i(local_sum_i * correction_i)
@@ -977,30 +1086,71 @@ def _cp_gather_correct_and_scale_to_hbm(
     is small (tile layout), so the extra DMA is negligible vs collective latency.
     """
     global_sum_sb = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
-    nisa.memset(global_sum_sb, value=0.0)
+    nisa.memset(global_sum_sb, value=0.0, name=inst_name("cp_global_sum_init"))
     for rank_idx in nl.static_range(CP):
         rank_sum = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
         rank_max = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
         nisa.dma_copy(
             rank_sum,
             all_stats_hbm[rank_idx, :, n_bsq_tiles_full + nc_offset : n_bsq_tiles_full + nc_offset + n_bsq_tiles],
+            name=dma_name(f"cp_stats_rank_sum_load_r{rank_idx}"),
         )
-        nisa.dma_copy(rank_max, all_stats_hbm[rank_idx, :, nc_offset : nc_offset + n_bsq_tiles])
+        nisa.dma_copy(
+            rank_max,
+            all_stats_hbm[rank_idx, :, nc_offset : nc_offset + n_bsq_tiles],
+            name=dma_name(f"cp_stats_rank_max_reload_r{rank_idx}"),
+        )
         rank_correction = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
         if max_negated:
-            nisa.tensor_tensor(dst=rank_correction, data1=global_max_sb, data2=rank_max, op=nl.subtract)
+            nisa.tensor_tensor(
+                dst=rank_correction,
+                data1=global_max_sb,
+                data2=rank_max,
+                op=nl.subtract,
+                name=inst_name(f"cp_rank_correction_sub_r{rank_idx}"),
+            )
         else:
-            nisa.tensor_tensor(dst=rank_correction, data1=rank_max, data2=global_max_sb, op=nl.subtract)
-        nisa.activation(dst=rank_correction, op=nl.exp, data=rank_correction, scale=1.0)
+            nisa.tensor_tensor(
+                dst=rank_correction,
+                data1=rank_max,
+                data2=global_max_sb,
+                op=nl.subtract,
+                name=inst_name(f"cp_rank_correction_sub_r{rank_idx}"),
+            )
+        nisa.activation(
+            dst=rank_correction,
+            op=nl.exp,
+            data=rank_correction,
+            scale=1.0,
+            name=inst_name(f"cp_rank_correction_exp_r{rank_idx}"),
+        )
         corrected_sum = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=corrected_sum, data1=rank_sum, data2=rank_correction, op=nl.multiply)
-        nisa.tensor_tensor(dst=global_sum_sb, data1=global_sum_sb, data2=corrected_sum, op=nl.add)
+        nisa.tensor_tensor(
+            dst=corrected_sum,
+            data1=rank_sum,
+            data2=rank_correction,
+            op=nl.multiply,
+            name=inst_name(f"cp_corrected_sum_r{rank_idx}"),
+        )
+        nisa.tensor_tensor(
+            dst=global_sum_sb,
+            data1=global_sum_sb,
+            data2=corrected_sum,
+            op=nl.add,
+            name=inst_name(f"cp_global_sum_accum_r{rank_idx}"),
+        )
 
     # scale = local_correction / global_sum (tile layout)
     global_sum_recip = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
-    nisa.reciprocal(global_sum_recip, global_sum_sb)
+    nisa.reciprocal(global_sum_recip, global_sum_sb, name=inst_name("cp_global_sum_recip"))
     scale_factor_tiles = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=scale_factor_tiles, data1=local_correction, data2=global_sum_recip, op=nl.multiply)
+    nisa.tensor_tensor(
+        dst=scale_factor_tiles,
+        data1=local_correction,
+        data2=global_sum_recip,
+        op=nl.multiply,
+        name=inst_name("cp_scale_factor"),
+    )
 
     # ========== 3. Broadcast scale factor and scale local output ==========
     # Broadcast from [s_active_bqh_tile, n_bsq_tiles] to [d_head, BQS_local] (per-NC)
@@ -1014,7 +1164,9 @@ def _cp_gather_correct_and_scale_to_hbm(
         attn_sb_local = attn_sb[:, sb_offset : sb_offset + BQS_local]
     else:
         attn_sb_local = attn_sb
-    nisa.tensor_tensor(dst=attn_scaled, data1=attn_sb_local, data2=scale_factor, op=nl.multiply)
+    nisa.tensor_tensor(
+        dst=attn_scaled, data1=attn_sb_local, data2=scale_factor, op=nl.multiply, name=inst_name("cp_attn_scale_mul")
+    )
 
     # ========== Pack scaled output to shared HBM ==========
     """
@@ -1031,7 +1183,7 @@ def _cp_gather_correct_and_scale_to_hbm(
     )
     b_offset = bs_prg_id * B_local
     attn_dst_view = attn_scaled_hbm.slice(1, start=b_offset, end=b_offset + B_local).permute((2, 1, 0, 3))
-    nisa.dma_copy(dst=attn_dst_view, src=attn_src_reshaped)
+    nisa.dma_copy(dst=attn_dst_view, src=attn_src_reshaped, name=dma_name("cp_attn_scaled_store"))
 
     return attn_scaled_hbm
 
@@ -1099,17 +1251,17 @@ def _cp_output_reduce_scatter(
     sbm.open_scope()
     if q_heads == 1:
         attn_load = nl.ndarray((BQS_out, d_head), dtype=dtype, buffer=nl.sbuf)
-        nisa.dma_copy(attn_load, attn_scattered_hbm.reshape((BQS_out, d_head)))
+        nisa.dma_copy(attn_load, attn_scattered_hbm.reshape((BQS_out, d_head)), name=dma_name("cp_rs_attn_load"))
     else:
         # Rearrange in HBM: (H, B, d, S) -> (B, H, d, S)
         attn_bhds = nl.ndarray((B, q_heads, d_head, S_tkg), dtype=dtype, buffer=nl.shared_hbm, name="cp_attn_bhds")
         attn_scattered_view = attn_scattered_hbm.rearrange(("H", "B", "d", "S"), ("B", "H", "d", "S"), {})
-        nisa.dma_copy(attn_bhds, attn_scattered_view)
+        nisa.dma_copy(attn_bhds, attn_scattered_view, name=dma_name("cp_rs_attn_rearrange_store"))
         attn_load = nl.ndarray((BQS_out, d_head), dtype=dtype, buffer=nl.sbuf)
-        nisa.dma_copy(attn_load, attn_bhds.reshape((BQS_out, d_head)))
+        nisa.dma_copy(attn_load, attn_bhds.reshape((BQS_out, d_head)), name=dma_name("cp_rs_attn_bhds_load"))
     psum = nl.ndarray((d_head, BQS_out), dtype=dtype, buffer=nl.psum)
-    nisa.nc_transpose(psum, attn_load)
-    nisa.tensor_copy(attn_final_sb, psum)
+    nisa.nc_transpose(psum, attn_load, name=inst_name("cp_rs_attn_transpose"))
+    nisa.tensor_copy(attn_final_sb, psum, name=inst_name("cp_rs_attn_transpose_copy"))
     sbm.close_scope()
 
     return attn_final_sb
@@ -1184,7 +1336,7 @@ def _cp_output_all_to_all(
 
     sbm.open_scope()
     attn_accum = sbm.alloc_stack((d_head, BQS_out), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.memset(attn_accum, value=0.0)
+    nisa.memset(attn_accum, value=0.0, name=inst_name("cp_a2a_accum_init"))
 
     for rank_idx in nl.static_range(CP):
         rank_chunk = a2a_4d.select(0, rank_idx)
@@ -1193,24 +1345,31 @@ def _cp_output_all_to_all(
             nisa.dma_copy(
                 dst=rank_attn_bf16,
                 src=rank_chunk.reshape((B, d_head, S_tkg)).rearrange(("B", "d", "S"), ("d", "B", "S"), {}),
+                name=dma_name(f"cp_a2a_rank_attn_load_r{rank_idx}"),
             )
         else:
             rank_rearranged = rank_chunk.rearrange(("H", "B", "d", "S"), ("d", "H", "B", "S"), {})
-            nisa.dma_copy(dst=rank_attn_bf16.reshape((d_head, q_heads, B, S_tkg)), src=rank_rearranged)
+            nisa.dma_copy(
+                dst=rank_attn_bf16.reshape((d_head, q_heads, B, S_tkg)),
+                src=rank_rearranged,
+                name=dma_name(f"cp_a2a_rank_attn_load_r{rank_idx}"),
+            )
         rank_attn = sbm.alloc_stack((d_head, BQS_out), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_copy(rank_attn, rank_attn_bf16)
-        nisa.tensor_tensor(dst=attn_accum, data1=attn_accum, data2=rank_attn, op=nl.add)
+        nisa.tensor_copy(rank_attn, rank_attn_bf16, name=inst_name(f"cp_a2a_rank_attn_cast_r{rank_idx}"))
+        nisa.tensor_tensor(
+            dst=attn_accum, data1=attn_accum, data2=rank_attn, op=nl.add, name=inst_name(f"cp_a2a_accum_r{rank_idx}")
+        )
 
     sbm.close_scope()
 
     # Rearrange to output layout: (d, H, B, S) -> (d, B, H, S)
     attn_final_sb = sbm.alloc_stack((d_head, BQS_out), dtype=dtype, buffer=nl.sbuf)
     if q_heads == 1:
-        nisa.tensor_copy(attn_final_sb, attn_accum)
+        nisa.tensor_copy(attn_final_sb, attn_accum, name=inst_name("cp_a2a_final_copy"))
     else:
         rearranged = attn_accum.reshape((d_head, q_heads, B, S_tkg)).rearrange(
             ("d", "H", "B", "S"), ("d", "B", "H", "S"), {}
         )
-        nisa.tensor_copy(attn_final_sb, rearranged)
+        nisa.tensor_copy(attn_final_sb, rearranged, name=inst_name("cp_a2a_final_copy"))
 
     return attn_final_sb

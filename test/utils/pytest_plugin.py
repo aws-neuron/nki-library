@@ -23,7 +23,8 @@ Fixtures:
 
 Hooks:
     pytest_addoption, pytest_configure, pytest_generate_tests,
-    pytest_collection_modifyitems, pytest_sessionstart, pytest_collection_finish
+    pytest_collection_modifyitems, pytest_sessionstart, pytest_collection_finish,
+    pytest_runtest_setup, pytest_runtest_call, pytest_runtest_makereport
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ import logging
 import os
 import random
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -43,13 +44,16 @@ import numpy as np
 import pytest
 from _pytest.config import Config
 from _pytest.mark import Mark
+from _pytest.outcomes import Failed
 from _pytest.python import Metafunc
 from _pytest.stash import Stash, StashKey
 
+from . import metadata_loader
 from .common_dataclasses import (
     DEFAULT_COMPILE_MODE,
     HostProvisioningMode,
     HostProvisioningResult,
+    JunitProperty,
     NKICompilationMode,
     PlatformAware,
     Platforms,
@@ -57,6 +61,7 @@ from .common_dataclasses import (
     TargetHost,
     TraceMode,
     UploadProfileMode,
+    default_collective_address,
     get_test_tier,
 )
 from .coverage_parametrized_tests import extract_parametrize_args, generate_parametrized_test_case
@@ -67,6 +72,15 @@ from .feature_flag_helper import (
     resolve_base_output_directory,
     resolve_ssh_config_path,
 )
+from .fetched_weights import (
+    FETCH_WEIGHT_MARK,
+    FETCHED_WEIGHT_PROBLEM_KEY,
+    FetchedWeightRecord,
+    apply_fetched_weight_marks,
+    check_fetched_weights_file,
+    delivered_store_problem,
+    resolve_fetched_weight,
+)
 from .host_management import HostManager, detect_local_neuron_devices
 from .host_state import HostStateStore
 from .metrics_collector import IMetricsCollector, MetricsCollector, NoopMetricsCollector
@@ -74,11 +88,15 @@ from .metrics_emitter import IMetricsEmitter, MetricsEmitter, NoopMetricsEmitter
 from .param_extractor import compute_params_hash, derive_test_method_id, extract_pytest_params, normalize_param_names
 from .pytest_test_metadata import discover_pytest_test_metadata_marks, resolve_file_kernel_name
 from .s3_utils import S3ArtifactUploadConfig
-from .simulation_setup import setup_simulation_mode
 from .suite_chunking import get_chunked_tests
 from .test_orchestrator import Orchestrator
 
 _RNG_SEED_ENV_KEY = "NEURON_PYTHONHASHSEED"
+
+#: junit ``<property>`` name carrying a ``keep_fast`` test's reason.
+KEEP_FAST_PROPERTY = "keep_fast"
+#: junit ``<property>`` name marking a test that carries the ``simulation`` marker.
+SIMULATION_MARKER_PROPERTY = "simulation_marker"
 
 logging.getLogger("paramiko.transport").setLevel(logging.WARNING)
 
@@ -112,6 +130,21 @@ class _MarkerSource(Protocol):
     """The only thing marker inspection needs from a collected test: its resolved markers."""
 
     def iter_markers(self, name: str | None = None) -> Iterator[Mark]: ...
+
+
+class _JunitPropertyHolder(Protocol):
+    """A test as junit property recording sees it: pytest's own list of its properties."""
+
+    user_properties: list[tuple[str, object]]
+
+
+class _PropertyRecordable(_JunitPropertyHolder, Protocol):
+    """What marker-driven property recording needs from a collected test: its id, closest marker and properties."""
+
+    @property
+    def nodeid(self) -> str: ...
+
+    def get_closest_marker(self, name: str) -> Mark | None: ...
 
 
 # ─── Session state on ``config`` ───
@@ -283,6 +316,49 @@ def get_pytest_mark_names(node: _MarkerSource) -> list[str]:
     return sorted({marker.name for marker in node.iter_markers()})
 
 
+def add_junit_property(item: _JunitPropertyHolder, prop: JunitProperty) -> None:
+    """Report ``prop`` in ``item``'s junit testcase.
+
+    pytest keeps a test's properties as ``(name, value)`` pairs, which its junit writer
+    unpacks and xdist sends between processes as plain values, so this is the one place
+    a :class:`JunitProperty` becomes one.
+    """
+    item.user_properties.append((prop.name, prop.value))
+
+
+def record_keep_fast(items: Iterable[_PropertyRecordable]) -> None:
+    """Record each ``keep_fast`` test's reason as a junit property.
+
+    The property puts the author's decision to keep the test in the junit report. The
+    reason is required so the justification stays next to the test it keeps.
+
+    Raises:
+        pytest.UsageError: if a ``keep_fast`` marker has no ``reason``.
+    """
+    for item in items:
+        marker = item.get_closest_marker("keep_fast")
+        if marker is None:
+            continue
+        reason = marker.kwargs.get("reason")
+        if not reason:
+            raise pytest.UsageError(f'{item.nodeid}: keep_fast needs a reason, e.g. keep_fast(reason="...")')
+        add_junit_property(item, JunitProperty(KEEP_FAST_PROPERTY, reason))
+
+
+def record_simulation_marker(items: Iterable[_PropertyRecordable]) -> None:
+    """Mark each test that carries the ``simulation`` marker with a junit property.
+
+    Such a test is there to check values in the CPU simulator (e.g. NaN or overflow
+    guards), which branch coverage cannot measure, and the compile-only gate runs it
+    only if it is also marked ``compile_only``. The property lets a coverage-based
+    analysis of the fast set keep such tests instead of reporting them redundant,
+    without counting them as covering the tests the gate does run.
+    """
+    for item in items:
+        if item.get_closest_marker(TraceMode.Simulator.value) is not None:
+            add_junit_property(item, JunitProperty(SIMULATION_MARKER_PROPERTY, "true"))
+
+
 def make_collector(
     request: pytest.FixtureRequest,
     metric_output_mode: OutputMode | None,
@@ -412,7 +488,16 @@ def make_host_manager(
 
     state_store = HostStateStore(resolve_base_output_directory(config))
     if target_hosts:
-        bootstrap = [ResolvedHost(ssh_host=th.ssh_host, host_type=th.host_type) for th in target_hosts]
+        # A static host is reached directly at its SSH destination, so that destination is also its
+        # collective address when it is an IP literal.
+        bootstrap = [
+            ResolvedHost(
+                ssh_host=th.ssh_host,
+                host_type=th.host_type,
+                collective_address=default_collective_address(th.ssh_host),
+            )
+            for th in target_hosts
+        ]
         state_store.initialize(bootstrap)
 
     # A local host is needed only for a local run that actually executes on the Neuron device.
@@ -435,9 +520,10 @@ def make_host_manager(
     )
 
     # Static --target-host hosts enter the store with unknown (0) capacity, which makes them
-    # ineligible for capacity-based routing. Probe their real core counts once here (bounded
-    # by the xdist worker cap) and persist them. The plug-in/fleet path instead probes at
-    # resolution time, so it needs no probe here. Local runs bypass the store entirely.
+    # ineligible for capacity-based routing. Probe their real core counts and any multi-node
+    # deployment neuron-ls reports once here (bounded by the xdist worker cap) and persist them
+    # onto the existing rows. The plug-in/fleet path instead probes at resolution time, so it
+    # needs no probe here. Local runs bypass the store entirely.
     if target_hosts and not is_local_run(config):
         hm.probe_and_record_capacity(
             [th.ssh_host for th in target_hosts],
@@ -455,8 +541,13 @@ def make_test_manager(
     perf_analysis_enabled: bool = False,
     hw_profile_enabled: bool = True,
     kernel_name: str | None = None,
+    record_property: Callable[[JunitProperty], None] | None = None,
+    fetched_weight: FetchedWeightRecord | None = None,
 ) -> Orchestrator:
-    """Create a standard Orchestrator from shared config."""
+    """Create a standard Orchestrator from shared config.
+
+    ``fetched_weight`` is the store the test's weights are read from, or ``None`` for a test that generates them.
+    """
     return Orchestrator(
         config,
         trace_mode,
@@ -467,6 +558,8 @@ def make_test_manager(
         kernel_name=kernel_name,
         nki_compilation_mode=NKICompilationMode[get_feature_flag(config, "nki_compilation_mode")],
         compile_mode=get_feature_flag(config, "compile_mode"),
+        record_property=record_property,
+        fetched_weight=fetched_weight,
     )
 
 
@@ -532,14 +625,15 @@ def pytest_addoption(parser):
             "simulation",
             "debugger",
         ],
-        help="Override default trace mode (markers take precedence)",
+        help="Select execution mode and deselect tests marked only for other modes; "
+        "without this option, markers override the inferred default",
     )
     group.addoption(
         "--nki-compilation-mode",
         action="store",
         default=NKICompilationMode.tracer.value,
         choices=[m.value for m in NKICompilationMode],
-        help="NKI compiler frontend to use",
+        help="NKI compiler frontend (only tracer is supported)",
     )
     group.addoption(
         "--compile-mode",
@@ -696,6 +790,15 @@ def pytest_addoption(parser):
         "Off by default.",
     )
     group.addoption(
+        "--fetched-weights-file",
+        action="store",
+        default=None,
+        help="Path to the JSON file that maps fetched-weight store ids to their S3 location and their directory on the "
+        "inference hosts. The file is checked when the session starts: a file that does not exist, cannot be read or is "
+        "invalid is an error. Without this option, the file installed in the configuration directory is read when a "
+        "selected test is marked with fetch_weight; if there is none, marked tests are skipped.",
+    )
+    group.addoption(
         "--transport",
         action="store",
         default=None,
@@ -775,13 +878,16 @@ def output_directory(request: pytest.FixtureRequest) -> str:
 
 @pytest.fixture(scope="session")
 def session_trace_mode(request: pytest.FixtureRequest) -> TraceMode:
-    """Session-wide trace mode from CLI flags. Individual tests may override via markers."""
+    """Session-wide trace mode from CLI flags. Markers override it only when --test-mode is not given."""
     return resolve_session_trace_mode(request.config)
 
 
 @pytest.fixture
 def trace_mode(request: pytest.FixtureRequest, session_trace_mode: TraceMode) -> TraceMode:
-    """Per-test trace mode. Markers override the session default."""
+    """Per-test trace mode. An explicit --test-mode is authoritative; otherwise markers override
+    the inferred session default."""
+    if get_feature_flag(request.config, "test_mode"):
+        return session_trace_mode
     for mode in TraceMode:
         if request.node.get_closest_marker(mode.value) is not None:
             return mode
@@ -837,7 +943,7 @@ def test_manager(
     perf_analysis_enabled: bool,
     hw_profile_enabled: bool,
 ) -> Orchestrator:
-    """Standard kernel test orchestrator."""
+    """Standard kernel test orchestrator, holding the fetched-weight store the test is bound to, if any."""
     kernel_name = resolve_file_kernel_name(request.path)
     return make_test_manager(
         request.config,
@@ -847,6 +953,10 @@ def test_manager(
         perf_analysis_enabled=perf_analysis_enabled,
         hw_profile_enabled=hw_profile_enabled,
         kernel_name=kernel_name,
+        record_property=functools.partial(add_junit_property, request.node),
+        fetched_weight=resolve_fetched_weight(
+            request.node, collector, profile=get_feature_flag(request.config, "aws_profile")
+        ),
     )
 
 
@@ -879,9 +989,57 @@ def _set_neuron_tag_defaults(config: Config) -> None:
     os.environ.setdefault("NEURON_TAG_WORKFLOW_VERSION", f"git/{resolve_git_short_sha(default='unknown')}")
 
 
+# Thread pool sizes of the OpenMP, OpenBLAS, MKL and numexpr math libraries.
+_MATH_THREAD_ENV_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+
+
+def _limit_worker_math_threads(config: Config) -> None:
+    """Give each xdist worker single-threaded math libraries unless the caller sized them.
+
+    Each library sizes its pool to the whole machine, so N workers would oversubscribe the
+    CPUs N-fold. The libraries read these variables when they load, which in a worker is
+    before any hook runs, so the controller sets them before xdist starts the workers, and
+    the workers inherit them. Serial and single-worker runs keep the libraries' defaults.
+    """
+    if hasattr(config, "workerinput"):
+        return  # xdist worker; env was inherited from the controller
+
+    # xdist has resolved -n auto to a count by now and caps it with --maxprocesses.
+    workers = getattr(config.option, "numprocesses", None)
+    if not isinstance(workers, int):
+        return
+    if maxprocesses := getattr(config.option, "maxprocesses", None):
+        workers = min(workers, maxprocesses)
+    if workers > 1:
+        for var in _MATH_THREAD_ENV_VARS:
+            os.environ.setdefault(var, "1")
+
+
+def check_fetched_weights_file_option(config: Config) -> None:
+    """Refuse to start the session when ``--fetched-weights-file`` names a file that cannot be used.
+
+    Only the controller checks. A worker repeats the controller's command line, and an error raised while a worker
+    configures itself would end the worker instead of being reported.
+    """
+    path = get_feature_flag(config, "fetched_weights_file")
+    if path and not hasattr(config, "workerinput"):
+        check_fetched_weights_file(Path(path))
+
+
+@pytest.hookimpl(tryfirst=True, specname="pytest_configure")
+def pytest_configure_check_fetched_weights_file(config: Config) -> None:
+    """Refuse an unusable fetched-weights file before any other plugin or conftest configures itself.
+
+    A session that ends here must not have started the work that the others do when they configure themselves, such
+    as setting up remote hosts.
+    """
+    check_fetched_weights_file_option(config)
+
+
 def pytest_configure(config: Config):
-    """Auto-discover marks, set up simulation mode, register platform markers."""
+    """Set environment defaults, auto-discover marks, register markers."""
     _set_neuron_tag_defaults(config)
+    _limit_worker_math_threads(config)
 
     # Discover marks from @pytest_test_metadata decorators
     # Use config.rootpath so discovery works whether the plugin is loaded from
@@ -892,14 +1050,17 @@ def pytest_configure(config: Config):
         for mark_name, description in discovered_marks.items():
             config.addinivalue_line("markers", f"{mark_name}: {description}")
 
-    if is_simulation_mode(config):
-        setup_simulation_mode()
-
     for p in Platforms:
         config.addinivalue_line(
             "markers",
             f"{p.value}: Dynamically applied to tests targeting the {p.value} platform",
         )
+
+    config.addinivalue_line(
+        "markers",
+        f"{FETCH_WEIGHT_MARK}(id): bind the test to the prebuilt weight store with this id; the weights are read "
+        "from the store on the inference host instead of being generated",
+    )
 
     # Apply platform-target as pytest markexpr for correct test collection
     platforms = get_platform_targets(config)
@@ -922,31 +1083,87 @@ def pytest_sessionstart(session):
 
 
 def pytest_collection_finish(session):
-    """Restore random generators after collection and validate debugger mode."""
-    if is_debugger_mode(session.config) and len(session.items) != 1:
+    """Validate debugger mode, bind fetched-weight marks and restore random generators after collection.
+
+    The marks are applied here, not in pytest_collection_modifyitems, so that only the tests the session selected
+    (after -m, -k, an explicit --test-mode and chunking) are looked at. A problem with a test's mark does not raise
+    here: it fails that test when it is set up (see pytest_runtest_setup).
+    """
+    config = session.config
+    if is_debugger_mode(config) and len(session.items) != 1:
         raise pytest.UsageError(
             f"Debugger mode requires exactly one test. Got {len(session.items)}. Use -k to select a single test."
         )
+    explicit_weights_file = get_feature_flag(config, "fetched_weights_file")
+    apply_fetched_weight_marks(
+        session.items,
+        session_mode=resolve_session_trace_mode(config),
+        explicit_path=Path(explicit_weights_file) if explicit_weights_file else None,
+        find_default=metadata_loader.default_fetched_weights_file,
+    )
     if hasattr(session, "_original_random_state"):
         random.setstate(session._original_random_state)
     if hasattr(session, "_original_numpy_state"):
         np.random.set_state(session._original_numpy_state)
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """Fail a test that collection could not bind to its weight store, before any of its fixtures is set up.
+
+    The workers of pytest-xdist collect the tests, and an error raised there would end the worker instead of being
+    reported; failing the test is reported by every kind of session, and leaves the other tests running.
+    """
+    problem = item.stash.get(FETCHED_WEIGHT_PROBLEM_KEY, None)
+    if problem is not None:
+        raise pytest.fail.Exception(problem, pytrace=False)
+
+
+class FetchedWeightNotDelivered(Failed):
+    """The failure of a test bound to a weight store whose test_manager fixture did not receive the store.
+
+    It is a class of its own so that ``pytest_runtest_makereport`` can tell this failure from any other.
+    """
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_call(item: pytest.Item) -> None:
+    """Fail a test bound to a weight store whose test_manager fixture did not receive the store, before its body runs."""
+    problem = delivered_store_problem(item) if isinstance(item, pytest.Function) else None
+    if problem is not None:
+        raise FetchedWeightNotDelivered(problem, pytrace=False)
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_makereport(call: pytest.CallInfo[None]):
+    """Report the failure of a test whose store was not delivered as a failure, also when the test is marked xfail.
+
+    pytest turns every failure of an xfail-marked test into an expected failure, which would hide a test that never
+    ran on its store. As tryfirst puts this wrapper outside the one of pytest's skipping plugin, the code after the
+    yield runs once pytest has made that change, and puts the failure back.
+    """
+    outcome = yield
+    if call.excinfo is not None and isinstance(call.excinfo.value, FetchedWeightNotDelivered):
+        report = outcome.get_result()
+        report.outcome = "failed"
+        # The attribute that marks a report as an expected failure; with it the junit report counts the test as skipped.
+        vars(report).pop("wasxfail", None)
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_collection_modifyitems(config: Config, items: list[pytest.Item]):
-    """Apply platform marks, skip slow simulation tests, and chunk the eligible suite.
+    """Apply platform marks, skip slow simulation tests, deselect tests incompatible with an
+    explicit --test-mode, and chunk the eligible suite.
 
     Implemented as a hookwrapper so the two phases straddle pytest's builtin
     deselect_by_mark (a plain hookimpl that runs during the yield):
 
       * Pre-yield: add platform marks so deselect_by_mark can honour the
-        platform markexpr set in pytest_configure, plus coverage_parametrize
-        and simulation-skip handling.
-      * Post-yield: `items` now reflects -m/-k deselection, so it is the truly
-        eligible set. Chunk it here and fire pytest_deselected for the dropped
-        tests so the collected/deselected counts (and --collect-only output,
-        which the terminal reporter emits later) stay accurate.
+        platform markexpr set in pytest_configure, plus coverage_parametrize,
+        keep_fast and simulation-marker recording, and simulation-skip handling.
+      * Post-yield: `items` now reflects -m/-k deselection. An explicit
+        --test-mode then excludes tests restricted to other modes. Chunk the
+        remaining eligible set and report deselections accurately.
     """
 
     # Deselect coverage_parametrize tests when --skip-coverage-parametrize is set
@@ -970,21 +1187,11 @@ def pytest_collection_modifyitems(config: Config, items: list[pytest.Item]):
         for p in supported:
             item.add_marker(pytest.mark.__getattr__(p.value))
 
+    record_keep_fast(items)
+    record_simulation_marker(items)
+
     if is_simulation_mode(config):
         from .simulation_setup import apply_xfail_simulation, skip_slow_simulation_tests
-
-        # Skip tests that carry an explicit TraceMode marker override (e.g.
-        # trace_only, compile_only, compile_and_infer).  The trace_mode fixture
-        # would honour these markers and switch away from Simulator mode,
-        # causing the orchestrator to take a non-simulation code-path.
-        non_sim_modes = [m for m in TraceMode if m != TraceMode.Simulator]
-        for item in items:
-            for mode in non_sim_modes:
-                if item.get_closest_marker(mode.value):
-                    item.add_marker(
-                        pytest.mark.skip(reason=f"test requests {mode.value} mode, incompatible with simulation")
-                    )
-                    break
 
         skip_marker = pytest.mark.skip(reason="Skipping slow simulation test (see test/simulation.md)")
         skip_slow_simulation_tests(items, skip_marker)
@@ -998,8 +1205,23 @@ def pytest_collection_modifyitems(config: Config, items: list[pytest.Item]):
         # skip_simulation the test still runs; it just isn't counted as a failure.
         apply_xfail_simulation(items)
 
-    # Let builtin deselect_by_mark (and -k) run; afterwards `items` is the eligible set.
+    # Let builtin deselect_by_mark (and -k) run; afterwards `items` reflects -m/-k selection.
     yield
+
+    explicit_mode = get_feature_flag(config, "test_mode")
+    if explicit_mode:
+        requested_mode = TraceMode.create(explicit_mode)
+        eligible = []
+        incompatible = []
+        for item in items:
+            supported_modes = {mode for mode in TraceMode if item.get_closest_marker(mode.value) is not None}
+            if supported_modes and requested_mode not in supported_modes:
+                incompatible.append(item)
+            else:
+                eligible.append(item)
+        if incompatible:
+            config.hook.pytest_deselected(items=incompatible)
+            items[:] = eligible
 
     # Break the eligible suite into chunks, if requested.
     current_chunk_number: int | None = get_feature_flag(config, "suite_chunk_number", default_value=None)

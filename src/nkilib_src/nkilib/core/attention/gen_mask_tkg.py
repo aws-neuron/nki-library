@@ -26,7 +26,7 @@ The mask generation matches the K cache layout used by attention_tkg kernel.
 Design spec: gen_mask_tkg_design_spec.md
 """
 
-from typing import Optional
+import math
 
 import nki
 import nki.isa as nisa
@@ -57,6 +57,212 @@ _SWA_FREE_TILE = 512
 _SWA_SCRATCH_RING = 4
 
 
+# ============================================================================
+# HBM Wrapper
+# ============================================================================
+
+
+@nki.jit
+def gen_mask_tkg_hbm(
+    pos_ids_hbm: nl.NkiTensor,
+    bs: int,
+    q_head: int,
+    s_active: int,
+    s_prior: int,
+    start_pos_hbm: nl.NkiTensor | None = None,
+    block_len: int = 0,
+    active_mask: nl.NkiTensor | None = None,
+    enable_fa_s_prior_tiling: bool = True,
+    fuse_rope: bool = False,
+    transposed_out: bool = False,
+    cp_seq_offset: int = 0,
+) -> nl.NkiTensor:
+    """HBM wrapper for gen_mask_tkg.
+
+    Accepts HBM-resident tensors, manages SBUF allocation, DMA transfers,
+    P_MAX broadcast, LNC sharding, and tiling internally.
+
+    Requires s_prior to be a multiple of P_MAX (128), and does not support transposed_out=True
+    together with a non-zero cp_seq_offset.
+    TODO: Specify intended usage range
+
+    Tiles over s_prior and batch to stay within SBUF capacity.  The tiling
+    is orthogonal to layout (strided / block KV) — the inner kernel handles
+    all layout complexity.
+
+    Dimensions:
+        bs: Batch size
+        q_head: Number of query heads
+        s_active: Active sequence length
+        s_prior: Total prior sequence length
+        P_MAX: Maximum partition dimension (nl.tile_size.pmax)
+        lnc: Number of programs (logical NeuronCores) in the SPMD grid. LNC sharding is applied only when lnc == 2
+
+    Args:
+        pos_ids_hbm: [1, bs * s_active] position IDs in HBM.
+        bs: Batch size.
+        q_head: Number of query heads.
+        s_active: Active sequence length.
+        s_prior: Total prior sequence length (must be divisible by P_MAX).
+        start_pos_hbm: Optional [1, bs * s_active] SWA start positions in HBM.
+        block_len: Block length for block KV cache (0 = flat). Default: 0.
+        active_mask: Optional [s_active, bs, q_head, s_active] active mask in HBM.
+        enable_fa_s_prior_tiling: Whether flash attention tiling is enabled. Must match
+            the value passed to attention_tkg / attention_block_tkg. Default: True.
+        fuse_rope: Whether RoPE is fused (impacts LNC sharding decision).
+        transposed_out: Emit the QK-swap (s_active_bqh-major) layout instead of the default
+            s_prior-major layout. The caller decides this via attention tkg utility helper
+            is_qk_swapped. Default: False.
+        cp_seq_offset: Context-parallel global sequence offset added to the shard-local
+            iota before the causal comparison. When a CP rank holds a disjoint global
+            slice [cp_seq_offset, cp_seq_offset + s_prior) of the prior context but
+            pos_ids are global query positions, this shifts the local indices into
+            global coordinates so ``iota < pos_ids`` is correct for ranks past the
+            active context. 0 = no offset (non-CP path). Default: 0.
+
+    Returns:
+        mask_out_hbm: generated uint8 mask in HBM. Layout depends on transposed_out:
+            - transposed_out=False (default): [s_prior, bs, q_head, s_active]
+            - transposed_out=True (QK-swap):  [bs, q_head, s_active, s_prior]
+
+    Pseudocode:
+        assert not (transposed_out and cp_seq_offset != 0)
+        assert s_prior % P_MAX == 0
+        lnc, nc_id = program sharding info (num_programs, program_id)
+
+        # Select LNC sharding strategy
+        if lnc == 2 and is_s_prior_sharded_fn(bs, q_head, s_active, s_prior, P_MAX, fuse_rope):
+            sprior_sharded, s_prior_per_shard = True, s_prior // lnc
+        elif lnc == 2 and is_batch_sharded_fn(bs, q_head, s_active, s_prior, P_MAX, fuse_rope):
+            batch_sharded, s_prior_per_shard = True, s_prior
+        else:
+            no sharding, s_prior_per_shard = s_prior
+
+        # Match the block length the attention kernel uses
+        if block_len > 0:
+            block_len = resize_cache_block_len_for_attention_tkg_kernel(s_prior // block_len, block_len, ...)
+
+        # Dispatch to the layout-specific implementation (both layouts tile over s_prior and batch, the transposed layout tiles batch in whole groups of P_MAX rows)
+        if transposed_out:
+            return _gen_mask_tkg_hbm_s_active_bqh_partition_layout(...)   # [bs, q_head, s_active, s_prior]
+        else:
+            return _gen_mask_tkg_hbm_sprior_partition_layout(..., strided_mm1=(block_len == 0), cp_seq_offset)
+            # [s_prior, bs, q_head, s_active]
+
+    Example:
+        The mask layout MUST match the layout the attention kernel expects for this config.
+        Use attention_tkg_utils::is_qk_swapped to derive transposed_out from the same logic
+        attention tkg kernel uses for the decision.
+
+            transposed_out = is_qk_swapped(
+                bs=bs,
+                q_head=q_head,
+                d_head=d_head,
+                s_active=s_active,
+                curr_sprior=s_prior,
+                lnc=nl.num_programs(0),
+                p_max=nl.tile_size.pmax,
+                is_block_kv=block_len > 0,
+                is_2byte_kv=sizeinbytes(k_prior.dtype) == 2,
+                fp8_packed=fp8_packed,
+                fuse_rope=fuse_rope,
+                kv_heads=kv_heads, # optional, calculates q_head//kv_heads internally
+            )
+            mask = gen_mask_tkg_hbm(
+                pos_ids_hbm,
+                bs,
+                q_head,
+                s_active,
+                s_prior,
+                block_len=block_len,
+                fuse_rope=fuse_rope,
+                transposed_out=transposed_out,
+            )
+            # mask now matches the layout attention_tkg reads for this config.
+    """
+    P_MAX = nl.tile_size.pmax
+
+    kernel_assert(
+        not (transposed_out and cp_seq_offset != 0),
+        f"cp_seq_offset is not supported with the transposed_out (QK-swap) mask layout ({cp_seq_offset=})",
+    )
+
+    kernel_assert(
+        s_prior % P_MAX == 0,
+        f"gen_mask_tkg_hbm requires s_prior ({s_prior}) to be a multiple of P_MAX ({P_MAX})",
+    )
+
+    strided_mm1 = block_len == 0
+
+    # LNC sharding
+    _, lnc, nc_id = get_verified_program_sharding_info("gen_mask_tkg_hbm", (0, 1))
+
+    cfg = AttnTKGConfig(bs=bs, q_head=q_head, s_active=s_active, curr_sprior=s_prior, fuse_rope=fuse_rope)
+
+    if lnc == 2 and is_s_prior_sharded_fn(cfg.bs, cfg.q_head, cfg.s_active, cfg.curr_sprior, P_MAX, cfg.fuse_rope):
+        sprior_sharded = True
+        batch_sharded = False
+        s_prior_per_shard = s_prior // lnc
+    elif lnc == 2 and is_batch_sharded_fn(cfg.bs, cfg.q_head, cfg.s_active, cfg.curr_sprior, P_MAX, cfg.fuse_rope):
+        sprior_sharded = False
+        batch_sharded = True
+        s_prior_per_shard = s_prior
+    else:
+        sprior_sharded = False
+        batch_sharded = False
+        s_prior_per_shard = s_prior
+
+    # Adjust block_len for hardware constraints (same resize the attention kernel applies).
+    if block_len > 0:
+        num_blocks_per_batch = s_prior // block_len
+        block_len, _ = resize_cache_block_len_for_attention_tkg_kernel(
+            num_blocks_per_batch,
+            block_len,
+            lnc,
+            P_MAX,
+            bs,
+            q_head,
+            s_active,
+            enable_fa_s_prior_tiling=enable_fa_s_prior_tiling,
+            fuse_rope=fuse_rope,
+        )
+
+    if transposed_out:
+        return _gen_mask_tkg_hbm_s_active_bqh_partition_layout(
+            pos_ids_hbm=pos_ids_hbm,
+            bs=bs,
+            q_head=q_head,
+            s_active=s_active,
+            s_prior=s_prior,
+            start_pos_hbm=start_pos_hbm,
+            block_len=block_len,
+            active_mask=active_mask,
+            lnc=lnc,
+            nc_id=nc_id,
+            sprior_sharded=sprior_sharded,
+            batch_sharded=batch_sharded,
+            s_prior_per_shard=s_prior_per_shard,
+        )
+    else:
+        return _gen_mask_tkg_hbm_sprior_partition_layout(
+            pos_ids_hbm=pos_ids_hbm,
+            bs=bs,
+            q_head=q_head,
+            s_active=s_active,
+            s_prior=s_prior,
+            start_pos_hbm=start_pos_hbm,
+            block_len=block_len,
+            active_mask=active_mask,
+            strided_mm1=strided_mm1,
+            lnc=lnc,
+            nc_id=nc_id,
+            sprior_sharded=sprior_sharded,
+            batch_sharded=batch_sharded,
+            s_prior_per_shard=s_prior_per_shard,
+            cp_seq_offset=cp_seq_offset,
+        )
+
+
 def gen_mask_tkg(
     pos_ids: nl.NkiTensor,
     mask_out: nl.NkiTensor,
@@ -65,18 +271,18 @@ def gen_mask_tkg(
     s_active: int,
     is_s_prior_sharded: bool,
     s_prior_per_shard: int,
-    start_pos: Optional[nl.NkiTensor] = None,
+    start_pos: nl.NkiTensor | None = None,
     s_prior_offset: int = 0,
     block_len: int = 0,
     strided_mm1: bool = True,
-    active_mask: Optional[nl.NkiTensor] = None,
-    sbm: Optional[SbufManager] = None,
+    active_mask: nl.NkiTensor | None = None,
+    sbm: SbufManager | None = None,
     is_batch_sharded: bool = False,
     batch_offset: int = 0,
     n_sprior_tile_total: int = 0,
-    dynamic_s_prior_offset: Optional[nl.NkiTensor] = None,
+    dynamic_s_prior_offset: nl.NkiTensor | None = None,
     transposed_out: bool = False,
-    cp_seq_offset: Optional[nl.NkiTensor] = None,
+    cp_seq_offset: nl.NkiTensor | None = None,
 ) -> nl.NkiTensor:
     """
     Generate attention mask for TKG kernel.
@@ -258,17 +464,17 @@ def _gen_mask_sprior_partition_layout(
     sprior_prg_id: int,
     s_prior_per_shard: int,
     shard_id: int,
-    start_pos: Optional[nl.NkiTensor] = None,
+    start_pos: nl.NkiTensor | None = None,
     s_prior_offset: int = 0,
     block_len: int = 0,
     strided_mm1: bool = True,
-    active_mask: Optional[nl.NkiTensor] = None,
-    sbm: Optional[SbufManager] = None,
+    active_mask: nl.NkiTensor | None = None,
+    sbm: SbufManager | None = None,
     is_batch_sharded: bool = False,
     batch_offset: int = 0,
     n_sprior_tile_total: int = 0,
-    dynamic_s_prior_offset: Optional[nl.NkiTensor] = None,
-    cp_seq_offset: Optional[nl.NkiTensor] = None,
+    dynamic_s_prior_offset: nl.NkiTensor | None = None,
+    cp_seq_offset: nl.NkiTensor | None = None,
 ) -> None:
     """
     Default (non-swap) mask layout: mask_out is [P_MAX, n_sprior_tile, bs, q_head, s_active] with
@@ -390,11 +596,11 @@ def _gen_mask_s_active_bqh_partition_layout(
     sprior_prg_id: int,
     s_prior_per_shard: int,
     shard_id: int,
-    start_pos: Optional[nl.NkiTensor] = None,
+    start_pos: nl.NkiTensor | None = None,
     s_prior_offset: int = 0,
     block_len: int = 0,
-    active_mask: Optional[nl.NkiTensor] = None,
-    sbm: Optional[SbufManager] = None,
+    active_mask: nl.NkiTensor | None = None,
+    sbm: SbufManager | None = None,
     is_batch_sharded: bool = False,
     batch_offset: int = 0,
 ) -> None:
@@ -662,6 +868,8 @@ def _create_batch_masks(
     """
     # One pooled scratch with a slice per batch: under auto allocation the compiler reuses one address for
     # the per-batch buffers, so the compare of batch b+1 would otherwise WAR-serialize on the copy of batch b.
+    # Unlike the SWA path's bounded _SWA_SCRATCH_RING, this pool gives every batch its own slice, so its
+    # footprint grows with bs (bs * n_sprior_tile elements per partition).
     cur_mask_pool = sbm.alloc_stack(
         (iota.shape[0], bs, iota.shape[1]),
         dtype=mask_out.dtype,
@@ -915,8 +1123,7 @@ def _load_active_mask(
 
         for k_idx in range(s_active):
             linear_pos = active_start + k_idx
-            p = linear_pos // n_tile_for_stride
-            f_global = linear_pos % n_tile_for_stride
+            p, f_global = divmod(linear_pos, n_tile_for_stride)
 
             # When FA-tiled, skip positions outside this tile's range
             if n_sprior_tile_total > 0 and (
@@ -984,7 +1191,7 @@ def _load_active_mask_block_kv(
     P_MAX = nl.tile_size.pmax
 
     # Use s_prior_per_shard if provided, otherwise compute from tile dimensions
-    if s_prior_per_shard == 0:
+    if s_prior_per_shard == 0:  # pragma: no cover - dead sentinel; callers always pass s_prior_per_shard > 0
         num_folds = n_sprior_tile // block_len
         s_prior_per_shard = P_MAX * block_len * num_folds
 
@@ -1000,15 +1207,14 @@ def _load_active_mask_block_kv(
         linear_pos = active_start_linear + k_idx
 
         # Skip positions outside this tile
-        if linear_pos < s_prior_offset or linear_pos >= tile_end:
+        if linear_pos < s_prior_offset or linear_pos >= tile_end:  # pragma: no branch - one-directional (even tiling)
             continue
 
         # Reverse the iota formula to get (p, f) coordinates
         pos_in_tile = linear_pos - s_prior_offset
-        fold_within_tile = pos_in_tile // (P_MAX * block_len)
-        within_fold = pos_in_tile % (P_MAX * block_len)
-        p = within_fold // block_len
-        f = fold_within_tile * block_len + (within_fold % block_len)
+        fold_within_tile, within_fold = divmod(pos_in_tile, P_MAX * block_len)
+        p, f_in_fold = divmod(within_fold, block_len)
+        f = fold_within_tile * block_len + f_in_fold
 
         # Copy active_mask[k_idx, batch_start:batch_start+bs] → mask_out[p, f]
         active_mask_view = (
@@ -1108,11 +1314,6 @@ def _load_active_mask_block_kv_swap(
             nisa.tensor_copy(mask_out[:, grp, free_col : free_col + 1], tp_psum)
 
 
-# ============================================================================
-# HBM Wrapper
-# ============================================================================
-
-
 def _load_active_mask_hbm(
     mask_out: nl.NkiTensor,
     active_mask: nl.NkiTensor,
@@ -1157,8 +1358,7 @@ def _load_active_mask_hbm(
 
         for k_idx in range(s_active):
             linear_pos = active_start + k_idx
-            p = linear_pos // n_tile_for_stride
-            f_global = linear_pos % n_tile_for_stride
+            p, f_global = divmod(linear_pos, n_tile_for_stride)
 
             if f_global < fa_tile_base or f_global >= fa_tile_base + n_sprior_tile:
                 continue
@@ -1202,175 +1402,15 @@ def _load_active_mask_hbm(
         )
 
 
-@nki.jit
-def gen_mask_tkg_hbm(
-    pos_ids_hbm: nl.NkiTensor,
-    bs: int,
-    q_head: int,
-    s_active: int,
-    s_prior: int,
-    start_pos_hbm: Optional[nl.NkiTensor] = None,
-    block_len: int = 0,
-    active_mask: Optional[nl.NkiTensor] = None,
-    enable_fa_s_prior_tiling: bool = True,
-    fuse_rope: bool = False,
-    transposed_out: bool = False,
-    cp_seq_offset: int = 0,
-) -> nl.NkiTensor:
-    """HBM wrapper for gen_mask_tkg.
-
-    Accepts HBM-resident tensors, manages SBUF allocation, DMA transfers,
-    P_MAX broadcast, LNC sharding, and tiling internally.
-
-    Tiles over s_prior and batch to stay within SBUF capacity.  The tiling
-    is orthogonal to layout (strided / block KV) — the inner kernel handles
-    all layout complexity.
-
-    Args:
-        pos_ids_hbm: [1, bs * s_active] position IDs in HBM.
-        bs: Batch size.
-        q_head: Number of query heads.
-        s_active: Active sequence length.
-        s_prior: Total prior sequence length (must be divisible by P_MAX).
-        start_pos_hbm: Optional [1, bs * s_active] SWA start positions in HBM.
-        block_len: Block length for block KV cache (0 = flat). Default: 0.
-        active_mask: Optional [s_active, bs, q_head, s_active] active mask in HBM.
-        enable_fa_s_prior_tiling: Whether flash attention tiling is enabled. Must match
-            the value passed to attention_tkg / attention_block_tkg. Default: True.
-        fuse_rope: Whether RoPE is fused (impacts LNC sharding decision).
-        transposed_out: Emit the QK-swap (s_active_bqh-major) layout instead of the default
-            s_prior-major layout. The caller decides this via attention tkg utility helper
-            is_qk_swapped. Default: False.
-        cp_seq_offset: Context-parallel global sequence offset added to the shard-local
-            iota before the causal comparison. When a CP rank holds a disjoint global
-            slice [cp_seq_offset, cp_seq_offset + s_prior) of the prior context but
-            pos_ids are global query positions, this shifts the local indices into
-            global coordinates so ``iota < pos_ids`` is correct for ranks past the
-            active context. 0 = no offset (non-CP path). Default: 0.
-
-    Returns:
-        mask_out_hbm: generated uint8 mask in HBM. Layout depends on transposed_out:
-            - transposed_out=False (default): [s_prior, bs, q_head, s_active]
-            - transposed_out=True (QK-swap):  [bs, q_head, s_active, s_prior]
-
-    Example:
-        The mask layout MUST match the layout the attention kernel expects for this config.
-        Use attention_tkg_utils::is_qk_swapped to derive transposed_out from the same logic
-        attention tkg kernel uses for the decision.
-
-            transposed_out = is_qk_swapped(
-                bs=bs,
-                q_head=q_head,
-                d_head=d_head,
-                s_active=s_active,
-                curr_sprior=s_prior,
-                lnc=nl.num_programs(0),
-                p_max=nl.tile_size.pmax,
-                is_block_kv=block_len > 0,
-                is_2byte_kv=sizeinbytes(k_prior.dtype) == 2,
-                fp8_packed=fp8_packed,
-                fuse_rope=fuse_rope,
-                kv_heads=kv_heads, # optional, calculates q_head//kv_heads internally
-            )
-            mask = gen_mask_tkg_hbm(
-                pos_ids_hbm,
-                bs,
-                q_head,
-                s_active,
-                s_prior,
-                block_len=block_len,
-                fuse_rope=fuse_rope,
-                transposed_out=transposed_out,
-            )
-            # mask now matches the layout attention_tkg reads for this config.
-    """
-    P_MAX = nl.tile_size.pmax
-
-    kernel_assert(
-        not (transposed_out and cp_seq_offset != 0),
-        "cp_seq_offset is not supported with the transposed_out (QK-swap) mask layout",
-    )
-
-    strided_mm1 = block_len == 0
-
-    # LNC sharding
-    _, lnc, nc_id = get_verified_program_sharding_info("gen_mask_tkg_hbm", (0, 1))
-
-    cfg = AttnTKGConfig(bs=bs, q_head=q_head, s_active=s_active, curr_sprior=s_prior, fuse_rope=fuse_rope)
-
-    if lnc == 2 and is_s_prior_sharded_fn(cfg.bs, cfg.q_head, cfg.s_active, cfg.curr_sprior, P_MAX, cfg.fuse_rope):
-        sprior_sharded = True
-        batch_sharded = False
-        s_prior_per_shard = s_prior // lnc
-    elif lnc == 2 and is_batch_sharded_fn(cfg.bs, cfg.q_head, cfg.s_active, cfg.curr_sprior, P_MAX, cfg.fuse_rope):
-        sprior_sharded = False
-        batch_sharded = True
-        s_prior_per_shard = s_prior
-    else:
-        sprior_sharded = False
-        batch_sharded = False
-        s_prior_per_shard = s_prior
-
-    # Adjust block_len for hardware constraints (same resize the attention kernel applies).
-    if block_len > 0:
-        num_blocks_per_batch = s_prior // block_len
-        block_len, _ = resize_cache_block_len_for_attention_tkg_kernel(
-            num_blocks_per_batch,
-            block_len,
-            lnc,
-            P_MAX,
-            bs,
-            q_head,
-            s_active,
-            enable_fa_s_prior_tiling=enable_fa_s_prior_tiling,
-            fuse_rope=fuse_rope,
-        )
-
-    if transposed_out:
-        return _gen_mask_tkg_hbm_s_active_bqh_partition_layout(
-            pos_ids_hbm=pos_ids_hbm,
-            bs=bs,
-            q_head=q_head,
-            s_active=s_active,
-            s_prior=s_prior,
-            start_pos_hbm=start_pos_hbm,
-            block_len=block_len,
-            active_mask=active_mask,
-            lnc=lnc,
-            nc_id=nc_id,
-            sprior_sharded=sprior_sharded,
-            batch_sharded=batch_sharded,
-            s_prior_per_shard=s_prior_per_shard,
-        )
-    else:
-        return _gen_mask_tkg_hbm_sprior_partition_layout(
-            pos_ids_hbm=pos_ids_hbm,
-            bs=bs,
-            q_head=q_head,
-            s_active=s_active,
-            s_prior=s_prior,
-            start_pos_hbm=start_pos_hbm,
-            block_len=block_len,
-            active_mask=active_mask,
-            strided_mm1=strided_mm1,
-            lnc=lnc,
-            nc_id=nc_id,
-            sprior_sharded=sprior_sharded,
-            batch_sharded=batch_sharded,
-            s_prior_per_shard=s_prior_per_shard,
-            cp_seq_offset=cp_seq_offset,
-        )
-
-
 def _gen_mask_tkg_hbm_sprior_partition_layout(
     pos_ids_hbm: nl.NkiTensor,
     bs: int,
     q_head: int,
     s_active: int,
     s_prior: int,
-    start_pos_hbm: Optional[nl.NkiTensor],
+    start_pos_hbm: nl.NkiTensor | None,
     block_len: int,
-    active_mask: Optional[nl.NkiTensor],
+    active_mask: nl.NkiTensor | None,
     strided_mm1: bool,
     lnc: int,
     nc_id: int,
@@ -1641,9 +1681,9 @@ def _gen_mask_tkg_hbm_s_active_bqh_partition_layout(
     q_head: int,
     s_active: int,
     s_prior: int,
-    start_pos_hbm: Optional[nl.NkiTensor],
+    start_pos_hbm: nl.NkiTensor | None,
     block_len: int,
-    active_mask: Optional[nl.NkiTensor],
+    active_mask: nl.NkiTensor | None,
     lnc: int,
     nc_id: int,
     sprior_sharded: bool,
@@ -1686,6 +1726,16 @@ def _gen_mask_tkg_hbm_s_active_bqh_partition_layout(
         bs_per_nc = bs // lnc
         nc_batch_start = nc_id * bs_per_nc
 
+    # The swap layout packs the s_active_bqh rows onto the partition axis in whole groups of P_MAX, so a
+    # partial group would be silently dropped by the floor division below. Check the per-shard count, which
+    # is the stricter condition when the batch is split across LNC cores.
+    kernel_assert(
+        (bs_per_nc * s_active_qh) % P_MAX == 0,
+        f"gen_mask_tkg_hbm (swap layout) requires bs_per_nc * q_head * s_active ({bs_per_nc} * {q_head} * "
+        f"{s_active} = {bs_per_nc * s_active_qh}) to be a multiple of P_MAX ({P_MAX}); bs_per_nc is bs "
+        f"({bs}) divided by lnc ({lnc}) when the batch is sharded",
+    )
+
     n_bsq_tiles_total = bs * s_active_qh // P_MAX
     n_bsq_tiles_shard = bs_per_nc * s_active_qh // P_MAX
     # grp base of this shard's batch (multiple of P_MAX, 0 unless batch-sharded).
@@ -1699,30 +1749,88 @@ def _gen_mask_tkg_hbm_s_active_bqh_partition_layout(
     compute_dtype = nl.float32
     out_dtype = nl.uint8
 
-    # Free-axis (s_prior) tiling for SBUF budget. A full [P_MAX, n_bsq_tiles_shard, s_prior_per_shard]
-    # float32 tile can exceed the 16MB SBUF budget, so tile the shard's s_prior on the free axis in
-    # whole-fold chunks (fold_size = P_MAX * block_len for block KV, or a single P_MAX tile for flat KV).
-    SBUF_BUDGET = 16 * 1024 * 1024
+    # Free-axis (s_prior) tiling in whole-fold chunks (fold_size = P_MAX * block_len for block KV, or a
+    # single P_MAX tile for flat KV), so a tile cannot exceed SBUF capacity: allot this much per partition
+    # per tile. Both s_prior-proportional buffers count -- the mask tile AND the iota that feeds the
+    # compare, which in this layout carries s_prior on the free axis (the default layout's iota is only
+    # s_prior/P_MAX wide). A tile costs (n_bsq_tiles_shard + 1) elements per partition per s_prior
+    # position, so counting the mask's n_bsq_tiles_shard alone under-counts it by
+    # (n_bsq_tiles_shard + 1) / n_bsq_tiles_shard -- 2x at n_bsq_tiles_shard == 1, where the iota is the
+    # same size as the mask.
+    SPRIOR_BUF_BUDGET_PER_PARTITION = 64 * 1024
     elem_size = 4  # float32
     fold_size = P_MAX * block_len if block_len > 0 else P_MAX
 
-    s_prior_tile = SBUF_BUDGET // (P_MAX * max(1, n_bsq_tiles_shard) * elem_size)
-    s_prior_tile = (s_prior_tile // fold_size) * fold_size
-    if s_prior_tile < fold_size:
-        s_prior_tile = fold_size
-    if s_prior_tile > s_prior_per_shard:
-        s_prior_tile = s_prior_per_shard
-    # Even tiles (all same shape) for trace reuse.
-    while s_prior_per_shard % s_prior_tile != 0 and s_prior_tile > fold_size:
-        s_prior_tile -= fold_size
-    n_sprior_tiles = div_ceil(s_prior_per_shard, s_prior_tile)
+    def sprior_tile_for(grps: int) -> int:
+        """Widest whole-fold s_prior tile whose mask + iota pair stays inside the per-partition allotment."""
+        # grps elements per partition per s_prior position for the mask, plus one for the iota.
+        tile = SPRIOR_BUF_BUDGET_PER_PARTITION // ((grps + 1) * elem_size)
+        tile = (tile // fold_size) * fold_size
+        if tile < fold_size:
+            tile = fold_size
+        if tile > s_prior_per_shard:
+            tile = s_prior_per_shard
+        # Even tiles (all same shape) for trace reuse.
+        while s_prior_per_shard % tile != 0 and tile > fold_size:
+            tile -= fold_size
+        return tile
 
-    # SbufManager budget: mask_out tile + inner temps (iota_free, pos rows, active-mask row). SWA adds
-    # three P_MAX x min(s_prior_tile, _SWA_FREE_TILE) scratch buffers (buf_ge/buf_lt/buf_normal) plus start_pos_sbuf.
-    mask_buf_size = P_MAX * n_bsq_tiles_shard * s_prior_tile * elem_size
+    def tile_bytes_per_partition(grps: int, tile: int) -> int:
+        """SBUF one tile keeps live per partition: what the inner compare needs resident at once."""
+        # mask tile + iota_free, plus the per-group pos/start columns and, for SWA, the free-axis scratch.
+        elems = (grps + 1) * tile + 2 * grps
+        if start_pos_hbm is not None:
+            elems += 3 * min(tile, _SWA_FREE_TILE)
+        return elems * elem_size
+
+    # Group (batch) tiling. s_prior tiling alone cannot bound the mask tile: it bottoms out at one fold, so
+    # a shard holding all n_bsq_tiles_shard groups at once needs n_bsq_tiles_shard * fold_size elements per
+    # partition, which passes the single-SBUF-tile limit once bs * q_head * s_active and block_len are both
+    # large. Tile the group axis as well, in units of whole P_MAX groups: bs_quantum is the smallest batch
+    # count that forms one, and the per-shard assert above makes bs_per_nc a multiple of it.
+    bs_quantum = P_MAX // math.gcd(s_active_qh, P_MAX)
+    bs_tile = bs_quantum
+    for candidate in range(bs_per_nc, 0, -bs_quantum):
+        if bs_per_nc % candidate != 0:
+            continue
+        grps = candidate * s_active_qh // P_MAX
+        if tile_bytes_per_partition(grps, sprior_tile_for(grps)) <= nl.tile_size.sbuf_fmax_bytes:
+            bs_tile = candidate
+            break
+
+    n_bsq_tiles_tile = bs_tile * s_active_qh // P_MAX
+    n_batch_tiles = bs_per_nc // bs_tile
+    s_prior_tile = sprior_tile_for(n_bsq_tiles_tile)
+    n_sprior_tiles = div_ceil(s_prior_per_shard, s_prior_tile)
+    # mask tile + iota_free, in float32 elements per partition per s_prior position.
+    sprior_bufs = n_bsq_tiles_tile + 1
+
+    kernel_assert(
+        n_batch_tiles * n_bsq_tiles_tile == n_bsq_tiles_shard,
+        f"batch tiling must cover the shard exactly: {n_batch_tiles} tiles x {n_bsq_tiles_tile} groups != "
+        f"{n_bsq_tiles_shard} groups per shard",
+    )
+
+    # Both tilings bottom out -- s_prior at one fold, groups at bs_quantum -- so a shape can still ask for
+    # more than one SBUF tile can hold. Fail here rather than deep in the backend allocator.
+    tile_bytes = tile_bytes_per_partition(n_bsq_tiles_tile, s_prior_tile)
+    kernel_assert(
+        tile_bytes <= nl.tile_size.sbuf_fmax_bytes,
+        f"gen_mask_tkg_hbm (swap layout) tile needs {tile_bytes} B per partition ({n_bsq_tiles_tile} groups "
+        f"x {s_prior_tile} s_prior, plus the iota), over the {nl.tile_size.sbuf_fmax_bytes} B per-partition "
+        f"SBUF limit. s_prior cannot tile below one fold "
+        f"({fold_size} = P_MAX * block_len) and the group axis cannot tile below {bs_quantum} batches "
+        f"({n_bsq_tiles_tile} groups), so reduce block_len ({block_len}) or q_head * s_active "
+        f"({s_active_qh})",
+    )
+
+    # SbufManager budget: the two s_prior-proportional buffers (mask_out tile + iota_free) plus the small
+    # inner temps (pos rows, active-mask row). SWA adds three
+    # P_MAX x min(s_prior_tile, _SWA_FREE_TILE) scratch buffers (buf_ge/buf_lt/buf_normal) plus start_pos_sbuf.
+    sprior_buf_size = P_MAX * sprior_bufs * s_prior_tile * elem_size
     swa_scratch_size = 3 * P_MAX * min(s_prior_tile, _SWA_FREE_TILE) * elem_size if start_pos_hbm is not None else 0
     input_buf_size = P_MAX * bs * s_active * elem_size
-    sbm_budget = mask_buf_size + swa_scratch_size + 5 * input_buf_size
+    sbm_budget = sprior_buf_size + swa_scratch_size + 5 * input_buf_size
     sbm = SbufManager(0, sbm_budget, get_logger("gen_mask_tkg_hbm_swap"), use_auto_alloc=True)
     sbm.open_scope(name="gen_mask_tkg_hbm_swap")
 
@@ -1747,48 +1855,60 @@ def _gen_mask_tkg_hbm_s_active_bqh_partition_layout(
         nisa.dma_copy(dst=start_pos_sbuf, src=start_pos_hbm)
         start_pos_shard = start_pos_sbuf[:, nc_batch_start * s_active : (nc_batch_start + bs_per_nc) * s_active]
 
+    sbm_prefix = sbm.get_name_prefix()
     for sp_idx in range(n_sprior_tiles):
         sp_offset = sp_idx * s_prior_tile  # offset within this shard's s_prior range
         cur_sprior = min(s_prior_tile, s_prior_per_shard - sp_offset)
 
-        sbm.open_scope(name=f"swap_sp{sp_idx}")
+        for bt_idx in range(n_batch_tiles):
+            b_start = bt_idx * bs_tile  # batch offset within this shard
+            grp_offset = b_start * s_active_qh // P_MAX
 
-        mask_out_sbuf = sbm.alloc_stack(
-            (P_MAX, n_bsq_tiles_shard, cur_sprior),
-            dtype=compute_dtype,
-            buffer=nl.sbuf,
-            name=f"mask_out_sbuf_swap_sp{sp_idx}",
-        )
+            sbm.open_scope(name=f"swap_sp{sp_idx}_bt{bt_idx}")
+            # The inner kernel names its buffers off s_prior_offset alone, so without a per-batch-tile
+            # prefix the batch tiles of one s_prior tile would collide on those names.
+            sbm.set_name_prefix(f"{sbm_prefix}bt{bt_idx}_")
 
-        gen_mask_tkg(
-            pos_ids=pos_ids_shard,
-            mask_out=mask_out_sbuf,
-            bs=bs_per_nc,
-            q_head=q_head,
-            s_active=s_active,
-            is_s_prior_sharded=sprior_sharded,
-            s_prior_per_shard=s_prior_per_shard,
-            start_pos=start_pos_shard,
-            s_prior_offset=sp_offset,
-            block_len=block_len,
-            strided_mm1=False,
-            active_mask=active_mask,
-            sbm=sbm,
-            is_batch_sharded=batch_sharded,
-            batch_offset=0,
-            transposed_out=True,
-        )
+            mask_out_sbuf = sbm.alloc_stack(
+                (P_MAX, n_bsq_tiles_tile, cur_sprior),
+                dtype=compute_dtype,
+                buffer=nl.sbuf,
+                name=f"mask_out_sbuf_swap_sp{sp_idx}",
+            )
 
-        # Store into this shard's grp (partition) and global s_prior (free) of the HBM output.
-        hbm_sp_offset = hbm_shard_base + sp_offset
-        dst_view = (
-            mask_out_result.slice(dim=0, start=grp_base, end=grp_base + n_bsq_tiles_shard)
-            .slice(dim=2, start=hbm_sp_offset, end=hbm_sp_offset + cur_sprior)
-            .permute([1, 0, 2])
-        )
-        nisa.dma_copy(dst=dst_view, src=mask_out_sbuf)
+            gen_mask_tkg(
+                pos_ids=pos_ids_shard[:, b_start * s_active : (b_start + bs_tile) * s_active],
+                mask_out=mask_out_sbuf,
+                bs=bs_tile,
+                q_head=q_head,
+                s_active=s_active,
+                is_s_prior_sharded=sprior_sharded,
+                s_prior_per_shard=s_prior_per_shard,
+                start_pos=None
+                if start_pos_shard is None
+                else start_pos_shard[:, b_start * s_active : (b_start + bs_tile) * s_active],
+                s_prior_offset=sp_offset,
+                block_len=block_len,
+                strided_mm1=False,
+                active_mask=active_mask,
+                sbm=sbm,
+                is_batch_sharded=batch_sharded,
+                batch_offset=b_start,
+                transposed_out=True,
+            )
 
-        sbm.close_scope()
+            # Store into this shard's grp (partition) and global s_prior (free) of the HBM output.
+            hbm_sp_offset = hbm_shard_base + sp_offset
+            grp_start = grp_base + grp_offset
+            dst_view = (
+                mask_out_result.slice(dim=0, start=grp_start, end=grp_start + n_bsq_tiles_tile)
+                .slice(dim=2, start=hbm_sp_offset, end=hbm_sp_offset + cur_sprior)
+                .permute([1, 0, 2])
+            )
+            nisa.dma_copy(dst=dst_view, src=mask_out_sbuf)
+
+            sbm.set_name_prefix(sbm_prefix)
+            sbm.close_scope()
 
     sbm.close_scope()
 

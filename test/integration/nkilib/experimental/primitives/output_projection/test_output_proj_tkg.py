@@ -88,6 +88,10 @@ def output_proj_tkg_wrapper(
     # Placeholder param to match torch-ref/kernel signature
     sbm: Optional[BufferManager] = None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
+    # Placeholder params to match the torch-ref signature (LoRA o-proj, unused here)
+    lora_o_A: Optional[nl.NkiTensor] = None,
+    lora_o_B: Optional[nl.NkiTensor] = None,
+    adapter_ids: Optional[nl.NkiTensor] = None,
 ) -> nl.NkiTensor:
     sbm = BufferManager(
         0,
@@ -106,6 +110,33 @@ def output_proj_tkg_wrapper(
         TRANSPOSE_OUT,
         OUT_IN_SB,
         sbm,
+        dtype_mode=dtype_mode,
+    )
+
+
+def _output_proj_tkg_torch_ref_no_lora(
+    attention,
+    weight,
+    bias=None,
+    quantization_type: QuantizationType = QuantizationType.NONE,
+    weight_scale=None,
+    input_scale=None,
+    TRANSPOSE_OUT: bool = False,
+    OUT_IN_SB: bool = False,
+    sbm=None,
+    dtype_mode=DtypeMode.NON_OCP,
+):
+    """Core torch ref with the signature of the experimental output_projection_tkg (no LoRA)."""
+    return output_projection_tkg_torch_ref(
+        attention=attention,
+        weight=weight,
+        bias=bias,
+        quantization_type=quantization_type,
+        weight_scale=weight_scale,
+        input_scale=input_scale,
+        TRANSPOSE_OUT=TRANSPOSE_OUT,
+        OUT_IN_SB=OUT_IN_SB,
+        sbm=sbm,
         dtype_mode=dtype_mode,
     )
 
@@ -695,7 +726,7 @@ class TestOutputProjTkgKernel:
         framework = UnitTestFramework(
             test_manager=test_manager,
             kernel_entry=output_projection_tkg,
-            torch_ref=torch_ref_wrapper(output_projection_tkg_torch_ref),
+            torch_ref=torch_ref_wrapper(_output_proj_tkg_torch_ref_no_lora),
             kernel_input_generator=input_generator,
             output_tensor_descriptor=output_tensors,
         )

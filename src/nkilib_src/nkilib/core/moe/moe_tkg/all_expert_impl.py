@@ -15,6 +15,7 @@
 """All-expert MoE token generation implementation with static and dynamic (DLoC) dispatch."""
 
 from dataclasses import dataclass
+from typing import Callable
 
 import nki.isa as nisa
 import nki.language as nl
@@ -34,7 +35,7 @@ from .mlp_parameters import (
 )
 
 # MLP utils
-from .mlp_tkg_constants import MLPTKGConstants
+from .mlp_tkg_constants import MLPTKGConstants, MLPTKGConstantsDimensionSizes
 from .mlp_tkg_down_projection import process_down_projection
 from .mlp_tkg_gate_up_projection import process_gate_up_projection
 from .moe_tkg_utils import (
@@ -110,7 +111,7 @@ def _init_dynamism_config(params: MLPParameters) -> AllExpertDynamismConfig:
     return cfg
 
 
-def _create_token_tiling_config(dims) -> TokenTilingConfig:
+def _create_token_tiling_config(dims: MLPTKGConstantsDimensionSizes) -> TokenTilingConfig:
     """Create TokenTilingConfig from MLPTKGConstants dimensions."""
     T_total = dims.T
     # LHS/RHS swap path places T in the free dimension (psum_fmax),
@@ -130,7 +131,7 @@ def _create_token_tiling_config(dims) -> TokenTilingConfig:
     return TokenTilingConfig(T_total=T_total, tile_T=tile_T, num_tiles=num_tiles)
 
 
-def _extract_a2av_affinities(hidden_input, H, E_L, T, pmax):
+def _extract_a2av_affinities(hidden_input: nl.NkiTensor, H: int, E_L: int, T: int, pmax: int):
     """Extract expert affinities from concatenated A2AV input buffer.
 
     Input layout: [T, H + E_L + 2] in bf16.
@@ -148,7 +149,9 @@ def _extract_a2av_affinities(hidden_input, H, E_L, T, pmax):
     return expert_affinities_hbm
 
 
-def _copy_a2av_token_indices_to_output(hidden_input, output, H, E_L, T, strategy):
+def _copy_a2av_token_indices_to_output(
+    hidden_input: nl.NkiTensor, output: nl.NkiTensor, H: int, E_L: int, T: int, strategy: MoEAllToAllVStrategy
+):
     """Copy token indices from A2AV input to output buffer.
 
     Input token_index at columns [H+E_L : H+E_L+2] (int32 as 2xbf16).
@@ -172,7 +175,16 @@ def _get_program_sharding_info():
     return get_verified_program_sharding_info()
 
 
-def _build_pack_output_indices(expert_affinities, T, E, pmax, dynamism_cfg, hidden_input, output, H):
+def _build_pack_output_indices(
+    expert_affinities: nl.NkiTensor,
+    T: int,
+    E: int,
+    pmax: int,
+    dynamism_cfg: AllExpertDynamismConfig,
+    hidden_input: nl.NkiTensor,
+    output: nl.NkiTensor,
+    H: int,
+):
     """Build packed output index mapping for PACK_OUTPUT_ROWS with E>1.
 
     Finds all tokens routed to ANY expert (nonzero affinity in any column),
@@ -344,11 +356,11 @@ def _all_expert_moe_tkg_dynamic(
     )
     kernel_assert(
         params.hidden_tensor.buffer != nl.sbuf,
-        "Dynamic all-expert MoE TKG requires hidden input in HBM",
+        f"Dynamic all-expert MoE TKG requires hidden input in HBM ({params.hidden_tensor.buffer=})",
     )
     kernel_assert(
         output.buffer != nl.sbuf,
-        "Dynamic all-expert MoE TKG requires output in HBM",
+        f"Dynamic all-expert MoE TKG requires output in HBM ({output.buffer=})",
     )
 
     dims = MLPTKGConstants.calculate_constants(params)
@@ -505,7 +517,7 @@ def _all_expert_moe_tkg_dynamic(
         dynamic_block_idx = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
         nisa.memset(dynamic_block_idx, 0)
 
-        def _dynamic_block_body(_):
+        def _dynamic_block_body(_: nisa.VirtualRegister):
             _compute_dynamic_block(
                 params=params,
                 dims=dims,
@@ -755,19 +767,19 @@ def _all_expert_moe_tkg_static(
 
 
 def _select_expert_params(
-    params,
-    expertIdx,
-    gate_proj_weights,
-    up_proj_weights,
-    down_proj_weights,
-    gate_proj_bias,
-    up_proj_bias,
-    down_proj_bias,
-    gate_w_scale,
-    up_w_scale,
-    down_w_scale,
-    gate_up_in_scale,
-    down_in_scale,
+    params: MLPParameters,
+    expertIdx: int,
+    gate_proj_weights: nl.NkiTensor,
+    up_proj_weights: nl.NkiTensor,
+    down_proj_weights: nl.NkiTensor,
+    gate_proj_bias: nl.NkiTensor | None,
+    up_proj_bias: nl.NkiTensor | None,
+    down_proj_bias: nl.NkiTensor | None,
+    gate_w_scale: nl.NkiTensor | None,
+    up_w_scale: nl.NkiTensor | None,
+    down_w_scale: nl.NkiTensor | None,
+    gate_up_in_scale: nl.NkiTensor | None,
+    down_in_scale: nl.NkiTensor | None,
 ):
     """Select weights, biases, and quant scales for a single expert, mutating params in-place."""
     expert_gate_w = gate_proj_weights.select(dim=0, index=expertIdx)
@@ -811,7 +823,9 @@ def _select_expert_params(
         )
 
 
-def _find_routed_tokens(expert_affinities, expert_idx, T, pmax, dynamism_cfg):
+def _find_routed_tokens(
+    expert_affinities: nl.NkiTensor, expert_idx: int, T: int, pmax: int, dynamism_cfg: AllExpertDynamismConfig
+):
     """
     Find indices of tokens routed to a specific expert and build dynamic block decision vector.
 
@@ -868,7 +882,9 @@ def _find_routed_tokens(expert_affinities, expert_idx, T, pmax, dynamism_cfg):
     return routed_token_indices_sb, dynamic_decision_sb
 
 
-def _init_dynamic_indices_hbm(dynamism_cfg, routed_token_indices_sb, dynamic_decision_sb):
+def _init_dynamic_indices_hbm(
+    dynamism_cfg: AllExpertDynamismConfig, routed_token_indices_sb: nl.NkiTensor, dynamic_decision_sb: nl.NkiTensor
+):
     """
     Move routed token indices for dynamic blocks to HBM.
 
@@ -895,7 +911,12 @@ def _init_dynamic_indices_hbm(dynamism_cfg, routed_token_indices_sb, dynamic_dec
     return dynamic_block_token_indices_hbm
 
 
-def _get_block_token_indices(dynamism_cfg, routed_token_indices, block_idx, is_dynamic_block):
+def _get_block_token_indices(
+    dynamism_cfg: AllExpertDynamismConfig,
+    routed_token_indices: nl.NkiTensor,
+    block_idx: nl.NkiTensor | nisa.VirtualRegister | int,
+    is_dynamic_block: bool,
+):
     """
     Get token indices for a block and transpose them for indirect DMA.
 
@@ -947,7 +968,15 @@ def _get_block_token_indices(dynamism_cfg, routed_token_indices, block_idx, is_d
     return token_indices_T_sb
 
 
-def _gather_input_block(hidden_input, token_indices_T_sb, dims, dynamism_cfg, io_dtype, sbm, input_row_stride=None):
+def _gather_input_block(
+    hidden_input: nl.NkiTensor,
+    token_indices_T_sb: nl.NkiTensor,
+    dims: MLPTKGConstantsDimensionSizes,
+    dynamism_cfg: AllExpertDynamismConfig,
+    io_dtype: nl.DType,
+    sbm: SbufManager | None,
+    input_row_stride: int | None = None,
+):
     """
     Gather input hidden states for a block of tokens via indirect DMA.
 
@@ -1019,14 +1048,14 @@ def _gather_input_block(hidden_input, token_indices_T_sb, dims, dynamism_cfg, io
 
 
 def _scatter_output_block(
-    output_sb,
-    output_hbm,
-    token_indices_T_sb,
-    dims,
-    dynamism_cfg,
-    io_dtype,
-    output_row_stride=None,
-    is_first_expert=True,
+    output_sb: nl.NkiTensor,
+    output_hbm: nl.NkiTensor,
+    token_indices_T_sb: nl.NkiTensor,
+    dims: MLPTKGConstantsDimensionSizes,
+    dynamism_cfg: AllExpertDynamismConfig,
+    io_dtype: nl.DType,
+    output_row_stride: int | None = None,
+    is_first_expert: bool = True,
 ):
     """
     Transpose block output from [H0, H1_shard, block_T] to [block_T, H] and scatter to HBM.
@@ -1091,15 +1120,15 @@ def _scatter_output_block(
 
 
 def _sequential_store_block(
-    output_sb,
-    output_hbm,
-    token_indices_T_sb,
-    hidden_input,
-    write_offset,
-    dims,
-    dynamism_cfg,
-    io_dtype,
-    output_row_stride,
+    output_sb: nl.NkiTensor,
+    output_hbm: nl.NkiTensor,
+    token_indices_T_sb: nl.NkiTensor,
+    hidden_input: nl.NkiTensor,
+    write_offset: nl.NkiTensor,
+    dims: MLPTKGConstantsDimensionSizes,
+    dynamism_cfg: AllExpertDynamismConfig,
+    io_dtype: nl.DType,
+    output_row_stride: int,
 ):
     """
     Sequential store for PACK_OUTPUT_ROWS: write block output to consecutive rows at write_offset.
@@ -1186,23 +1215,23 @@ def _sequential_store_block(
 
 
 def _compute_dynamic_block(
-    params,
-    dims,
-    dynamism_cfg,
-    io_dtype,
-    routed_token_indices,
-    expert_affinities,
-    expert_idx,
-    block_idx,
-    output_hbm,
-    is_dynamic_block,
-    input_row_stride=None,
-    write_offset=None,
-    is_first_expert=True,
-    output_indices_hbm=None,
-    prealloc_gate_up_sb=None,
-    prealloc_gate_up_sb_casted=None,
-    prealloc_gate_up_buffers=None,
+    params: MLPParameters,
+    dims: MLPTKGConstantsDimensionSizes,
+    dynamism_cfg: AllExpertDynamismConfig,
+    io_dtype: nl.DType,
+    routed_token_indices: nl.NkiTensor,
+    expert_affinities: nl.NkiTensor,
+    expert_idx: int,
+    block_idx: nl.NkiTensor | nisa.VirtualRegister | int,
+    output_hbm: nl.NkiTensor,
+    is_dynamic_block: bool,
+    input_row_stride: int | None = None,
+    write_offset: nl.NkiTensor | None = None,
+    is_first_expert: bool = True,
+    output_indices_hbm: nl.NkiTensor | None = None,
+    prealloc_gate_up_sb: nl.NkiTensor | None = None,
+    prealloc_gate_up_sb_casted: nl.NkiTensor | None = None,
+    prealloc_gate_up_buffers: tuple[nl.NkiTensor, nl.NkiTensor] | None = None,
 ):
     """
     Compute expert MLP for a single block of routed tokens.
@@ -1410,23 +1439,23 @@ def _compute_dynamic_block(
 
 
 def _compute_expert_mlp_tkg(
-    input_sb,
-    params,
-    dims,
-    sbm,
-    allocator,
-    expert_affinities_sb,
-    aff_num_tiles,
-    identity_sb,
-    use_auto_alloc,
-    io_dtype,
-    output_temp,
-    expertIdx,
-    t_offset,
-    t_idx,
-    t_cfg,
-    current_tile_T,
-    hidden_in_sbuf,
+    input_sb: nl.NkiTensor,
+    params: MLPParameters,
+    dims: MLPTKGConstantsDimensionSizes,
+    sbm: SbufManager,
+    allocator: Callable,
+    expert_affinities_sb: nl.NkiTensor,
+    aff_num_tiles: int,
+    identity_sb: nl.NkiTensor | None,
+    use_auto_alloc: bool,
+    io_dtype: nl.DType,
+    output_temp: nl.NkiTensor,
+    expertIdx: int,
+    t_offset: int,
+    t_idx: int,
+    t_cfg: TokenTilingConfig,
+    current_tile_T: int,
+    hidden_in_sbuf: bool,
 ):
     """
     Core expert MLP computation for one (expert, T-tile) pair.

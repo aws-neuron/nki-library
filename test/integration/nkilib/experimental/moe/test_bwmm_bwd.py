@@ -14,11 +14,12 @@
 
 """Integration tests for the blockwise MM backward kernel."""
 
-from typing import final
+from typing import Any, final
 
 import nki
 import nki.language as nl
 import numpy as np
+import numpy.typing as npt
 import pytest
 import torch
 from nkilib_src.nkilib.core.utils.allocator import SbufManager
@@ -43,12 +44,19 @@ from nkilib_src.nkilib.experimental.moe.bwd.moe_bwd_parameters import (
     ShardOption,
     SkipMode,
 )
+from typing_extensions import override
 
 from test.integration.nkilib.experimental.moe.test_bwmm_bwd_common import (
     build_bwmm_bwd_inputs,
     map_skip_mode,
 )
-from test.utils.common_dataclasses import CompilerArgs, InferenceArgs, Platforms
+from test.utils.common_dataclasses import (
+    CompilerArgs,
+    CustomValidator,
+    CustomValidatorWithOutputTensorData,
+    InferenceArgs,
+    Platforms,
+)
 from test.utils.pytest_parametrize import pytest_parametrize
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
 from test.utils.test_orchestrator import Orchestrator
@@ -220,6 +228,47 @@ _ABBREVS = {
     "shard_option": "sh",
     "preallocate_grad_out": "pgo",
 }
+
+_AFFINITY_GRAD_RELATIVE_ERROR_LIMIT = 2e-3
+
+
+def _affinity_grad_comparator(golden_dict, output_tensors):
+    from test.utils.comparators import maxAllClose
+
+    key = "expert_affinities_masked_grad"
+    golden = golden_dict[key]
+    if hasattr(golden, "numpy"):
+        golden = golden.numpy()
+    golden = golden.astype(np.float32)
+    output_tensor = output_tensors[key]
+
+    class AffinityGradValidator(CustomValidator):
+        @override
+        def validate(self, inference_output: npt.NDArray[Any]) -> bool:
+            actual = np.frombuffer(inference_output, dtype=output_tensor.dtype).reshape(golden.shape).astype(np.float32)
+            pointwise_ok = maxAllClose(
+                actual,
+                golden,
+                rtol=2e-2,
+                atol=1e-5,
+                verbose=1,
+                logfile=self.logfile,
+            )
+            routed = golden != 0
+            relative_error = np.linalg.norm(actual[routed] - golden[routed]) / np.linalg.norm(golden[routed])
+            has_fp32_values = np.any((actual[routed].view(np.uint32) & np.uint32(0xFFFF)) != 0)
+            self._print_with_log(
+                f"Affinity gradient relative error: {relative_error:.8g}; "
+                f"contains non-bf16-representable values: {has_fp32_values}"
+            )
+            return pointwise_ok and relative_error < _AFFINITY_GRAD_RELATIVE_ERROR_LIMIT and has_fp32_values
+
+    validators = dict(golden_dict)
+    validators[key] = CustomValidatorWithOutputTensorData(
+        validator=AffinityGradValidator,
+        output_ndarray=output_tensor,
+    )
+    return validators
 
 
 @pytest_test_metadata(name="MoE Blockwise MatMul BWD")
@@ -404,6 +453,7 @@ class TestMoeBlockwiseMatMulBwdShardHDroplessLnc2:
             inference_args=InferenceArgs(),
             rtol=2e-2,
             atol=1e-5,
+            custom_comparator=_affinity_grad_comparator if affinity_option == AFFINITY_I else None,
         )
 
     @pytest_parametrize(PARAM_NAMES, MIXED_GRAD_PARAMS, abbrevs=_ABBREVS)

@@ -15,9 +15,6 @@
 
 import math
 import os
-
-os.environ["NKI_FRONTEND"] = "beta2"
-
 from typing import List, Optional, final
 
 import ml_dtypes

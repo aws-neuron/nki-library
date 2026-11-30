@@ -46,6 +46,7 @@ from typing_extensions import override
 
 from test.integration.nkilib.core.attention.test_attention_tkg_seq_packed import (
     FP8_PACKED_AUTO_ALLOC_UNPACKED_CASES,
+    GENERATED_FP8_PACKED_AUTO_ALLOC_LNC1_ONLY_CASES,
     GENERATED_FP8_PACKED_AUTO_ALLOC_SEQ_PACKED_CASES,
     _pack_local_sweep_schedule,
 )
@@ -1058,7 +1059,7 @@ def generate_kernel_inputs(cfg: AttnBlkTestConfig, seed: int = 0):
         W_out, weight_dequant_scale_out, _ = generate_quant_tensor(
             shape=(cfg.q_heads * d_head, H), dtype=_weight_fp8_dtype, granularity="row", fan_in=cfg.q_heads * d_head
         )
-        weight_dequant_scale_out = np.broadcast_to(weight_dequant_scale_out, (128, H))
+        weight_dequant_scale_out = np.broadcast_to(weight_dequant_scale_out, (128, H)).copy()
         input_dequant_scale_out = None
     elif cfg.quantization_type == QuantizationType.STATIC:
         _fan_in_out = cfg.q_heads * d_head
@@ -1074,7 +1075,7 @@ def generate_kernel_inputs(cfg: AttnBlkTestConfig, seed: int = 0):
         _attn_out_std = _CACHE_DTYPE_MAX / _COVERAGE if cfg.kv_quant else np.sqrt(1.0 / 3.0)
         _jitter = _rng.uniform(0.8, 1.2)
         input_dequant_scale_out = np.float32(_COVERAGE * _attn_out_std / _out_proj_quant_max * _jitter)
-        weight_dequant_scale_out = np.broadcast_to(weight_dequant_scale_out.reshape(1, 1), (128, 1))
+        weight_dequant_scale_out = np.broadcast_to(weight_dequant_scale_out.reshape(1, 1), (128, 1)).copy()
         input_dequant_scale_out = np.broadcast_to(input_dequant_scale_out.reshape(1, 1), (128, 1))
     elif cfg.quantization_type.is_mx():
         _q_width = 4
@@ -1198,6 +1199,11 @@ def generate_kernel_inputs(cfg: AttnBlkTestConfig, seed: int = 0):
 
 # wrapper to test SBUF IO
 def attention_block_tkg_kernel_test_wrapper(
+    # NOTE: changing this signature breaks every hand-written mirror of it, because UnitTestFramework
+    # requires an exact key-set match between kernel_entry and torch_ref. The mirrors are
+    # AttentionBlockTkgTorchRef.forward and _golden_attention_ref in
+    # test/integration/nkilib/experimental/gpt_oss/test_attention_golden_direct_gptoss.py, which imports
+    # this wrapper across a directory boundary. Only test/integration sees it; test/unit cannot.
     # -- input
     X: nl.NkiTensor,
     X_in_sb: bool,
@@ -1270,6 +1276,17 @@ def attention_block_tkg_kernel_test_wrapper(
     CP: int = 1,
     CP_replica_group=None,
     CP_collective_mode=None,
+    # -- active-KV append
+    active_attention_mask: Optional[nl.NkiTensor] = None,
+    # -- LoRA (decode): default-off, forwarded to attention_block_tkg. The qkv params are
+    # accepted for signature parity with the torch ref (this test exercises the o-proj delta).
+    lora_qkv_A: Optional[nl.NkiTensor] = None,
+    lora_k_A: Optional[nl.NkiTensor] = None,
+    lora_v_A: Optional[nl.NkiTensor] = None,
+    lora_qkv_B: Optional[nl.NkiTensor] = None,
+    lora_o_A: Optional[nl.NkiTensor] = None,
+    lora_o_B: Optional[nl.NkiTensor] = None,
+    adapter_ids: Optional[nl.NkiTensor] = None,
 ):
     if transposed_in:
         # X is already in transposed layout [H0, n_prgs, H1_shard, BxS] from generate_kernel_inputs
@@ -1364,6 +1381,14 @@ def attention_block_tkg_kernel_test_wrapper(
         CP=CP,
         CP_replica_group=CP_replica_group,
         CP_collective_mode=CP_collective_mode,
+        active_attention_mask=active_attention_mask,
+        lora_qkv_A=lora_qkv_A,
+        lora_k_A=lora_k_A,
+        lora_v_A=lora_v_A,
+        lora_qkv_B=lora_qkv_B,
+        lora_o_A=lora_o_A,
+        lora_o_B=lora_o_B,
+        adapter_ids=adapter_ids,
     )
 
     assert is_hbm_buffer(K_hbm_out)
@@ -1662,6 +1687,145 @@ def _run_single_rank_test(
             enable_determinism_check=False,
         ),
         custom_validation_args=custom_validation,
+    )
+
+
+# Std of the LoRA A/B entries per projection: makes each delta a sizeable part of its output.
+_ATTN_BLK_LORA_QKV_SCALE = 0.05
+_ATTN_BLK_LORA_O_SCALE = 0.15
+# Minimum relative size of the LoRA contribution in the golden X_out.
+_ATTN_BLK_LORA_MIN_DELTA_FRACTION = 0.1
+
+
+def _run_attn_blk_lora_test(
+    test_manager: Orchestrator,
+    platform_target: Platforms,
+    cfg: AttnBlkTestConfig,
+    with_qkv_lora: bool,
+    with_o_lora: bool,
+    num_slots: int = 4,
+):
+    """Decode LoRA through attention_block_tkg against the LoRA-aware torch ref.
+
+    num_slots - 1 distinct real adapters round-robined with the zero-base slot 0 over the decode
+    tokens. The LoRA weights are scaled so the adapter contribution is a sizeable part of X_out,
+    and the test asserts that, so a wrong or dropped delta fails the comparison.
+    """
+    np.random.seed(42)
+    NS, RANK = num_slots, 16
+    kernel_input = generate_kernel_inputs(cfg, seed=42)
+
+    BxS = cfg.batch * cfg.S_tkg
+    DN = cfg.d_head * cfg.q_heads
+    I = cfg.d_head * (cfg.q_heads + 2 * cfg.kv_heads)
+    H = cfg.H
+    rng = np.random.default_rng(0)
+
+    def _lora(shp, scale):
+        t = rng.standard_normal(shp).astype(np.float32) * scale
+        t[0] = 0.0  # slot 0 = reserved zero-base placeholder
+        return t
+
+    b16 = lambda a: dt.static_cast(a.astype(np.float32), nl.bfloat16)  # noqa: E731
+    lora_input = {"adapter_ids": np.array([[t % NS] for t in range(BxS)], dtype=np.int32)}
+    if with_qkv_lora:
+        lora_input["lora_qkv_A"] = b16(_lora((NS, H, RANK), _ATTN_BLK_LORA_QKV_SCALE))
+        lora_input["lora_k_A"] = b16(_lora((NS, H, RANK), _ATTN_BLK_LORA_QKV_SCALE))
+        lora_input["lora_v_A"] = b16(_lora((NS, H, RANK), _ATTN_BLK_LORA_QKV_SCALE))
+        lora_input["lora_qkv_B"] = b16(_lora((NS, RANK, I), _ATTN_BLK_LORA_QKV_SCALE))
+    if with_o_lora:
+        lora_input["lora_o_A"] = b16(_lora((NS, DN, RANK), _ATTN_BLK_LORA_O_SCALE))
+        lora_input["lora_o_B"] = b16(_lora((NS, RANK, H), _ATTN_BLK_LORA_O_SCALE))
+
+    base_X_out = _golden_ref_via_torch(kernel_input, cfg.lnc)["X_out"].astype(np.float32)
+    kernel_input.update(lora_input)
+    golden_outputs = _golden_ref_via_torch(kernel_input, cfg.lnc)
+    lora_X_out = golden_outputs["X_out"].astype(np.float32)
+    fraction = np.linalg.norm(lora_X_out - base_X_out) / np.linalg.norm(lora_X_out)
+    assert fraction > _ATTN_BLK_LORA_MIN_DELTA_FRACTION, f"LoRA is only {fraction:.3f} of X_out"  # noqa: S101
+
+    if cfg.update_cache:
+        kernel_input["K_cache.must_alias_input"] = kernel_input.pop("K_cache")
+        kernel_input["V_cache.must_alias_input"] = kernel_input.pop("V_cache")
+        golden_outputs["K_cache"] = golden_outputs.pop("K_cache_updated")
+        golden_outputs["V_cache"] = golden_outputs.pop("V_cache_updated")
+
+    tolerances = _get_tolerances(cfg.kv_quant, cfg.quantization_type)
+
+    def input_generator(test_config):
+        return kernel_input
+
+    custom_validation = ValidationArgs(
+        golden_output=_make_cosine_validation(golden_outputs, tolerances, cfg.kv_quant, cfg.quantization_type)
+    )
+    framework = UnitTestFramework(
+        test_manager=test_manager,
+        kernel_entry=nki.jit(attention_block_tkg_kernel_test_wrapper),
+        torch_ref=torch_ref_wrapper(AttentionBlockTkgTorchRef(cfg.lnc, kv_quant_dtype=cfg.kv_quant_dtype)),
+        kernel_input_generator=input_generator,
+        output_tensor_descriptor=lambda ki: _infer_output_shapes_and_dtypes(
+            {k.removesuffix(".must_alias_input"): v for k, v in kernel_input.items()}, cfg.lnc
+        ),
+    )
+    framework.run_test(
+        test_config=None,
+        compiler_args=CompilerArgs(logical_nc_config=cfg.lnc, enable_birsim=False, platform_target=platform_target),
+        inference_args=replace(TKG_INFERENCE_ARGS, collective_ranks=1, enable_determinism_check=False),
+        custom_validation_args=custom_validation,
+    )
+
+
+def _attn_blk_lora_cfg(q_heads: int, rmsnorm_X: bool, batch: int = 8, lnc: int = 2) -> AttnBlkTestConfig:
+    """batch decode tokens (S_tkg=1), flat KV (block_len=0, the HW-schedulable config)."""
+    return AttnBlkTestConfig(
+        batch=batch,
+        q_heads=q_heads,
+        d_head=64,
+        H=3072,
+        H_actual=None,
+        S_ctx=1024,
+        S_max_ctx=1024,
+        S_tkg=1,
+        kv_heads=1,
+        block_len=0,
+        rmsnorm_X=rmsnorm_X,
+        lnc=lnc,
+    )
+
+
+@pytest.mark.platforms(exclude=[Platforms.TRN1])
+def test_attn_blk_oproj_lora_decode(test_manager: Orchestrator, platform_target: Platforms):
+    """o-proj decode LoRA (per-token routing), with attention in SBUF as the o-proj input."""
+    _run_attn_blk_lora_test(test_manager, platform_target, _attn_blk_lora_cfg(q_heads=1, rmsnorm_X=False), False, True)
+
+
+@pytest.mark.platforms(exclude=[Platforms.TRN1])
+@pytest.mark.parametrize("n_q_heads", [1, 4])
+@pytest.mark.parametrize("rmsnorm_X", [True, False])
+def test_attn_blk_qkv_oproj_lora_decode(
+    test_manager: Orchestrator, platform_target: Platforms, n_q_heads: int, rmsnorm_X: bool
+):
+    """QKV and o-proj decode LoRA: the QKV delta uses the RMS-normalized input, and with several
+    q heads the o-proj input row is in n * d_head + d order."""
+    _run_attn_blk_lora_test(
+        test_manager, platform_target, _attn_blk_lora_cfg(q_heads=n_q_heads, rmsnorm_X=rmsnorm_X), True, True
+    )
+
+
+@pytest.mark.platforms(exclude=[Platforms.TRN1])
+@pytest.mark.parametrize("batch, lnc", [(192, 2), (300, 2), (512, 2), (192, 1)])
+def test_attn_blk_qkv_oproj_lora_decode_over_128_tokens(
+    test_manager: Orchestrator, platform_target: Platforms, batch: int, lnc: int
+):
+    """QKV and o-proj decode LoRA above 128 tokens: the deltas are computed per 128-token block, and
+    the QKV delta is added to the base QKV output. 5 slots so that consecutive blocks differ in ids."""
+    _run_attn_blk_lora_test(
+        test_manager,
+        platform_target,
+        _attn_blk_lora_cfg(q_heads=1, rmsnorm_X=False, batch=batch, lnc=lnc),
+        True,
+        True,
+        5,
     )
 
 
@@ -2011,10 +2175,51 @@ _ATTN_BLK_LNC1_SWEEP_CASE_NAMES = (
     "util75_bimodal_b16_c16k_s4",
     "util75_bimodal_b16_c64k_s4",
     "util75_bimodal_b16_c128k_s4",
+    # High-utilization bracket at 128K, where the packed/unpacked ratio peaks:
+    # dense pays T_max*batch regardless of the length mix, while packed work is
+    # s*max(T_max, ceil(T_total/s)), non-decreasing in utilization. 90.6% is the
+    # acceptance point; 87.5% and 100% bracket it.
+    # Lower utilizations, where packing actually eliminates tile work: 0.50x, 0.62x and
+    # 0.75x of dense's constant 256 tiles respectively. This is the region the ratio has
+    # to cross 1.0 in, if it crosses at all.
+    "util50_bimodal_b16_c128k_s4",
+    "util62_bimodal_b16_c128k_s4",
+    "util87_bimodal_b16_c128k_s4",
+    "util90_bimodal_b16_c128k_s4",
+    "util100_uniform_b16_c128k_s4",
+    # Slot-width sweep at the acceptance utilization; same 232 slot-tiles as s4.
+    "util90_bimodal_b16_c128k_s2",
+    "util90_bimodal_b16_c128k_s8",
+    "util90_bimodal_b16_c128k_s16",
 )
 _ATTN_BLK_FP8_PACKED_AUTO_ALLOC_LNC1_CASES = tuple(
-    next(case for case in GENERATED_FP8_PACKED_AUTO_ALLOC_SEQ_PACKED_CASES if case["name"] == name)
+    next(
+        case
+        for case in GENERATED_FP8_PACKED_AUTO_ALLOC_SEQ_PACKED_CASES + GENERATED_FP8_PACKED_AUTO_ALLOC_LNC1_ONLY_CASES
+        if case["name"] == name
+    )
     for name in _ATTN_BLK_LNC1_SWEEP_CASE_NAMES
+)
+
+
+def _build_unpacked_lnc1_cases(packed_cases):
+    """Deduplicate the packed LNC1 ladder by length vector, keeping ladder order."""
+    cases = []
+    seen = set()
+    for case in packed_cases:
+        key = tuple(case["lengths"])
+        if key in seen:
+            continue
+        seen.add(key)
+        cases.append({"id": case["name"], "lengths": case["lengths"]})
+    return tuple(cases)
+
+
+# One unpacked baseline per distinct length vector in the LNC1 packed ladder above.
+# The LNC2 unpacked sweep cannot serve as the baseline: its cfg is lnc=2, so it
+# splits the batch across two cores and measures half the per-core work.
+_ATTN_BLK_FP8_PACKED_AUTO_ALLOC_LNC1_UNPACKED_CASES = _build_unpacked_lnc1_cases(
+    _ATTN_BLK_FP8_PACKED_AUTO_ALLOC_LNC1_CASES
 )
 
 
@@ -2113,6 +2318,39 @@ def test_attn_blk_unpacked_fp8_packed_auto_alloc_sweep(
     )
 
 
+@pytest.mark.parametrize(
+    "case",
+    _ATTN_BLK_FP8_PACKED_AUTO_ALLOC_LNC1_UNPACKED_CASES,
+    ids=[case["id"] for case in _ATTN_BLK_FP8_PACKED_AUTO_ALLOC_LNC1_UNPACKED_CASES],
+)
+@pytest.mark.mx
+@pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+def test_attn_blk_unpacked_fp8_packed_auto_alloc_lnc1_sweep(
+    test_manager: Orchestrator,
+    platform_target: Platforms,
+    case,
+):
+    """Unpacked baselines at one logical NC, matching the LNC1 packed ladder.
+
+    The packed LNC1 sweep had no baseline at its own ``lnc``, so a packed/unpacked
+    ratio could not be formed there at all. Geometry is identical to the packed arm
+    except for the schedule, which is what the ratio must isolate.
+    """
+    cfg = _make_attn_blk_fp8_packed_auto_alloc_cfg(case["lengths"], case.get("s_prior"), lnc=1)
+    _run_attn_blk_packed_integration(
+        test_manager=test_manager,
+        platform_target=platform_target,
+        use_seq_packed_attention=False,
+        skip_output_projection=False,
+        test_sink=True,
+        batch=cfg.batch,
+        lengths=case["lengths"],
+        schedule=None,
+        block_len=cfg.block_len,
+        cfg=cfg,
+    )
+
+
 def _run_attn_blk_packed_integration(
     test_manager: Orchestrator,
     platform_target: Platforms,
@@ -2124,6 +2362,9 @@ def _run_attn_blk_packed_integration(
     schedule,
     block_len: int,
     cfg: Optional[AttnBlkTestConfig] = None,
+    kernel_entry=attention_block_tkg,
+    quantization_type_override=None,
+    use_grouped_accumulator: bool = True,
 ):
     """Run one fused-block workload with ordinary or sequence-packed attention.
 
@@ -2131,6 +2372,20 @@ def _run_attn_blk_packed_integration(
     FP8-packed sweep supplies its full projection, RMSNorm, cache-update, and
     output-projection configuration through ``cfg``. Both arms build golden
     outputs from the same ordinary per-sequence inputs.
+
+    ``kernel_entry`` selects the dispatcher under test, so a vendored fork (the
+    GPT-OSS gigakernel) is validated by the same schedule metadata and the same
+    torch reference as the live one, with no duplicated construction to drift.
+
+    A vendored fork also re-roots ``common_types``, so its ``QuantizationType`` is a
+    DIFFERENT class than the one this config carries and its membership checks reject
+    an equal-named member from here. ``quantization_type_override`` supplies the
+    fork's own member for the two kernel-bound keys; ``cfg`` keeps the local one, on
+    which the tolerance and validation logic compares.
+
+    ``use_grouped_accumulator`` withholds the two accumulator route tables, selecting
+    the ordered per-slot merge. Withholding is the kernel's own opt-out, so one binary
+    measures both merges and the ordered branch keeps a caller.
     """
     if "trn3" not in str(platform_target).lower():
         pytest.skip("Tensor-indirection packed attention requires NeuronCore-v4 (Trn3).")
@@ -2169,6 +2424,9 @@ def _run_attn_blk_packed_integration(
     assert cfg.test_sink == test_sink
     assert cfg.skip_output_projection == skip_output_projection
     kernel_input = generate_kernel_inputs(cfg, seed=42)
+    if quantization_type_override is not None:
+        kernel_input["quantization_type_qkv"] = quantization_type_override
+        kernel_input["quantization_type_out"] = quantization_type_override
 
     assert len(lengths) == batch
     assert max(lengths) <= cfg.S_ctx
@@ -2244,22 +2502,23 @@ def _run_attn_blk_packed_integration(
         )
         # The routes are a hardware lowering of the canonical sequence-ID
         # schedule; the Torch reference does not need them.
-        (
-            accumulator_partial_route_table,
-            accumulator_group_state_route_table,
-        ) = _build_packed_accumulator_ti_tables(
-            schedule,
-            cfg.d_head,
-            s_active_qh,
-            rows_per_nc=len(schedule) // cfg.lnc,
-            bs_per_nc=cfg.batch // cfg.lnc,
-        )
-        kernel_input.update(
-            {
-                "seq_packed_accumulator_partial_route_table": accumulator_partial_route_table,
-                "seq_packed_accumulator_group_state_route_table": accumulator_group_state_route_table,
-            }
-        )
+        if use_grouped_accumulator:
+            (
+                accumulator_partial_route_table,
+                accumulator_group_state_route_table,
+            ) = _build_packed_accumulator_ti_tables(
+                schedule,
+                cfg.d_head,
+                s_active_qh,
+                rows_per_nc=len(schedule) // cfg.lnc,
+                bs_per_nc=cfg.batch // cfg.lnc,
+            )
+            kernel_input.update(
+                {
+                    "seq_packed_accumulator_partial_route_table": accumulator_partial_route_table,
+                    "seq_packed_accumulator_group_state_route_table": accumulator_group_state_route_table,
+                }
+            )
         kernel_input["attention_mask"] = None
     kv_cache_dtype = kernel_input["K_cache"].dtype
     kernel_input.pop("X_in_sb")
@@ -2293,7 +2552,7 @@ def _run_attn_blk_packed_integration(
 
     # __signature__ is honoured by inspect.signature but is not a declared attribute of
     # FunctionType, so the type checker cannot see it on a plain function.
-    seq_packed_torch_ref.__signature__ = signature(attention_block_tkg)  # ty: ignore[unresolved-attribute]
+    seq_packed_torch_ref.__signature__ = signature(kernel_entry)  # ty: ignore[unresolved-attribute]
 
     tolerances = _get_tolerances(cfg.kv_quant, cfg.quantization_type)
     custom_validation = ValidationArgs(
@@ -2306,7 +2565,7 @@ def _run_attn_blk_packed_integration(
     )
     framework = UnitTestFramework(
         test_manager=test_manager,
-        kernel_entry=attention_block_tkg,
+        kernel_entry=kernel_entry,
         torch_ref=seq_packed_torch_ref,
         kernel_input_generator=lambda _: kernel_input,
         output_tensor_descriptor=lambda _: {
@@ -3042,6 +3301,31 @@ def _low_rank_cfgs(cfgs: list[AttnBlkTestConfig]) -> list[AttnBlkTestConfig]:
     return [c for c in cfgs if not c.is_high_rank()]
 
 
+# Configs (by cfg.test_id()) whose branch coverage is a subset of the other fast
+# configs. They stay in the full suite but are not marked fast.
+_FAST_REDUNDANT_IDS = frozenset(
+    {
+        "batch-1-q_heads-1-d_head-256-H-2048-H_actual-None-S_ctx-512-S_max_ctx-512-S_tkg-1-block_len-32-update_cache-False-rotary_dim-64-skip_output_projection-True",
+        "batch-1-q_heads-2-d_head-256-H-2048-H_actual-None-S_ctx-512-S_max_ctx-512-S_tkg-1-block_len-32-update_cache-False-qk_norm_pre_rope-True-qk_norm_pre_rope_gamma-True-skip_output_projection-True",
+        "batch-1-q_heads-2-d_head-256-H-2048-H_actual-None-S_ctx-512-S_max_ctx-512-S_tkg-1-block_len-32-update_cache-False-rotary_dim-64-qk_norm_pre_rope-True-qk_norm_pre_rope_gamma-True-skip_output_projection-True",
+        "batch-1-q_heads-2-d_head-256-H-2048-H_actual-None-S_ctx-512-S_max_ctx-512-S_tkg-1-block_len-32-update_cache-False-skip_output_projection-True",
+        "batch-1-q_heads-4-d_head-64-H-3072-H_actual-2880-S_ctx-6144-S_max_ctx-6144-S_tkg-1-block_len-32-rmsnorm_X-False-test_bias-True-cache_has_kv_head_dim-True-physical_cache_blocks_per_head-32-use_pos_id-True-cache_lens_mean-0.16-cache_lens_stddev-0.0",
+        "batch-1-q_heads-8-d_head-128-H-5376-H_actual-None-S_ctx-131072-S_max_ctx-131072-S_tkg-1-block_len-32-use_pos_id-True-max_context_len-131072",
+        "batch-1-q_heads-8-d_head-128-H-5376-H_actual-None-S_ctx-131072-S_max_ctx-131072-S_tkg-1-block_len-32-use_pos_id-True-max_context_len-16385",
+        "batch-1-q_heads-8-d_head-128-H-5376-H_actual-None-S_ctx-131072-S_max_ctx-131072-S_tkg-1-block_len-32-use_pos_id-True-max_context_len-24576",
+        "batch-1-q_heads-8-d_head-128-H-5376-H_actual-None-S_ctx-131072-S_max_ctx-131072-S_tkg-1-block_len-32-use_pos_id-True-max_context_len-30000",
+        "batch-1-q_heads-8-d_head-128-H-5376-H_actual-None-S_ctx-131072-S_max_ctx-131072-S_tkg-1-block_len-32-use_pos_id-True-max_context_len-65536",
+        "batch-1-q_heads-8-d_head-64-H-3072-H_actual-None-S_ctx-256-S_max_ctx-256-S_tkg-1-test_sink-True-kv_heads-4",
+        "batch-2-q_heads-2-d_head-256-H-2048-H_actual-None-S_ctx-512-S_max_ctx-512-S_tkg-1-block_len-32-update_cache-False-rotary_dim-64-skip_output_projection-True",
+        "batch-2-q_heads-2-d_head-256-H-2048-H_actual-None-S_ctx-512-S_max_ctx-512-S_tkg-1-block_len-32-update_cache-False-skip_output_projection-True",
+        "batch-2-q_heads-8-d_head-64-H-3072-H_actual-None-S_ctx-256-S_max_ctx-256-S_tkg-1-kv_heads-2",
+        "batch-2-q_heads-8-d_head-64-H-3072-H_actual-None-S_ctx-256-S_max_ctx-256-S_tkg-1-test_sink-True-kv_heads-2",
+        "batch-3-q_heads-8-d_head-64-H-3072-H_actual-None-S_ctx-256-S_max_ctx-256-S_tkg-1-test_sink-True-kv_heads-2",
+        "batch-4-q_heads-8-d_head-256-H-2048-H_actual-None-S_ctx-512-S_max_ctx-512-S_tkg-1-block_len-32-update_cache-False-skip_output_projection-True-kv_heads-4",
+    }
+)
+
+
 def _attn_blk_fast_marks(cfg: AttnBlkTestConfig) -> list:
     """Per-config marks for the fast attn-block parametrization.
 
@@ -3059,7 +3343,7 @@ def _attn_blk_fast_marks(cfg: AttnBlkTestConfig) -> list:
         marks.append(pytest.mark.skip_simulation)
     if cfg.q_heads == 8 and cfg.S_ctx == 1024 and cfg.block_len > 0:
         marks.append(pytest.mark.slow)
-    else:
+    elif cfg.test_id() not in _FAST_REDUNDANT_IDS:
         marks.append(pytest.mark.fast)
     return marks
 
@@ -3152,6 +3436,14 @@ class TestRangeAttnBlk:
                             block_len=32, use_pos_id=True, max_context_len=65536),
         AttnBlkTestConfig(batch=1, q_heads=8, d_head=128, H=5376, H_actual=None, S_ctx=131072, S_max_ctx=131072, S_tkg=1,
                             block_len=32, use_pos_id=True, max_context_len=131072),
+        # Dynamic FA early exit under SBUF pressure (k_loaded must be spillable in the dynamic loop). B8, d_head 256,
+        # bf16 paged KV with a [8, 1024] block table; S_ctx=32768 is the smallest context that still needs the spill
+        # (16384 does not), which keeps the torch golden within the CI memory limit.
+        AttnBlkTestConfig(batch=8, q_heads=1, d_head=256, H=5120, H_actual=None, S_ctx=32768, S_max_ctx=32768,
+                            S_tkg=1, block_len=32, update_cache=False, rmsnorm_X=False, rotary_dim=64,
+                            qk_norm_pre_rope=True, qk_norm_pre_rope_gamma=True, skip_output_projection=True,
+                            softmax_scale=1.0 / 16, physical_cache_blocks_per_head=1024, use_pos_id=True,
+                            max_context_len=2048),
         # FP8 packed KV cache
         AttnBlkTestConfig(batch=4, q_heads=4, d_head=64, H=8192, H_actual=None, S_ctx=1024, S_max_ctx=1024, S_tkg=3,
                             block_len=32, kv_quant=True, fp8_packed=True),

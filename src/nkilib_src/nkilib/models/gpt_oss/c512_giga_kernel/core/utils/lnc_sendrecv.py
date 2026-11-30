@@ -16,11 +16,21 @@
 
 import nki.isa as nisa
 
+from .dma_names import inst_name
+
 # Hardware limit: max free-dim elements per single gpsimd_dma sendrecv
 _GPSIMD_HW_LIMIT = 256
 
 
-def lnc_sendrecv(src, dst, send_to_rank: int, recv_from_rank: int, pipe_id: int = 0, allow_gpsimd: bool = True):
+def lnc_sendrecv(
+    src,
+    dst,
+    send_to_rank: int,
+    recv_from_rank: int,
+    pipe_id: int = 0,
+    allow_gpsimd: bool = True,
+    name_tag: str | None = None,
+):
     """LNC sendrecv that automatically uses gpsimd_dma when beneficial.
 
     gpsimd_dma routes SBUF-to-SBUF directly without HBM, eliminating
@@ -36,6 +46,8 @@ def lnc_sendrecv(src, dst, send_to_rank: int, recv_from_rank: int, pipe_id: int 
         pipe_id: DMA pipe identifier. Defaults to 0.
         allow_gpsimd: Whether to use gpsimd_dma for small transfers. Defaults to True.
             Set to False when calling from contexts where gpsimd_dma is not supported.
+        name_tag: Naming-only prefix for stable instruction names. When None (default),
+            emitted ops stay positional/inert; a non-None tag yields per-call-site-unique names.
     """
     free_elems = 1
     for dim_size in src.shape[1:]:
@@ -49,6 +61,7 @@ def lnc_sendrecv(src, dst, send_to_rank: int, recv_from_rank: int, pipe_id: int 
             recv_from_rank=recv_from_rank,
             pipe_id=pipe_id,
             dma_engine=nisa.dma_engine.gpsimd_dma,
+            name=inst_name(f"{name_tag}_sendrecv_gpsimd") if name_tag is not None else None,
         )
     else:
         nisa.sendrecv(
@@ -57,4 +70,5 @@ def lnc_sendrecv(src, dst, send_to_rank: int, recv_from_rank: int, pipe_id: int 
             send_to_rank=send_to_rank,
             recv_from_rank=recv_from_rank,
             pipe_id=pipe_id,
+            name=inst_name(f"{name_tag}_sendrecv_dma") if name_tag is not None else None,
         )

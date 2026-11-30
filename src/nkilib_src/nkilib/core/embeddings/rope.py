@@ -35,16 +35,6 @@ _ROPE_TILE_BUFFERS = 2 + _ROPE_SBUF_INTERNAL_BUFFERS  # x_in_sb, x_out_sb + RoPE
 _ROPE_COSSIN_BUFFERS = 2
 
 
-def _rope_tile_fits(batch_group, head_group, tile_size, dtype_bytes, budget_bytes):
-    # Free-dim elements live at peak on the hot partition range (0..half_d):
-    # _ROPE_TILE_BUFFERS full buffers of batch_group*head_group*tile_size, plus
-    # _ROPE_COSSIN_BUFFERS cos/sin buffers of batch_group*tile_size.
-    tile_free_elems = batch_group * head_group * tile_size
-    cossin_free_elems = batch_group * tile_size
-    total = _ROPE_TILE_BUFFERS * tile_free_elems + _ROPE_COSSIN_BUFFERS * cossin_free_elems
-    return total * dtype_bytes <= budget_bytes
-
-
 @nki.jit
 def RoPE(
     x_in: nl.NkiTensor,
@@ -60,6 +50,7 @@ def RoPE(
     Standalone kernel with HBM I/O and optional LNC sharding.
     Supports both contiguous and interleaved memory layouts with automatic
     layout conversion via strided DMA or SBUF matmul.
+    Supports d_head of 64 or 128. B and n_heads are tiled internally to fit SBUF. The per-program sequence length S / n_prgs must fit SBUF with one (batch, head) tile.
 
     Dimensions:
         d_head: Head dimension (64 or 128)
@@ -243,6 +234,16 @@ def RoPE(
     return x_out
 
 
+def _rope_tile_fits(batch_group: int, head_group: int, tile_size: int, dtype_bytes: int, budget_bytes: int):
+    # Free-dim elements live at peak on the hot partition range (0..half_d):
+    # _ROPE_TILE_BUFFERS full buffers of batch_group*head_group*tile_size, plus
+    # _ROPE_COSSIN_BUFFERS cos/sin buffers of batch_group*tile_size.
+    tile_free_elems = batch_group * head_group * tile_size
+    cossin_free_elems = batch_group * tile_size
+    total = _ROPE_TILE_BUFFERS * tile_free_elems + _ROPE_COSSIN_BUFFERS * cossin_free_elems
+    return total * dtype_bytes <= budget_bytes
+
+
 def RoPE_sbuf(
     x_in_sb: nl.NkiTensor,
     cos_sb: nl.NkiTensor,
@@ -278,7 +279,10 @@ def RoPE_sbuf(
     half_d = d_head // 2
 
     _validate_rope_inputs(x_in_sb, cos_sb, sin_sb, 'RoPE_sbuf')
-    kernel_assert(x_in_sb.dtype == x_out_sb.dtype, 'RoPE_sbuf: dtype mismatch between x_in_sb and x_out_sb')
+    kernel_assert(
+        x_in_sb.dtype == x_out_sb.dtype,
+        f"RoPE_sbuf: dtype mismatch between x_in_sb and x_out_sb ({x_in_sb.dtype=}, {x_out_sb.dtype=})",
+    )
 
     # Convert interleaved to contiguous layout if needed
     if convert_from_interleaved:
@@ -374,7 +378,7 @@ def _convert_from_interleaved(x_sb: nl.NkiTensor, convert_to_interleaved_mat: nl
         - Returns new buffer (does not modify input)
     """
     d_head, B, n_heads, S = x_sb.shape
-    kernel_assert(x_sb.buffer == nl.sbuf, '_convert_from_interleaved: input must be in SBUF')
+    kernel_assert(x_sb.buffer == nl.sbuf, f"_convert_from_interleaved: input must be in SBUF ({x_sb.buffer=})")
 
     total_free_dim = B * n_heads * S
     fmax = nl.tile_size.gemm_moving_fmax
@@ -407,7 +411,7 @@ def _convert_to_interleaved(x_sb: nl.NkiTensor, convert_to_interleaved_mat: nl.N
         - Modifies input buffer in-place
     """
     d_head, B, n_heads, S = x_sb.shape
-    kernel_assert(x_sb.buffer == nl.sbuf, '_convert_to_interleaved: input must be in SBUF')
+    kernel_assert(x_sb.buffer == nl.sbuf, f"_convert_to_interleaved: input must be in SBUF ({x_sb.buffer=})")
 
     # Pre-transpose to compensate for nc_matmul's implicit transpose
     convert_from_interleaved_sb = nl.ndarray((d_head, d_head), dtype=convert_to_interleaved_mat.dtype, buffer=nl.sbuf)

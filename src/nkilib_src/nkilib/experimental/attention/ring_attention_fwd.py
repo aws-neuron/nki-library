@@ -888,6 +888,7 @@ def ring_attention_spmd_fwd(
     tp_k: bool = False,
     bound_min: nl.NkiTensor = None,
     bound_max: nl.NkiTensor = None,
+    out_dtype: nki.dtype = None,
 ):
     """
     Ring attention forward using attention_cte with HBM I/O.
@@ -929,6 +930,9 @@ def ring_attention_spmd_fwd(
         striped_input (bool): Whether input is striped (requires use_causal_mask=True).
         training (bool): Whether to output LSE for backward pass. Default: False.
         lse_dtype (nki.dtype): Data type for the LSE output tensor. Default: nl.float32.
+        out_dtype (nki.dtype): Data type of the attention output. Default: q.dtype. The output is
+            normalized in float32 and cast only at the store, so nl.float32 costs no extra compute;
+            use it for training, where ring_attention_bwd forms rowsum(dy * o) from this tensor.
         tp_q (bool): Query tensor transpose flag. When True, q is in non-transposed layout
             (batch, seqlen, d) and attention_cte will transpose internally via dma_transpose.
             When False (default), q must be pre-transposed to (batch, d, seqlen).
@@ -1023,7 +1027,7 @@ def ring_attention_spmd_fwd(
     v = v.reshape((bs, seqlen, d))
 
     # Final output tensors
-    o = nl.ndarray((bs, seqlen, d), dtype=q.dtype, buffer=nl.shared_hbm)
+    o = nl.ndarray((bs, seqlen, d), dtype=out_dtype or q.dtype, buffer=nl.shared_hbm)
     lse = None
     if training:
         lse = nl.ndarray(

@@ -17,7 +17,7 @@
 import nki.isa as nisa
 import nki.language as nl
 
-from ...core.utils.kernel_helpers import get_program_sharding_info
+from ...core.utils.kernel_helpers import get_lnc_shard
 from ...core.utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 
 
@@ -47,9 +47,7 @@ def compute_lnc_sharding(nheads: int) -> tuple:
             - heads_per_core: Number of heads assigned to this core.
             - head_offset: Global head index offset for this core.
     """
-    _, num_programs, program_id = get_program_sharding_info()
-    heads_per_core = nheads // num_programs + (1 if program_id < nheads % num_programs else 0)
-    head_offset = (nheads // num_programs) * program_id + min(program_id, nheads % num_programs)
+    heads_per_core, head_offset = get_lnc_shard(nheads)
     return heads_per_core, head_offset
 
 

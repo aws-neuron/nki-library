@@ -16,8 +16,6 @@
 PyTorch reference for qkv kernel
 """
 
-from typing import Dict, Optional
-
 import torch
 
 from ..utils.common_types import DtypeMode, NormType, QKVOutputLayout, QKVWeightLayout, QuantizationType
@@ -29,49 +27,73 @@ from .qkv_tkg_torch import qkv_tkg_torch_ref
 _PMAX = 128
 
 
+def _merge_cte_lora(
+    weights: torch.Tensor,
+    lora_q_A: torch.Tensor,
+    lora_k_A: torch.Tensor | None,
+    lora_v_A: torch.Tensor | None,
+    lora_qkv_B: torch.Tensor,
+    adapter_ids: torch.Tensor,
+    d_head: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+) -> torch.Tensor:
+    """W + A @ B for adapter_ids[0], each projection's A against its own B columns. A prefill call is one
+    request, and RoPE is linear, so this equals adding the per-token delta before RoPE."""
+    adapter = int(adapter_ids.reshape(-1)[0])
+    q_out, kv_out = num_q_heads * d_head, num_kv_heads * d_head
+    windows = [(lora_q_A, 0, q_out), (lora_k_A, q_out, kv_out), (lora_v_A, q_out + kv_out, kv_out)]
+    merged = weights.clone().float()
+    B = lora_qkv_B[adapter].float()
+    for A_slots, col0, width in windows:
+        A = (lora_q_A if A_slots is None else A_slots)[adapter].float()
+        merged[:, col0 : col0 + width] += A @ B[:, col0 : col0 + width]
+    return merged
+
+
 def qkv_torch_ref(
     input: torch.Tensor,
     fused_qkv_weights: torch.Tensor,
     output_layout: QKVOutputLayout = QKVOutputLayout.BSD,
     # -- Bias
-    bias: Optional[torch.Tensor] = None,
+    bias: torch.Tensor | None = None,
     # -- Quantization
     quantization_type: QuantizationType = QuantizationType.NONE,
-    qkv_w_scale: Optional[torch.Tensor] = None,
-    qkv_in_scale: Optional[torch.Tensor] = None,
+    qkv_w_scale: torch.Tensor | None = None,
+    qkv_in_scale: torch.Tensor | None = None,
     # -- Fused Residual Add
-    fused_residual_add: Optional[bool] = False,
-    mlp_prev: Optional[torch.Tensor] = None,
-    attention_prev: Optional[torch.Tensor] = None,
+    fused_residual_add: bool | None = False,
+    mlp_prev: torch.Tensor | None = None,
+    attention_prev: torch.Tensor | None = None,
     # --- Fused Norm Related
     fused_norm_type: NormType = NormType.NO_NORM,
-    gamma_norm_weights: Optional[torch.Tensor] = None,
-    layer_norm_bias: Optional[torch.Tensor] = None,
+    gamma_norm_weights: torch.Tensor | None = None,
+    layer_norm_bias: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
-    hidden_actual: Optional[int] = None,
+    hidden_actual: int | None = None,
     # --- Fused RoPE Related
-    fused_rope: Optional[bool] = False,
-    cos_cache: Optional[torch.Tensor] = None,
-    sin_cache: Optional[torch.Tensor] = None,
-    k_cos_cache: Optional[torch.Tensor] = None,  # Accepted for interface compatibility; not used in torch ref
-    k_sin_cache: Optional[torch.Tensor] = None,  # Accepted for interface compatibility; not used in torch ref
-    d_head: Optional[int] = None,
-    num_q_heads: Optional[int] = None,
-    num_kv_heads: Optional[int] = None,
+    fused_rope: bool | None = False,
+    cos_cache: torch.Tensor | None = None,
+    sin_cache: torch.Tensor | None = None,
+    k_cos_cache: torch.Tensor | None = None,  # Accepted for interface compatibility; not used in torch ref
+    k_sin_cache: torch.Tensor | None = None,  # Accepted for interface compatibility; not used in torch ref
+    d_head: int | None = None,
+    num_q_heads: int | None = None,
+    num_kv_heads: int | None = None,
     # --- FP8 KV Cache Quantization Related
-    k_cache: Optional[torch.Tensor] = None,
-    v_cache: Optional[torch.Tensor] = None,
-    k_scale: Optional[torch.Tensor] = None,
-    v_scale: Optional[torch.Tensor] = None,
-    fp8_max: Optional[float] = None,
-    fp8_min: Optional[float] = None,
-    kv_dtype: Optional[type] = None,
+    k_cache: torch.Tensor | None = None,
+    v_cache: torch.Tensor | None = None,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+    fp8_max: float | None = None,
+    fp8_min: float | None = None,
+    kv_dtype: type | None = None,
     # --- Block KV Cache Related
     use_block_kv: bool = False,
     transpose_k_cache: bool = False,
     fp8_packed: bool = False,
-    block_size: Optional[int] = None,
-    slot_mapping: Optional[torch.Tensor] = None,
+    block_size: int | None = None,
+    slot_mapping: torch.Tensor | None = None,
     store_output_in_sbuf: bool = False,
     sbm=None,
     use_auto_allocation: bool = False,
@@ -81,24 +103,31 @@ def qkv_torch_ref(
     # --- QK-Norm Related
     qk_norm_pre_rope=None,
     qk_norm_post_rope=None,
-    qk_norm_pre_rope_q_gamma: Optional[torch.Tensor] = None,
-    qk_norm_pre_rope_k_gamma: Optional[torch.Tensor] = None,
-    qk_norm_post_rope_q_gamma: Optional[torch.Tensor] = None,
-    qk_norm_post_rope_k_gamma: Optional[torch.Tensor] = None,
-    qk_norm_pre_rope_q_beta: Optional[torch.Tensor] = None,
-    qk_norm_pre_rope_k_beta: Optional[torch.Tensor] = None,
-    qk_norm_post_rope_q_beta: Optional[torch.Tensor] = None,
-    qk_norm_post_rope_k_beta: Optional[torch.Tensor] = None,
+    qk_norm_pre_rope_q_gamma: torch.Tensor | None = None,
+    qk_norm_pre_rope_k_gamma: torch.Tensor | None = None,
+    qk_norm_post_rope_q_gamma: torch.Tensor | None = None,
+    qk_norm_post_rope_k_gamma: torch.Tensor | None = None,
+    qk_norm_pre_rope_q_beta: torch.Tensor | None = None,
+    qk_norm_pre_rope_k_beta: torch.Tensor | None = None,
+    qk_norm_post_rope_q_beta: torch.Tensor | None = None,
+    qk_norm_post_rope_k_beta: torch.Tensor | None = None,
     transposed_in: bool = False,
     # --- Strided Input (accepted for signature parity; handled by test wrapper)
     strided_input_config=None,
     # --- Output
-    output_hbm: Optional[torch.Tensor] = None,
+    output_hbm: torch.Tensor | None = None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
-    q_squared_sum_out: Optional[torch.Tensor] = None,
-    k_squared_sum_out: Optional[torch.Tensor] = None,
-    v_squared_sum_out: Optional[torch.Tensor] = None,
-) -> Dict[str, torch.Tensor]:
+    q_squared_sum_out: torch.Tensor | None = None,
+    k_squared_sum_out: torch.Tensor | None = None,
+    v_squared_sum_out: torch.Tensor | None = None,
+    # --- LoRA (applied on the qkv_tkg route; accepted and ignored on the qkv_cte route)
+    lora_q_A: torch.Tensor | None = None,
+    lora_k_A: torch.Tensor | None = None,
+    lora_v_A: torch.Tensor | None = None,
+    lora_qkv_B: torch.Tensor | None = None,
+    adapter_ids: torch.Tensor | None = None,
+    head_split_kv_cache: bool = False,
+) -> dict[str, torch.Tensor]:
     """Torch reference matching the qkv() kernel entry signature.
 
     Performs matrix multiplication between hidden states (input) and fused QKV weights matrix,
@@ -157,6 +186,8 @@ def qkv_torch_ref(
         use_block_kv (bool): Use block KV cache layout. Default: False.
         block_size (Optional[int]): Block size for block KV cache.
         slot_mapping (Optional[torch.Tensor]): Slot mapping [B, S] for block KV.
+        head_split_kv_cache (bool): Forwarded to the CTE reference, which does not
+            model the head-major block cache store, so it must be False. Default: False.
         store_output_in_sbuf (bool): Hardware-only, ignored. Default: False.
         sbm: Hardware-only, ignored.
         use_auto_allocation (bool): Hardware-only, ignored. Default: False.
@@ -169,6 +200,11 @@ def qkv_torch_ref(
             ``resolve_dtype_mode_for_torch_ref``.
             - ``DtypeMode.NON_OCP`` (default): ``nl.float8_e4m3`` (max=240).
             - ``DtypeMode.OCP``: ``nl.float8_e4m3fn`` (max=448). TRN3 only.
+        lora_q_A, lora_k_A, lora_v_A (Optional[torch.Tensor]): LoRA A per projection
+            [num_slots, H, rank]; lora_k_A/lora_v_A default to lora_q_A. On the CTE path, where one
+            call is one request, adapter_ids[0]'s A @ B is merged into the weights.
+        lora_qkv_B (Optional[torch.Tensor]): Fused LoRA B [num_slots, rank, I].
+        adapter_ids (Optional[torch.Tensor]): Adapter slot per token [B * S, 1].
 
     Returns:
         Dict with "out" tensor, and "fused_hidden" when fused_residual_add=True.
@@ -189,6 +225,18 @@ def qkv_torch_ref(
     )
 
     if use_cte:
+        if lora_q_A is not None:
+            fused_qkv_weights = _merge_cte_lora(
+                fused_qkv_weights,
+                lora_q_A,
+                lora_k_A,
+                lora_v_A,
+                lora_qkv_B,
+                adapter_ids,
+                d_head,
+                num_q_heads,
+                num_kv_heads,
+            )
         # Attach tensor weights to QKNormConfig before passing to CTE torch ref
         _attach_qk_norm_weights(
             qk_norm_pre_rope,
@@ -235,6 +283,7 @@ def qkv_torch_ref(
             use_block_kv=use_block_kv,
             transpose_k_cache=transpose_k_cache,
             fp8_packed=fp8_packed,
+            head_split_kv_cache=head_split_kv_cache,
             block_size=block_size,
             slot_mapping=slot_mapping,
             store_output_in_sbuf=store_output_in_sbuf,
@@ -278,4 +327,9 @@ def qkv_torch_ref(
         norm_bias=layer_norm_bias,
         hidden_actual=hidden_actual,
         dtype_mode=dtype_mode,
+        lora_q_A=lora_q_A,
+        lora_k_A=lora_k_A,
+        lora_v_A=lora_v_A,
+        lora_qkv_B=lora_qkv_B,
+        adapter_ids=adapter_ids,
     )

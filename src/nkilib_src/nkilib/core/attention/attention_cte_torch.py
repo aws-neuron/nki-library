@@ -17,8 +17,6 @@ Pytorch reference for attention_cte kernel
 
 """
 
-from typing import Optional
-
 import torch
 
 from ..utils.kernel_assert import assert_shape, kernel_assert
@@ -41,7 +39,7 @@ def attention_cte_torch_ref(
     cache_softmax=False,
     softmax_dtype=torch.float32,
     mm_out_dtype=torch.float32,
-    cp_offset: Optional[torch.Tensor] = None,
+    cp_offset: torch.Tensor | None = None,
     global_cp_deg: int = None,
     cp_strided_q_slicing: bool = False,
     cp_striped_input: bool = False,
@@ -52,6 +50,7 @@ def attention_cte_torch_ref(
     bias_layout=None,
     bias_band_params=None,
     allow_vector_exp: bool = True,
+    out_dtype=None,
 ):
     """PyTorch reference implementation for attention_cte NKI kernel.
 
@@ -80,6 +79,7 @@ def attention_cte_torch_ref(
         cache_softmax (bool, optional): Whether to cache softmax statistics. Default: False
         softmax_dtype (torch.dtype, optional): Data type for softmax outputs. Default: torch.float32
         mm_out_dtype (torch.dtype, optional): Matmul output dtype (unused in ref). Default: torch.float32
+        out_dtype (optional): Output dtype (unused in ref, which always returns float32). Default: None
         cp_offset (torch.tensor, optional): Context parallel offset. Default: None
         global_cp_deg (int, optional): Global context parallel degree. Default: None
         cp_strided_q_slicing (bool, optional): Whether Q is strided. Default: False

@@ -51,6 +51,7 @@ _BLOCK_SIZE = 256
 class TestBwmmBlockMx:
     """Blockwise-MX MoE CTE kernel at the DeepSeek-V3.2 production expert and hidden dims."""
 
+    @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
     @pytest.mark.parametrize("case", ["DS32_EP8TP16_PROD_CONFIG"])
     def test_bwmm_block_mx(self, test_manager: Orchestrator, platform_target: Platforms, case: str):
         """Blockwise MXFP8 expert MLP at hidden 7168, 32 local experts, top-k 8, single core."""

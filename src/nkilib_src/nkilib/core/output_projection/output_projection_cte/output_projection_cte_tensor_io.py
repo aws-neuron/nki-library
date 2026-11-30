@@ -14,15 +14,14 @@
 
 """Tensor I/O operations for output projection CTE kernel including weights, biases, and scales."""
 
-from typing import List, Tuple
-
 import nki.isa as nisa
 import nki.language as nl
 
+from ...utils.kernel_helpers import div_ceil
 from .output_projection_cte_parameters import _SBUF_QUADRANT_SIZE, QuantizationConfig, TilingConfig, _q_height, _q_width
 
 
-def get_zero_bias_vector_sbuf(tile_size: int, activation_data_type=nl.float32) -> nl.NkiTensor:
+def get_zero_bias_vector_sbuf(tile_size: int, activation_data_type: nl.DType = nl.float32) -> nl.NkiTensor:
     """
     Create zero bias vector in SBUF.
 
@@ -143,8 +142,8 @@ def load_bias(
 def load_input_tensor_float(
     attention_view: nl.NkiTensor,
     cfg: TilingConfig,
-    target_dtype=None,
-) -> List[nl.NkiTensor]:
+    target_dtype: nl.DType | None = None,
+) -> list[nl.NkiTensor]:
     """
     Load input attention tensors for float (non-quantized) projection.
 
@@ -176,8 +175,8 @@ def load_input_tensor_float(
 def load_input_tensor_float_transposed(
     attention_view: nl.NkiTensor,
     cfg: TilingConfig,
-    target_dtype=None,
-) -> List[nl.NkiTensor]:
+    target_dtype: nl.DType | None = None,
+) -> list[nl.NkiTensor]:
     """
     Load attention for the float path from the untransposed [S, N, D] layout, producing
     the same D-on-partition SBUF tiles as ``load_input_tensor_float``.
@@ -242,8 +241,8 @@ def _is_legal_transpose_start_partition(start_partition: int, num_partitions: in
 def load_input_tensor_float_heads_outer(
     attention_view: nl.NkiTensor,
     cfg: TilingConfig,
-    target_dtype=None,
-) -> List[nl.NkiTensor]:
+    target_dtype: nl.DType | None = None,
+) -> list[nl.NkiTensor]:
     """
     Load attention for the float path from the untransposed heads-outer [N, S, D] layout,
     producing the same D-on-partition SBUF tiles as ``load_input_tensor_float``.
@@ -284,8 +283,7 @@ def load_input_tensor_float_heads_outer(
         row = 0
         while row < cfg.d_size:
             flat_idx = packed_head_idx * cfg.d_size + row
-            head_idx = flat_idx // d_orig
-            d_offset = flat_idx % d_orig
+            head_idx, d_offset = divmod(flat_idx, d_orig)
             chunk = min(d_orig - d_offset, cfg.d_size - row)
             head_view = attention_view.select(dim=0, index=head_idx).slice(dim=1, start=d_offset, end=d_offset + chunk)
             if _is_legal_transpose_start_partition(row, chunk):
@@ -300,7 +298,7 @@ def load_input_tensor_float_heads_outer(
                 dst=dst_tile[dst_row : dst_row + chunk, :curr_s_tile_size],
                 src=head_view,
             )
-            if dst_tile is not attention_tensor:
+            if dst_tile != attention_tensor:
                 nisa.dma_copy(
                     dst=attention_tensor[row : row + chunk, :curr_s_tile_size],
                     src=dst_tile[:chunk, :curr_s_tile_size],
@@ -315,7 +313,7 @@ def load_input_tensor_quantized(
     attention_view: nl.NkiTensor,
     cfg: TilingConfig,
     quant_config: QuantizationConfig,
-) -> List[nl.NkiTensor]:
+) -> list[nl.NkiTensor]:
     """
     Load input attention tensors for quantized projection (without quantization).
 
@@ -362,8 +360,8 @@ def load_input_tensor_quantized(
 def load_float_weights(
     weight_view: nl.NkiTensor,
     cfg: TilingConfig,
-    weight_dtype=nl.bfloat16,
-) -> List[nl.NkiTensor]:
+    weight_dtype: nl.DType = nl.bfloat16,
+) -> list[nl.NkiTensor]:
     """
     Load weights into SBUF for float (non-quantized) projection.
 
@@ -399,7 +397,7 @@ def load_quantized_weights(
     weight_view: nl.NkiTensor,
     cfg: TilingConfig,
     quant_config: QuantizationConfig,
-) -> List[nl.NkiTensor]:
+) -> list[nl.NkiTensor]:
     """
     Load quantized weights into SBUF for quantized projection.
 
@@ -497,7 +495,7 @@ def load_mx_scales_strided(data_p: int, scale_view: nl.NkiTensor, padded_f: int 
 def load_mx_weight_scales(
     weight_scale_view: nl.NkiTensor,
     cfg: TilingConfig,
-) -> List[nl.NkiTensor]:
+) -> list[nl.NkiTensor]:
     """Load and stride weight scales for all d_tiles.
 
     Args:
@@ -525,7 +523,7 @@ def load_mx_compact_weight_scales(
     h_start: int,
     curr_h_block_size: int,
     cfg: TilingConfig,
-) -> List[nl.NkiTensor]:
+) -> list[nl.NkiTensor]:
     """Load block-128 compact MX weight scales and expand to hardware layout.
 
     quantizes weights with one uint8 scale per 128x128 block, so the
@@ -571,7 +569,7 @@ def load_mx_compact_weight_scales(
 
     # Slice scale to current h_block. ceil(curr_h_block_size / 128) compact columns.
     n_block_offset = h_start // SCALE_BLOCK
-    out_n_blocks = (curr_h_block_size + SCALE_BLOCK - 1) // SCALE_BLOCK
+    out_n_blocks = div_ceil(curr_h_block_size, SCALE_BLOCK)
     padded_h_block_size = out_n_blocks * SCALE_BLOCK
     full_n_blocks = weight_scale_hbm.shape[1]
 
@@ -580,7 +578,9 @@ def load_mx_compact_weight_scales(
     w_scale_sbuf_list = []
     for d_tile_idx in range(cfg.d_tile.tile_info.tile_count):
         padded_size, actual_size = cfg.d_tile.get_bounds(d_tile_idx)
-        if padded_size <= 0:
+        if (
+            padded_size <= 0
+        ):  # pragma: no branch - dead arc: range(tile_count) is exact ceil; every d_tile padded_size >= 1
             break
 
         # Final destination: dense MX layout for nc_matmul_mx.
@@ -623,10 +623,10 @@ def load_mx_compact_weight_scales(
 
 def load_mx_quantized_weights(
     weight_view: nl.NkiTensor,
-    weight_dtype,
+    weight_dtype: nl.DType,
     cfg: TilingConfig,
     quant_config: QuantizationConfig,
-) -> List[nl.NkiTensor]:
+) -> list[nl.NkiTensor]:
     """Load pre-quantized MX weights for all d_tiles.
 
     Args:
@@ -673,7 +673,7 @@ def load_mx_input_interleaved(
     attention_view: nl.NkiTensor,
     cfg: TilingConfig,
     quant_config: QuantizationConfig,
-) -> List[nl.NkiTensor]:
+) -> tuple[list[nl.NkiTensor], int]:
     """Load input attention and transpose for MX quantization.
 
     Args:
@@ -682,7 +682,8 @@ def load_mx_input_interleaved(
         quant_config: Quantization configuration.
 
     Returns:
-        List of transposed attention tensors [d_tile_count] -> [d_tile_size, padded_S, _q_width].
+        Tuple of the transposed attention tensors, a list [d_tile_count] -> [d_tile_size, padded_S, _q_width],
+        and padded_S, the S tile size rounded up to an even number.
 
     Notes:
         Transposes [D, _q_width, S] -> [D, S, _q_width] for quantize_mx input format.
@@ -704,7 +705,9 @@ def load_mx_input_interleaved(
 
     for d_tile_idx in range(cfg.d_tile.tile_info.tile_count):
         padded_d_size, actual_d_size = cfg.d_tile.get_bounds(d_tile_idx)
-        if padded_d_size <= 0:
+        if (
+            padded_d_size <= 0
+        ):  # pragma: no branch - dead arc: range(tile_count) is exact ceil; every d_tile padded_d_size >= 1
             break
 
         tmp_sbuf = nl.ndarray(
@@ -755,7 +758,7 @@ def load_mx_prequantized_input(
     attention_view: nl.NkiTensor,
     input_scale_view: nl.NkiTensor,
     cfg: TilingConfig,
-) -> Tuple[List[nl.NkiTensor], List[nl.NkiTensor], int]:
+) -> tuple[list[nl.NkiTensor], list[nl.NkiTensor], int]:
     """Load pre-quantized MX input attention and scales for all d_tiles.
 
     Used when input is already quantized to float8_e4m3fn_x4 format with pre-computed
@@ -785,7 +788,9 @@ def load_mx_prequantized_input(
 
     for d_tile_idx in range(cfg.d_tile.tile_info.tile_count):
         padded_d_size, actual_d_size = cfg.d_tile.get_bounds(d_tile_idx)
-        if padded_d_size <= 0:
+        if (
+            padded_d_size <= 0
+        ):  # pragma: no branch - dead arc: range(tile_count) is exact ceil; every d_tile padded_d_size >= 1
             break
 
         # Load quantized attention (similar to load_mx_quantized_weights)

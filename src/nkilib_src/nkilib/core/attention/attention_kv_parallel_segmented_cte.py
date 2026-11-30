@@ -20,8 +20,6 @@ using online softmax.
 See README.md for detailed documentation.
 """
 
-from typing import Optional
-
 import nki
 import nki.collectives as ncc
 import nki.isa as nisa
@@ -50,13 +48,13 @@ def attention_kv_parallel_segmented_cte(
     global_q_offset: int = 0,
     tp_out: bool = False,
     sliding_window: int = 0,
-    kvp_rank_id: Optional[nl.NkiTensor] = None,
+    kvp_rank_id: nl.NkiTensor | None = None,
     kvp_group_size: int = 0,
     apc_mode: bool = False,
     valid_num_prior_tokens: nl.NkiTensor = None,
     fp8_packed: bool = False,
-    k_scale: Optional[nl.NkiTensor] = None,
-    v_scale: Optional[nl.NkiTensor] = None,
+    k_scale: nl.NkiTensor | None = None,
+    v_scale: nl.NkiTensor | None = None,
     allow_vector_exp: bool = True,
 ) -> nl.NkiTensor:
     """
@@ -64,6 +62,10 @@ def attention_kv_parallel_segmented_cte(
 
     Distributes attention computation across ranks, where each rank holds a shard
     of the KV cache. Uses online softmax to merge partial results.
+
+    Requires S to be a multiple of seg_size and q_heads_per_rank * group_size to be divisible
+    by the LNC degree (number of SPMD programs).
+    TODO: Specify intended usage range
 
     Dimensions:
         q_heads_per_rank: Q heads per physical rank (= q.shape[0])
@@ -159,14 +161,14 @@ def attention_kv_parallel_segmented_cte(
         f"head_dim mismatch: q has {q.shape[2]}, k_cache has {k_cache.shape[3]}",
     )
     if fp8_packed:
-        kernel_assert(len(k_cache.shape) == 5, "fp8_packed K cache must be 5-dimensional")
-        kernel_assert(k_cache.shape[4] == 2, "fp8_packed K cache trailing dimension must be 2")
+        kernel_assert(len(k_cache.shape) == 5, f"fp8_packed K cache must be 5-dimensional ({len(k_cache.shape)=})")
+        kernel_assert(k_cache.shape[4] == 2, f"fp8_packed K cache trailing dimension must be 2 ({k_cache.shape[4]=})")
         kernel_assert(
             k_cache.shape[2] * 2 == block_size,
             f"packed k_cache block_size dim ({k_cache.shape[2]} * 2) must match block_size ({block_size})",
         )
     else:
-        kernel_assert(len(k_cache.shape) == 4, "non-packed K cache must be 4-dimensional")
+        kernel_assert(len(k_cache.shape) == 4, f"non-packed K cache must be 4-dimensional ({len(k_cache.shape)=})")
         kernel_assert(
             k_cache.shape[2] == block_size,
             f"k_cache block_size dim ({k_cache.shape[2]}) must match block_size ({block_size})",
@@ -186,8 +188,7 @@ def attention_kv_parallel_segmented_cte(
     # staging buffer first.
     # Parallelize the copy: each NC copies its chunk, with remainder distributed round-robin.
     q_src = nl.ndarray((q_heads_per_rank, seq_len, head_dim), dtype=q.dtype, buffer=collective_hbm, name="q_src")
-    heads_per_nc_copy = q_heads_per_rank // lnc_degree
-    leftover_heads = q_heads_per_rank % lnc_degree
+    heads_per_nc_copy, leftover_heads = divmod(q_heads_per_rank, lnc_degree)
     for nc_idx in range(lnc_degree):
         copy_start = nc_idx * heads_per_nc_copy + min(nc_idx, leftover_heads)
         copy_end = copy_start + heads_per_nc_copy + (1 if nc_idx < leftover_heads else 0)
@@ -254,9 +255,7 @@ def attention_kv_parallel_segmented_cte(
             # Active must contain last_needed_block
             min_active_start = max(0, last_needed_block - num_active_blocks + 1)
             # Round UP to K-tile boundary so partial prior fills complete tiles
-            active_block_offset_int = (
-                (min_active_start + blocks_per_k_tile - 1) // blocks_per_k_tile
-            ) * blocks_per_k_tile
+            active_block_offset_int = (div_ceil(min_active_start, blocks_per_k_tile)) * blocks_per_k_tile
             # Ensure at least 1 full prior segment (required for reduce_one_batch path)
             active_block_offset_int = max(active_block_offset_int, num_blocks_per_seg)
             # Verify prior is fully visible: max global in prior < kvp_cp_offset_int
@@ -400,7 +399,7 @@ def _merge_partial_attention_outputs(
     lnc_degree: int,
     seq_len: int,
     head_dim: int,
-    out_dtype,
+    out_dtype: nl.DType,
     allocator: ModularAllocator,
     tp_out: bool = False,
 ) -> None:

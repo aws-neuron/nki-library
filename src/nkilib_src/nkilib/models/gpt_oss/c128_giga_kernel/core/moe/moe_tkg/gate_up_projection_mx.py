@@ -36,16 +36,14 @@ from ...utils.dma_names import dma_name
 # env-flag block that follows evaluates at module level, above those imports.
 from ...utils.kernel_helpers import mega_flag_default_on
 
-# ── PROTOTYPE: MoE gate/up weight prefetch (retry under the TRACER frontend) ──
+# ── PROTOTYPE: MoE gate/up weight prefetch ──
 # Overlap optimization for the GPT-OSS decode mega kernel: _decode_layer_body DMAs
 # this rank's fused gate_up MXFP4 weight into SBUF EARLY (before attention_block_tkg)
 # so the ~9 MB HBM->SBUF load overlaps attention instead of stalling the first MoE
 # gate matmul. The prefetch enqueues the SBUF buffer per (gate/up) index; the leaf
 # loader pops it FIFO (matches sequential per-layer prefetch-then-consume) instead of
-# alloc+DMA. NOTE: this exact module-global-FIFO pattern was REJECTED by the parser
-# frontend ("expected string" on the .append). Retrying now that the kernel runs
-# under the TRACER frontend (CompilerArgs.nki_compilation_mode=tracer), which
-# executes python more literally. Not thread-safe / prototype only.
+# alloc+DMA. The tracer executes these FIFO operations at trace time.
+# Not thread-safe / prototype only.
 _GATE_UP_PREFETCH_FIFO: dict = {0: [], 1: []}
 
 # Gate/up weight-load DMA-QoS priority override. The load is already STATIC (dge_mode=none).

@@ -36,7 +36,7 @@ Key Features:
     - Supports both MXFP4 and MXFP8 weight quantization
 """
 
-from typing import Any, Optional
+from typing import Any
 
 import nki
 import nki.isa as nisa
@@ -44,7 +44,8 @@ import nki.language as nl
 
 from ...utils.common_types import ActFnType, ExpertAffinityScaleMode
 from ...utils.kernel_assert import kernel_assert
-from ...utils.kernel_helpers import get_nl_act_fn_from_type, get_program_sharding_info
+from ...utils.kernel_helpers import div_ceil, get_nl_act_fn_from_type, get_program_sharding_info
+from ...utils.logging import get_logger
 from ...utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 from .bwmm_shard_on_I import OutputTensors
 from .moe_cte_mx_utils import (
@@ -70,11 +71,12 @@ from .moe_cte_mx_utils import (
 from .moe_cte_utils import (
     SkipMode,
     calculate_expert_affinities,
-    div_ceil,
     load_block_expert,
     load_token_indices,
     load_token_indices_dynamic_block,
 )
+
+logger = get_logger("bwmm_shard_on_I_mx")
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # MODULE CONSTANTS
@@ -98,21 +100,21 @@ def blockwise_mm_shard_intermediate_mx(
     down_proj_weight: nl.NkiTensor,
     token_position_to_id: nl.NkiTensor,
     block_to_expert: nl.NkiTensor,
-    gate_and_up_proj_bias: Optional[nl.NkiTensor] = None,
-    down_proj_bias: Optional[nl.NkiTensor] = None,
+    gate_and_up_proj_bias: nl.NkiTensor | None = None,
+    down_proj_bias: nl.NkiTensor | None = None,
     gate_up_proj_scale: nl.NkiTensor = None,
     down_proj_scale: nl.NkiTensor = None,
     block_size: int = None,
     activation_function: ActFnType = ActFnType.SiLU,
     skip_dma: SkipMode = SkipMode(),
-    compute_dtype=nl.bfloat16,
+    compute_dtype: nl.DType = nl.bfloat16,
     weight_dtype: Any = None,
     is_tensor_update_accumulating: bool = True,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.PRE_SCALE,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
     use_block128_scales: bool = False,
 ):
     """
@@ -157,6 +159,8 @@ def blockwise_mm_shard_intermediate_mx(
         activation_function (ActFnType): Activation function (default: SiLU).
         skip_dma (SkipMode): DMA skip configuration for debugging.
         compute_dtype: Compute data type (default: bfloat16).
+        weight_dtype: MXFP dtype (e.g. nl.float4_e2m1fn_x4 or nl.float8_e4m3fn_x4) that gate_up_proj_weight is
+            viewed as. If None, it is inferred from the weight tensor dtype (default: None).
         is_tensor_update_accumulating (bool): Accumulate for TopK > 1 (default: True).
         expert_affinities_scaling_mode (ExpertAffinityScaleMode): Affinity scaling mode.
         gate_clamp_upper_limit (float, optional): Upper clamp for gate projection.
@@ -420,23 +424,23 @@ def blockwise_mm_shard_intermediate_mx_hybrid(
     down_proj_weight: nl.NkiTensor,
     token_position_to_id: nl.NkiTensor,
     block_to_expert: nl.NkiTensor,
-    gate_and_up_proj_bias: Optional[nl.NkiTensor] = None,
-    down_proj_bias: Optional[nl.NkiTensor] = None,
+    gate_and_up_proj_bias: nl.NkiTensor | None = None,
+    down_proj_bias: nl.NkiTensor | None = None,
     gate_up_proj_scale: nl.NkiTensor = None,
     down_proj_scale: nl.NkiTensor = None,
     block_size: int = None,
-    num_static_block: Optional[int] = None,
+    num_static_block: int | None = None,
     # Meta parameters
     activation_function: ActFnType = ActFnType.SiLU,
     skip_dma: SkipMode = SkipMode(),
-    compute_dtype=nl.bfloat16,
+    compute_dtype: nl.DType = nl.bfloat16,
     weight_dtype: Any = None,
     is_tensor_update_accumulating: bool = True,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.POST_SCALE,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
     use_block128_scales: bool = False,
 ):
     """
@@ -483,6 +487,8 @@ def blockwise_mm_shard_intermediate_mx_hybrid(
         activation_function (ActFnType): Activation function (default: SiLU).
         skip_dma (SkipMode): DMA skip configuration.
         compute_dtype: Compute data type (default: bfloat16).
+        weight_dtype: MXFP dtype (e.g. nl.float4_e2m1fn_x4 or nl.float8_e4m3fn_x4) that gate_up_proj_weight is
+            viewed as. If None, it is inferred from the weight tensor dtype (default: None).
         is_tensor_update_accumulating (bool): Accumulate for TopK > 1 (default: True).
         expert_affinities_scaling_mode (ExpertAffinityScaleMode): Affinity scaling mode.
         gate_clamp_upper_limit (float, optional): Upper clamp for gate projection.
@@ -558,20 +564,21 @@ def blockwise_mm_shard_intermediate_mx_hybrid(
     if num_static_block is not None:
         NUM_STATIC_BLOCKS = num_static_block
         if num_static_block < T // B:
-            print("num_static_block is less than T//B, this may lead to performance degradation")
+            logger.warn("num_static_block is less than T//B, this may lead to performance degradation")
     else:
         NUM_STATIC_BLOCKS = (N - E) if (N - E) % num_shards == 0 else (N - E - 1)
 
     # Validate sharding requirements
     kernel_assert(
-        dims.num_shards == 2, "MXFP4/MXFP8 shard-on-I with dynamic control flow only works on TRN3 with 2 shards"
+        dims.num_shards == 2,
+        f"MXFP4/MXFP8 shard-on-I with dynamic control flow only works on TRN3 with 2 shards ({dims.num_shards=})",
     )
 
     # Convert weights to MXFP dtype (torch/xla passes weights as alternative dtypes)
     gate_up_proj_weight, target_dtype = convert_to_mxfp_dtype(gate_up_proj_weight, weight_dtype)
     down_proj_weight, _ = convert_to_mxfp_dtype(down_proj_weight, target_dtype)
 
-    print(f"_pmax: {_pmax}")
+    logger.debug(f"_pmax: {_pmax}")
     # Allocate reusable index vectors
     p_gup_idx_vector = nl.ndarray((_pmax, 1), dtype=nl.float32, buffer=nl.sbuf, name="p_idx_vector")
     nisa.memset(dst=p_gup_idx_vector, value=-1.0)
@@ -736,7 +743,7 @@ def blockwise_mm_shard_intermediate_mx_hybrid(
     # PHASE 2: DYNAMIC LOOP OVER POTENTIALLY PADDED BLOCKS
     # ═══════════════════════════════════════════════════════════════════════════════
 
-    # Switch to dynamic mode (uses nl.dynamic_range for data-dependent iteration)
+    # Switch to dynamic mode (uses nl.fori_loop for data-dependent iteration)
     configs.use_dynamic_while = True
 
     # Load conditions and compute total number of active blocks remaining
@@ -754,7 +761,7 @@ def blockwise_mm_shard_intermediate_mx_hybrid(
     nisa.memset(block_idx_sbuf, value=NUM_STATIC_BLOCKS)
 
     # Dynamic loop over remaining blocks
-    def _dynamic_block_body(_):
+    def _dynamic_block_body(_: nisa.VirtualRegister):
         next_block_idx_sbuf = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
         tmp_fp32 = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_scalar(
@@ -823,8 +830,8 @@ def check_kernel_compatibility_mx(dims: BWMMMXDimensionSizes, cfg: BWMMMXConfigs
 
 
 def compute_one_block_mx(
-    block_idx: int,
-    next_block_idx: int,
+    block_idx: nl.NkiTensor | int,
+    next_block_idx: nl.NkiTensor | int | None,
     buffers: SharedBuffers,
     dims: BWMMMXDimensionSizes,
     inps: InputTensors,
@@ -854,8 +861,8 @@ def compute_one_block_mx(
         10. Apply expert affinity scaling and accumulate to output
 
     Args:
-        block_idx (int): Current block index being processed.
-        next_block_idx (int): Next block index for prefetching (None if last block).
+        block_idx (nl.NkiTensor | int): Current block index being processed, an int for static blocks and an SBUF tensor for dynamic blocks.
+        next_block_idx (nl.NkiTensor | int | None): Next block index for prefetching (None if last block).
         buffers (SharedBuffers): Shared SBUF buffers for intermediate results.
         dims (BWMMMXDimensionSizes): Dimension configuration.
         inps (InputTensors): Input tensors (weights, hidden states, etc.).
@@ -887,7 +894,7 @@ def compute_one_block_mx(
     if is_dynamic:
         # For dynamic blocks, load hidden states fresh each iteration to avoid
         # cross-iteration SBUF dependency issues with the compiler's while-loop handling.
-        # FIXME: We should reenable pre-load once this ticket is resolved: NKI-1582
+        # FIXME: Re-enable pre-load once the compiler's while-loop handling is fixed.
         load_and_quantize_hidden_states(
             inps,
             block_idx,
@@ -1013,7 +1020,7 @@ def compute_one_block_mx(
     if next_block_idx is not None and not is_dynamic:
         """
         LOAD, TRANSPOSE HIDDEN STATES (static loops only)
-        FIXME: We should re-enable pre-load for dynamic loops as well once this ticket is resolved: NKI-1582
+        FIXME: Re-enable pre-load for dynamic loops as well once the compiler's while-loop handling is fixed.
         """
         if USE_DMA_TRANSPOSE:
             load_hidden_states_mx(
@@ -1575,7 +1582,14 @@ def load_down_proj_weights_shard_on_intermediate_mx(
     return down_scale_sb, down_bias_sb
 
 
-def accumulation_after_down_proj(block_new_lst, block_old, expert_affinity, dims, cfg, shard_id):
+def accumulation_after_down_proj(
+    block_new_lst: nl.NkiTensor,
+    block_old: list[nl.NkiTensor] | None,
+    expert_affinity: list[nl.NkiTensor] | None,
+    dims: BWMMMXDimensionSizes,
+    cfg: BWMMMXConfigs,
+    shard_id: int,
+):
     N_B_TILES_OFFSET = dims.n_B128_tiles_sharded * shard_id
     block_new_lnc_recv_sbuf_lst = []
     for b_tile_idx in range(dims.n_B128_tiles_sharded):
@@ -1629,7 +1643,13 @@ def accumulation_after_down_proj(block_new_lst, block_old, expert_affinity, dims
 
 
 def load_old_block(
-    output, token_indices, NUM_TILES, dtype, skip_dma: SkipMode = SkipMode(), shard_id=None, token_indices_offset=0
+    output: nl.NkiTensor,
+    token_indices: nl.NkiTensor,
+    NUM_TILES: int,
+    dtype: nl.DType,
+    skip_dma: SkipMode = SkipMode(),
+    shard_id: int | None = None,
+    token_indices_offset: int = 0,
 ):
     """Loads the partially computed output hidden states for the current block's token indices.
 
@@ -1703,13 +1723,13 @@ def load_old_block(
 
 
 def store_block_output_shard_over_block_size(
-    output,
-    block_new,
-    token_indices,
+    output: nl.NkiTensor,
+    block_new: list[nl.NkiTensor],
+    token_indices: nl.NkiTensor,
     dims: BWMMMXDimensionSizes,
-    shard_id,
+    shard_id: int,
     skip_dma: SkipMode = SkipMode(),
-    token_indices_offset=0,
+    token_indices_offset: int = 0,
 ):
     """
     Store the computed block output in the output tensor.
@@ -1771,7 +1791,7 @@ def gate_up_projection_mx_tp_shard_I(
     hidden_scale_sb: nl.NkiTensor,
     weight_qtz: nl.NkiTensor,
     weight_scale: nl.NkiTensor,
-    bias_sb: Optional[nl.NkiTensor],
+    bias_sb: nl.NkiTensor | None,
     cfg: ProjConfig,
 ) -> nl.NkiTensor:
     """
@@ -2110,7 +2130,10 @@ def _down_proj_prep_inter_and_weights(
         if p_I != _pmax:
             nisa.memset(dst=weight_qtz[:, cfg.n_total_I512_tile_lnc_sharded - 1, :], value=0.0)
 
-        kernel_assert(weight.shape == (p_I, cfg.n_total_I512_tile_lnc_sharded, H), "Incorrect weight shape")
+        kernel_assert(
+            weight.shape == (p_I, cfg.n_total_I512_tile_lnc_sharded, H),
+            f"Incorrect weight shape ({weight.shape=}, {p_I=}, {cfg.n_total_I512_tile_lnc_sharded=}, {H=})",
+        )
         nisa.dma_copy(src=weight[:, :, 0:H], dst=weight_qtz[:p_I, :, :], dge_mode=nisa.dge_mode.hwdge)
 
     # Check if weight scale is already in SBUF or needs to be loaded from HBM
@@ -2132,7 +2155,8 @@ def _down_proj_prep_inter_and_weights(
         n_quadrants_needed = _pmax // SBUF_QUADRANT_SIZE
         for quad_idx in range(n_quadrants_needed):
             kernel_assert(
-                weight_scale.shape == (p_I // _q_height, cfg.n_total_I512_tile_lnc_sharded, H), "Incorrect weight shape"
+                weight_scale.shape == (p_I // _q_height, cfg.n_total_I512_tile_lnc_sharded, H),
+                f"Incorrect weight shape ({weight_scale.shape=}, {p_I=}, {cfg.n_total_I512_tile_lnc_sharded=}, {H=})",
             )
             # Scalar DGE needs AP to access either exactly 1 partitions or multiple of 16 partitions
             for partition_idx in range(4):
@@ -2152,7 +2176,7 @@ def _down_proj_prep_inter_and_weights(
     return inter_qtz, inter_qtz_scale, weight_qtz, weight_qtz_scale
 
 
-def output_initialization(output, shard_id=None):
+def output_initialization(output: nl.NkiTensor, shard_id: int | None = None):
     """
     Zero initialize buffer at `output`. Required for accumulation (top K > 1).
 

@@ -43,15 +43,21 @@ Usage:
 """
 
 from enum import Enum
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any
 
 import nki.isa as nisa
 import nki.language as nl
 
+from ...._deprecation import deprecated
 from ...utils.allocator import SbufManager
 from ...utils.common_types import ActFnType, ExpertAffinityScaleMode
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import _sbm_alloc, reduce
+from ...utils.kernel_helpers import div_ceil as _div_ceil
+from ...utils.stream_shuffle_broadcast import stream_shuffle_broadcast as _stream_shuffle_broadcast
+
+if TYPE_CHECKING:
+    from .moe_cte_mx_utils import BWMMMXDimensionSizes
 
 TILE_SIZE = 128
 PSUM_SIZE = 512
@@ -260,31 +266,32 @@ class Configs(nl.NKIObject):
     activation_function: ActFnType
     is_quant: bool
     fuse_gate_and_up_load: bool
-    gate_clamp_upper_limit: Optional[float]
-    gate_clamp_lower_limit: Optional[float]
-    up_clamp_upper_limit: Optional[float]
-    up_clamp_lower_limit: Optional[float]
+    gate_clamp_upper_limit: float | None
+    gate_clamp_lower_limit: float | None
+    up_clamp_upper_limit: float | None
+    up_clamp_lower_limit: float | None
     checkpoint_activation: bool = False
     expert_affinity_multiply_on_I: bool = False
     skip_gate_proj: bool = False
     # Accumulator/checkpoint precision; None = io_dtype (default). Set fp32 to reduce bf16 error.
     accumulation_dtype: Any = None
-    # Flat quant fields. Kept flat (not on a nested QuantConfig) because the NKI
-    # parser frontend cannot read attributes off a nested NKIObject inside a kernel.
+    # Flat quant configuration fields.
     quant_activation_mode: ActivationQuantMode = ActivationQuantMode.NONE
     quant_is_per_tensor: bool = False
     is_block_quant: bool = False
 
 
-def div_ceil(n, d):
-    return (n + d - 1) // d
+@deprecated(since="2.34", use_instead="nkilib.core.utils.kernel_helpers.div_ceil")
+def div_ceil(n: int, d: int):
+    return _div_ceil(n, d)
 
 
-def compatible_dtype(compute_type):
+def compatible_dtype(compute_type: str):
     return compute_type if nisa.get_nc_version() >= nisa.nc_version.gen3 else nl.float32
 
 
-def stream_shuffle_broadcast(src, dst):
+@deprecated(since="2.34", use_instead="nkilib.core.utils.stream_shuffle_broadcast.stream_shuffle_broadcast")
+def stream_shuffle_broadcast(src: nl.NkiTensor, dst: nl.NkiTensor):
     """
     Broadcasts the first partition of src onto the partition dim of dst.
 
@@ -306,21 +313,16 @@ def stream_shuffle_broadcast(src, dst):
             cur_npar = min(32, dst_npar - bank_idx * 32)
             nc_stream_shuffle(src[0:1, 0:dst_free], dst[bank_idx*32:bank_idx*32+cur_npar, 0:dst_free], shuffle_mask)
     """
-    dst_npar = dst.shape[0]
-    dst_free = dst.shape[1]
-
-    shuffle_mask = [0] * 32
-    for bank_idx in range((dst_npar + 31) // 32):
-        cur_npar = min(32, dst_npar - bank_idx * 32)
-
-        nisa.nc_stream_shuffle(
-            src=src[0:1, 0:dst_free],
-            dst=dst[bank_idx * 32 : bank_idx * 32 + cur_npar, 0:dst_free],
-            shuffle_mask=shuffle_mask,
-        )
+    # The utility requires src and dst to have the same width, so pass only the first dst.shape[1] columns of src.
+    _stream_shuffle_broadcast(src=src[0:1, 0 : dst.shape[1]], dst=dst)
 
 
-def load_block_expert(block_to_expert, block_idx, sbm: Optional[SbufManager] = None, name="block_expert"):
+def load_block_expert(
+    block_to_expert: nl.NkiTensor,
+    block_idx: nl.NkiTensor | int,
+    sbm: SbufManager | None = None,
+    name: str = "block_expert",
+):
     """
     Load expert ID assigned to the current block.
 
@@ -364,7 +366,9 @@ def load_block_expert(block_to_expert, block_idx, sbm: Optional[SbufManager] = N
     return block_expert
 
 
-def load_token_indices(token_position_to_id, block_idx, B, NUM_TILES, sbm=None):
+def load_token_indices(
+    token_position_to_id: nl.NkiTensor, block_idx: int, B: int, NUM_TILES: int, sbm: SbufManager | None = None
+):
     """
     Load and transpose token indices for the current block.
 
@@ -417,7 +421,12 @@ def load_token_indices(token_position_to_id, block_idx, B, NUM_TILES, sbm=None):
 
 
 def load_token_indices_dynamic_block(
-    token_position_to_id, block_idx, B, NUM_TILES, skip_dma: SkipMode = SkipMode(False, False), sbm=None
+    token_position_to_id: nl.NkiTensor,
+    block_idx: nl.NkiTensor,
+    B: int,
+    NUM_TILES: int,
+    skip_dma: SkipMode = SkipMode(False, False),
+    sbm: SbufManager | None = None,
 ):
     """
     Load token indices for dynamic block with runtime block index.
@@ -461,7 +470,7 @@ def load_token_indices_dynamic_block(
         align=SBUF_QUADRANT_SIZE,
     )  # (128, n_B128_tiles)
     total_size = reduce(op='mul', input=token_position_to_id.shape, initial_value=1)  # Blocks * Block_Size
-    kernel_assert(total_size % B == 0, "token_position_to_id shape must be divisible by B")
+    kernel_assert(total_size % B == 0, f"token_position_to_id shape must be divisible by B ({total_size=}, {B=})")
     reshaped_token_position_to_id = token_position_to_id.reshape((total_size // B, B))  # (Blocks, Block_Size)
 
     if skip_dma.skip_token:
@@ -489,16 +498,16 @@ def load_token_indices_dynamic_block(
 
 
 def compute_intermediate_states(
-    gate_and_up_proj_states,
-    B,
-    I_TP,
-    dtype,
-    activation_function=ActFnType.SiLU,
-    expert_affinity_T_broadcasted=None,
-    gup_scale=None,
-    expert_affinity_multiply_on_I=False,
-    sbm: Optional[SbufManager] = None,
-    intermediate_states_lst: Optional[list] = None,
+    gate_and_up_proj_states: list[list[list[nl.NkiTensor]]],
+    B: int,
+    I_TP: int,
+    dtype: nl.DType,
+    activation_function: ActFnType = ActFnType.SiLU,
+    expert_affinity_T_broadcasted: nl.NkiTensor | None = None,
+    gup_scale: list[list[nl.NkiTensor | None]] | None = None,
+    expert_affinity_multiply_on_I: bool = False,
+    sbm: SbufManager | None = None,
+    intermediate_states_lst: list | None = None,
     skip_gate_proj: bool = False,
 ):
     """
@@ -561,8 +570,8 @@ def compute_intermediate_states(
             gup_scale=None,
         )
     """
-    N_PSUM_TILE = div_ceil(B, PSUM_SIZE)
-    GUP_N_TILES = div_ceil(I_TP, TILE_SIZE)
+    N_PSUM_TILE = _div_ceil(B, PSUM_SIZE)
+    GUP_N_TILES = _div_ceil(I_TP, TILE_SIZE)
 
     if intermediate_states_lst is None:
         intermediate_states_lst = []
@@ -709,16 +718,16 @@ def compute_intermediate_states(
 
 
 def calculate_expert_affinities(
-    expert_affinities_masked,
-    token_indices,
-    block_expert,
-    E,
-    NUM_TILES,
-    dtype,
+    expert_affinities_masked: nl.NkiTensor,
+    token_indices: nl.NkiTensor,
+    block_expert: nl.NkiTensor,
+    E: int,
+    NUM_TILES: int,
+    dtype: nl.DType,
     skip_dma: SkipMode = SkipMode(False, False),
-    token_indices_offset=0,
-    sbm: Optional[SbufManager] = None,
-    cast_to_f32=False,
+    token_indices_offset: int = 0,
+    sbm: SbufManager | None = None,
+    cast_to_f32: bool = False,
 ):
     """
     Calculate expert affinities for the current block.
@@ -762,7 +771,7 @@ def calculate_expert_affinities(
     v_expert = _sbm_alloc(
         sbm, (TILE_SIZE, 1), dtype=nl.int32, name="aff_v_expert" if sbm else None, align=SBUF_QUADRANT_SIZE
     )
-    stream_shuffle_broadcast(block_expert, v_expert)
+    _stream_shuffle_broadcast(block_expert, v_expert)
     expert_affinity_f32_lst = []
 
     # Vectorized address computation for all tiles at once
@@ -827,6 +836,7 @@ def reduce_outputs(
     reduce_tile_size: int,
     offset: int,
     dim_hidden: int,
+    output_core1: nl.NkiTensor | None = None,
 ):
     """
     Synchronize across axis=0 in output by performing reduce and store.
@@ -844,6 +854,8 @@ def reduce_outputs(
         reduce_tile_size (int): Size of each tile along the partition dimension.
         offset (int): Starting tile offset for read/write operations.
         dim_hidden (int): Hidden dimension size (H).
+        output_core1 (nl.NkiTensor, optional): [T, H] accumulator of core 1. When set, output is
+            core 0's [T, H] accumulator and output += output_core1 replaces output[0] += output[1].
 
     Returns:
         None: Modifies output tensor in-place.
@@ -860,21 +872,23 @@ def reduce_outputs(
             output[0, start_idx:start_idx+reduce_tile_size, :] = output[0, start_idx:start_idx+reduce_tile_size, :] + output[1, start_idx:start_idx+reduce_tile_size, :]
             output[1, start_idx:start_idx+reduce_tile_size, :] = zeros
     """
-    T = output.shape[1]
+    T = output.shape[1] if output_core1 == None else output.shape[0]
+    # The second operand: shard 1 of [2, T, H] starts T*H elements in; output_core1 starts at 0.
+    src1, src1_base = (output, T * dim_hidden) if output_core1 == None else (output_core1, 0)
 
     for tile_idx in range(num_tiles):
         start_idx = (tile_idx + offset) * reduce_tile_size
         # Handle non multiple of 128 T
         rows = min(reduce_tile_size, T - start_idx)
 
-        # Reduce output[0] + output[1] and store directly to output[0]
+        # Reduce output[0] + output[1] (or output + output_core1) and store directly to the first
         nisa.dma_compute(
             dst=output.ap(pattern=[[dim_hidden, rows], [1, dim_hidden]], offset=start_idx * dim_hidden),
             srcs=[
                 output.ap(pattern=[[dim_hidden, rows], [1, dim_hidden]], offset=start_idx * dim_hidden),
-                output.ap(
+                src1.ap(
                     pattern=[[dim_hidden, rows], [1, dim_hidden]],
-                    offset=T * dim_hidden + start_idx * dim_hidden,
+                    offset=src1_base + start_idx * dim_hidden,
                 ),
             ],
             scales=[1.0, 1.0],
@@ -882,7 +896,12 @@ def reduce_outputs(
         )
 
 
-def output_initialization(output, dims, sbm=None, zeros=None):
+def output_initialization(
+    output: nl.NkiTensor,
+    dims: "BWMMMXDimensionSizes",
+    sbm: SbufManager | None = None,
+    zeros: nl.NkiTensor | None = None,
+):
     """
     Zero initialize output buffer for accumulation mode.
 
@@ -904,7 +923,7 @@ def output_initialization(output, dims, sbm=None, zeros=None):
             zeros = _sbm_alloc(sbm, (TILE_SIZE, H), dtype=nl.bfloat16, name=f"init_zeros", align=SBUF_QUADRANT_SIZE)
             nisa.memset(zeros, value=0.0)
 
-    for tile_idx in nl.affine_range(div_ceil(T, TILE_SIZE)):
+    for tile_idx in nl.affine_range(_div_ceil(T, TILE_SIZE)):
         if sbm != None:
             sbm.open_scope()
         num_p = min(TILE_SIZE, T - tile_idx * TILE_SIZE)

@@ -15,10 +15,11 @@
 
 import nki.isa as nisa
 
+from .dma_names import inst_name
 from .kernel_assert import kernel_assert
 
 
-def stream_shuffle_broadcast(src, dst):
+def stream_shuffle_broadcast(src, dst, name_tag: str | None = None):
     """
     Broadcasts the first partition of src onto the partition dim of dst.
 
@@ -27,6 +28,8 @@ def stream_shuffle_broadcast(src, dst):
 
     :param src: 2D input tensor
     :param dst: 2D output tensor
+    :param name_tag: Naming-only prefix for stable instruction names. When None (default),
+        emitted ops stay positional/inert; a non-None tag yields per-call-site-unique names.
     """
     dst_npar = dst.shape[0]
     kernel_assert(len(src.shape) == 2 and len(dst.shape) == 2, "src and dst must be 2D tensors")
@@ -39,4 +42,5 @@ def stream_shuffle_broadcast(src, dst):
             src=src[0:1, :],
             dst=dst[i * 32 : i * 32 + cur_npar, 0 : dst.shape[1]],
             shuffle_mask=shuffle_mask,
+            name=inst_name(f"{name_tag}_ssb_shuffle_{i}") if name_tag is not None else None,
         )

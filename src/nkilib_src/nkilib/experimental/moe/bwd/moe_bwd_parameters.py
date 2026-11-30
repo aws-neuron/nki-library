@@ -211,6 +211,7 @@ class GateUpOutputGradBlocking(nl.NKIObject):
         affinity_option=None,
         is_tensor_update_accumulating=True,
         grad_accum_dtype=None,
+        affinity_grad_dtype=None,
     ):
         """
         Estimate peak SBUF bytes for _compute_gate_up_projection_output_grad.
@@ -234,6 +235,7 @@ class GateUpOutputGradBlocking(nl.NKIObject):
         # fp32-capable tiles (silu_dx_gate, silu_gate_grad, gate_silu_activation,
         # partial_block_gate_up_mult_grad, sendrecv_recv_buf) follow grad_accum_dtype.
         grad_elem = sizeinbytes(grad_accum_dtype) if grad_accum_dtype is not None else elem
+        affinity_grad_elem = sizeinbytes(affinity_grad_dtype) if affinity_grad_dtype is not None else elem
 
         is_shard_on_h = shard_option == ShardOption.SHARD_ON_HIDDEN if shard_option is not None else False
 
@@ -275,7 +277,7 @@ class GateUpOutputGradBlocking(nl.NKIObject):
             affinity_i_bytes = (
                 self.buffer_degree * H_BLOCK_SIZE * elem  # grad_load_temp (P, H_BLOCK)
                 + NUM_B_TILES_TOTAL * 4  # recv_buf (P, 1) fp32
-                + NUM_B_TILES_TOTAL * elem  # ea_grad_reduced (P, 1)
+                + NUM_B_TILES_TOTAL * affinity_grad_elem  # ea_grad_reduced (P, 1)
                 + NUM_B_TILES_TOTAL * 4  # ea_grad_accum (P, 1) fp32
                 + I_TP_BLOCK_SIZE * 4  # ea_product_temp (P, I_TP_BLOCK) fp32
                 + 1 * 4  # ea_reduce_temp (P, 1) fp32
@@ -383,11 +385,12 @@ class DownWeightGradBlocking(nl.NKIObject):
         NUM_I_TP_TILES = div_ceil(I_TP_BLOCK_SIZE, I_TP_TILE_SIZE)
         NUM_B_TILES = div_ceil(B_BLOCK_SIZE, B_TILE_SIZE)
 
-        # Persistent: buffer_degree × (result_tiles + existing_weight_grad)
+        # Persistent: buffer_degree × result_tiles, plus one int32 expert_rows column for the dma_compute scatter
         # Shape: (I_TP_TILE_SIZE, NUM_I_TP_TILES, H_BLOCK_SIZE) → free = NUM_I_TP_TILES * H_BLOCK_SIZE
-        # Both accumulators follow the grad-output dtype (fp32 when caller preallocates fp32 grad HBM).
+        # The accumulator follows the grad-output dtype (fp32 when caller preallocates fp32 grad HBM).
         grad_elem = sizeinbytes(grad_accum_dtype) if grad_accum_dtype is not None else elem
-        persistent_bytes = 2 * self.get_buffer_degree(grad_accum_dtype) * NUM_I_TP_TILES * H_BLOCK_SIZE * grad_elem
+        accum_bytes = self.get_buffer_degree(grad_accum_dtype) * NUM_I_TP_TILES * H_BLOCK_SIZE * grad_elem
+        persistent_bytes = accum_bytes + sizeinbytes(nl.int32)
 
         # Inner section: lhs_tiles (B_TILE, NUM_B_TILES, I_TP_BLOCK) + rhs_tiles (B_TILE, NUM_B_TILES, H_BLOCK)
         inner_section_bytes = NUM_B_TILES * (I_TP_BLOCK_SIZE + H_BLOCK_SIZE) * elem
@@ -457,7 +460,7 @@ class HiddenGradBlocking(nl.NKIObject):
             dtype: Compute data type.
             shard_option: Unused, kept for uniform interface.
             affinity_option: Unused, kept for uniform interface.
-            is_tensor_update_accumulating (bool): Whether accumulation buffers are allocated.
+            is_tensor_update_accumulating (bool): Whether the scatter_ids copy may be allocated.
 
         Returns:
             int: Estimated peak SBUF bytes.
@@ -482,15 +485,16 @@ class HiddenGradBlocking(nl.NKIObject):
         NUM_I_TP_TILES = div_ceil(I_TP_BLOCK_SIZE, I_TP_TILE_SIZE)
         NUM_H_INNER_TILES = div_ceil(H_TILE_SIZE, TILE_SIZE)
 
-        # Persistent: buffer_degree × (rhs_temp + result_tiles + optional existing_hidden_grad)
+        # Persistent: buffer_degree × (rhs_temp + result_tiles)
         # rhs_temp: (TILE_SIZE, NUM_H_INNER_TILES, I_TP_BLOCK_SIZE) → free = NUM_H_INNER_TILES * I_TP_BLOCK_SIZE
         # result_tiles: (B_TILE, NUM_B_TILES, H_BLOCK_SIZE) → free = NUM_B_TILES * H_BLOCK_SIZE
-        # rhs_temp stays compute_dtype; the result/existing accumulators follow the grad-output dtype.
+        # rhs_temp stays compute_dtype; the result accumulator follows the grad-output dtype.
         grad_elem = sizeinbytes(grad_accum_dtype) if grad_accum_dtype is not None else elem
-        result_count = 2 if is_tensor_update_accumulating else 1
-        persistent_bytes = _bd * (
-            NUM_H_INNER_TILES * I_TP_BLOCK_SIZE * elem + result_count * NUM_B_TILES * H_BLOCK_SIZE * grad_elem
-        )
+        persistent_bytes = _bd * (NUM_H_INNER_TILES * I_TP_BLOCK_SIZE * elem + NUM_B_TILES * H_BLOCK_SIZE * grad_elem)
+        if is_tensor_update_accumulating:
+            # scatter_ids: (TILE_SIZE, ceil(B / TILE_SIZE)) int32 copy of the token ids with the padding row
+            # remapped out of bounds. Allocated only when skip_token is False, which is not known here.
+            persistent_bytes += div_ceil(B, TILE_SIZE) * sizeinbytes(nl.int32)
 
         # Inner section: lhs_tiles (I_TP_TILE, NUM_I_TP_TILES, B_BLOCK) + rhs_tiles (I_TP_TILE, NUM_I_TP_TILES, H_BLOCK)
         inner_section_bytes = NUM_I_TP_TILES * (B_BLOCK_SIZE + H_BLOCK_SIZE) * elem
@@ -570,11 +574,12 @@ class GateUpWeightGradBlocking(nl.NKIObject):
         NUM_H_TILES = div_ceil(H_BLOCK_SIZE, H_TILE_SIZE)
         NUM_B_TILES = div_ceil(B_BLOCK_SIZE, B_TILE_SIZE)
 
-        # Persistent: buffer_degree × (weight_grad_accum + existing_weight_grad)
+        # Persistent: buffer_degree × weight_grad_accum, plus one int32 expert_rows column for the dma_compute scatter
         # Shape: (H_TILE, NUM_H_TILES, I_TP_BLOCK_SIZE) → free = NUM_H_TILES * I_TP_BLOCK_SIZE
-        # Both accumulators follow the grad-output dtype (fp32 when caller preallocates fp32 grad HBM).
+        # The accumulator follows the grad-output dtype (fp32 when caller preallocates fp32 grad HBM).
         grad_elem = sizeinbytes(grad_accum_dtype) if grad_accum_dtype is not None else elem
-        persistent_bytes = 2 * self.get_buffer_degree(grad_accum_dtype) * NUM_H_TILES * I_TP_BLOCK_SIZE * grad_elem
+        accum_bytes = self.get_buffer_degree(grad_accum_dtype) * NUM_H_TILES * I_TP_BLOCK_SIZE * grad_elem
+        persistent_bytes = accum_bytes + sizeinbytes(nl.int32)
 
         # Inner section: gate_up_proj_output_grad (B_TILE, NUM_B_TILES, I_TP_BLOCK) + block_hidden_states (B_TILE, NUM_B_TILES, H_BLOCK)
         inner_section_bytes = NUM_B_TILES * (I_TP_BLOCK_SIZE + H_BLOCK_SIZE) * elem

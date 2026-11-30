@@ -6,18 +6,28 @@ feeds them.
 
 | Entry point | File | What it is |
 |---|---|---|
-| `gdn_cte` | `gdn_cte.py` | Prefill. Dispatches to one of two intra-chunk inverse algorithms; **the family's only prefill entry point**. |
+| `gdn_cte` | `gdn_cte.py` | Prefill forward. Dispatches to one of two intra-chunk inverse algorithms; **the family's only prefill forward entry point**. |
+| `gdn_cte_bwd` | `gdn_cte_bwd.py` | Prefill backward: reverse-mode VJP of the schur forward, returning dQ/dK/dV/dg_log/dbeta/dS0. Schur only — there is no neumann backward. |
 | `gdn_tkg` | `gdn_tkg.py` | Single-token decode recurrence. |
 | `gdn_block_tkg` | `gdn_block_tkg.py` | Fused decode megakernel (in_proj + conv1d + GQA + recurrence). |
 | `gdn_conv1d_prefill` / `gdn_conv1d_decode` | `gdn_conv1d.py` | Short depthwise causal conv1d on the GDN input projection. |
 
-Prefill is ONE kernel with two candidate algorithms, selected by `algorithm=`:
+The prefill FORWARD is ONE kernel with two candidate algorithms, selected by `algorithm=`:
 `gdn_cte_schur.py` (default) and `gdn_cte_neumann.py`. Those two modules are *not* entry
 points -- they hold plain traced functions that `gdn_cte` inlines, they are not
 `@nki.jit`-decorated, and they are not exported from the package, so the family presents a
 single interface with a single CPU reference,
 `gdn_cte_torch.py::gdn_cte_torch_ref`. Both share `gdn_cte_utils.py` (constants,
 host-built mask pack, tile helpers).
+
+The prefill BACKWARD, `gdn_cte_bwd.py`, is a separate `@nki.jit` entry point covering the
+schur forward only. Its reference is `gdn_cte_bwd_torch.py`, which holds both an autograd
+oracle (the ground truth) and a hand-derived chunked form, cross-checked against each other.
+Note its own limit on sequence length: the backward stashes each chunk's incoming recurrent
+state in SBUF, which is linear in S, so `MAX_STATE_STASH_BYTES_PER_PARTITION` caps S at 49152
+when `Dv = 128` (proportionally more at smaller `Dv`) — the forward has no such bound. The cap
+sits just under the measured trn2 wall, where the stash alone fills SBUF at S = 53248; raising
+it further means moving the stash to HBM.
 
 ## Prefill: two algorithms, one function
 

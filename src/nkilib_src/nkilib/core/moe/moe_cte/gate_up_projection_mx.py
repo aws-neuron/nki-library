@@ -17,12 +17,11 @@
 Gate/Up projection sub-kernels for MoE (no LNC sharding on H).
 """
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
 from ...quantization.fp8_quantize import pre_combine_dequant_scales
+from ...utils.allocator import SbufManager
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import (
     PSUM_BANK_SIZE,
@@ -30,6 +29,7 @@ from ...utils.kernel_helpers import (
     _sbm_alloc,
     div_ceil,
 )
+from .moe_cte_utils import SkipMode
 from .projection_mx_constants import (
     SBUF_QUADRANT_SIZE,
     ProjConfig,
@@ -53,7 +53,7 @@ _PACKED_TILES_PER_BUFFER = 4
 def _bulk_load_weight_from_hbm(
     weight_qtz: nl.NkiTensor,
     cfg: ProjConfig,
-    sbm,
+    sbm: SbufManager | None,
     name_prefix: str,
 ) -> nl.NkiTensor:
     """Load full H-sharded weight tile from HBM into a freshly-allocated SBUF buffer."""
@@ -141,8 +141,8 @@ def _matmul_one_H512_tile(
                 stationary_scale_view = weight_scale_tv.slice(1, 0, cur_I128_tile_sz)
                 moving_scale_view = hidden_scale_sb.slice(1, 0, cur_BxS_tile_sz)
             else:
-                _packed_buf_idx = i_H512_tile // _PACKED_TILES_PER_BUFFER
-                _slot_part_off = (i_H512_tile % _PACKED_TILES_PER_BUFFER) * _q_width
+                _packed_buf_idx, _slot_idx = divmod(i_H512_tile, _PACKED_TILES_PER_BUFFER)
+                _slot_part_off = _slot_idx * _q_width
                 if is_packed_scale:
                     stationary_scale_view = weight_scale_tv[
                         _slot_part_off:,
@@ -246,12 +246,12 @@ def _copy_psum_to_out_sb(
 def _psum_dequant_to_out_sb(
     out_sb: nl.NkiTensor,
     out_psum_lst: list,
-    bias_2d,
+    bias_2d: nl.NkiTensor | None,
     cfg: ProjConfig,
     cur_BxS_tile_offset: int,
     cur_BxS_tile_sz: int,
-    combined,
-    activation_op,
+    combined: nl.NkiTensor,
+    activation_op: nl.Op | None,
 ):
     """STATIC_MX fused: out_sb = activation_op(psum * combined + bias) — single write.
 
@@ -296,9 +296,9 @@ def _post_matmul_dequant(
     out_sb: nl.NkiTensor,
     bias_sb: nl.NkiTensor,
     cfg: ProjConfig,
-    w_dequant_scale,
-    input_dequant_scale,
-    activation_op=None,
+    w_dequant_scale: nl.NkiTensor,
+    input_dequant_scale: nl.NkiTensor | None,
+    activation_op: nl.Op | None = None,
 ):
     """
     Apply STATIC_MX / ROW_MX post-matmul dequant + bias.
@@ -387,17 +387,17 @@ def gate_up_projection_mx_tp(
     weight_scale: nl.NkiTensor,
     bias_sb: nl.NkiTensor,
     cfg: ProjConfig,
-    w_dequant_scale: Optional[nl.NkiTensor] = None,
-    input_dequant_scale: Optional[nl.NkiTensor] = None,
-    sbm=None,
+    w_dequant_scale: nl.NkiTensor | None = None,
+    input_dequant_scale: nl.NkiTensor | None = None,
+    sbm: SbufManager | None = None,
     psum_bank_offset: int = 0,
-    name_prefix: Optional[str] = None,
-    out_sb: Optional[nl.NkiTensor] = None,
-    dst_weight_sb: Optional[nl.NkiTensor] = None,
-    skip_dma=None,
+    name_prefix: str | None = None,
+    out_sb: nl.NkiTensor | None = None,
+    dst_weight_sb: nl.NkiTensor | None = None,
+    skip_dma: SkipMode | None = None,
     is_packed_scale: bool = False,
     is_packed_moving_scale: bool = False,
-    activation_op=None,
+    activation_op: nl.Op | None = None,
     is_static_quant: bool = False,
 ) -> nl.NkiTensor:
     """

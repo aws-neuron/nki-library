@@ -23,8 +23,6 @@ See `ModularAllocator.alloc_sbuf_tensor` for examples.
 
 """
 
-from typing import List, Tuple, Union
-
 import nki.language as nl
 
 from .allocator import align_to as align_to_fn
@@ -90,13 +88,13 @@ class ModularAllocator(nl.NKIObject):
 
     def alloc_sbuf_tensor(
         self,
-        shape: Tuple[int, ...],
+        shape: tuple[int, ...],
         dtype,
-        block_dim: List[int] = None,
-        num_free_tiles: List[int] = None,
+        block_dim: list[int] = None,
+        num_free_tiles: list[int] = None,
         base_partition: int = 0,
         align_to: int = None,
-    ) -> Union[List, object]:
+    ) -> list | object:
         """
         Allocate SBUF tensors with modular address pattern for circular buffering.
 
@@ -227,11 +225,11 @@ class ModularAllocator(nl.NKIObject):
 
 
 def _allocate_recursive(
-    indices: List[int],
+    indices: list[int],
     depth: int,
-    block_dim: List[int],
-    num_free_tiles: List[int],
-    shape: Tuple[int, ...],
+    block_dim: list[int],
+    num_free_tiles: list[int],
+    shape: tuple[int, ...],
     dtype,
     base_partition: int,
     sca: int,

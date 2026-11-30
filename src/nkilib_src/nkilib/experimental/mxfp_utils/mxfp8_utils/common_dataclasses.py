@@ -36,7 +36,7 @@ class SwizzleMode(Enum):
     PE = "pe"
 
 
-def fold_fast_dma(swizzle_mode: "SwizzleMode", fast_dma: bool) -> "SwizzleMode":
+def _fold_fast_dma(swizzle_mode: "SwizzleMode", fast_dma: bool) -> "SwizzleMode":
     """Fold a legacy (swizzle_mode, fast_dma) pair into a single SwizzleMode.
 
     The fast DGT path is a DGT sub-variant, so it only applies when the base mode
@@ -152,12 +152,37 @@ import nki.language as nl
 from ....core.utils.kernel_assert import kernel_assert
 from ....core.utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 from ...moe.bwd.moe_bwd_parameters import SkipMode
-from .common_utils import get_active_sbm
+from ._common_utils import get_active_sbm
 
-P_MAX = 128  # Hardware partition dimension size
-TRANSPOSE_CHUNK_SIZE = 32  # Element count per nc_transpose chunk
-NUM_TRANSPOSE_CHUNKS = 4  # Number of chunks in one partition (P_MAX // TRANSPOSE_CHUNK_SIZE)
-from .quantize_mxfp8_utils import INTERLEAVE_FACTOR, L_TILE_K, are_scales_packed
+_P_MAX = 128  # Hardware partition dimension size
+_TRANSPOSE_CHUNK_SIZE = 32  # Element count per nc_transpose chunk
+_NUM_TRANSPOSE_CHUNKS = 4  # Number of chunks in one partition (_P_MAX // _TRANSPOSE_CHUNK_SIZE)
+from ._dense_scales import assert_dense_scale_shape
+from ._prequant_logical_layout import _logical_layout_of
+from ._quantize_mxfp8_utils import INTERLEAVE_FACTOR, L_TILE_K
+
+
+def _validate_feature_ratio(ratio: Optional[float], name: str) -> None:
+    kernel_assert(
+        ratio is None or 0.0 <= ratio <= 1.0,
+        f"{name} must be None or a finite value in [0, 1], got {ratio}",
+    )
+
+
+@dataclass
+class _RatioSchedule(nl.NKIObject):
+    """Distribute a feature over eligible operations without resetting at block boundaries."""
+
+    ratio: float
+    index: int = 0
+
+    def __post_init__(self):
+        _validate_feature_ratio(self.ratio, "feature ratio")
+
+    def select(self) -> bool:
+        selected = int((self.index + 1) * self.ratio) > int(self.index * self.ratio)
+        self.index += 1
+        return selected
 
 
 @dataclass
@@ -182,7 +207,9 @@ class TensorDescriptor(nl.NKIObject):
             K_BY_F on an unswizzled BF16 tensor selects PE swizzle. The is_f_by_k
             property exposes the resolved bool for readers.
         is_x4 (bool): True if data is in _x4 packed format.
-        scales_are_packed (bool): True if scales are packed.
+        scales_are_packed (bool): True if an SBUF scale buffer is packed up to 4 tiles per scaling
+            group. HBM scales are always dense (see dense_scales.py), so this is never set on
+            an HBM tensor.
         is_col_parallel_sharded (bool): True if tensor is sharded across 2 cores (LNC2).
         swizzle_mode (SwizzleMode): Conversion mechanism for unswizzled BF16.
             SwizzleMode.PE selects PE transpose (load_tile_PE_swizzle_wrapX) instead
@@ -190,7 +217,7 @@ class TensorDescriptor(nl.NKIObject):
             DMA modes; indirect mode is activated when indirect_dma_vector_offset is
             set. The load_with_PE_swizzle property is a read-only bool view of this.
         indirect_dma_vector_offset (Optional[nl.NkiTensor]): SBUF
-            int32 tensor of shape (P_MAX, NUM_SUB_TILES) holding global F-row indices
+            int32 tensor of shape (_P_MAX, NUM_SUB_TILES) holding global F-row indices
             for indirect DMA gather when swizzle_mode is PE.
         psum_drain_engine_ratio (Tuple[int, int]): (num_scalar, num_vector) split of the
             PE swizzle PSUM copy-outs across the Scalar and Vector engines. Only applies
@@ -204,6 +231,14 @@ class TensorDescriptor(nl.NKIObject):
         skip_dma (Optional[SkipMode]): Currently unsupported. Controls OOB handling for
             DMA operations. When skip_dma.skip_token is True, out-of-bounds indices are
             skipped via oob_mode.skip.
+        k_scalar_offset (Optional[nl.NkiTensor]): (1, 1) int32 runtime K-row offset on
+            dim 0 of an unswizzled 1x32 K-by-F tensor (e.g. a per-expert weight slice).
+        is_prequant_logical_layout (bool): Derived, like is_quantized. True for 2D pre-quantized 1x32
+            MXFP8 in the logical layout (see _prequant_logical_layout.py) -- data [F, K] with scales
+            [F, K // 32] (orientation F_BY_K), or data [K, F] with scales [K // 32, F] (K_BY_F) --
+            rather than swizzled [K // 4, F * 4] data with dense [K // 32, F] scales. The scale shape
+            tells the layouts apart. Loaded into the same SBUF layout, so shapes are reported as for
+            swizzled data.
 
     Notes:
         - Layout flags track cumulative transformations
@@ -240,10 +275,10 @@ class TensorDescriptor(nl.NKIObject):
     # PE swizzle supports both:
     #   - Direct DMA (contiguous rows): when indirect_dma_vector_offset is None
     #   - Indirect DMA (scattered token gather): when indirect_dma_vector_offset
-    #     is set to an SBUF int32 tensor of shape (P_MAX, NUM_SUB_TILES) holding
+    #     is set to an SBUF int32 tensor of shape (_P_MAX, NUM_SUB_TILES) holding
     #     global F-row indices.
     # Whether indirect or direct is determined by the presence of vector_offset
-    # on the TileLocation at load time.
+    # on the _TileLocation at load time.
     # SwizzleMode.DGT_FAST uses a direct access pattern on the source tensor for
     # DMA gather-transpose instead of flattening + vector offsets. This avoids
     # generating vector_offset_pattern buffers in SBUF and simplifies the DGT
@@ -267,15 +302,16 @@ class TensorDescriptor(nl.NKIObject):
     disable_dma_transpose: bool = False
 
     # Runtime scalar offset added uniformly to every DGT vector_offset entry
-    # at TileLocation construction time. Used to select per-expert weight
+    # at _TileLocation construction time. Used to select per-expert weight
     # slices when the data tensor is a 2D reshape view of a stacked-experts
     # tensor (e.g. [E*I_TP, H] view of a [E, I_TP, H] tensor). The caller is
     # responsible for pre-scaling the runtime expert index into vector_size
     # units (vector_size = tile_k // INTERLEAVE_FACTOR), since vector_offset
     # values index the flattened (F*K/vector_size, ..., vector_size) DGT view.
     scalar_offset: Optional[nl.NkiTensor] = None
+    # Runtime row offset into the dense HBM scales of a quantized stacked-experts tensor
+    # (the data row offset // 8); required alongside scalar_offset on a quantized operand.
     scalar_offset_scales: Optional[nl.NkiTensor] = None
-    effective_f_dim_scales: Optional[int] = None
 
     # Runtime F-row offset for block-major F-by-K tensors. Each loader converts
     # rows to its addressing units. Pair with effective_f_dim to clamp the slice.
@@ -296,8 +332,18 @@ class TensorDescriptor(nl.NKIObject):
     # pre-zeroed before the DMA so skipped partitions read as zero.
     skip_dma: SkipMode = None
 
+    # K-axis analog of f_scalar_offset: a runtime K-row offset for block-major K-by-F
+    # tensors, which the 1x32 K-by-F loaders add on dim 0. Pair with effective_k_dim to
+    # clamp the slice.
+    k_scalar_offset: Optional[nl.NkiTensor] = None
+    is_prequant_logical_layout: bool = False
+
     def _get_physical_shape(self, data, is_quantized, is_x4, is_swizzled):
         """Compute physical (K, second_dim) shape from raw tensor data and layout flags."""
+        if is_quantized and self.is_prequant_logical_layout:
+            # Logical-layout data has the tensor's own shape; report the swizzled (K // 4, F) it loads as.
+            K, F = (data.shape[1], data.shape[0]) if self.is_f_by_k else (data.shape[0], data.shape[1])
+            return (K // INTERLEAVE_FACTOR, F)
         if is_quantized:
             if is_x4:
                 return (data.shape[0], data.shape[1])
@@ -328,11 +374,32 @@ class TensorDescriptor(nl.NKIObject):
         if self.is_quantized and not self.is_x4 and self.data != None:
             self.is_x4 = 'x4' in str(self.data.dtype)
         # Quantized inputs are always swizzled
+        self.is_prequant_logical_layout = False
         if self.is_quantized:
             self.is_swizzled = True
-            # Auto-detect packed scales from data/scales shape mismatch (2D HBM tensors only)
-            if self.data != None and not self.scales_are_packed and len(self.data.shape) == 2:
-                self.scales_are_packed = are_scales_packed(self.data.shape, self.scales.shape)
+            # A 2D quantized tensor lives on HBM: swizzled data with dense scales, or 1x32 data in
+            # the logical layout, which the scale shape identifies.
+            if self.data != None and len(self.data.shape) == 2 and len(self.scales.shape) == 2:
+                if not self.is_x4:
+                    self.is_prequant_logical_layout, is_k_by_f = _logical_layout_of(self.data.shape, self.scales.shape)
+                if self.is_prequant_logical_layout:
+                    kernel_assert(
+                        self.quant_scheme == QuantScheme._1x32,
+                        f"Logical-layout MXFP8 (data {tuple(self.data.shape)}, scales {tuple(self.scales.shape)}) "
+                        "is 1x32 only.",
+                    )
+                    orientation = TensorOrientation.K_BY_F if is_k_by_f else TensorOrientation.F_BY_K
+                    kernel_assert(
+                        self.orientation in (None, orientation),
+                        f"Logical-layout MXFP8 data {tuple(self.data.shape)} with scales "
+                        f"{tuple(self.scales.shape)} is {orientation}, but orientation={self.orientation}.",
+                    )
+                    self.orientation = orientation
+                    # Loaded into the swizzled SBUF layout, so it loads (and keys tuned configs)
+                    # like swizzled data.
+                    self.swizzle_mode = SwizzleMode.DGT
+                else:
+                    assert_dense_scale_shape(self.data.shape, self.scales.shape)
         self.is_unswizzled_bf16 = not self.is_quantized and not self.is_swizzled
         # Resolve orientation. K is the contraction dim; orientation says whether the
         # data is stored F-by-K or K-by-F. When the caller leaves it None, default it
@@ -399,14 +466,14 @@ class TensorDescriptor(nl.NKIObject):
 
         Creates an index pattern used to gather and transpose data from a flattened
         [tile_f * tile_k / vector_size, vector_size] tensor into an interleaved and transposed
-        [P_MAX, tile_f * tile_k / P_MAX] tensor, where vector_size = tile_k // INTERLEAVE_FACTOR.
+        [_P_MAX, tile_f * tile_k / _P_MAX] tensor, where vector_size = tile_k // INTERLEAVE_FACTOR.
 
         Args:
             tile_k (int): Tile size in K dimension for loading (512, 256, or 128)
             tile_f (int): Tile size in F dimension for loading (typically 512)
 
         Returns:
-            nl.NkiTensor: Shape (P_MAX, NUM_PARTITIONS) containing uint32 indices for DMA gather operations.
+            nl.NkiTensor: Shape (_P_MAX, NUM_PARTITIONS) containing uint32 indices for DMA gather operations.
 
         Notes:
             Intermediate calculations:
@@ -414,8 +481,8 @@ class TensorDescriptor(nl.NKIObject):
                 COUNT_K: Number of vector_size-element chunks in tile_k (always INTERLEAVE_FACTOR)
                 SKIP_K: Stride between F rows in flattened layout (K // vector_size)
                 NUM_TILE_INDICES: Total indices needed (COUNT_K * tile_f)
-                NUM_PARTITIONS: Number of P_MAX-element partitions (NUM_TILE_INDICES // P_MAX)
-                COUNT_F_PER_PARTITION: F elements per partition (P_MAX // COUNT_K)
+                NUM_PARTITIONS: Number of _P_MAX-element partitions (NUM_TILE_INDICES // _P_MAX)
+                COUNT_F_PER_PARTITION: F elements per partition (_P_MAX // COUNT_K)
                 CHANNEL_MULTIPLIER: Offset between partitions (SKIP_K * COUNT_F_PER_PARTITION)
 
             Example:
@@ -448,19 +515,19 @@ class TensorDescriptor(nl.NKIObject):
         COUNT_K = tile_k // vector_size
         SKIP_K = K // vector_size
         NUM_TILE_INDICES = COUNT_K * tile_f
-        NUM_PARTITIONS = NUM_TILE_INDICES // P_MAX
-        COUNT_F_PER_PARTITION = P_MAX // COUNT_K
+        NUM_PARTITIONS = NUM_TILE_INDICES // _P_MAX
+        COUNT_F_PER_PARTITION = _P_MAX // COUNT_K
         CHANNEL_MULTIPLIER = SKIP_K * COUNT_F_PER_PARTITION
 
         kernel_assert(
-            NUM_PARTITIONS <= TRANSPOSE_CHUNK_SIZE,
-            f"_generate_vector_offset_pattern: nc_transpose requires NUM_PARTITIONS <= {TRANSPOSE_CHUNK_SIZE}, "
+            NUM_PARTITIONS <= _TRANSPOSE_CHUNK_SIZE,
+            f"_generate_vector_offset_pattern: nc_transpose requires NUM_PARTITIONS <= {_TRANSPOSE_CHUNK_SIZE}, "
             f"got NUM_PARTITIONS={NUM_PARTITIONS} (tile_k={tile_k}, tile_f={tile_f})",
         )
 
         sbm = get_active_sbm()
-        vector_offsets_sbuf = sbm.alloc_stack((P_MAX, NUM_PARTITIONS), dtype=nl.uint32, buffer=nl.sbuf)
-        vector_offsets_tmp = sbm.alloc_stack((NUM_PARTITIONS, P_MAX), dtype=nl.uint32, buffer=nl.sbuf)
+        vector_offsets_sbuf = sbm.alloc_stack((_P_MAX, NUM_PARTITIONS), dtype=nl.uint32, buffer=nl.sbuf)
+        vector_offsets_tmp = sbm.alloc_stack((NUM_PARTITIONS, _P_MAX), dtype=nl.uint32, buffer=nl.sbuf)
 
         nisa.iota(
             dst=vector_offsets_tmp,
@@ -469,11 +536,11 @@ class TensorDescriptor(nl.NKIObject):
             channel_multiplier=CHANNEL_MULTIPLIER,
         )
 
-        for transpose_chunk_idx in range(NUM_TRANSPOSE_CHUNKS):
-            chunk_start = transpose_chunk_idx * TRANSPOSE_CHUNK_SIZE
+        for transpose_chunk_idx in range(_NUM_TRANSPOSE_CHUNKS):
+            chunk_start = transpose_chunk_idx * _TRANSPOSE_CHUNK_SIZE
             nisa.nc_transpose(
-                vector_offsets_sbuf[nl.ds(chunk_start, TRANSPOSE_CHUNK_SIZE), 0:NUM_PARTITIONS],
-                vector_offsets_tmp[0:NUM_PARTITIONS, nl.ds(chunk_start, TRANSPOSE_CHUNK_SIZE)],
+                vector_offsets_sbuf[nl.ds(chunk_start, _TRANSPOSE_CHUNK_SIZE), 0:NUM_PARTITIONS],
+                vector_offsets_tmp[0:NUM_PARTITIONS, nl.ds(chunk_start, _TRANSPOSE_CHUNK_SIZE)],
             )
 
         return vector_offsets_sbuf
@@ -523,7 +590,7 @@ class TensorDescriptor(nl.NKIObject):
             tile_k (int): Tile K size to select the correct pattern. If None, returns the main pattern.
 
         Returns:
-            nl.NkiTensor: Shape (P_MAX, NUM_PARTITIONS) containing uint32 indices for DMA gather operations.
+            nl.NkiTensor: Shape (_P_MAX, NUM_PARTITIONS) containing uint32 indices for DMA gather operations.
         """
         if tile_k == 256 and self.vector_offset_pattern_256 != None:
             return self.vector_offset_pattern_256
@@ -612,7 +679,7 @@ class BlockDescriptor(nl.NKIObject):
 
 
 @dataclass
-class TileLocation(nl.NKIObject):
+class _TileLocation(nl.NKIObject):
     """
     Represents the location of a tile within a tensor.
 
@@ -646,11 +713,17 @@ class TileLocation(nl.NKIObject):
 
         Skipped when fast_dma_transpose=True, since the fast path uses a direct
         access pattern on the source tensor without vector offsets.
+
+        Skipped for QuantScheme._1x32, since load_tile sends unswizzled 1x32 tiles to
+        the 1x32 loaders whatever the swizzle_mode, and they read neither.
         """
         if self.tensor.uses_pe_swizzle:
             return
 
         if self.tensor.fast_dma_transpose:
+            return
+
+        if self.tensor.quant_scheme == QuantScheme._1x32:
             return
 
         if not self.tensor.is_swizzled and self.tensor.is_f_by_k:
@@ -672,9 +745,9 @@ class TileLocation(nl.NKIObject):
             Requires tensor.vector_offset_pattern_512 to be set via set_vector_offset_pattern.
 
             Base offset calculation:
-                base_offset = k_offset // P_MAX + f_offset * SKIP_K
+                base_offset = k_offset // _P_MAX + f_offset * SKIP_K
 
-            Where SKIP_K = K // P_MAX is the stride between F rows in flattened layout.
+            Where SKIP_K = K // _P_MAX is the stride between F rows in flattened layout.
         """
         # Ensure THIS tile_k's pattern exists (a K-slice remainder can need a sub-tile size the
         # full-tensor setup skipped); generate on-demand vs falling back to the wrong pattern.
@@ -758,16 +831,16 @@ class TileLocation(nl.NKIObject):
         Generate DGT access pattern for the tile's flattened source layout.
 
         Computes the access pattern needed by nisa.dma_transpose for gather-transpose
-        loading. The pattern describes how to read from the flattened [F*K/P_MAX, P_MAX]
+        loading. The pattern describes how to read from the flattened [F*K/_P_MAX, _P_MAX]
         source tensor.
 
         Args:
             None (uses self.tensor, self.tile_k, self.tile_f, self.f_offset)
 
         Notes:
-            Access pattern format: [[P_MAX, flattened_rows], [1, 1], [1, 1], [1, P_MAX]]
+            Access pattern format: [[_P_MAX, flattened_rows], [1, 1], [1, 1], [1, _P_MAX]]
 
-            Where flattened_rows = min(tile_f, F - f_offset) * tile_k // P_MAX
+            Where flattened_rows = min(tile_f, F - f_offset) * tile_k // _P_MAX
             When effective_f_dim is set (e.g. stacked-expert tensors), F_effective is the
             per-expert F range. Otherwise F_effective is the full tensor F dimension.
         """

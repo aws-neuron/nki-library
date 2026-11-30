@@ -180,6 +180,19 @@ MLP_CTE_UNIT_TEST_CASES_GATE_BIAS_FALSE = [
     [2, 1, 578, 1408, 352, 105223169, 2e-2, NormType.LAYER_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, True, True, True, ActFnType.GELU, False, True, True, True],
     [2, 1, 36864, 8192, 512, 8367215426, 2e-2, NormType.NO_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, False, ActFnType.GELU, False, False, False, False],
     [2, 1, 512, 8192, 3584, None, 2e-2, NormType.NO_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, False, ActFnType.SiLU, False, False, False, False],
+    # LNC=2, I >= 4096 with projection biases shards on I: each core must use its own up-bias slice and the
+    # down bias must be added once. ViT-L/14 (odd token count), ViT-H/14, V-JEPA2 ViT-L.
+    pytest.param(2, 1, 257, 1024, 4096, None, 2e-2, NormType.NO_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, True, ActFnType.GELU, False, True, True, False, marks=pytest.mark.fast),
+    [2, 1, 257, 1280, 5120, None, 2e-2, NormType.NO_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, True, ActFnType.GELU, False, True, True, False],
+    [2, 1, 2048, 1024, 4096, None, 2e-2, NormType.NO_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, True, ActFnType.GELU, False, True, True, False],
+    [2, 1, 257, 1024, 4096, None, 2e-2, NormType.LAYER_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, True, True, True, ActFnType.GELU, False, True, True, True],
+    # RMS normalization with a normalization bias, i.e. norm(x) * gamma + beta. Used to fold an
+    # AdaLN modulation (scale/shift) into the kernel instead of running it in the framework.
+    pytest.param(1, 1, 578, 1408, 352, None, 2e-2, NormType.RMS_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, False, ActFnType.GELU, False, False, False, True, marks=pytest.mark.fast),
+    [2, 1, 578, 1408, 352, None, 2e-2, NormType.RMS_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, True, True, True, ActFnType.GELU_Tanh_Approx, False, True, True, True],
+    [1, 1, 126, 2048, 2048, None, 2e-2, NormType.RMS_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, True, ActFnType.GELU_Tanh_Approx, False, True, False, True],
+    # LNC=2 at I > 4096 shards on I, with the up and down projection biases (the LTX-2 audio FeedForward).
+    [2, 1, 126, 2048, 8192, None, 2e-2, NormType.RMS_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, True, ActFnType.GELU_Tanh_Approx, False, True, True, True],
 ]
 
 MLP_CTE_UNIT_TEST_CASES_GATE_BIAS_TRUE = [
@@ -236,6 +249,8 @@ MLP_CTE_UNIT_TEST_CASES_GATE_BIAS_TRUE = [
     [2, 1, 578, 1408, 352, 81332790, 2e-2, NormType.NO_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, False, ActFnType.GELU, True, False, False, False],
     [1, 1, 578, 1408, 352, 99168579, 2e-2, NormType.RMS_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, True, False, False, ActFnType.GELU, True, True, True, False],
     [2, 1, 578, 1408, 352, 88505279, 2e-2, NormType.RMS_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, True, False, False, ActFnType.GELU, True, True, True, False],
+    # LNC=2, I >= 4096 with gate/up/down biases shards on I (gate-bias slice offset).
+    [2, 1, 256, 1024, 4096, None, 2e-2, NormType.NO_NORM, QuantizationType.NONE, MLPGateUpWeightLayout.CONTIGUOUS, False, False, False, ActFnType.SiLU, True, True, True, False],
 ]
 
 def ceilalign(n, a):
@@ -627,6 +642,141 @@ class TestMlpCteKernel:
             test_manager=test_manager,
             kernel_input=kernel_input,
             compiler_args=compiler_args,
+            output_tensor_descriptor=mlp_output_tensor_descriptor,
+            rtol=5e-2,
+        )
+
+    # ============================================================================
+    # CTE small-shape coverage mirrors
+    #
+    # The existing skip_gate / up_bias / quant-clipping / fp32-input / non-SPMD
+    # branches are exercised only by large-hidden model configs that the simulator
+    # silently skips, so these branches read 50% on the sim coverage run. The
+    # small-hidden (1024/2048) configs below run in simulation and close those gaps
+    # while reusing the shared torch reference + harness.
+    # ============================================================================
+    def _build_cte_kernel_input(
+        self,
+        vnc_degree,
+        batch,
+        seqlen,
+        hidden,
+        intermediate,
+        quant_type,
+        *,
+        skip_gate=False,
+        up_bias=False,
+        dtype=nl.bfloat16,
+        norm_type=NormType.NO_NORM,
+        gate_up_w_layout=MLPGateUpWeightLayout.CONTIGUOUS,
+    ):
+        """Build a CTE kernel_input directly (mirrors _kernel_input_generator's quant handling)."""
+        if quant_type.is_logical_row():
+            tensor_generator = mlp_row_quant_tensor_generator()
+        elif quant_type.is_logical_static():
+            tensor_generator = gaussian_tensor_generator(
+                mean=0.0,
+                std=5.0,
+                modifier_fn=modify_fp8_static_scale,
+                lnc=vnc_degree,
+            )
+        else:
+            tensor_generator = gaussian_tensor_generator()
+
+        if quant_type == QuantizationType.MX:
+            quant_dtype = nl.float8_e4m3fn
+        elif quant_type != QuantizationType.NONE:
+            quant_dtype = nl.float8_e4m3
+        else:
+            quant_dtype = None
+
+        kernel_input = build_fused_norm_mlp(
+            batch=batch,
+            seqlen=seqlen,
+            hidden=hidden,
+            intermediate=intermediate,
+            dtype=dtype,
+            quantization_type=quant_type,
+            quant_dtype=quant_dtype,
+            is_input_quantized=(quant_type != QuantizationType.NONE),
+            fused_add=False,
+            store_add=False,
+            lnc_degree=vnc_degree if vnc_degree > 1 else None,
+            skip_gate=skip_gate,
+            act_fn_type=ActFnType.SiLU,
+            gate_bias=False,
+            up_bias=up_bias,
+            down_bias=False,
+            norm_type=norm_type,
+            norm_bias=False,
+            mode=ComputationMode.PREFILL,
+            gate_up_w_layout=gate_up_w_layout,
+            tensor_generator=tensor_generator,
+        )
+        kernel_input["quant_clipping_bound"] = 0.0
+        kernel_input["force_cte_mode"] = False
+        kernel_input["sbm"] = None
+        return kernel_input
+
+    @pytest.mark.fast
+    def test_mlp_cte_up_bias_row_quant(self, test_manager: Orchestrator, platform_target: Platforms):
+        # ROW-quant up_proj_bias present (doublerow projection): mlp_cte_basic_projection.py L660/L784.
+        kernel_input = self._build_cte_kernel_input(
+            vnc_degree=2,
+            batch=1,
+            seqlen=256,
+            hidden=1024,
+            intermediate=896,
+            quant_type=QuantizationType.ROW,
+            up_bias=True,
+        )
+        _run_mlp_test(
+            test_manager=test_manager,
+            kernel_input=kernel_input,
+            compiler_args=CompilerArgs(logical_nc_config=2, platform_target=platform_target),
+            output_tensor_descriptor=mlp_output_tensor_descriptor,
+            rtol=4e-2,
+        )
+
+    @pytest.mark.fast
+    def test_mlp_cte_row_quant_clipping(self, test_manager: Orchestrator, platform_target: Platforms):
+        # ROW-quant with clipping bound > 0: mlp_cte_basic_quantization.py L181. A very large
+        # bound keeps the clip a numerical no-op (matches the unclipped torch reference) while
+        # still exercising has_clipping_bound()==True.
+        kernel_input = self._build_cte_kernel_input(
+            vnc_degree=2,
+            batch=1,
+            seqlen=256,
+            hidden=1024,
+            intermediate=896,
+            quant_type=QuantizationType.ROW,
+        )
+        kernel_input["quant_clipping_bound"] = 1.0e30
+        _run_mlp_test(
+            test_manager=test_manager,
+            kernel_input=kernel_input,
+            compiler_args=CompilerArgs(logical_nc_config=2, platform_target=platform_target),
+            output_tensor_descriptor=mlp_output_tensor_descriptor,
+            rtol=4e-2,
+        )
+
+    @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+    @pytest.mark.fast
+    def test_mlp_cte_mx_non_spmd(self, test_manager: Orchestrator, platform_target: Platforms):
+        # Non-SPMD (LNC1, single-program) MX launch path: mlp_cte_mx.py L91 else-branch.
+        kernel_input = self._build_cte_kernel_input(
+            vnc_degree=1,
+            batch=1,
+            seqlen=256,
+            hidden=2048,
+            intermediate=2048,
+            quant_type=QuantizationType.ROW_MX,
+            gate_up_w_layout=MLPGateUpWeightLayout.H_X4_MIDDLE,
+        )
+        _run_mlp_test(
+            test_manager=test_manager,
+            kernel_input=kernel_input,
+            compiler_args=CompilerArgs(logical_nc_config=1, platform_target=platform_target),
             output_tensor_descriptor=mlp_output_tensor_descriptor,
             rtol=5e-2,
         )

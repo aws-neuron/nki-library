@@ -24,6 +24,7 @@ from ...utils.allocator import SbufManager
 
 # common utils
 from ...utils.common_types import ExpertAffinityScaleMode, GateUpDim, MoEAllToAllVStrategy, QuantizationType
+from ...utils.dma_names import dma_name, inst_name
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
 from ...utils.logging import get_logger
@@ -145,6 +146,7 @@ def _extract_a2av_affinities(hidden_input, H, E_L, T, pmax):
     nisa.dma_copy(
         src=hidden_input[:T, nl.ds(H, E_L)],
         dst=expert_affinities_hbm,
+        name=dma_name("a2av_affinities_extract"),
     )
     return expert_affinities_hbm
 
@@ -165,6 +167,7 @@ def _copy_a2av_token_indices_to_output(hidden_input, output, H, E_L, T, strategy
         nisa.dma_copy(
             src=hidden_input[nl.ds(T_offset, T_local), nl.ds(H + E_L, BF16_PER_INT32)],
             dst=output[nl.ds(T_offset, T_local), nl.ds(H, BF16_PER_INT32)],
+            name=dma_name("a2av_token_indices_copy"),
         )
 
 
@@ -202,33 +205,52 @@ def _build_pack_output_indices(expert_affinities, T, E, pmax, dynamism_cfg, hidd
     # Step 1: Sum affinities across experts to find tokens routed to ANY expert
     # Load [T, E] affinities, reduce across E to get [1, T] indicator
     aff_sum_sb = nl.ndarray((pmax, T), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.memset(aff_sum_sb, 0)
+    nisa.memset(aff_sum_sb, 0, name=inst_name("pack_out_idx_aff_sum_memset"))
     for e in range(E):
         expert_aff_sb = nl.ndarray((1, T), dtype=expert_affinities.dtype, buffer=nl.sbuf)
         src_view = expert_affinities.select(dim=1, index=e).expand_dim(dim=1).expand_dim(dim=1).expand_dim(dim=1)
         dst_view = expert_aff_sb.expand_dim(dim=1).expand_dim(dim=1)
-        nisa.dma_transpose(src=src_view, dst=dst_view)
+        nisa.dma_transpose(src=src_view, dst=dst_view, name=dma_name(f"pack_out_idx_aff_transpose_e{e}"))
         # Accumulate absolute value (affinity can be negative)
         aff_abs_sb = nl.ndarray((1, T), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_scalar(data=expert_aff_sb, op0=nl.abs, operand0=0, dst=aff_abs_sb)
-        nisa.tensor_tensor(data1=aff_sum_sb[0, :T], data2=aff_abs_sb[0, :T], op=nl.add, dst=aff_sum_sb[0, :T])
+        nisa.tensor_scalar(
+            data=expert_aff_sb, op0=nl.abs, operand0=0, dst=aff_abs_sb, name=inst_name(f"pack_out_idx_aff_abs_e{e}")
+        )
+        nisa.tensor_tensor(
+            data1=aff_sum_sb[0, :T],
+            data2=aff_abs_sb[0, :T],
+            op=nl.add,
+            dst=aff_sum_sb[0, :T],
+            name=inst_name(f"pack_out_idx_aff_accum_e{e}"),
+        )
 
     # Step 2: nonzero_with_count on the sum to find all routed positions
     routed_indices_sb = nl.ndarray((pmax, T + 1), dtype=nl.int32, buffer=nl.sbuf)
-    nisa.nonzero_with_count(src=aff_sum_sb[...], padding_val=NONZERO_WITH_COUNT_PAD_VAL, dst=routed_indices_sb[...])
+    nisa.nonzero_with_count(
+        src=aff_sum_sb[...],
+        padding_val=NONZERO_WITH_COUNT_PAD_VAL,
+        dst=routed_indices_sb[...],
+        name=inst_name("pack_out_idx_nonzero"),
+    )
 
     # Step 3: Build output_indices_hbm: scatter iota into HBM at routed positions
     # output_indices_hbm[routed_indices[i]] = i (packed position)
     output_indices_hbm = nl.ndarray((T, 1), dtype=nl.int32, buffer=nl.private_hbm)
     # Init to -1 so unrouted positions produce OOB (skipped by oob_mode.skip downstream)
     neg_one_sb = nl.ndarray((tile_T, 1), dtype=nl.int32, buffer=nl.sbuf)
-    nisa.memset(neg_one_sb, NONZERO_WITH_COUNT_PAD_VAL)
+    nisa.memset(neg_one_sb, NONZERO_WITH_COUNT_PAD_VAL, name=inst_name("pack_out_idx_neg_one_memset"))
     for t_idx in range(n_T_tiles):
         t_actual = min(tile_T, T - t_idx * tile_T)
-        nisa.dma_copy(src=neg_one_sb[:t_actual, :], dst=output_indices_hbm[nl.ds(t_idx * tile_T, t_actual), :])
+        nisa.dma_copy(
+            src=neg_one_sb[:t_actual, :],
+            dst=output_indices_hbm[nl.ds(t_idx * tile_T, t_actual), :],
+            name=dma_name(f"pack_out_idx_neg_one_init_t{t_idx}"),
+        )
 
     iota_sb = nl.ndarray((tile_T, n_T_tiles), dtype=nl.int32, buffer=nl.sbuf)
-    nisa.iota(dst=iota_sb, pattern=[[tile_T, n_T_tiles]], offset=0, channel_multiplier=1)
+    nisa.iota(
+        dst=iota_sb, pattern=[[tile_T, n_T_tiles]], offset=0, channel_multiplier=1, name=inst_name("pack_out_idx_iota")
+    )
 
     # Transpose routed_indices to [tile_T, n_T_tiles] for use as vector_offset
     routed_T_psum = nl.ndarray((tile_T, n_T_tiles), dtype=nl.float32, buffer=nl.psum)
@@ -237,8 +259,9 @@ def _build_pack_output_indices(expert_affinities, T, E, pmax, dynamism_cfg, hidd
         nisa.nc_transpose(
             data=routed_indices_sb.view(nl.float32)[0, nl.ds(tile_T * t_idx, tile_T)],
             dst=routed_T_psum[:, t_idx],
+            name=inst_name(f"pack_out_idx_routed_transpose_t{t_idx}"),
         )
-    nisa.tensor_copy(src=routed_T_psum, dst=routed_T_sb)
+    nisa.tensor_copy(src=routed_T_psum, dst=routed_T_sb, name=inst_name("pack_out_idx_routed_copy"))
     routed_T_int32_sb = routed_T_sb.view(nl.int32)
 
     for t_idx in range(n_T_tiles):
@@ -255,6 +278,7 @@ def _build_pack_output_indices(expert_affinities, T, E, pmax, dynamism_cfg, hidd
             ),
             oob_mode=oob_mode.skip,
             dge_mode=nisa.dge_mode.swdge,
+            name=dma_name(f"pack_out_idx_scatter_t{t_idx}"),
         )
 
     # Step 4: Copy token indices from input to packed output positions
@@ -264,7 +288,7 @@ def _build_pack_output_indices(expert_affinities, T, E, pmax, dynamism_cfg, hidd
     for t_idx in range(n_T_tiles):
         tile_T_actual = min(tile_T, T - t_idx * tile_T)
         token_idx_tile_sb = nl.ndarray((tile_T, BF16_PER_INT32), dtype=hidden_input.dtype, buffer=nl.sbuf)
-        nisa.memset(token_idx_tile_sb, 0)
+        nisa.memset(token_idx_tile_sb, 0, name=inst_name(f"pack_out_idx_tokidx_memset_t{t_idx}"))
         # Gather token indices from input at routed positions
         nisa.dma_copy(
             src=hidden_input.ap(
@@ -279,12 +303,14 @@ def _build_pack_output_indices(expert_affinities, T, E, pmax, dynamism_cfg, hidd
             dst=token_idx_tile_sb[:tile_T_actual, :BF16_PER_INT32],
             oob_mode=oob_mode.skip,
             dge_mode=nisa.dge_mode.swdge,
+            name=dma_name(f"pack_out_idx_gather_t{t_idx}"),
         )
         # Write to packed output positions (sequential since iota ordering)
         if prg_id == 0:
             nisa.dma_copy(
                 src=token_idx_tile_sb[:tile_T_actual, :BF16_PER_INT32],
                 dst=output[nl.ds(t_idx * tile_T, tile_T_actual), nl.ds(H, BF16_PER_INT32)],
+                name=dma_name(f"pack_out_idx_write_t{t_idx}"),
             )
 
     return output_indices_hbm
@@ -426,12 +452,13 @@ def _all_expert_moe_tkg_dynamic(
     h_offset = dims.H1_offset * dims.H0
     zero_tile_T = min(pmax, T)
     zero_sb = nl.ndarray((zero_tile_T, H_per_shard), dtype=io_dtype, buffer=nl.sbuf)
-    nisa.memset(zero_sb, 0)
+    nisa.memset(zero_sb, 0, name=inst_name("dyn_output_zero_memset"))
     for t_start in range(0, T, zero_tile_T):
         tile_T_actual = min(zero_tile_T, T - t_start)
         nisa.dma_copy(
             src=zero_sb[:tile_T_actual, :H_per_shard],
             dst=output[nl.ds(t_start, tile_T_actual), nl.ds(h_offset, H_per_shard)],
+            name=dma_name(f"dyn_output_zero_t{t_start}"),
         )
 
     # For PACK_OUTPUT_ROWS with E=1, track write position for sequential output.
@@ -439,7 +466,7 @@ def _all_expert_moe_tkg_dynamic(
     write_offset = None
     if dynamism_cfg.all_to_all_v_strategy == MoEAllToAllVStrategy.PACK_OUTPUT_ROWS and dims.E == 1:
         write_offset = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.memset(write_offset, 0)
+        nisa.memset(write_offset, 0, name=inst_name("dyn_write_offset_memset"))
 
     # Process each expert
     for expertIdx in nl.sequential_range(dims.E):
@@ -495,16 +522,23 @@ def _all_expert_moe_tkg_dynamic(
             dynamism_cfg=dynamism_cfg,
             routed_token_indices_sb=routed_token_indices_sb,
             dynamic_decision_sb=dynamic_decision_sb,
+            expert_idx=expertIdx,
         )
 
         # Dynamic loop: sum decision vector to get total dynamic block count, then iterate
         n_dynamic_blocks_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.tensor_reduce(dst=n_dynamic_blocks_sb, data=dynamic_decision_sb, op=nl.add, axis=1)
+        nisa.tensor_reduce(
+            dst=n_dynamic_blocks_sb,
+            data=dynamic_decision_sb,
+            op=nl.add,
+            axis=1,
+            name=inst_name(f"dyn_n_blocks_reduce_e{expertIdx}"),
+        )
         n_dynamic_blocks_reg = nisa.register_alloc()
         nisa.register_load(src=n_dynamic_blocks_sb, dst=n_dynamic_blocks_reg)
 
         dynamic_block_idx = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.memset(dynamic_block_idx, 0)
+        nisa.memset(dynamic_block_idx, 0, name=inst_name(f"dyn_block_idx_memset_e{expertIdx}"))
 
         def _dynamic_block_body(_):
             _compute_dynamic_block(
@@ -528,7 +562,13 @@ def _all_expert_moe_tkg_dynamic(
             )
 
             # Advance to next dynamic block
-            nisa.tensor_scalar(data=dynamic_block_idx, op0=nl.add, operand0=1, dst=dynamic_block_idx)
+            nisa.tensor_scalar(
+                data=dynamic_block_idx,
+                op0=nl.add,
+                operand0=1,
+                dst=dynamic_block_idx,
+                name=inst_name(f"dyn_block_idx_incr_e{expertIdx}"),
+            )
 
         nl.fori_loop(0, n_dynamic_blocks_reg, _dynamic_block_body)
 
@@ -720,6 +760,7 @@ def _all_expert_moe_tkg_static(
                 nisa.tensor_copy(
                     dst=output[:, nl.ds(t_tile.start_offset, t_tile.size), h1],
                     src=output_temp[:, h1, nl.ds(t_free_offset, t_tile.size)],
+                    name=inst_name(f"static_out_sbuf_store_copy_t{t_tile.index}_h{h1}"),
                 )
     elif params.transposed_out:
         for t_tile in TiledRange(t_cfg.T_total, t_cfg.tile_T):
@@ -732,6 +773,7 @@ def _all_expert_moe_tkg_static(
                 src=output_temp[: dims.H0, : dims.H1_shard, nl.ds(t_free_offset, t_tile.size)].reshape(
                     (dims.H0, tile_nc_size)
                 ),
+                name=dma_name(f"static_transposed_out_store_t{t_tile.index}"),
             )
     else:
         for t_tile in TiledRange(t_cfg.T_total, store_tile_T):
@@ -836,9 +878,13 @@ def _find_routed_tokens(expert_affinities, expert_idx, T, pmax, dynamism_cfg):
 
     src_view = expert_affinities.select(dim=1, index=expert_idx).expand_dim(dim=1).expand_dim(dim=1).expand_dim(dim=1)
     dst_view = load_dst.expand_dim(dim=1).expand_dim(dim=1)
-    nisa.dma_transpose(src=src_view, dst=dst_view)
+    nisa.dma_transpose(src=src_view, dst=dst_view, name=dma_name(f"find_routed_aff_transpose_e{expert_idx}"))
     if needs_cast:
-        nisa.tensor_copy(src=expert_aff_sb[...], dst=expert_aff_f32_sb[0, :])
+        nisa.tensor_copy(
+            src=expert_aff_sb[...],
+            dst=expert_aff_f32_sb[0, :],
+            name=inst_name(f"find_routed_aff_cast_copy_e{expert_idx}"),
+        )
 
     # nonzero_with_count
     routed_token_indices_sb = nl.ndarray((pmax, dynamism_cfg.T_plus_1), dtype=nl.int32, buffer=nl.sbuf)
@@ -846,28 +892,33 @@ def _find_routed_tokens(expert_affinities, expert_idx, T, pmax, dynamism_cfg):
         src=expert_aff_f32_sb[...],
         padding_val=NONZERO_WITH_COUNT_PAD_VAL,
         dst=routed_token_indices_sb[...],
+        name=inst_name(f"find_routed_nonzero_e{expert_idx}"),
     )
 
     # Build dynamic decision vector: iota=[block_size*n_static, ...], less(iota, count) -> [1, 0, ...]
     dynamic_decision_sb = nl.ndarray((1, dynamism_cfg.n_dynamic_blocks_plus_1), dtype=nl.int32, buffer=nl.sbuf)
     count_f32 = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(src=routed_token_indices_sb[0, T], dst=count_f32)
+    nisa.tensor_copy(
+        src=routed_token_indices_sb[0, T], dst=count_f32, name=inst_name(f"find_routed_count_copy_e{expert_idx}")
+    )
     nisa.iota(
         dst=dynamic_decision_sb[...],
         pattern=[[dynamism_cfg.block_size, dynamism_cfg.n_dynamic_blocks_plus_1]],
         offset=dynamism_cfg.n_static_blocks * dynamism_cfg.block_size,
+        name=inst_name(f"find_routed_decision_iota_e{expert_idx}"),
     )
     nisa.tensor_scalar(
         data=dynamic_decision_sb[...],
         op0=nl.less,
         operand0=count_f32,
         dst=dynamic_decision_sb[...],
+        name=inst_name(f"find_routed_decision_less_e{expert_idx}"),
     )
 
     return routed_token_indices_sb, dynamic_decision_sb
 
 
-def _init_dynamic_indices_hbm(dynamism_cfg, routed_token_indices_sb, dynamic_decision_sb):
+def _init_dynamic_indices_hbm(dynamism_cfg, routed_token_indices_sb, dynamic_decision_sb, expert_idx=0):
     """
     Move routed token indices for dynamic blocks to HBM.
 
@@ -886,6 +937,7 @@ def _init_dynamic_indices_hbm(dynamism_cfg, routed_token_indices_sb, dynamic_dec
     nisa.dma_copy(
         src=routed_token_indices_sb[0, nl.ds(n_static_tokens, n_dynamic_tokens)],
         dst=dynamic_block_token_indices_hbm[0, :],
+        name=dma_name(f"dyn_indices_hbm_store_e{expert_idx}"),
     )
     dynamic_block_token_indices_hbm = dynamic_block_token_indices_hbm.reshape(
         (dynamism_cfg.n_dynamic_blocks, dynamism_cfg.block_size)
@@ -894,7 +946,7 @@ def _init_dynamic_indices_hbm(dynamism_cfg, routed_token_indices_sb, dynamic_dec
     return dynamic_block_token_indices_hbm
 
 
-def _get_block_token_indices(dynamism_cfg, routed_token_indices, block_idx, is_dynamic_block):
+def _get_block_token_indices(dynamism_cfg, routed_token_indices, block_idx, is_dynamic_block, name_tag=None):
     """
     Get token indices for a block and transpose them for indirect DMA.
 
@@ -918,6 +970,7 @@ def _get_block_token_indices(dynamism_cfg, routed_token_indices, block_idx, is_d
                 indirect_dim=0,
             ),
             dst=token_indices_sb,
+            name=dma_name(f"block_token_indices_load_{name_tag}"),
         )
     else:
         token_indices_sb = routed_token_indices[0, nl.ds(dynamism_cfg.block_size * block_idx, dynamism_cfg.block_size)]
@@ -939,14 +992,19 @@ def _get_block_token_indices(dynamism_cfg, routed_token_indices, block_idx, is_d
         nisa.nc_transpose(
             data=token_indices_sb[0, nl.ds(dynamism_cfg.blk_tile_T * tile_out, dynamism_cfg.blk_tile_T)],
             dst=token_indices_T_psum[:, tile_out],
+            name=inst_name(f"block_tokidx_transpose_{name_tag}_t{tile_out}"),
         )
-    nisa.tensor_copy(src=token_indices_T_psum[...], dst=token_indices_T_sb[...])
+    nisa.tensor_copy(
+        src=token_indices_T_psum[...], dst=token_indices_T_sb[...], name=inst_name(f"block_tokidx_copy_{name_tag}")
+    )
     token_indices_T_sb = token_indices_T_sb.view(nl.int32)
 
     return token_indices_T_sb
 
 
-def _gather_input_block(hidden_input, token_indices_T_sb, dims, dynamism_cfg, io_dtype, sbm, input_row_stride=None):
+def _gather_input_block(
+    hidden_input, token_indices_T_sb, dims, dynamism_cfg, io_dtype, sbm, input_row_stride=None, name_tag=None
+):
     """
     Gather input hidden states for a block of tokens via indirect DMA.
 
@@ -976,7 +1034,7 @@ def _gather_input_block(hidden_input, token_indices_T_sb, dims, dynamism_cfg, io
     input_sb = nl.ndarray((H0, block_T, H1_shard), dtype=io_dtype, buffer=nl.sbuf)
     # Zero-init ensures unrouted token positions (skipped by oob_mode.skip) produce
     # deterministic zeros through the MLP, avoiding non-determinism from uninitialized SBUF.
-    nisa.memset(input_sb, 0)
+    nisa.memset(input_sb, 0, name=inst_name(f"block_input_memset_{name_tag}"))
 
     # Indirect DMA: gather [block_T, H_per_shard] from [T, H] HBM
     # Then transpose on-chip to [H0, block_T, H1_shard]
@@ -997,6 +1055,7 @@ def _gather_input_block(hidden_input, token_indices_T_sb, dims, dynamism_cfg, io
             dst=input_tile_sb[:tile_T_actual, :H_per_shard],
             oob_mode=oob_mode.skip,
             dge_mode=nisa.dge_mode.swdge,
+            name=dma_name(f"block_input_gather_{name_tag}_t{tile_t}"),
         )
         # Transpose [tile_T_actual, H_per_shard] -> [H0, tile_T_actual, H1_shard]
         # HBM layout: hidden[t, h0*H1_shard + h1] (H0 outer, H1_shard inner)
@@ -1007,11 +1066,13 @@ def _gather_input_block(hidden_input, token_indices_T_sb, dims, dynamism_cfg, io
             nisa.nc_transpose(
                 data=input_tile_reshaped[:tile_T_actual, :H0, h1_idx],
                 dst=tp_psum[:H0, :tile_T_actual],
+                name=inst_name(f"block_input_transpose_{name_tag}_t{tile_t}_h{h1_idx}"),
             )
             t_offset = tile_t * dynamism_cfg.blk_tile_T
             nisa.tensor_copy(
                 dst=input_sb[:H0, nl.ds(t_offset, tile_T_actual), h1_idx],
                 src=tp_psum[:H0, :tile_T_actual],
+                name=inst_name(f"block_input_copy_{name_tag}_t{tile_t}_h{h1_idx}"),
             )
 
     return input_sb
@@ -1026,6 +1087,7 @@ def _scatter_output_block(
     io_dtype,
     output_row_stride=None,
     is_first_expert=True,
+    name_tag=None,
 ):
     """
     Transpose block output from [H0, H1_shard, block_T] to [block_T, H] and scatter to HBM.
@@ -1053,10 +1115,15 @@ def _scatter_output_block(
     out_transposed_reshaped = out_transposed.reshape((block_T, H0, H1_shard))
     for h1_idx in range(H1_shard):
         tp_psum = nl.ndarray((block_T, H0), dtype=io_dtype, buffer=nl.psum)
-        nisa.nc_transpose(dst=tp_psum[:block_T, :H0], data=output_sb[:H0, h1_idx, :block_T])
+        nisa.nc_transpose(
+            dst=tp_psum[:block_T, :H0],
+            data=output_sb[:H0, h1_idx, :block_T],
+            name=inst_name(f"block_scatter_transpose_{name_tag}_h{h1_idx}"),
+        )
         nisa.tensor_copy(
             dst=out_transposed_reshaped[:block_T, :H0, h1_idx],
             src=tp_psum[:block_T, :H0],
+            name=inst_name(f"block_scatter_copy_{name_tag}_h{h1_idx}"),
         )
 
     # Indirect scatter to HBM
@@ -1078,6 +1145,7 @@ def _scatter_output_block(
                 dst=dst_ap,
                 oob_mode=oob_mode.skip,
                 dge_mode=nisa.dge_mode.swdge,
+                name=dma_name(f"block_output_scatter_{name_tag}_t{tile_t}"),
             )
         else:
             nisa.dma_compute(
@@ -1086,6 +1154,7 @@ def _scatter_output_block(
                 scales=[1.0, 1.0],
                 reduce_op=nl.add,
                 oob_mode=oob_mode.skip,
+                name=inst_name(f"block_scatter_dma_compute_{name_tag}_t{tile_t}"),
             )
 
 
@@ -1099,6 +1168,7 @@ def _sequential_store_block(
     dynamism_cfg,
     io_dtype,
     output_row_stride,
+    name_tag=None,
 ):
     """
     Sequential store for PACK_OUTPUT_ROWS: write block output to consecutive rows at write_offset.
@@ -1131,10 +1201,15 @@ def _sequential_store_block(
     out_transposed_reshaped = out_transposed.reshape((block_T, H0, H1_shard))
     for h1_idx in range(H1_shard):
         tp_psum = nl.ndarray((block_T, H0), dtype=io_dtype, buffer=nl.psum)
-        nisa.nc_transpose(dst=tp_psum[:block_T, :H0], data=output_sb[:H0, h1_idx, :block_T])
+        nisa.nc_transpose(
+            dst=tp_psum[:block_T, :H0],
+            data=output_sb[:H0, h1_idx, :block_T],
+            name=inst_name(f"block_seq_transpose_{name_tag}_h{h1_idx}"),
+        )
         nisa.tensor_copy(
             dst=out_transposed_reshaped[:block_T, :H0, h1_idx],
             src=tp_psum[:block_T, :H0],
+            name=inst_name(f"block_seq_copy_{name_tag}_h{h1_idx}"),
         )
 
     # Sequential write to output at write_offset (indirect on row dimension)
@@ -1150,6 +1225,7 @@ def _sequential_store_block(
                 indirect_dim=0,
             ),
             dge_mode=nisa.dge_mode.swdge,
+            name=dma_name(f"block_seq_store_hidden_{name_tag}_t{tile_t}"),
         )
 
         # Copy token indices from input to output (only NC0 writes the 2 trailing columns)
@@ -1168,6 +1244,7 @@ def _sequential_store_block(
                 dst=token_idx_sb[:tile_T_actual, :BF16_PER_INT32],
                 oob_mode=oob_mode.skip,
                 dge_mode=nisa.dge_mode.swdge,
+                name=dma_name(f"block_seq_store_tokidx_gather_{name_tag}_t{tile_t}"),
             )
             nisa.dma_copy(
                 src=token_idx_sb[:tile_T_actual, :BF16_PER_INT32],
@@ -1178,10 +1255,17 @@ def _sequential_store_block(
                     indirect_dim=0,
                 ),
                 dge_mode=nisa.dge_mode.swdge,
+                name=dma_name(f"block_seq_store_tokidx_write_{name_tag}_t{tile_t}"),
             )
 
         # Increment write offset
-        nisa.tensor_scalar(data=write_offset, op0=nl.add, operand0=tile_T_actual, dst=write_offset)
+        nisa.tensor_scalar(
+            data=write_offset,
+            op0=nl.add,
+            operand0=tile_T_actual,
+            dst=write_offset,
+            name=inst_name(f"block_seq_write_offset_incr_{name_tag}_t{tile_t}"),
+        )
 
 
 def _compute_dynamic_block(
@@ -1233,11 +1317,17 @@ def _compute_dynamic_block(
     else:
         block_sbm.set_name_prefix(f"e{expert_idx}_static_blk{block_idx}_")
 
+    # Per-block DMA-name discriminator. For dynamic blocks the loop body is traced once per expert
+    # and block_idx is a runtime tensor, so use a constant "dyn" tag; static blocks carry their
+    # compile-time int index. With expert_idx this stays unique across DLoC iterations in one layer.
+    _blk_tag = f"e{expert_idx}_dynblk" if is_dynamic_block else f"e{expert_idx}_blk{block_idx}"
+
     token_indices_T_sb = _get_block_token_indices(
         dynamism_cfg,
         routed_token_indices,
         block_idx,
         is_dynamic_block,
+        name_tag=_blk_tag,
     )
     input_sb = _gather_input_block(
         params.hidden_tensor,
@@ -1247,6 +1337,7 @@ def _compute_dynamic_block(
         io_dtype,
         None,
         input_row_stride=input_row_stride,
+        name_tag=_blk_tag,
     )
 
     orig_T = dims.T
@@ -1255,7 +1346,7 @@ def _compute_dynamic_block(
     # Gate Up projection
     if prealloc_gate_up_sb is not None:
         gate_up_sb = prealloc_gate_up_sb
-        nisa.memset(gate_up_sb, 0)
+        nisa.memset(gate_up_sb, 0, name=inst_name(f"dyn_block_gate_up_memset_{_blk_tag}"))
     else:
         gate_up_sb = nl.ndarray(
             (dims.I0, div_ceil(dims.I, dims.I0), block_T),
@@ -1281,7 +1372,7 @@ def _compute_dynamic_block(
         )
         # Zero-init ensures padded positions (oob_mode.skip) have zero affinity,
         # so their MLP output is zeroed out before scatter (safe even if dma_compute doesn't skip).
-        nisa.memset(block_aff_sb, 0)
+        nisa.memset(block_aff_sb, 0, name=inst_name(f"dyn_block_aff_memset_{_blk_tag}"))
         for tile_t in range(dynamism_cfg.blk_n_T_tiles):
             nisa.dma_copy(
                 src=expert_affinities.ap(
@@ -1295,20 +1386,36 @@ def _compute_dynamic_block(
                 ),
                 dst=block_aff_sb[:, tile_t, 0],
                 oob_mode=oob_mode.skip,
+                name=dma_name(f"dyn_block_affinity_load_{_blk_tag}_t{tile_t}"),
             )
         block_aff_flat = block_aff_sb.reshape((block_T, 1))
         identity_sb = nl.shared_identity_matrix(block_T, dtype=io_dtype)
         block_aff_cast = nl.ndarray((block_T, 1), dtype=io_dtype, buffer=nl.sbuf)
-        nisa.activation(dst=block_aff_cast[:block_T, :], op=nl.copy, data=block_aff_flat[:block_T, :])
+        nisa.activation(
+            dst=block_aff_cast[:block_T, :],
+            op=nl.copy,
+            data=block_aff_flat[:block_T, :],
+            name=inst_name(f"dyn_block_aff_cast_act_{_blk_tag}"),
+        )
         aff_psum = nl.ndarray((1, block_T), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(dst=aff_psum[:, :], stationary=block_aff_cast, moving=identity_sb[:block_T, :block_T])
+        nisa.nc_matmul(
+            dst=aff_psum[:, :],
+            stationary=block_aff_cast,
+            moving=identity_sb[:block_T, :block_T],
+            name=inst_name(f"dyn_block_aff_matmul_{_blk_tag}"),
+        )
         expert_affinities_broadcast = nl.ndarray((pmax, block_T), dtype=io_dtype, buffer=nl.sbuf)
-        nisa.tensor_copy(src=aff_psum[:, :], dst=expert_affinities_broadcast[:1, :block_T])
+        nisa.tensor_copy(
+            src=aff_psum[:, :],
+            dst=expert_affinities_broadcast[:1, :block_T],
+            name=inst_name(f"dyn_block_aff_bcast_copy_{_blk_tag}"),
+        )
         for pg in range(4):
             nisa.nc_stream_shuffle(
                 dst=expert_affinities_broadcast[nl.ds(32 * pg, 32), :block_T],
                 src=expert_affinities_broadcast[:1, :block_T],
                 shuffle_mask=[0] * 32,
+                name=inst_name(f"dyn_block_aff_shuffle_{_blk_tag}_pg{pg}"),
             )
 
     # Down projection
@@ -1325,7 +1432,7 @@ def _compute_dynamic_block(
             dtype=io_dtype,
             buffer=nl.sbuf,
         )
-    nisa.tensor_copy(dst=gate_up_sb_casted, src=gate_up_sb)
+    nisa.tensor_copy(dst=gate_up_sb_casted, src=gate_up_sb, name=inst_name(f"dyn_block_gate_up_cast_copy_{_blk_tag}"))
     process_down_projection(
         hidden=gate_up_sb_casted,
         output=down_sb,
@@ -1344,6 +1451,7 @@ def _compute_dynamic_block(
                 data2=expert_affinities_broadcast,
                 op=nl.multiply,
                 dst=down_sb[: dims.H0, shard, :block_T],
+                name=inst_name(f"dyn_block_affinity_scale_{_blk_tag}_s{shard}"),
             )
 
     dims.T = orig_T
@@ -1369,6 +1477,7 @@ def _compute_dynamic_block(
             dynamism_cfg=dynamism_cfg,
             io_dtype=io_dtype,
             output_row_stride=output_row_stride,
+            name_tag=_blk_tag,
         )
     else:
         output_row_stride = (
@@ -1380,7 +1489,9 @@ def _compute_dynamic_block(
             scatter_indices = nl.ndarray(
                 (dynamism_cfg.blk_tile_T, dynamism_cfg.blk_n_T_tiles), dtype=nl.int32, buffer=nl.sbuf
             )
-            nisa.memset(scatter_indices, NONZERO_WITH_COUNT_PAD_VAL)
+            nisa.memset(
+                scatter_indices, NONZERO_WITH_COUNT_PAD_VAL, name=inst_name(f"dyn_block_scatter_idx_memset_{_blk_tag}")
+            )
             for tile_t in range(dynamism_cfg.blk_n_T_tiles):
                 nisa.dma_copy(
                     src=output_indices_hbm.ap(
@@ -1395,6 +1506,7 @@ def _compute_dynamic_block(
                     dst=scatter_indices[:, tile_t : tile_t + 1],
                     oob_mode=oob_mode.skip,
                     dge_mode=nisa.dge_mode.swdge,
+                    name=dma_name(f"dyn_block_scatter_idx_remap_{_blk_tag}_t{tile_t}"),
                 )
         _scatter_output_block(
             down_sb,
@@ -1405,6 +1517,7 @@ def _compute_dynamic_block(
             io_dtype,
             output_row_stride=output_row_stride,
             is_first_expert=is_first_expert,
+            name_tag=_blk_tag,
         )
 
 
@@ -1455,7 +1568,13 @@ def _compute_expert_mlp_tkg(
     """
     # Get expert affinity for this T-tile
     expertAffinityLoc = get_all_expert_tile_affinities(
-        expert_affinities_sb, aff_num_tiles, t_offset, current_tile_T, dims, allocator
+        expert_affinities_sb,
+        aff_num_tiles,
+        t_offset,
+        current_tile_T,
+        dims,
+        allocator,
+        name_tag=f"e{expertIdx}_t{t_idx}",
     )
 
     # Allocate buffers for this tile
@@ -1500,7 +1619,9 @@ def _compute_expert_mlp_tkg(
         name="gate_up_sbuf_with_io_dtype",
         buffer=nl.sbuf,
     )
-    nisa.tensor_copy(dst=gate_up_sb_casted, src=gate_up_sb)
+    nisa.tensor_copy(
+        dst=gate_up_sb_casted, src=gate_up_sb, name=inst_name(f"static_gate_up_cast_copy_e{expertIdx}_t{t_idx}")
+    )
     process_down_projection(
         hidden=gate_up_sb_casted,
         output=down_sb,
@@ -1518,6 +1639,7 @@ def _compute_expert_mlp_tkg(
                 data2=expert_affinities_broadcast,
                 op=nl.multiply,
                 dst=down_sb[: dims.H0, shard, :current_tile_T],
+                name=inst_name(f"static_affinity_scale_e{expertIdx}_t{t_idx}_s{shard}"),
             )
 
     # Accumulate down_sb [H0, H1_shard, tile_T] into output_temp
@@ -1526,6 +1648,7 @@ def _compute_expert_mlp_tkg(
         nisa.tensor_copy(
             dst=output_temp[: dims.H0, : dims.H1_shard, nl.ds(t_free_offset, current_tile_T)],
             src=down_sb[: dims.H0, : dims.H1_shard, :current_tile_T],
+            name=inst_name(f"static_accum_copy_e{expertIdx}_t{t_idx}"),
         )
     else:
         nisa.tensor_tensor(
@@ -1533,6 +1656,7 @@ def _compute_expert_mlp_tkg(
             data2=output_temp[: dims.H0, : dims.H1_shard, nl.ds(t_free_offset, current_tile_T)],
             op=nl.add,
             dst=output_temp[: dims.H0, : dims.H1_shard, nl.ds(t_free_offset, current_tile_T)],
+            name=inst_name(f"static_accum_add_e{expertIdx}_t{t_idx}"),
         )
 
 

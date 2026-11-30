@@ -25,13 +25,9 @@ site and nothing is easy to omit by mistake:
 Both:
 
 1. Emit a ``DeprecationWarning`` **when the decorator runs** (i.e. at import /
-   definition time). It deliberately does **not** wrap the decorated object in a
-   call-time wrapper: an @nki.jit kernel must stay the underlying kernel so the NKI
-   compiler frontends compile it correctly. The tracer frontend tolerates a wrapper
-   but the parser frontend statically compiles the object it is given, so a wrapper
-   would break parser-based compilation. Returning the object unchanged keeps both
-   frontends working; decorator ordering relative to ``@nki.jit`` therefore does not
-   matter.
+   definition time). It returns the decorated object unchanged, preserving its
+   identity and avoiding call-time warning overhead. Decorator ordering relative to
+   ``@nki.jit`` does not matter.
 2. Stamp a structured ``__nki_deprecated__`` record so tooling can enumerate
    deprecations at runtime; a static AST scan distinguishes the two paths by decorator
    name without importing kernels.
@@ -80,9 +76,8 @@ def _make_decorator(since: Optional[str], use_instead: Optional[str]) -> Callabl
         qualname = getattr(obj, "__qualname__", None) or getattr(obj, "__name__", None) or repr(obj)
         message = _build_message(qualname, since, use_instead)
         warnings.warn(message, category=DeprecationWarning, stacklevel=2)
-        # Stamp metadata for tooling/introspection. Return the object unchanged so
-        # both NKI frontends still compile the underlying kernel; guard the attribute
-        # writes in case an object disallows them.
+        # Stamp metadata for tooling/introspection. Preserve the object's identity
+        # and guard the attribute writes in case an object disallows them.
         try:
             obj.__nki_deprecated__ = record
             obj.__deprecated__ = message  # PEP 702 interop attribute

@@ -27,11 +27,12 @@ Multiple output layouts (BSD, NBSd) are supported to match downstream kernel req
 """
 
 from dataclasses import dataclass
-from typing import Optional, Tuple, Union
 
 import nki.isa as nisa
 import nki.language as nl
 
+from ..lora.lora_parameters import LoRAParameters, LoRAProjection, LoRAWeights
+from ..lora.lora_routing import _lora_per_token_delta
 from ..subkernels.layernorm_tkg import (
     SHARDING_THRESHOLD as layernorm_sharding_threshold,
 )
@@ -67,28 +68,33 @@ logger = get_logger("qkv_tkg")
 def qkv_tkg(
     hidden: nl.NkiTensor,
     qkv_w: nl.NkiTensor,
-    norm_w: Optional[nl.NkiTensor] = None,
+    norm_w: nl.NkiTensor | None = None,
     fused_add: bool = False,
-    mlp_prev: Optional[nl.NkiTensor] = None,
-    attn_prev: Optional[nl.NkiTensor] = None,
-    d_head: Optional[int] = None,
-    num_kv_heads: Optional[int] = None,
-    num_q_heads: Optional[int] = None,
+    mlp_prev: nl.NkiTensor | None = None,
+    attn_prev: nl.NkiTensor | None = None,
+    d_head: int | None = None,
+    num_kv_heads: int | None = None,
+    num_q_heads: int | None = None,
     output_layout: QKVOutputLayout = QKVOutputLayout.BSD,
     eps: float = 1e-6,
     norm_type: NormType = NormType.RMS_NORM,
     quantization_type: QuantizationType = QuantizationType.NONE,
     is_h_dim_4h_transposed: bool = False,
-    qkv_w_scale: Optional[nl.NkiTensor] = None,
-    qkv_in_scale: Optional[nl.NkiTensor] = None,
+    qkv_w_scale: nl.NkiTensor | None = None,
+    qkv_in_scale: nl.NkiTensor | None = None,
     output_in_sbuf: bool = False,
-    qkv_bias: Optional[nl.NkiTensor] = None,
-    norm_bias: Optional[nl.NkiTensor] = None,
-    hidden_actual: Optional[int] = None,
-    sbm: Optional[SbufManager] = None,
+    qkv_bias: nl.NkiTensor | None = None,
+    norm_bias: nl.NkiTensor | None = None,
+    hidden_actual: int | None = None,
+    sbm: SbufManager | None = None,
     transposed_in: bool = False,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
-) -> nl.NkiTensor | Tuple[nl.NkiTensor, nl.NkiTensor]:
+    lora_q_A: nl.NkiTensor | None = None,
+    lora_k_A: nl.NkiTensor | None = None,
+    lora_v_A: nl.NkiTensor | None = None,
+    lora_qkv_B: nl.NkiTensor | None = None,
+    adapter_ids: nl.NkiTensor | None = None,
+) -> nl.NkiTensor | tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     QKV Projection Kernel for Token Generation
 
@@ -211,6 +217,31 @@ def qkv_tkg(
             ``qkv_cte``. ``qkv_tkg`` does not branch on this argument today —
             the FP8 dtype is determined by the caller-provided weight tensors
             and matmul accumulator dtype. Default: ``DtypeMode.NON_OCP``.
+        lora_q_A (nl.NkiTensor, optional):
+            LoRA A for the Q projection in HBM. Slot 0 is the reserved all-zero base adapter.
+            Shape:    [num_slots, H, rank]
+        lora_k_A (nl.NkiTensor, optional):
+            LoRA A for the K projection in HBM; lora_q_A is used when omitted.
+            Shape:    [num_slots, H, rank]
+        lora_v_A (nl.NkiTensor, optional):
+            LoRA A for the V projection in HBM; lora_q_A is used when omitted.
+            Shape:    [num_slots, H, rank]
+        lora_qkv_B (nl.NkiTensor, optional):
+            Fused LoRA B for Q/K/V in HBM, read at the q/k/v column windows.
+            Shape:    [num_slots, rank, I]
+        adapter_ids (nl.NkiTensor, optional):
+            Adapter slot per token in HBM. Required with LoRA.
+            Shape:    [BxS, 1]
+            Dtype:    nl.int32
+            When lora_q_A is provided, each token t adds the delta
+            norm(hidden)[t] @ {q,k,v}_A[a_t] @ qkv_B[a_t] at its q/k/v columns, where a_t is
+            the token's adapter. LoRA restrictions:
+              - norm_type is NO_NORM or RMS_NORM
+              - fused_add is not supported with NO_NORM
+              - hidden is in HBM in the non-transposed [B, S, H] layout (transposed_in=False)
+              - BxS <= 128
+              - d_head, num_q_heads and num_kv_heads are given and (num_q_heads + 2 * num_kv_heads) * d_head == I
+              - quantization_type is not MX
 
     Returns:
         output (nl.NkiTensor | Tuple[nl.NkiTensor, nl.NkiTensor]):
@@ -238,7 +269,23 @@ def qkv_tkg(
             for h_block in range(0, H_shard, H_BLOCK_SIZE):
                 output[:, i_block:i_block+I_BLOCK_SIZE] += hidden[:, h_block:h_block+H_BLOCK_SIZE] @ qkv_w[h_block:h_block+H_BLOCK_SIZE, i_block:i_block+I_BLOCK_SIZE]
             output[:, i_block:i_block+I_BLOCK_SIZE] += qkv_bias[i_block:i_block+I_BLOCK_SIZE]
+
+        # Optional LoRA, per token t with adapter a_t
+        if lora_q_A != None:
+            output[t, q_cols] += hidden[t] @ lora_q_A[a_t] @ lora_qkv_B[a_t][:, q_cols]  # same for k, v
     """
+
+    use_lora = lora_q_A != None
+    kernel_assert(
+        use_lora or all(t == None for t in (lora_k_A, lora_v_A, lora_qkv_B, adapter_ids)),
+        f"qkv_tkg LoRA requires lora_q_A, got lora_q_A=None with lora_k_A given={lora_k_A != None}, "
+        f"lora_v_A given={lora_v_A != None}, lora_qkv_B given={lora_qkv_B != None}, "
+        f"adapter_ids given={adapter_ids != None}",
+    )
+    kernel_assert(
+        not (use_lora and quantization_type.is_mx()),
+        f"qkv_tkg LoRA is not supported with MX quantization, got quantization_type={quantization_type}",
+    )
 
     if quantization_type.is_mx():
         return _qkv_tkg_mx_impl(
@@ -325,6 +372,24 @@ def qkv_tkg(
     else:
         quant_config = None
 
+    # The LoRA input is the normalized hidden: with RMS_NORM the norm writes the full normalized hidden
+    # to HBM before each LNC program slices its shard; with NO_NORM it is the HBM input itself.
+    lora_src_hbm = None
+    lora = None
+    if use_lora:
+        # K and V use Q's A when theirs is not given; all three read the fused qkv_B.
+        lora = LoRAParameters(
+            adapter_ids,
+            {
+                "q": LoRAWeights(lora_q_A, lora_qkv_B),
+                "k": LoRAWeights(lora_k_A if lora_k_A != None else lora_q_A, lora_qkv_B),
+                "v": LoRAWeights(lora_v_A if lora_v_A != None else lora_q_A, lora_qkv_B),
+            },
+        )
+        _validate_lora(hidden, lora, norm_type, transposed_in, fused_add, cfg)
+        if norm_type == NormType.RMS_NORM:
+            lora_src_hbm = nl.ndarray((cfg.BxS, cfg.H), dtype=io_dtype, buffer=nl.private_hbm)
+
     # Perform optional fused norm and load
     hidden_sb = _fused_norm_and_load(
         hidden=hidden,
@@ -339,7 +404,13 @@ def qkv_tkg(
         quant_config=quant_config,
         quant_dtype=quant_dtype,
         transposed_in=transposed_in,
+        lora_src_hbm=lora_src_hbm,
     )
+
+    lora_deltas = None
+    if use_lora:
+        lora_src = lora_src_hbm if lora_src_hbm != None else hidden.reshape((cfg.BxS, cfg.H))
+        lora_deltas = _compute_lora_qkv_deltas(lora_src, lora, cfg)
 
     # Shard on H for qkv_w: (H0, H1_sharded, I)
     qkv_w_hbm = qkv_w.reshape_dim(dim=0, shape=(cfg.num_shards, cfg.H0, cfg.H1_shard)).select(dim=0, index=cfg.shard_id)
@@ -355,6 +426,7 @@ def qkv_tkg(
             io_dtype=io_dtype,
             quantization_type=quantization_type,
             quant_config=quant_config,
+            lora_deltas=lora_deltas,
         )
     else:
         output = _qkv_projection_hbm_output(
@@ -367,6 +439,7 @@ def qkv_tkg(
             io_dtype=io_dtype,
             quantization_type=quantization_type,
             quant_config=quant_config,
+            lora_deltas=lora_deltas,
         )
 
     sbm.close_scope()
@@ -403,8 +476,8 @@ class QkvTkgConfig(nl.NKIObject):
     """Configuration for QKV TKG kernel containing input dimensions, sharding, and tiling parameters."""
 
     # Input dimensions
-    B: Optional[int]
-    S: Optional[int]
+    B: int | None
+    S: int | None
     BxS: int
     H: int
     I: int
@@ -436,21 +509,21 @@ class QkvTkgConfig(nl.NKIObject):
 def _validate_and_create_config(
     hidden: nl.NkiTensor,
     qkv_w: nl.NkiTensor,
-    qkv_bias: Optional[nl.NkiTensor],
-    norm_w: Optional[nl.NkiTensor],
-    norm_bias: Optional[nl.NkiTensor],
+    qkv_bias: nl.NkiTensor | None,
+    norm_w: nl.NkiTensor | None,
+    norm_bias: nl.NkiTensor | None,
     norm_type: NormType,
     output_layout: QKVOutputLayout,
     output_in_sbuf: bool,
     fused_add: bool,
-    attn_prev: Optional[nl.NkiTensor],
-    mlp_prev: Optional[nl.NkiTensor],
+    attn_prev: nl.NkiTensor | None,
+    mlp_prev: nl.NkiTensor | None,
     quantization_type: QuantizationType,
-    qkv_w_scale: Optional[nl.NkiTensor],
-    qkv_in_scale: Optional[nl.NkiTensor],
-    d_head: Optional[int],
-    num_q_heads: Optional[int],
-    num_kv_heads: Optional[int],
+    qkv_w_scale: nl.NkiTensor | None,
+    qkv_in_scale: nl.NkiTensor | None,
+    d_head: int | None,
+    num_q_heads: int | None,
+    num_kv_heads: int | None,
     transposed_in: bool = False,
 ) -> QkvTkgConfig:
     """
@@ -590,9 +663,13 @@ def _validate_and_create_config(
             )
 
     # Explicit Enum checks
-    if norm_type != NormType.NO_NORM and norm_type != NormType.RMS_NORM and norm_type != NormType.LAYER_NORM:
+    if (
+        norm_type != NormType.NO_NORM and norm_type != NormType.RMS_NORM and norm_type != NormType.LAYER_NORM
+    ):  # pragma: no cover - arg-validation guard: only NO_NORM/RMS_NORM/LAYER_NORM reach qkv_tkg; unsupported NormType never occurs
         kernel_assert(False, f"NormType {norm_type} is not supported")
-    if output_layout != QKVOutputLayout.BSD and output_layout != QKVOutputLayout.NBSd:
+    if (
+        output_layout != QKVOutputLayout.BSD and output_layout != QKVOutputLayout.NBSd
+    ):  # pragma: no cover - arg-validation guard: only BSD/NBSd are valid output layouts; NBdS/others never reach here
         kernel_assert(False, f"OutputLayout {output_layout} is not supported")
 
     # Validate HBM output requirements
@@ -612,18 +689,19 @@ def _validate_and_create_config(
             )
 
     # Compute sharding
-    H1_sharded = H1 // num_shards
-    H1_remainder = H1 % num_shards
+    H1_sharded, H1_remainder = divmod(H1, num_shards)
 
     kernel_assert(
         H1_remainder == 0,
         f"H1 must be evenly divisible by num_shards, got H={H}, H1={H1}, num_shards={num_shards}, "
         f"H1 % num_shards = {H1_remainder}",
     )
-    if H1_remainder == 0:
+    if (
+        H1_remainder == 0
+    ):  # pragma: no branch - kernel_assert(H1_remainder == 0) above guarantees this is always true; else branch is dead
         H1_shard = H1_sharded
         H1_offset = shard_id * H1_sharded
-    else:
+    else:  # pragma: no cover - unreachable: kernel_assert(H1_remainder == 0) above rejects any H1_remainder != 0
         if shard_id < H1_remainder:
             H1_shard = H1_sharded + 1
             H1_offset = shard_id * (H1_sharded + 1)
@@ -646,7 +724,9 @@ def _validate_and_create_config(
         array_tiling_dim = 128
 
     # Adjust hardware-specific logic for column tiling on NeuronCore-v2
-    if nisa.get_nc_version() == nisa.nc_version.gen2:
+    if (
+        nisa.get_nc_version() == nisa.nc_version.gen2
+    ):  # pragma: no cover - gen2/TRN1 legacy path; coverage runs trn2(gen3)+trn3_a0(gen4), no pre-trn2 HW in fleet
         # Both the row and column sizes in tile_size cannot be 32
         array_tiling_dim = 64
 
@@ -708,6 +788,122 @@ def _validate_and_create_config(
         i_block_size=i_block_size,
         use_I_column_tiling=use_I_column_tiling,
     )
+
+
+def _validate_lora(
+    hidden: nl.NkiTensor,
+    lora: LoRAParameters,
+    norm_type: NormType,
+    transposed_in: bool,
+    fused_add: bool,
+    cfg: QkvTkgConfig,
+) -> None:
+    """Validate LoRA inputs against the configurations the LoRA path supports."""
+    kernel_assert(
+        hidden.buffer != nl.sbuf and not transposed_in,
+        f"qkv_tkg LoRA requires HBM input in [B, S, H] layout, got buffer={hidden.buffer}, "
+        f"transposed_in={transposed_in}",
+    )
+    kernel_assert(
+        norm_type == NormType.NO_NORM or norm_type == NormType.RMS_NORM,
+        f"qkv_tkg LoRA supports NO_NORM and RMS_NORM, got {norm_type}",
+    )
+    # With NO_NORM the LoRA input is read from HBM in full, but under LNC each program writes
+    # only its own shard of the fused residual sum.
+    kernel_assert(
+        not (fused_add and norm_type == NormType.NO_NORM),
+        f"qkv_tkg LoRA does not support fused_add with NO_NORM, got fused_add={fused_add}, norm_type={norm_type}",
+    )
+    kernel_assert(lora.weights("q").B != None, "qkv_tkg LoRA requires lora_qkv_B, got lora_qkv_B=None")
+    kernel_assert(
+        cfg.d_head != None and cfg.n_q_heads != None and cfg.n_kv_heads != None,
+        f"qkv_tkg LoRA requires d_head, num_q_heads and num_kv_heads, got d_head={cfg.d_head}, "
+        f"num_q_heads={cfg.n_q_heads}, num_kv_heads={cfg.n_kv_heads}",
+    )
+    kernel_assert(
+        (cfg.n_q_heads + 2 * cfg.n_kv_heads) * cfg.d_head == cfg.I,
+        f"qkv_tkg LoRA requires (num_q_heads + 2 * num_kv_heads) * d_head == I, got num_q_heads={cfg.n_q_heads}, "
+        f"num_kv_heads={cfg.n_kv_heads}, d_head={cfg.d_head}, I={cfg.I}",
+    )
+    kernel_assert(cfg.BxS <= P_MAX, f"qkv_tkg LoRA supports BxS <= {P_MAX}, got {cfg.BxS}")
+    num_slots, rank = lora.weights("q").validate("q", cfg.H, cfg.I)
+    for name in ("k", "v"):
+        lora.weights(name).validate(name, cfg.H, cfg.I, num_slots=num_slots, rank=rank)
+    lora.validate_adapter_ids(cfg.BxS)
+
+
+def _store_normed_hidden(hidden_sb: nl.NkiTensor, dst_hbm: nl.NkiTensor, cfg: QkvTkgConfig) -> None:
+    """
+    Store the full normalized hidden (H0, BxS, H1) from SBUF to HBM as (BxS, H).
+
+    The SBUF layout is the one _input_load and the qkv_w H-shard use: with num_shards
+    programs, feature h = s * H0 * H1_shard + h0 * H1_shard + h1 sits at [h0, t, s * H1_shard + h1].
+    """
+    BxS, H0, H1, H1_shard = cfg.BxS, cfg.H0, cfg.H1, cfg.H1_shard
+    if cfg.num_shards > 1:
+        dst_view = dst_hbm.reshape((BxS, cfg.num_shards, H0, H1_shard))
+        for s in range(cfg.num_shards):
+            nisa.dma_copy(
+                dst_view.select(dim=1, index=s).permute((1, 0, 2)),
+                hidden_sb.slice(dim=2, start=s * H1_shard, end=(s + 1) * H1_shard),
+            )
+    else:
+        nisa.dma_copy(dst_hbm.reshape((BxS, H0, H1)).permute((1, 0, 2)), hidden_sb)
+
+
+def _compute_lora_qkv_deltas(
+    lora_src: nl.NkiTensor,
+    lora: LoRAParameters,
+    cfg: QkvTkgConfig,
+) -> list:
+    """
+    Per-token LoRA deltas for Q, K and V in SBUF.
+
+    Args:
+        lora_src: LoRA input (normalized hidden) in HBM. Shape: (BxS, H)
+        lora: q/k/v LoRA weights (A per projection, the fused B (num_slots, rank, I) read at the
+            q/k/v column windows) and adapter_ids (BxS, 1).
+        cfg: QKV TKG config
+
+    Returns:
+        List of (delta_sb, column_start, width): fp32 deltas of shape (BxS, width) for the
+        q, k and v column windows. Each LNC program holds the full deltas.
+    """
+    BxS, H = cfg.BxS, cfg.H
+    q_out = cfg.d_head * cfg.n_q_heads
+    kv_out = cfg.d_head * cfg.n_kv_heads
+    q_w, k_w, v_w = lora.weights("q"), lora.weights("k"), lora.weights("v")
+    q_delta = nl.ndarray((BxS, q_out), dtype=nl.float32, buffer=nl.sbuf)
+    k_delta = nl.ndarray((BxS, kv_out), dtype=nl.float32, buffer=nl.sbuf)
+    v_delta = nl.ndarray((BxS, kv_out), dtype=nl.float32, buffer=nl.sbuf)
+    _lora_per_token_delta(
+        BxS,
+        lora_src,
+        H,
+        [
+            LoRAProjection(q_w, q_delta, q_out, 0),
+            LoRAProjection(k_w, k_delta, kv_out, q_out),
+            LoRAProjection(v_w, v_delta, kv_out, q_out + kv_out),
+        ],
+        lora_src.dtype,
+        lora.adapter_ids,
+    )
+    return [(q_delta, 0, q_out), (k_delta, q_out, kv_out), (v_delta, q_out + kv_out, kv_out)]
+
+
+def _add_lora_deltas(output_sb: nl.NkiTensor, lora_deltas: list, i_start: int, i_end: int) -> None:
+    """Add the LoRA delta columns overlapping [i_start, i_end) to an I-block of the output."""
+    BxS = output_sb.shape[0]
+    for delta, col_start, width in lora_deltas:
+        lo = max(col_start, i_start)
+        hi = min(col_start + width, i_end)
+        if lo < hi:
+            nisa.tensor_tensor(
+                dst=output_sb[0:BxS, lo - i_start : hi - i_start],
+                data1=output_sb[0:BxS, lo - i_start : hi - i_start],
+                data2=delta[0:BxS, lo - col_start : hi - col_start],
+                op=nl.add,
+            )
 
 
 def _fused_residual_add_hbm2hbm(
@@ -800,16 +996,17 @@ def _fused_residual_add_hbm2hbm(
 def _fused_norm_and_load(
     hidden: nl.NkiTensor,
     norm_type: NormType,
-    norm_w: Optional[nl.NkiTensor],
-    norm_bias: Optional[nl.NkiTensor],
+    norm_w: nl.NkiTensor | None,
+    norm_bias: nl.NkiTensor | None,
     eps: float,
     hidden_actual: int,
     cfg: QkvTkgConfig,
     sbm: SbufManager,
     quantization_type: QuantizationType,
-    quant_config: Optional[Union[StaticQuantConfig, RowQuantConfig]],
-    quant_dtype=None,
+    quant_config: StaticQuantConfig | RowQuantConfig | None,
+    quant_dtype: nl.DType | None = None,
     transposed_in: bool = False,
+    lora_src_hbm: nl.NkiTensor | None = None,
 ) -> nl.NkiTensor:
     """
     Perform fused normalization and load from HBM to SBUF when input is in HBM.
@@ -838,6 +1035,8 @@ def _fused_norm_and_load(
         transposed_in: When True, hidden is in transposed HBM layout [H0, n_prgs, H1_shard, BxS].
             Loads per-NC shard, permutes, applies shard_on_h RMSNorm if enabled, and returns
             the shard directly (H1_shard == H1_sharded).
+        lora_src_hbm: Optional (BxS, H) HBM buffer that receives the full normalized hidden
+            (RMS_NORM, HBM input only), the LoRA input.
 
     Returns:
         nl.NkiTensor wrapping hidden states in SBUF:
@@ -905,7 +1104,9 @@ def _fused_norm_and_load(
             # hidden_sb: (H0, BxS, H1_sharded)
             hidden_sb = _input_load(hidden, hidden_sb, cfg, sbm)
             hidden_sb = hidden_sb
-    elif norm_type == NormType.RMS_NORM or norm_type == NormType.LAYER_NORM:
+    elif (
+        norm_type == NormType.RMS_NORM or norm_type == NormType.LAYER_NORM
+    ):  # pragma: no branch - exhaustive: norm_type is validated to NO_NORM/RMS_NORM/LAYER_NORM above, NO_NORM handled by prior elif, so RMS/LAYER always true here
         if hidden_in_sbuf:
             hidden_sb = hidden
         elif quantization_type != QuantizationType.NONE:
@@ -924,7 +1125,9 @@ def _fused_norm_and_load(
                 hidden_actual=hidden_actual,
                 sbm=sbm,
             )
-        elif norm_type == NormType.LAYER_NORM:
+        elif (
+            norm_type == NormType.LAYER_NORM
+        ):  # pragma: no branch - exhaustive: within the RMS/LAYER elif, RMS_NORM handled by prior if, so LAYER_NORM always true here
             # Perform layernorm with load
             # hidden_sb: (H0, BxS, H1)
             hidden_sb = _layernorm_tkg(
@@ -935,6 +1138,8 @@ def _fused_norm_and_load(
                 eps=eps,
                 sbm=sbm,
             )
+        if lora_src_hbm != None:
+            _store_normed_hidden(hidden_sb, lora_src_hbm, cfg)
         hidden_sb = hidden_sb.slice(dim=2, start=shard_id * H1_sharded, end=(shard_id + 1) * H1_sharded)
 
     # optionally quantize the inputs
@@ -997,7 +1202,7 @@ def _input_load(
 
 def _initialize_qkv_out(
     qkv_out_sb: nl.NkiTensor,
-    qkv_bias: Optional[nl.NkiTensor],
+    qkv_bias: nl.NkiTensor | None,
     cfg: QkvTkgConfig,
     i_block_idx: int,
     sbm: SbufManager,
@@ -1028,7 +1233,7 @@ def _initialize_qkv_out(
         )
         nisa.dma_copy(qkv_bias_sb, qkv_bias)
         # Broadcast bias to all BxS partitions
-        print(f'QKV pre-applying bias')
+        logger.debug(f'QKV pre-applying bias')
         stream_shuffle_broadcast(qkv_bias_sb, qkv_out_sb)
         sbm.close_scope()
     else:
@@ -1127,7 +1332,7 @@ def _apply_bias(
     qkv_bias_sb = sbm.alloc_heap(output_sb.shape, dtype=qkv_bias.dtype, buffer=nl.sbuf)
     # DMA based broacast is usually faster, especially for high batch.
     use_stream_shuffle_bias_broadcast = False
-    if use_stream_shuffle_bias_broadcast:
+    if use_stream_shuffle_bias_broadcast:  # pragma: no cover - disabled path: local hardcoded False (DMA broadcast preferred); stream-shuffle bias broadcast never taken
         nisa.dma_copy(qkv_bias_sb[0:1, :], qkv_bias)
         stream_shuffle_broadcast(qkv_bias_sb, qkv_bias_sb)
     else:
@@ -1150,10 +1355,12 @@ def _compute_qkv_i_block(
     cfg: QkvTkgConfig,
     sbm: SbufManager,
     quantization_type: QuantizationType,
-    quant_config: Optional[Union[StaticQuantConfig, RowQuantConfig]],
+    quant_config: StaticQuantConfig | RowQuantConfig | None,
+    lora_deltas: list | None = None,
 ) -> nl.NkiTensor:
     """
-    Compute a single I-block of QKV projection: bias init, matmul, optional dequant, and cross-core reduce.
+    Compute a single I-block of QKV projection: bias init, matmul, optional dequant, cross-core reduce
+    and optional LoRA delta.
 
     Args:
         hidden_sb: Input hidden states in SBUF (nl.NkiTensor). Shape: (H0, BxS, H1_sharded)
@@ -1165,6 +1372,8 @@ def _compute_qkv_i_block(
         sbm: SbufManager for SBUF allocation
         quantization_type: Quantization mode
         quant_config: Quantization config (StaticQuantConfig or RowQuantConfig)
+        lora_deltas: Optional LoRA deltas from _compute_lora_qkv_deltas, added after the
+            cross-core reduce so they are counted once.
 
     Returns:
         Computed output in SBUF. Shape: (BxS, i_block.size)
@@ -1231,6 +1440,9 @@ def _compute_qkv_i_block(
         nisa.tensor_tensor(output_sb, output_sb, qkv_recv, op=nl.add)
         sbm.close_scope()
 
+    if lora_deltas != None:
+        _add_lora_deltas(output_sb, lora_deltas, i_block.start_offset, i_block.end_offset)
+
     return output_sb
 
 
@@ -1240,9 +1452,10 @@ def _qkv_projection_sbuf_output(
     qkv_bias: nl.NkiTensor,
     cfg: QkvTkgConfig,
     sbm: SbufManager,
-    io_dtype,
+    io_dtype: nl.DType,
     quantization_type: QuantizationType = QuantizationType.NONE,
-    quant_config: Optional[Union[StaticQuantConfig, RowQuantConfig]] = None,
+    quant_config: StaticQuantConfig | RowQuantConfig | None = None,
+    lora_deltas: list | None = None,
 ) -> nl.NkiTensor:
     """
     QKV projection with SBUF output (output_in_sbuf=True path).
@@ -1277,7 +1490,7 @@ def _qkv_projection_sbuf_output(
         output_slice = qkv_out_sb[:, i_block.start_offset : i_block.end_offset]
 
         _compute_qkv_i_block(
-            hidden_sb, qkv_w, qkv_bias, output_slice, i_block, cfg, sbm, quantization_type, quant_config
+            hidden_sb, qkv_w, qkv_bias, output_slice, i_block, cfg, sbm, quantization_type, quant_config, lora_deltas
         )
 
         sbm.close_scope()
@@ -1292,9 +1505,10 @@ def _qkv_projection_hbm_output(
     cfg: QkvTkgConfig,
     output_layout: QKVOutputLayout,
     sbm: SbufManager,
-    io_dtype,
+    io_dtype: nl.DType,
     quantization_type: QuantizationType = QuantizationType.NONE,
-    quant_config: Optional[Union[StaticQuantConfig, RowQuantConfig]] = None,
+    quant_config: StaticQuantConfig | RowQuantConfig | None = None,
+    lora_deltas: list | None = None,
 ) -> nl.NkiTensor:
     """
     QKV projection with HBM output (output_in_sbuf=False path).
@@ -1326,7 +1540,9 @@ def _qkv_projection_hbm_output(
         output = nl.ndarray(
             (BxS, I), dtype=io_dtype, buffer=nl.shared_hbm, name=f"{sbm.get_name_prefix()}qkv_output_bsd"
         )
-    elif output_layout == QKVOutputLayout.NBSd:
+    elif (
+        output_layout == QKVOutputLayout.NBSd
+    ):  # pragma: no branch - exhaustive: output_layout validated to BSD/NBSd, BSD handled by prior if, so NBSd always true here
         nh = I // cfg.d_head
         output = nl.ndarray(
             (nh, BxS, cfg.d_head), dtype=io_dtype, buffer=nl.shared_hbm, name=f"{sbm.get_name_prefix()}qkv_output_nbsd"
@@ -1340,7 +1556,7 @@ def _qkv_projection_hbm_output(
         qkv_out_sb = sbm.alloc_stack((BxS, i_block.size), dtype=io_dtype, buffer=nl.sbuf)
 
         output_sb = _compute_qkv_i_block(
-            hidden_sb, qkv_w, qkv_bias, qkv_out_sb, i_block, cfg, sbm, quantization_type, quant_config
+            hidden_sb, qkv_w, qkv_bias, qkv_out_sb, i_block, cfg, sbm, quantization_type, quant_config, lora_deltas
         )
 
         # Store to HBM with layout-specific transformation
@@ -1359,7 +1575,9 @@ def _qkv_projection_hbm_output(
     if B != None and S != None:
         if output_layout == QKVOutputLayout.BSD:
             output = output.reshape((B, S, I))
-        elif output_layout == QKVOutputLayout.NBSd:
+        elif (
+            output_layout == QKVOutputLayout.NBSd
+        ):  # pragma: no branch - exhaustive: output_layout validated to BSD/NBSd, BSD handled by prior if, so NBSd always true here
             n_heads = I // cfg.d_head
             output = output.reshape((n_heads, B, S, cfg.d_head))
 
@@ -1395,7 +1613,9 @@ def _store_qkv_output_to_hbm(
     if output_layout == QKVOutputLayout.BSD:
         nisa.dma_copy(output_hbm[:, I_block_start:I_block_end], output_sb)
 
-    elif output_layout == QKVOutputLayout.NBSd:
+    elif (
+        output_layout == QKVOutputLayout.NBSd
+    ):  # pragma: no branch - exhaustive: output_layout validated to BSD/NBSd, BSD handled by prior if, so NBSd always true here
         # TODO: Change to nl.NkiTensor
         I_block_size = I_block_end - I_block_start
         ns = I_block_start // cfg.d_head

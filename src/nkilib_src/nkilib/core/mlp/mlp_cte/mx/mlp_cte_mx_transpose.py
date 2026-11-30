@@ -14,8 +14,6 @@
 
 """MLP CTE MX transpose operations for MX quantization types."""
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -34,7 +32,7 @@ def transpose_source_tensor_tile(
     indices: MlpBxsIndices,
     source_tile_sbuf_list: list[nl.NkiTensor],
     output_tile_sbuf_list: list[nl.NkiTensor],
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     bxs_dim_tile = tile_info.down_proj_bxs_dim_tile
     hidden_dim_tile = tile_info.src_proj_hidden_dim_tile

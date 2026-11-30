@@ -14,16 +14,18 @@
 
 """Tests for MXFP8 MoE forward pass configuration."""
 
+from dataclasses import fields
 from inspect import signature
+from types import SimpleNamespace
+from typing import Any
 
 import nki.language as nl
 import pytest
 from nki.dtype import float8_e4m3fn_x4  # ty: ignore[unresolved-import]
 from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import (
-    _AUTOTUNE_CACHE,
     MatmulMxfp8KernelConfig,
 )
-from nkilib_src.nkilib.experimental.mlp_mxfp8.common_utils import (
+from nkilib_src.nkilib.experimental.mlp_mxfp8._common_utils import (
     L_TILE_K,
     TILE_M,
     TILE_N,
@@ -37,6 +39,10 @@ from nkilib_src.nkilib.experimental.moe.bwd.moe_bwd_parameters import (
     ShardOption,
     SkipMode,
 )
+from nkilib_src.nkilib.experimental.moe_mxfp8._config_helpers import copy_config
+from nkilib_src.nkilib.experimental.moe_mxfp8.config_helpers import ExecutionMode
+from nkilib_src.nkilib.experimental.moe_mxfp8.fwd import blockwise_mm_forward_mxfp8 as fwd_entry
+from nkilib_src.nkilib.experimental.moe_mxfp8.fwd import bwmm_fwd_dropless_mxfp8 as dropless
 from nkilib_src.nkilib.experimental.moe_mxfp8.fwd.blockwise_mm_forward_mxfp8 import (
     _validate_kernel_options,
     _weight_orientation,
@@ -47,13 +53,11 @@ from nkilib_src.nkilib.experimental.moe_mxfp8.fwd.blockwise_mm_forward_mxfp8_tor
 )
 from nkilib_src.nkilib.experimental.moe_mxfp8.fwd.config import (
     MXFP8MOEFwdConfig,
-    auto_generate_moe_fwd_configs,
+    _auto_generate_moe_fwd_configs,
 )
-from nkilib_src.nkilib.experimental.moe_mxfp8.moe_mxfp8_checkpoint_config import (
-    CheckpointLayout,
-    MXFP8MOECheckpointConfig,
-)
+from nkilib_src.nkilib.experimental.moe_mxfp8.moe_mxfp8_checkpoint_config import MXFP8MOECheckpointConfig
 from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
+    QuantScheme,
     SwizzleMode,
     TensorDescriptor,
     TensorOrientation,
@@ -71,24 +75,26 @@ class TestMXFP8MOEFwdConfigDefaults:
         assert config.shard_option == ShardOption.SHARD_ON_BLOCK
         assert config.affinity_option == AffinityOption.AFFINITY_ON_I
         assert not config.is_tensor_update_accumulating
-        assert config.single_expert_dense
+        assert config.execution_mode.is_dense
         assert config.num_static_block is None
         assert config.reuse_spilled_weights
-        assert config.use_1x32_pe_swizzle
+        assert config.quant_scheme == QuantScheme._1x32
         assert not config.bias
         assert config.checkpoint_config is not None
         assert isinstance(config.checkpoint_config, MXFP8MOECheckpointConfig)
         assert config.checkpoint_config.save_gate_up_proj_act
         # Weight layout descriptors stay None when unset (the entry resolves the default
-        # per path: BF16 -> plain unswizzled BF16, pre-quantized -> 1x32/WRAPX by path).
+        # per path: BF16 -> plain unswizzled BF16, pre-quantized -> the phase scheme, _1x32 by default).
         assert config.gate_up_weight_td is None
         assert config.down_weight_td is None
-        # The gate/up activation TD is always materialized (F_BY_K -> DIRECT checkpoint).
-        assert config.gate_up_proj_act_td.orientation == TensorOrientation.F_BY_K
-        assert config.gate_up_proj_act_layout == CheckpointLayout.DIRECT
+        assert not hasattr(config, "gate_up_proj_act_td")
+        assert not hasattr(config, "gate_up_proj_act_layout")
 
-    def test_post_init_creates_phase_configs(self):
+    def test_phase_defaults_follow_cache_lookup(self):
         config = MXFP8MOEFwdConfig()
+        assert config.gate_up_config is None
+        assert config.down_config is None
+        config.resolve_phase_defaults()
         assert config.gate_up_config is not None
         assert config.down_config is not None
         assert isinstance(config.gate_up_config, MatmulMxfp8KernelConfig)
@@ -134,10 +140,6 @@ class TestMXFP8MOEFwdConfigCustomValues:
         config = MXFP8MOEFwdConfig(checkpoint_config=MXFP8MOECheckpointConfig(save_gate_up_proj_act=False))
         assert not config.checkpoint_config.save_gate_up_proj_act
 
-    def test_transposed_checkpoint_layout_from_td_orientation(self):
-        config = MXFP8MOEFwdConfig(gate_up_proj_act_td=TensorDescriptor(orientation=TensorOrientation.K_BY_F))
-        assert config.gate_up_proj_act_layout == CheckpointLayout.TRANSPOSED
-
     def test_weight_tds_carry_swizzle_mode(self):
         config = MXFP8MOEFwdConfig(
             gate_up_weight_td=TensorDescriptor(orientation=TensorOrientation.K_BY_F),
@@ -154,36 +156,42 @@ class TestMXFP8MOEFwdConfigCustomValues:
         assert _weight_orientation(config.down_weight_td) == TensorOrientation.F_BY_K
 
     @pytest.mark.parametrize("field", ["gate_up_weight_td", "down_weight_td"])
-    def test_each_kbyf_weight_requires_single_expert_dense(self, field):
+    def test_each_kbyf_weight_supports_routed_experts(self, field):
         config = MXFP8MOEFwdConfig(
-            single_expert_dense=False,
-            use_1x32_pe_swizzle=False,
+            execution_mode=ExecutionMode.ROUTED_MOE,
+            fast_dma_transpose=False,
             reuse_spilled_weights=False,
+            gate_up_config=MatmulMxfp8KernelConfig(M=0, K=0, N=0, quant_scheme=QuantScheme.WRAPX),
         )
         setattr(config, field, TensorDescriptor(orientation=TensorOrientation.K_BY_F))
-        with pytest.raises(AssertionError, match="require single_expert_dense"):
-            _validate_kernel_options(config=config)
+        _validate_kernel_options(config=config)
 
     @pytest.mark.parametrize("field", ["gate_up_weight_td", "down_weight_td"])
-    def test_each_kbyf_weight_rejects_fast_dma_transpose(self, field):
+    def test_fast_dma_policy_keeps_kbyf_weight_on_pe(self, field):
         config = MXFP8MOEFwdConfig(
             fast_dma_transpose=True,
-            use_1x32_pe_swizzle=False,
+            gate_up_config=MatmulMxfp8KernelConfig(M=0, K=0, N=0, quant_scheme=QuantScheme.WRAPX),
         )
         setattr(config, field, TensorDescriptor(orientation=TensorOrientation.K_BY_F))
-        with pytest.raises(AssertionError, match="incompatible with fast_dma_transpose"):
-            _validate_kernel_options(config=config)
+        _validate_kernel_options(config=config)
+        assert getattr(config, field).swizzle_mode == SwizzleMode.PE
 
     def test_custom_single_expert_dense_flag(self):
         # Routed callers opt out; the dense-path load modes must go with it.
         config = MXFP8MOEFwdConfig(
-            single_expert_dense=False,
+            execution_mode=ExecutionMode.ROUTED_MOE,
             reuse_spilled_weights=False,
-            use_1x32_pe_swizzle=False,
         )
-        assert not config.single_expert_dense
+        assert not config.execution_mode.is_dense
         assert not config.reuse_spilled_weights
-        assert not config.use_1x32_pe_swizzle
+        assert config.quant_scheme == QuantScheme._1x32
+
+    @pytest.mark.parametrize("reuse_spilled_weights", [None, True], ids=["default", "explicit_true"])
+    def test_routed_config_does_not_reuse_spilled_weights(self, reuse_spilled_weights):
+        kwargs = {} if reuse_spilled_weights is None else {"reuse_spilled_weights": reuse_spilled_weights}
+        config = MXFP8MOEFwdConfig(execution_mode=ExecutionMode.ROUTED_MOE, **kwargs)
+        assert not config.reuse_spilled_weights
+        _validate_kernel_options(config=config)
 
     def test_custom_clamp_limits(self):
         limits = ClampLimits(
@@ -225,72 +233,44 @@ class TestMXFP8MOEFwdConfigCustomValues:
         assert config.gate_up_config.TILES_IN_BLOCK_N == 2
         assert config.gate_up_config.TILES_IN_BLOCK_K == 1
         # down_config should still get defaults
+        assert config.down_config is None
+        config.resolve_phase_defaults()
         assert config.down_config.M == 0
 
 
-class TestMXFP8MOEFwdConfigAutotuneCache:
-    """auto_generate_moe_fwd_configs consults the DGT autotune cache.
+class TestMXFP8MOEFwdDefaultResolution:
+    def test_default_resolution_ignores_standalone_matmul_cache(self, monkeypatch):
+        from nkilib_src.nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_config
 
-    The forward's GEMMs are unswizzled BF16, so a phase's cache key resolves to
-    ``{M}x{K}x{N}_bf16_bf16_dgt`` (run_with_lnc2 is False, so the dims are not
-    halved). A shape with a tuned DGT entry gets that entry's blocking; a shape
-    with no entry falls through to the heuristic path.
-    """
+        class InvalidTuningCache(dict):
+            def get(self, key, default=None):
+                return {
+                    "tile_m": 1,
+                    "tile_k": 1,
+                    "tile_n": 1,
+                    "TILES_IN_BLOCK_M": 0,
+                    "TILES_IN_BLOCK_N": 0,
+                    "TILES_IN_BLOCK_K": 0,
+                    "TILES_IN_LOAD_M": 0,
+                    "TILES_IN_LOAD_N": 0,
+                    "spill_reload": False,
+                }
 
-    # A gate/up shape whose key ({block_size}x{H}x{I_TP}_bf16_bf16_dgt) is a tuned
-    # DGT entry. Expected values are read from the live cache so the test tracks
-    # future re-tunes instead of hard-coding blocking numbers.
-    _HIT_BLOCK_SIZE = 2048
-    _HIT_H = 4096
-    _HIT_I_TP = 1536
-    _HIT_KEY = f"{_HIT_BLOCK_SIZE}x{_HIT_H}x{_HIT_I_TP}_bf16_bf16_dgt"
-
-    def test_gate_up_config_hits_dgt_cache(self):
-        if self._HIT_KEY not in _AUTOTUNE_CACHE:
-            import pytest
-
-            pytest.skip(f"autotune cache no longer carries {self._HIT_KEY}")
-        expected = _AUTOTUNE_CACHE[self._HIT_KEY]
-
+        monkeypatch.setattr(matmul_mxfp8_config, "_AUTOTUNE_CACHE", InvalidTuningCache())
         config = MXFP8MOEFwdConfig()
-        auto_generate_moe_fwd_configs(config, block_size=self._HIT_BLOCK_SIZE, H=self._HIT_H, I_TP=self._HIT_I_TP)
-
-        gu = config.gate_up_config
-        # Dims filled from the derived shape. The unswizzled BF16 (DGT) load method
-        # is no longer stored on the config; it is proven by the cached _dgt_dgt
-        # blocking asserted below (a swizzled path would resolve a different entry).
-        assert (gu.M, gu.K, gu.N) == (self._HIT_BLOCK_SIZE, self._HIT_H, self._HIT_I_TP)
-        assert not gu.run_with_lnc2
-        # Blocking + spill_reload come from the cached DGT entry (the fields the
-        # dropless impl actually consumes). tile_m/tile_k/tile_n are also copied
-        # but the forward pins its own geometry, so they are inert.
-        assert gu.TILES_IN_BLOCK_M == expected["TILES_IN_BLOCK_M"]
-        assert gu.TILES_IN_BLOCK_N == expected["TILES_IN_BLOCK_N"]
-        assert gu.TILES_IN_BLOCK_K == expected["TILES_IN_BLOCK_K"]
-        assert gu.TILES_IN_LOAD_M == expected["TILES_IN_LOAD_M"]
-        assert gu.TILES_IN_LOAD_N == expected["TILES_IN_LOAD_N"]
-        if "spill_reload" in expected:
-            assert gu.spill_reload == expected["spill_reload"]
-
-    def test_cache_miss_falls_through_to_heuristic(self):
-        # No DGT entry exists for these dims (gate/up 512x1024x256, down
-        # 512x256x1024), so both phases take the heuristic fill path.
-        block_size, H, I_TP = 512, 1024, 256
-        assert f"{block_size}x{H}x{I_TP}_bf16_bf16_dgt" not in _AUTOTUNE_CACHE
-        assert f"{block_size}x{I_TP}x{H}_bf16_bf16_dgt" not in _AUTOTUNE_CACHE
-
-        config = MXFP8MOEFwdConfig()
-        auto_generate_moe_fwd_configs(config, block_size=block_size, H=H, I_TP=I_TP)
-
+        _auto_generate_moe_fwd_configs(config, block_size=512, H=1024, I_TP=256)
         for phase in (config.gate_up_config, config.down_config):
-            # Derived fields are populated with legal values by the heuristic.
-            assert phase.TILES_IN_BLOCK_M is not None and phase.TILES_IN_BLOCK_M >= 1
-            assert phase.TILES_IN_BLOCK_N is not None and phase.TILES_IN_BLOCK_N >= 1
-            assert phase.TILES_IN_BLOCK_K is not None and phase.TILES_IN_BLOCK_K >= 1
-            assert phase.TILES_IN_LOAD_M is not None and phase.TILES_IN_LOAD_M >= 1
-            assert phase.TILES_IN_LOAD_N is not None and phase.TILES_IN_LOAD_N >= 1
-            # TILES_IN_LOAD_* must divide the block (DGT-legal) so the dropless
-            # impl's integer-divide load stays valid.
+            assert phase.tile_m == 128
+            assert phase.tile_k == 512
+            assert phase.spill_reload
+            assert phase.TILES_IN_BLOCK_M is not None
+            assert phase.TILES_IN_BLOCK_N is not None
+            assert phase.TILES_IN_BLOCK_K is not None
+            assert phase.TILES_IN_LOAD_M is not None
+            assert phase.TILES_IN_LOAD_N is not None
+            assert phase.TILES_IN_BLOCK_M >= 1
+            assert phase.TILES_IN_BLOCK_N >= 1
+            assert phase.TILES_IN_BLOCK_K >= 1
             assert phase.TILES_IN_BLOCK_M % phase.TILES_IN_LOAD_M == 0
             assert phase.TILES_IN_BLOCK_N % phase.TILES_IN_LOAD_N == 0
 
@@ -318,6 +298,15 @@ class TestBuildTileSizes:
         assert tiles["rhs_load_tile"] == (L_TILE_K, 768)
         assert tiles["lhs_matmul_tile_physical"] == (tiles["matmul_tile_k_physical"], TILE_M)
         assert tiles["l_tile_k"] == L_TILE_K
+
+    @pytest.mark.parametrize(
+        "K, expected_tile_k",
+        [(96, 128), (128, 128), (160, 256), (256, 256), (320, 512), (384, 512), (672, 512)],
+    )
+    def test_short_k_rounds_up_to_legal_tile_k(self, K, expected_tile_k):
+        # A K under 512 that is not 128 or 256 (e.g. 2*I_TP = 320) must round up to a
+        # legal MX contraction tile; the loaders zero-pad the tail.
+        assert get_tile_sizes(K, TILE_M, TILE_N)["l_tile_k"] == expected_tile_k
 
 
 class TestMXFP8MOEFwdKernelDefaults:
@@ -347,6 +336,9 @@ class TestMXFP8MOEFwdKernelDefaults:
             "gate_up_weight_scales",
             "down_weight_scales",
             "num_valid_tokens",
+            "token_offset",
+            "gate_and_up_proj_bias",
+            "down_proj_bias",
         ]
         assert list(signature(blockwise_mm_fwd_mxfp8).parameters) == expected
         assert list(signature(blockwise_mm_fwd_mxfp8_torch_ref).parameters) == expected
@@ -355,6 +347,7 @@ class TestMXFP8MOEFwdKernelDefaults:
         # The kernel builds a default config when none is supplied, so a bare
         # MXFP8MOEFwdConfig() is a complete, valid configuration on its own.
         default = MXFP8MOEFwdConfig()
+        default.resolve_phase_defaults()
         assert default.shard_option == ShardOption.SHARD_ON_BLOCK
         assert default.affinity_option == AffinityOption.AFFINITY_ON_I
         assert default.gate_up_config is not None
@@ -371,3 +364,166 @@ class TestMXFP8MOEFwdKernelDefaults:
         ref = signature(blockwise_mm_fwd_mxfp8_torch_ref).parameters
         assert ref["block_size"].default == kernel["block_size"].default == 4096
         assert ref["config"].default is None and kernel["config"].default is None
+
+
+class _FakeTensor:
+    def __init__(self, shape, dtype=nl.bfloat16):
+        self.shape = tuple(shape)
+        self.dtype = dtype
+
+    def reshape(self, shape):
+        return _FakeTensor(shape, self.dtype)
+
+
+class _ReachedDropless(Exception):
+    pass
+
+
+def _phase(quant_scheme):
+    return MatmulMxfp8KernelConfig(M=0, K=0, N=0, quant_scheme=quant_scheme)
+
+
+def _run_fwd_entry(monkeypatch, config, prequantized=False):
+    """Run the entry on fake tensors up to the dropless call and return its kwargs."""
+    captured = {}
+
+    def fake_dropless(**kwargs):
+        captured.update(kwargs)
+        raise _ReachedDropless()
+
+    monkeypatch.setattr(fwd_entry, "blockwise_mm_fwd_dropless_mxfp8", fake_dropless)
+    monkeypatch.setattr(fwd_entry.nl, "num_programs", lambda axes=0: 2)
+    monkeypatch.setattr(fwd_entry.nl, "ndarray", lambda shape, dtype=None, buffer=None, **_: _FakeTensor(shape, dtype))
+    T, H, I_TP = 1024, 512, 256
+    tensors: dict[str, Any] = {
+        "hidden_states": _FakeTensor((T, H)),
+        "expert_affinities_masked": _FakeTensor((T, 1)),
+        "token_position_to_id": _FakeTensor((1,), nl.int32),
+        "block_to_expert": _FakeTensor((1, 1), nl.int32),
+        "block_size": 512,
+        "config": config,
+    }
+    if prequantized:
+        tensors.update(
+            gate_up_proj_weight=_FakeTensor((1, 2 * H // 4, I_TP), float8_e4m3fn_x4),
+            down_proj_weight=_FakeTensor((1, I_TP // 4, H), float8_e4m3fn_x4),
+            gate_up_weight_scales=_FakeTensor((1, 2 * H // 32, I_TP), nl.uint8),
+            down_weight_scales=_FakeTensor((1, I_TP // 32, H), nl.uint8),
+        )
+    else:
+        tensors.update(
+            gate_up_proj_weight=_FakeTensor((1, I_TP, 2, H)),
+            down_proj_weight=_FakeTensor((1, H, I_TP)),
+        )
+    with pytest.raises(_ReachedDropless):
+        blockwise_mm_fwd_mxfp8(**tensors)
+    return captured
+
+
+class TestMXFP8MOEFwdQuantScheme:
+    """The phase-config quant_scheme is the forward's single quantization scheme."""
+
+    @pytest.mark.parametrize("value", [True, False])
+    def test_removed_scheme_bool_is_rejected(self, value):
+        # NKIObject construction would otherwise keep the unknown kwarg and ignore it.
+        removed: dict[str, Any] = {"use_1x32_pe_swizzle": value}
+        with pytest.raises(
+            TypeError, match="use_1x32_pe_swizzle was removed; set gate_up_config/down_config quant_scheme"
+        ):
+            MXFP8MOEFwdConfig(execution_mode=ExecutionMode.MLP, **removed)
+
+    def test_phase_schemes_must_match(self):
+        with pytest.raises(AssertionError, match="same quantization scheme"):
+            MXFP8MOEFwdConfig(gate_up_config=_phase(QuantScheme._1x32), down_config=_phase(QuantScheme.WRAPX))
+
+    @pytest.mark.parametrize("mode", list(ExecutionMode))
+    def test_unset_scheme_is_1x32_in_every_mode(self, mode):
+        config = MXFP8MOEFwdConfig(execution_mode=mode)
+        assert config.quant_scheme == QuantScheme._1x32
+        config.resolve_phase_defaults()
+        assert config.gate_up_config.quant_scheme == config.down_config.quant_scheme == QuantScheme._1x32
+
+    def test_quant_scheme_is_not_a_preset(self):
+        computed: dict[str, Any] = {"quant_scheme": QuantScheme.WRAPX}
+        with pytest.raises(TypeError, match="quant_scheme is computed from gate_up_config/down_config"):
+            MXFP8MOEFwdConfig(**computed)
+        config = MXFP8MOEFwdConfig()
+        assert "quant_scheme" not in {field.name for field in fields(config)}
+        # Copies and phase-default resolution recompute it from the phase configs.
+        config.gate_up_config = _phase(QuantScheme.WRAPX)
+        assert copy_config(config).quant_scheme == QuantScheme.WRAPX
+        config.resolve_phase_defaults()
+        assert config.quant_scheme == config.down_config.quant_scheme == QuantScheme.WRAPX
+
+    def test_dropless_rejects_weight_scheme_mismatch(self, monkeypatch):
+        monkeypatch.setattr(dropless, "get_active_sbm", lambda: SimpleNamespace(open_scope=lambda **_: None))
+        monkeypatch.setattr(dropless, "get_program_sharding_info", lambda: (1, 2, 0))
+        with pytest.raises(AssertionError, match="must match config.quant_scheme"):
+            dropless.blockwise_mm_fwd_dropless_mxfp8(
+                hidden_states_td=TensorDescriptor(),
+                gate_up_weight_td=TensorDescriptor(quant_scheme=QuantScheme._1x32),
+                down_weight_td=TensorDescriptor(quant_scheme=QuantScheme.WRAPX),
+                token_position_to_id_td=TensorDescriptor(),
+                block_to_expert_td=TensorDescriptor(),
+                expert_affinities_masked_td=TensorDescriptor(),
+                T=1024,
+                H=512,
+                I_TP=256,
+                E=1,
+                N=2,
+                block_size=512,
+                config=MXFP8MOEFwdConfig(),
+                output_hidden_states=_FakeTensor((1024, 512)),
+                output_slabs=None,
+            )
+
+    def test_routed_accepts_1x32(self):
+        # Routed 1x32 weights take the per-expert offset as f_scalar_offset.
+        config = MXFP8MOEFwdConfig(
+            execution_mode=ExecutionMode.ROUTED_MOE,
+            fast_dma_transpose=False,
+            reuse_spilled_weights=False,
+            gate_up_config=_phase(QuantScheme._1x32),
+        )
+        assert config.quant_scheme == QuantScheme._1x32
+        _validate_kernel_options(config=config)
+
+    @pytest.mark.parametrize("prequantized", [False, True])
+    def test_weight_td_scheme_must_match_phase_scheme(self, monkeypatch, prequantized):
+        # The default is _1x32; a WRAPX descriptor does not override it.
+        config = MXFP8MOEFwdConfig(gate_up_weight_td=TensorDescriptor(quant_scheme=QuantScheme.WRAPX))
+        with pytest.raises(AssertionError, match="gate_up_weight_td quant_scheme must match"):
+            _run_fwd_entry(monkeypatch, config, prequantized)
+
+    @pytest.mark.parametrize("swizzle_mode", [SwizzleMode.DGT, SwizzleMode.DGT_FAST])
+    def test_1x32_weight_td_requires_pe_swizzle(self, swizzle_mode):
+        weight_td = TensorDescriptor(quant_scheme=QuantScheme._1x32, swizzle_mode=swizzle_mode)
+        config = MXFP8MOEFwdConfig(down_weight_td=weight_td)
+        with pytest.raises(AssertionError, match="down_weight_td with quant_scheme=_1x32 requires swizzle_mode"):
+            _validate_kernel_options(config=config)
+        weight_td.swizzle_mode = SwizzleMode.PE
+        _validate_kernel_options(config=config)
+
+    @pytest.mark.parametrize("prequantized", [False, True])
+    @pytest.mark.parametrize(
+        "phase_scheme,expected,swizzle_mode",
+        [
+            (None, QuantScheme._1x32, SwizzleMode.PE),
+            (QuantScheme._1x32, QuantScheme._1x32, SwizzleMode.PE),
+            (QuantScheme.WRAPX, QuantScheme.WRAPX, SwizzleMode.DGT),
+        ],
+    )
+    def test_kernel_built_weight_tds_follow_phase_scheme(
+        self, monkeypatch, prequantized, phase_scheme, expected, swizzle_mode
+    ):
+        config = MXFP8MOEFwdConfig(fast_dma_transpose=False)
+        if phase_scheme is not None:
+            config.gate_up_config = _phase(phase_scheme)
+        captured = _run_fwd_entry(monkeypatch, config, prequantized)
+        for name in ("gate_up_weight_td", "down_weight_td"):
+            assert captured[name].quant_scheme == expected
+            assert captured[name].swizzle_mode == swizzle_mode
+            assert captured[name].is_quantized == prequantized
+        resolved = captured["config"]
+        assert resolved.quant_scheme == expected
+        assert resolved.gate_up_config.quant_scheme == resolved.down_config.quant_scheme == expected

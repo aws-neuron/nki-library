@@ -435,7 +435,7 @@ def run_attention_tkg_test(
                 batch_shard_sprior_max=cfg.batch_shard_sprior_max,
             ):
                 active_mask = np.ascontiguousarray(active_mask.transpose(1, 2, 3, 0))  # [s_ctx,B,N,S]->[B,N,S,s_ctx]
-        active_mask = active_mask.astype(np.uint8)
+        active_mask = np.ascontiguousarray(active_mask, dtype=np.uint8)
 
         inv_freqs = np.random.random(size=(cfg.d_head // 2, 1)).astype(np.float32) if cfg.fuse_rope else None
         start_pos_ids, rope_pos_ids = None, None
@@ -945,7 +945,15 @@ class TestAttentionTkgGemma4:
     @pytest.mark.parametrize(
         "attn_cfg, test_cfg, lnc",
         [
-            pytest.param(cfg, params, lnc, id=f"{cfg_repr(cfg)}-{cfg_repr(params)}-lnc{lnc}", marks=pytest.mark.fast)
+            pytest.param(
+                cfg,
+                params,
+                lnc,
+                id=f"{cfg_repr(cfg)}-{cfg_repr(params)}-lnc{lnc}",
+                # Keep one LNC2 row per invalid geometry fast; the LNC1 and odd-batch
+                # (bs == 1) rows add no branch coverage over them.
+                marks=pytest.mark.fast if (lnc == 2 and cfg.bs != 1) else (),
+            )
             for cfg, params, lncs in attention_tkg_partitioned_kv_invalid_configs
             for lnc in lncs
         ],

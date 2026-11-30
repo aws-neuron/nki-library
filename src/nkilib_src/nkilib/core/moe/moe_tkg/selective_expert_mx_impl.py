@@ -41,7 +41,7 @@ from .gate_up_projection_mx_shard_H import (
     process_fused_gate_up_projection_mxfp4,
 )
 from .mlp_parameters import MLPParameters
-from .mlp_tkg_constants import MLPTKGConstants
+from .mlp_tkg_constants import MLPTKGConstants, MLPTKGConstantsDimensionSizes
 from .moe_tkg_utils import broadcast_token_affinity, gather_expert_affinities
 from .projection_mx_constants import (
     SBUF_QUADRANT_SIZE,
@@ -61,10 +61,10 @@ def _prefetch_gate_up_data(
     i_k: int,
     gate_up_weight_sb_bufs: list,
     gate_up_scale_sb_bufs: list,
-    gate_up_bias_sb_bufs,
+    gate_up_bias_sb_bufs: list[nl.NkiTensor] | None,
     gate_proj_weights_tensor: nl.NkiTensor,
     gate_w_scale: nl.NkiTensor,
-    gate_proj_bias_tensor,
+    gate_proj_bias_tensor: nl.NkiTensor | None,
     expert_idx: nl.NkiTensor,
     p_idx_vector_gup: nl.NkiTensor,
     shard_id: int,
@@ -74,8 +74,8 @@ def _prefetch_gate_up_data(
     n_H512_tile_sharded: int,
     n_H512_tiles: int,
     n_I512_tile: int,
-    dims,
-    is_software_quant,
+    dims: MLPTKGConstantsDimensionSizes,
+    is_software_quant: bool,
 ):
     """Prefetch gate_up weights, scales, and bias for a given (token, expert) pair into buf_idx."""
     i_k_lnc = (i_k + shard_id * K_sharded) if shard_on_K else i_k
@@ -126,8 +126,8 @@ def _prefetch_down_data(
     shard_on_K: bool,
     p_I: int,
     n_I512_tile: int,
-    dims,
-    is_software_quant,
+    dims: MLPTKGConstantsDimensionSizes,
+    is_software_quant: bool,
 ):
     """Prefetch down weights and scales for a given (token, expert) pair into buf_idx."""
     i_k_lnc = (i_k + shard_id * K_sharded) if shard_on_K else i_k
@@ -326,12 +326,14 @@ def _selective_expert_moe_tkg_mxfp4(
     auto_sbm.open_scope()
 
     kernel_assert(not params.store_output_in_sbuf, "_all_token_mlp_mxfp4_kernel does not support sbuf output")
-    kernel_assert(dims.T <= _pmax, "_all_token_mlp_mxfp4_kernel does not support T > 128")
+    kernel_assert(dims.T <= _pmax, f"_all_token_mlp_mxfp4_kernel does not support T > 128 ({dims.T=})")
 
     shard_on_K = True
 
     # Get intermediate dims
-    kernel_assert(dims.H_shard % (_pmax * _q_width) == 0, "Expect H after sharding to be divisible by 512")
+    kernel_assert(
+        dims.H_shard % (_pmax * _q_width) == 0, f"Expect H after sharding to be divisible by 512 ({dims.H_shard=})"
+    )
     n_H512_tile_sharded = dims.H_shard // (_pmax * _q_width)
     n_I512_tile = div_ceil(dims.I, (_pmax * _q_width))
     T_padded = div_ceil(dims.T, 4) * 4
@@ -340,7 +342,10 @@ def _selective_expert_moe_tkg_mxfp4(
     num_shards, shard_id = nl.num_programs(0), nl.program_id(0)
     K_sharded = dims.K
     if shard_on_K:
-        kernel_assert(dims.K % num_shards == 0, "Selective load shard on K requires K divisible by num NC")
+        kernel_assert(
+            dims.K % num_shards == 0,
+            f"Selective load shard on K requires K divisible by num NC ({dims.K=}, {num_shards=})",
+        )
         K_sharded = dims.K // num_shards
 
     io_dtype = params.output_dtype
@@ -929,7 +934,7 @@ def _selective_expert_moe_tkg_mxfp4(
         if params.bias_params.down_proj_bias_tensor != None:
             kernel_assert(
                 (dims.E <= _pmax),
-                "MXFP4 down projection with LHS/RHS swapped only supports E <= 128 when down projection bias exists",
+                f"MXFP4 down projection with LHS/RHS swapped only supports E <= 128 when down projection bias exists ({dims.E=})",
             )
             down_bias_sb = nl.ndarray(
                 (dims.E, dims.H), dtype=params.bias_params.down_proj_bias_tensor.dtype, buffer=nl.sbuf

@@ -421,11 +421,11 @@ def _post_process_gate_up(
     params: MLPParameters,
     dims: MLPTKGConstantsDimensionSizes,
     sbm: SbufManager,
-    gate_sb_view,
-    up_sb_view,
-    gate_up_recv,
+    gate_sb_view: nl.NkiTensor,
+    up_sb_view: nl.NkiTensor,
+    gate_up_recv: nl.NkiTensor | None,
     use_fused_gate_up_sendrecv: bool,
-    gate_up_sb_fp32,
+    gate_up_sb_fp32: nl.NkiTensor | None,
     tiles: MLPTKGConstantsGateUpTileCounts,
 ):
     """Post-processing: sendrecv, activation, multiply, transpose."""
@@ -528,13 +528,15 @@ def process_gate_up_projection(
     T_offset: int = 0,
     share_memory_scope: bool = False,
     use_dge: bool = False,
-    prealloc_gate_up_buffers=None,
+    prealloc_gate_up_buffers: tuple[nl.NkiTensor, nl.NkiTensor] | None = None,
+    gate_up_weights: nl.NkiTensor | None = None,
 ):
     """
     Performs the Gate/Up projection for MLP (T = BxS).
 
     Dispatches to column tiling or LHS/RHS swap path based on
     `params.use_tkg_gate_up_proj_column_tiling`, then runs shared post-processing.
+    gate_up_weights is this expert's optional [H, 2 * I] view for the LHS/RHS swap path.
     """
     if params.use_tkg_gate_up_proj_column_tiling:
         kernel_assert(not share_memory_scope, "share_memory_scope is not supported with column tiling")
@@ -558,6 +560,7 @@ def process_gate_up_projection(
             share_memory_scope=share_memory_scope,
             use_dge=use_dge,
             prealloc_gate_up_buffers=prealloc_gate_up_buffers,
+            gate_up_weights=gate_up_weights,
         )
         use_fused_gate_up_sendrecv = False
         gate_up_sb_fp32 = None

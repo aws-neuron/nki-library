@@ -36,21 +36,26 @@ Usage:
 """
 
 import inspect
+import logging
 from dataclasses import dataclass
 from inspect import signature
 from typing import Callable, Optional
 
+import numpy as np
 from nkilib_src.nkilib.core.utils.torch_ref_wrapper import torch_ref_wrapper  # noqa: F401
 
 from .common_dataclasses import (
     CompilerArgs,
+    CustomValidatorWithOutputTensorData,
     InferenceArgs,
     KernelArgs,
     LazyGoldenGenerator,
     NamedCallable,
     ValidationArgs,
+    normalize_golden_output,
 )
 from .coverage_parametrized_tests import assert_negative_test_case
+from .fetched_weights import bound_store_record
 from .golden_provider import (  # noqa: F401
     CustomComparatorProducer,
     GoldenProducer,
@@ -60,6 +65,8 @@ from .golden_provider import (  # noqa: F401
 from .metadata_loader import load_model_configs
 from .metrics_collector import IMetricsCollector, MetricName
 from .test_orchestrator import Orchestrator
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -140,6 +147,14 @@ class UnitTestFramework:
     ):
         """Execute a single test case.
 
+        When the weights of the test come from a fetched-weight store, no outputs are compared. The arrays that
+        ``kernel_input_generator`` returns for those weights only stand in for them, so a golden computed from them
+        would not match what the kernel computes. The test manager receives the output shapes and no golden: the
+        outputs that ``custom_validation_args`` declares when the test passes it, as in a run on generated weights, and
+        those of ``output_tensor_descriptor`` otherwise. ``torch_ref``, ``custom_comparator``, the goldens and
+        validators of ``custom_validation_args`` and the tolerances are not used. A warning reports the skip and names
+        the one of ``custom_comparator`` and ``custom_validation_args`` that was passed.
+
         Args:
             test_config: Test configuration (can be None when using pytest.mark.parametrize)
             compiler_args: Compiler arguments
@@ -172,6 +187,7 @@ class UnitTestFramework:
 
             # Validate and filter inputs using shared helpers
             validate_input_keys(kernel_input, self.kernel_entry)
+            validate_input_memory_layout(kernel_input)
             filtered_kernel_input = filter_kernel_input(kernel_input, self.kernel_entry)
 
             if self.trace_only:
@@ -200,57 +216,83 @@ class UnitTestFramework:
             reference = self.reference
             assert reference is not None, "reference callables are required when trace_only=False"
 
-            ref_input = filter_ref_input(kernel_input, reference.torch_ref)
-
             # Generate output tensors
             output_tensors = reference.output_tensor_descriptor(kernel_input)
 
-            # Defer torch_ref computation to validation time via lazy golden generator.
-            # This avoids running torch_ref in compile-only/trace-only modes (orchestrator
-            # returns early and .golden is never accessed), and in normal mode it runs
-            # after the kernel compile+infer, right before output data comparison.
-            def compute_ref():
-                # Timed as GoldenComputationTime — the actual reference compute. The
-                # producer may serve the golden without invoking this, so the metric is
-                # present only when a compute actually happens.
-                with self.test_manager.collector.timer(MetricName.GOLDEN_COMPUTATION_TIME):
-                    ref_result = reference.torch_ref(**ref_input)
-                _validate_key_sets(
-                    expected=set(ref_result.keys()),
-                    actual=set(output_tensors.keys()),
-                    msg_header="Output tensor mismatch:",
-                    expected_label="torch_ref returns but output_tensor_descriptor doesn't provide",
-                    actual_label="output_tensor_descriptor provides but torch_ref doesn't return",
+            store = bound_store_record(self.test_manager)
+            if store is not None:
+                # The compiler still needs the output names and shapes, which a run on generated weights takes from
+                # custom_validation_args when the test passes it. Without a golden generator, the validator records
+                # that validation was skipped.
+                dropped = [
+                    name
+                    for name, value in (
+                        ("custom_validation_args", custom_validation_args),
+                        ("custom_comparator", custom_comparator),
+                    )
+                    if value is not None
+                ]
+                log.warning(
+                    "Skipping output validation: the weights of this test come from fetched-weight store %s%s",
+                    store.label,
+                    f"; ignoring {' and '.join(dropped)}" if dropped else "",
                 )
-                return ref_result
+                declared_outputs = (
+                    output_tensors if custom_validation_args is None else _declared_outputs(custom_validation_args)
+                )
+                validation_args = ValidationArgs(
+                    golden_output=LazyGoldenGenerator(output_ndarray=declared_outputs, lazy_golden_generator=None)
+                )
+            else:
+                ref_input = filter_ref_input(kernel_input, reference.torch_ref)
 
-            # Golden production is a pluggable stage (GoldenProducer): the producer yields
-            # the golden the validator consumes, for both the plain and custom_comparator
-            # paths. run_test composes the producer with the validator; how the producer
-            # obtains the golden is its own concern.
-            producer: GoldenProducer = TorchRefProducer(
-                compute_ref,
-                reference.torch_ref,
-                ref_input,
-                output_tensors,
-                self.test_manager.collector,
-                self.test_manager.torch_ref_cache_path,
-            )
-            if custom_comparator is not None:
-                producer = CustomComparatorProducer(producer, custom_comparator, output_tensors)
+                # Defer torch_ref computation to validation time via lazy golden generator.
+                # This avoids running torch_ref in compile-only/trace-only modes (orchestrator
+                # returns early and .golden is never accessed), and in normal mode it runs
+                # after the kernel compile+infer, right before output data comparison.
+                def compute_ref():
+                    # Timed as GoldenComputationTime — the actual reference compute. The
+                    # producer may serve the golden without invoking this, so the metric is
+                    # present only when a compute actually happens.
+                    with self.test_manager.collector.timer(MetricName.GOLDEN_COMPUTATION_TIME):
+                        ref_result = reference.torch_ref(**ref_input)
+                    _validate_key_sets(
+                        expected=set(ref_result.keys()),
+                        actual=set(output_tensors.keys()),
+                        msg_header="Output tensor mismatch:",
+                        expected_label="torch_ref returns but output_tensor_descriptor doesn't provide",
+                        actual_label="output_tensor_descriptor provides but torch_ref doesn't return",
+                    )
+                    return ref_result
 
-            lazy_golden = LazyGoldenGenerator(
-                lazy_golden_generator=producer.produce,
-                output_ndarray=producer.output_spec(),
-            )
+                # Golden production is a pluggable stage (GoldenProducer): the producer yields
+                # the golden the validator consumes, for both the plain and custom_comparator
+                # paths. run_test composes the producer with the validator; how the producer
+                # obtains the golden is its own concern.
+                producer: GoldenProducer = TorchRefProducer(
+                    compute_ref,
+                    reference.torch_ref,
+                    ref_input,
+                    output_tensors,
+                    self.test_manager.collector,
+                    self.test_manager.torch_ref_cache_path,
+                )
+                if custom_comparator is not None:
+                    producer = CustomComparatorProducer(producer, custom_comparator, output_tensors)
+
+                lazy_golden = LazyGoldenGenerator(
+                    lazy_golden_generator=producer.produce,
+                    output_ndarray=producer.output_spec(),
+                )
+
+                validation_args = custom_validation_args or ValidationArgs(
+                    golden_output=lazy_golden,
+                    relative_accuracy=rtol,
+                    absolute_accuracy=atol,
+                    equal_nan_inf=equal_nan_inf,
+                )
 
             # Execute test
-            validation_args = custom_validation_args or ValidationArgs(
-                golden_output=lazy_golden,
-                relative_accuracy=rtol,
-                absolute_accuracy=atol,
-                equal_nan_inf=equal_nan_inf,
-            )
             kernel_args = KernelArgs(
                 kernel_func=self.kernel_entry,
                 compiler_input=compiler_args,
@@ -295,6 +337,36 @@ def validate_input_keys(kernel_input: dict, kernel_entry: Callable) -> None:
         raise ValueError(f"kernel_input missing required parameters: {missing_required}")
 
 
+def validate_input_memory_layout(kernel_input: dict) -> None:
+    """Reject Fortran-ordered (column-major) ndarray inputs.
+
+    Inputs serialized with np.save keep their memory layout: a Fortran-ordered
+    array is written with fortran_order=True and column-major data. Readers
+    that ignore that header see transposed data, so the kernel receives
+    different values than the golden was computed from. Requiring C order
+    keeps every inference backend consistent.
+
+    Such arrays are usually produced by accident, so the error names the
+    input and the common causes. Non-contiguous (strided) views are allowed:
+    np.save writes them in C order.
+
+    Raises:
+        ValueError: If any ndarray input is Fortran-ordered.
+    """
+    fortran_ordered = [
+        f"{name} (shape={value.shape}, dtype={value.dtype})"
+        for name, value in kernel_input.items()
+        if isinstance(value, np.ndarray) and value.flags.f_contiguous and not value.flags.c_contiguous
+    ]
+    if fortran_ordered:
+        raise ValueError(
+            f"kernel_input has Fortran-ordered (column-major) arrays: {fortran_ordered}. "
+            "Kernel inputs must be C-ordered; wrap them in np.ascontiguousarray(...). "
+            "Common causes: .T on a 2D array, np.broadcast_to(...).astype(...), and "
+            ".numpy() on a permuted torch tensor."
+        )
+
+
 def filter_kernel_input(kernel_input: dict, kernel_entry: Callable) -> dict:
     """Filter kernel_input to only parameters accepted by kernel_entry.
 
@@ -330,6 +402,14 @@ def filter_ref_input(kernel_input: dict, torch_ref: Callable) -> dict:
 
 
 # --- Helper Functions ---
+
+
+def _declared_outputs(validation_args: ValidationArgs) -> dict[str, np.ndarray]:
+    """Return the output arrays that ``validation_args`` declares, by output name, as the compiler reads them."""
+    return {
+        name: value.output_ndarray if isinstance(value, CustomValidatorWithOutputTensorData) else value
+        for name, value in normalize_golden_output(validation_args.golden_output).items()
+    }
 
 
 def _validate_key_sets(expected: set, actual: set, msg_header: str, expected_label: str, actual_label: str) -> None:

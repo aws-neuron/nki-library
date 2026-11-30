@@ -14,16 +14,13 @@
 
 """MLP CTE MX projection operations for MX, STATIC_MX, and ROW_MX quantization types."""
 
-import math
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
 from ....utils.allocator import SbufManager
 from ....utils.common_types import GateUpDim
 from ....utils.kernel_assert import kernel_assert
-from ....utils.kernel_helpers import NUM_HW_PSUM_BANKS, PSUM_BANK_SIZE, get_nl_act_fn_from_type
+from ....utils.kernel_helpers import NUM_HW_PSUM_BANKS, PSUM_BANK_SIZE, div_ceil, get_nl_act_fn_from_type
 from ....utils.tiled_range import TiledRange, TiledRangeIterator
 from ...mlp_parameters import MLPParameters, mlpp_input_has_mx_block_scale
 from ..mlp_cte_constants import MlpBxsIndices, MLPCTEConstants
@@ -38,10 +35,10 @@ def perform_down_projection(
     source_tile_sbuf_list: list[nl.NkiTensor],
     weights_tensor_hbm: nl.NkiTensor,
     weights_sbuf_list: list[nl.NkiTensor],
-    bias_tensor_sbuf: Optional[nl.NkiTensor],
-    static_scales_sbuf: Optional[nl.NkiTensor],
-    source_dequant_scales_sbuf_list: Optional[list[nl.NkiTensor]],
-    weight_dequant_scales_sbuf_list: Optional[list[nl.NkiTensor]],
+    bias_tensor_sbuf: nl.NkiTensor | None,
+    static_scales_sbuf: nl.NkiTensor | None,
+    source_dequant_scales_sbuf_list: list[nl.NkiTensor] | None,
+    weight_dequant_scales_sbuf_list: list[nl.NkiTensor] | None,
     output_tile_sbuf_list: list[nl.NkiTensor],
     sbm: SbufManager,
 ):
@@ -111,7 +108,7 @@ def perform_down_projection(
                     ],
                 )
             else:
-                for quadrant_idx in range(math.ceil(I_SUBTILE_COUNT / QUADRANT_SIZE)):
+                for quadrant_idx in range(div_ceil(I_SUBTILE_COUNT, QUADRANT_SIZE)):
                     nisa.dma_copy(
                         src=mlp_params.quant_params.down_w_scale[
                             nl.ds(quadrant_idx * PARTITIONS_PER_SLOT, PARTITIONS_PER_SLOT),
@@ -212,7 +209,9 @@ def perform_down_projection(
                             ],
                             op=nl.multiply,
                         )
-                    elif mlp_params.quant_params.is_quant_mx():
+                    elif (
+                        mlp_params.quant_params.is_quant_mx()
+                    ):  # pragma: no branch - gate/up eviction exhaustive over MX types, last-elif false arc dead
                         nisa.tensor_copy(
                             dst=output_tile,
                             src=proj_results_psum_list[psum_bank][: bxs_subtile.size, : hidden_tile.size],
@@ -296,8 +295,8 @@ def perform_gate_up_projection(
     source_tile_sbuf_list: list[nl.NkiTensor],
     weights_sbuf_list: list[nl.NkiTensor],
     static_scales_sbuf: nl.NkiTensor,
-    weight_scales_sbuf: Optional[nl.NkiTensor],
-    hidden_scales_sbuf_list: Optional[list[nl.NkiTensor]],
+    weight_scales_sbuf: nl.NkiTensor | None,
+    hidden_scales_sbuf_list: list[nl.NkiTensor] | None,
     proj_results_sbuf_list: list[nl.NkiTensor],
     sbm: SbufManager,
 ):
@@ -365,12 +364,11 @@ def perform_gate_up_projection(
                 ],
                 dge_mode=nisa.dge_mode.hwdge,
             )
+            _packed_buf_idx, _slot_idx = divmod(hidden_tile.index, SLOTS_PER_QUADRANT)
             for bxs_subtile in TiledRange(current_bxs_tile, BXS_SUBTILE_SIZE):  # 256 in BxS
                 if _has_mx_block_scale:
-                    _packed_buf_idx = hidden_tile.index // SLOTS_PER_QUADRANT
-                    _slot_part_off = (hidden_tile.index % SLOTS_PER_QUADRANT) * PARTITIONS_PER_SLOT
                     moving_scale = hidden_scales_sbuf_list[bxs_subtile.index][
-                        _slot_part_off:,
+                        _slot_idx * PARTITIONS_PER_SLOT :,
                         _packed_buf_idx,
                         : bxs_subtile.size,
                     ]
@@ -380,8 +378,8 @@ def perform_gate_up_projection(
                 for int_row_tile in TiledRange(int_tile, I_SUBTILE_COUNT):  # 128 in 512
                     stationary_scale = (
                         weight_scales_sbuf[
-                            PARTITIONS_PER_SLOT * (hidden_tile.index % SLOTS_PER_QUADRANT) : len(hidden_subtiles),
-                            hidden_tile.index // SLOTS_PER_QUADRANT,
+                            PARTITIONS_PER_SLOT * _slot_idx : len(hidden_subtiles),
+                            _packed_buf_idx,
                             nl.ds(int_row_tile.start_offset, int_row_tile.size),
                         ]
                         if mlp_params.quant_params.is_quant_mx()
@@ -436,9 +434,9 @@ def _evict_gate_res_tile(
     constants: MLPCTEConstants,
     psum_bank: nl.NkiTensor,
     proj_results_sbuf_list: list[nl.NkiTensor],
-    static_scales_sbuf: Optional[nl.NkiTensor],
-    weight_scales_sbuf: Optional[nl.NkiTensor],
-    hidden_scales_sbuf_list: Optional[list[nl.NkiTensor]],
+    static_scales_sbuf: nl.NkiTensor | None,
+    weight_scales_sbuf: nl.NkiTensor | None,
+    hidden_scales_sbuf_list: list[nl.NkiTensor] | None,
     src_proj_bxs_subtile: TiledRangeIterator,
     int_tile: TiledRangeIterator,
 ):
@@ -508,7 +506,9 @@ def _evict_gate_res_tile(
                 scale=static_scales_sbuf[: len(int_subtiles), 0:1],
                 bias=bias_vector[: len(int_subtiles), 0:1],
             )
-        elif mlp_params.quant_params.is_quant_row_mx():
+        elif (
+            mlp_params.quant_params.is_quant_row_mx()
+        ):  # pragma: no branch - down eviction exhaustive over MX types, last-elif false arc dead
             # apply hidden row scales
             nisa.tensor_tensor(
                 dst=dst_tile,
@@ -552,9 +552,9 @@ def _evict_up_res_tile(
     constants: MLPCTEConstants,
     psum_bank: nl.NkiTensor,
     proj_results_sbuf_list: list[nl.NkiTensor],
-    static_scales_sbuf: Optional[nl.NkiTensor],
-    weight_scales_sbuf: Optional[nl.NkiTensor],
-    hidden_scales_sbuf_list: Optional[list[nl.NkiTensor]],
+    static_scales_sbuf: nl.NkiTensor | None,
+    weight_scales_sbuf: nl.NkiTensor | None,
+    hidden_scales_sbuf_list: list[nl.NkiTensor] | None,
     src_proj_bxs_subtile: TiledRangeIterator,
     int_tile: TiledRangeIterator,
 ):

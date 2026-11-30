@@ -21,12 +21,10 @@ These functions operate on SBUF tensors and are independent of
 kernel-specific tiling for reusability across MLP and MOE paths.
 """
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
-from ..utils.allocator import BufferManager
+from ..utils.allocator import BufferManager, SbufManager
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import get_max_positive_value_for_dtype
 from ..utils.stream_shuffle_broadcast import stream_shuffle_broadcast
@@ -34,12 +32,12 @@ from .constants import MINVAL
 
 
 def static_quantization(
-    hidden_state,
-    input_dequant_scale,
-    quant_scale=None,
-    dtype=nl.float8_e4m3fn,
-    sbm: Optional[BufferManager] = None,
-    quantized=None,
+    hidden_state: nl.NkiTensor,
+    input_dequant_scale: nl.NkiTensor,
+    quant_scale: nl.NkiTensor | None = None,
+    dtype: nl.DType = nl.float8_e4m3fn,
+    sbm: BufferManager | None = None,
+    quantized: nl.NkiTensor | None = None,
 ):
     """
     Tensor-wise static FP8 quantization.
@@ -98,12 +96,12 @@ def static_quantization(
 
 
 def row_quantization(
-    hidden_state,
-    dtype=nl.float8_e4m3fn,
-    sbm: Optional[BufferManager] = None,
-    output_dtype=None,
-    quantized=None,
-    dequant_scale=None,
+    hidden_state: nl.NkiTensor,
+    dtype: nl.DType = nl.float8_e4m3fn,
+    sbm: BufferManager | None = None,
+    output_dtype: nl.DType | None = None,
+    quantized: nl.NkiTensor | None = None,
+    dequant_scale: nl.NkiTensor | None = None,
 ):
     """
     Row-wise dynamic FP8 quantization.
@@ -188,7 +186,13 @@ def row_quantization(
         return _row_quantization_3d(hidden_state, dtype, sbm, output_dtype, quantized, dequant_scale)
 
 
-def _row_quantization_2d(hidden_state, dtype, sbm, quantized=None, dequant_scale=None):
+def _row_quantization_2d(
+    hidden_state: nl.NkiTensor,
+    dtype: nl.DType,
+    sbm: SbufManager | None,
+    quantized: nl.NkiTensor | None = None,
+    dequant_scale: nl.NkiTensor | None = None,
+):
     """Rank-2 path: hidden_state is [P, F]. Reduces across F only."""
     _alloc = sbm.alloc_stack if sbm else nl.ndarray
     max_pos_val = get_max_positive_value_for_dtype(dtype)
@@ -239,7 +243,14 @@ def _row_quantization_2d(hidden_state, dtype, sbm, quantized=None, dequant_scale
     return quantized, dequant_scale
 
 
-def _row_quantization_3d(hidden_state, dtype, sbm, output_dtype=None, quantized=None, dequant_scale=None):
+def _row_quantization_3d(
+    hidden_state: nl.NkiTensor,
+    dtype: nl.DType,
+    sbm: SbufManager | None,
+    output_dtype: nl.DType | None = None,
+    quantized: nl.NkiTensor | None = None,
+    dequant_scale: nl.NkiTensor | None = None,
+):
     """Rank-3 path: hidden_state is [P0, BxS, F0]. Per-token quantization with cross-partition reduction.
 
     The full token vector spans both the partition dim (P0) and free dim (F0),
@@ -366,7 +377,9 @@ def _row_quantization_3d(hidden_state, dtype, sbm, output_dtype=None, quantized=
     return quantized, dequant_scale_3d
 
 
-def pre_combine_dequant_scales(input_dequant_scale, weight_dequant_scale, sbm: Optional[BufferManager] = None):
+def pre_combine_dequant_scales(
+    input_dequant_scale: nl.NkiTensor, weight_dequant_scale: nl.NkiTensor, sbm: BufferManager | None = None
+):
     """
     Pre-combine input and weight dequant scales: combined = w_dequant * in_dequant.
 

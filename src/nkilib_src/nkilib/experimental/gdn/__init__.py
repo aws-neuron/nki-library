@@ -17,9 +17,11 @@
 Prefill (chunked gated delta-rule) and decode (single-token recurrence), plus the fused
 decode megakernel (in_proj + conv1d + GQA + recurrence in one @nki.jit).
 
-PREFILL has ONE entry point, `gdn_cte`, with two candidate intra-chunk inverse algorithms:
-pass `algorithm=ALGORITHM_SCHUR` (the default, and the faster of the two) or
-`ALGORITHM_NEUMANN`. The implementations are neither exported nor `@nki.jit`-decorated --
+PREFILL FORWARD has ONE entry point, `gdn_cte`, with two candidate intra-chunk inverse
+algorithms: pass `algorithm=ALGORITHM_SCHUR` (the default, and the faster of the two) or
+`ALGORITHM_NEUMANN`. Its BACKWARD is `gdn_cte_bwd`, the reverse-mode VJP of the schur
+forward (schur only -- there is no neumann backward). The implementations are neither
+exported nor `@nki.jit`-decorated --
 they are traced bodies `gdn_cte` inlines. Head dims may be anything up to `MAX_HEAD_DIM`
 (128, the partition bound), with q and k matching. Selecting neumann restricts the call
 (no GQA head sharing, no supplied `recurrent_state`, Dv must equal Dk, `mask_pack`
@@ -30,6 +32,7 @@ state. See README.md for the interface table and the comparison.
 from .gdn_block_tkg import gdn_block_tkg
 from .gdn_conv1d import gdn_conv1d_decode, gdn_conv1d_prefill
 from .gdn_cte import gdn_cte
+from .gdn_cte_bwd import gdn_cte_bwd
 from .gdn_cte_utils import (
     ALGORITHM_NEUMANN,
     ALGORITHM_SCHUR,
@@ -53,5 +56,6 @@ __all__ = [
     "gdn_conv1d_decode",
     "gdn_conv1d_prefill",
     "gdn_cte",
+    "gdn_cte_bwd",
     "gdn_tkg",
 ]

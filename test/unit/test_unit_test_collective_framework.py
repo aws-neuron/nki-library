@@ -14,8 +14,12 @@
 
 """Unit tests for CollectiveUnitTestFramework and SimDistRunner multi-pass logic."""
 
+import importlib
+import logging
+import re
 from unittest.mock import MagicMock, patch
 
+import nkilib_src.nkilib.experimental.collectives.distributed_adapter as canonical_adapter_mod
 import numpy as np
 import pytest
 import torch
@@ -23,6 +27,7 @@ import torch.distributed as dist
 from nki.collectives import ReplicaGroup
 from nkilib_src.nkilib.experimental.collectives.distributed_adapter import get_pg, get_rank
 
+from test.unit.fetched_weights_fakes import make_bound_test_manager, make_record
 from test.utils.common_dataclasses import (
     CompilerArgs,
     CustomValidator,
@@ -35,9 +40,19 @@ from test.utils.common_dataclasses import (
 from test.utils.unit_test_collective_framework import (
     CollectiveUnitTestFramework,
     SimDistRunner,
+    _dist_adapter_modules,
     _MPSimProcessGroup,
     _run_torch_refs_parallel,
 )
+
+# The GPT-OSS giga-kernel packages vendor their own distributed_adapter; their torch
+# refs import get_pg/get_rank from these copies, not from the canonical module.
+_VENDORED_DIST_ADAPTER_MODULES = [
+    "nkilib_src.nkilib.models.gpt_oss.c128_giga_kernel.experimental.collectives.distributed_adapter",
+    "nkilib_src.nkilib.models.gpt_oss.c128spec_giga_kernel.experimental.collectives.distributed_adapter",
+    "nkilib_src.nkilib.models.gpt_oss.c512_giga_kernel.experimental.collectives.distributed_adapter",
+    "nkilib_src.nkilib.models.gpt_oss.draft_giga_kernel.experimental.collectives.distributed_adapter",
+]
 
 
 class TestCollectiveUnitTestFramework:
@@ -389,6 +404,92 @@ class TestCollectiveUnitTestFramework:
         np.testing.assert_array_equal(received[1], [6.0])
         assert isinstance(result_r0["out"], CustomValidatorWithOutputTensorData)
         assert isinstance(result_r1["out"], CustomValidatorWithOutputTensorData)
+
+
+class TestFetchedWeightValidation:
+    """A collective test whose weights come from a fetched-weight store compares no outputs.
+
+    The arrays its input generator returns for those weights only stand in for them, so a golden computed from the
+    arrays would be wrong. The test takes the path of a profiling-only run, which computes no golden and does not scan
+    the inputs of the other ranks.
+    """
+
+    @staticmethod
+    def _reference_that_must_not_run(x):
+        raise AssertionError("the reference must not run for a test whose weights come from a store")
+
+    @staticmethod
+    def _framework(manager, torch_ref=None):
+        """Return a two-rank framework on ``manager``, and the list of the ranks its input generator is asked for.
+
+        The input of rank r is ``[r]``. Unless ``torch_ref`` is given, the reference returns its input as ``out``.
+        """
+        asked: list[int] = []
+
+        def kernel(x):
+            return x
+
+        def copying_reference(x):
+            return {"out": x.copy()}
+
+        def input_gen(rank_id):
+            asked.append(rank_id)
+            return {"x": np.array([float(rank_id)], dtype=np.float32)}
+
+        framework = CollectiveUnitTestFramework(
+            test_manager=manager,
+            kernel_entry=kernel,
+            torch_ref=copying_reference if torch_ref is None else torch_ref,
+            per_rank_input_generator=input_gen,
+            collective_ranks=2,
+        )
+        return framework, asked
+
+    def test_a_bound_store_runs_no_golden_and_asks_only_for_the_inputs_of_rank_0(self):
+        manager = make_bound_test_manager(make_record(rank_count=2))
+        framework, asked = self._framework(manager, self._reference_that_must_not_run)
+
+        framework.run_test(test_config=None, compiler_args=MagicMock(), output_keys=["out"])
+
+        assert manager.execute.call_args[0][0].validation_args is None
+        assert asked == [0]
+
+    @pytest.mark.parametrize("with_comparator", [False, True], ids=["reference", "custom_comparator"])
+    def test_a_bound_store_warns_that_validation_is_skipped_and_names_a_comparator_it_drops(
+        self, caplog, with_comparator
+    ):
+        record = make_record(rank_count=2)
+        framework, _ = self._framework(make_bound_test_manager(record), self._reference_that_must_not_run)
+        run_kwargs = {"custom_comparator": lambda rank, golden: {}} if with_comparator else {}
+
+        with caplog.at_level(logging.INFO):
+            framework.run_test(test_config=None, compiler_args=MagicMock(), output_keys=["out"], **run_kwargs)
+
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(record.label in line and "skip" in line.lower() for line in warnings), caplog.messages
+        assert any("custom_comparator" in line for line in warnings) is with_comparator, caplog.messages
+
+    def test_golden_only_with_a_bound_store_raises_and_names_the_store(self):
+        record = make_record(rank_count=2)
+        manager = make_bound_test_manager(record)
+        manager.execute.side_effect = AssertionError("a test that only asks for the golden must not execute")
+        framework, _ = self._framework(manager, self._reference_that_must_not_run)
+
+        with pytest.raises(ValueError, match=re.escape(record.label)) as raised:
+            framework.run_test(test_config=None, compiler_args=MagicMock(), output_keys=["out"], golden_only=True)
+
+        assert "golden_only" in str(raised.value)
+
+    def test_golden_only_returns_the_golden_of_each_rank_when_no_store_is_bound(self):
+        manager = MagicMock()
+        manager.execute.side_effect = AssertionError("a test that only asks for the golden must not execute")
+        framework, _ = self._framework(manager)
+
+        golden = framework.run_test(test_config=None, compiler_args=MagicMock(), output_keys=["out"], golden_only=True)
+
+        assert sorted(golden) == [0, 1]
+        np.testing.assert_array_equal(golden[0]["out"], [0.0])
+        np.testing.assert_array_equal(golden[1]["out"], [1.0])
 
 
 class TestRunTorchRefsParallel:
@@ -837,3 +938,45 @@ class TestSimDistRunnerMultiPass:
         expected = torch.tensor([6.0, 6.0, 6.0, 6.0])
         for r in range(4):
             assert torch.allclose(results[r]["out"], expected)
+
+
+class TestVendoredDistributedAdapters:
+    """SimDistRunner installs the sim backend on the vendored GPT-OSS adapter copies too.
+
+    Each vendored copy has its own module-level sim-adapter slot. Setting the adapter on
+    the canonical module alone left the vendored refs raising "No distributed backend".
+    """
+
+    def test_discovery_finds_canonical_and_vendored_copies(self):
+        for module_name in _VENDORED_DIST_ADAPTER_MODULES:
+            importlib.import_module(module_name)
+        found = {m.__name__ for m in _dist_adapter_modules()}
+        assert canonical_adapter_mod.__name__ in found
+        assert set(_VENDORED_DIST_ADAPTER_MODULES) <= found
+
+    @pytest.mark.parametrize("module_name", _VENDORED_DIST_ADAPTER_MODULES)
+    def test_vendored_get_pg_and_get_rank_under_sim_runner(self, module_name):
+        vendored = importlib.import_module(module_name)
+        assert vendored is not canonical_adapter_mod
+        num_ranks = 4
+        rg = ReplicaGroup([list(range(num_ranks))])
+
+        def torch_ref(x, replica_group):
+            pg = vendored.get_pg(replica_group)
+            t = torch.from_numpy(x)
+            out = [torch.zeros_like(t) for _ in range(num_ranks)]
+            dist.all_gather(out, t, group=pg)
+            return {"out": torch.cat(out).numpy(), "rank": np.array([vendored.get_rank()])}
+
+        per_rank_inputs = {
+            r: {"x": np.full((2,), float(r), dtype=np.float32), "replica_group": rg} for r in range(num_ranks)
+        }
+        results = SimDistRunner(num_ranks=num_ranks, replica_groups=[rg]).run(torch_ref, per_rank_inputs)
+
+        expected = np.repeat(np.arange(num_ranks, dtype=np.float32), 2)
+        for r in range(num_ranks):
+            np.testing.assert_array_equal(results[r]["out"], expected)
+            assert results[r]["rank"][0] == r
+        # The adapter is installed only inside the forked rank processes.
+        assert vendored._sim_adapter is None
+        assert canonical_adapter_mod._sim_adapter is None

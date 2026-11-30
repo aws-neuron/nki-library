@@ -14,8 +14,6 @@
 
 """RoPE kernel for HuggingFace tensor layout [batch, heads, seq, head_dim]."""
 
-from typing import Optional, Tuple
-
 import nki
 import nki.isa as nisa
 import nki.language as nl
@@ -32,16 +30,17 @@ def rope_hf(
     k: nl.NkiTensor,
     q_out: nl.NkiTensor,
     k_out: nl.NkiTensor,
-    cos: Optional[nl.NkiTensor] = None,
-    sin: Optional[nl.NkiTensor] = None,
-    rope_cache: Optional[nl.NkiTensor] = None,
+    cos: nl.NkiTensor | None = None,
+    sin: nl.NkiTensor | None = None,
+    rope_cache: nl.NkiTensor | None = None,
     backward: bool = False,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Apply Rotary Position Embedding (RoPE) to query and key tensors using HuggingFace layout.
 
     This kernel uses tensor layout [batch, heads, seq, head_dim], common in HuggingFace
     models (e.g., Llama). Optimized for seq_len divisible by 128 * num_lnc_shards.
+    TODO: Specify intended usage range
 
     Dimensions:
         batch_size: Batch size
@@ -135,9 +134,9 @@ def rope_hf(
 def _validate_apply_rope_inputs(
     q: nl.NkiTensor,
     k: nl.NkiTensor,
-    cos: Optional[nl.NkiTensor],
-    sin: Optional[nl.NkiTensor],
-    rope_cache: Optional[nl.NkiTensor],
+    cos: nl.NkiTensor | None,
+    sin: nl.NkiTensor | None,
+    rope_cache: nl.NkiTensor | None,
     num_shards: int,
 ) -> None:
     """

@@ -16,25 +16,26 @@
 
 import math
 from dataclasses import dataclass
-from typing import Tuple
 
 import nki
 import nki.isa as nisa
 import nki.language as nl
 
 from ..utils.kernel_assert import kernel_assert
-from ..utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
-from .cascaded_max_utils import predicated_folded_load, reduce
+from ..utils.kernel_helpers import div_ceil, get_verified_program_sharding_info, reduce
+from .cascaded_max_utils import predicated_folded_load
 
 
 @nki.jit
-def cascaded_max(input_tensor: nl.NkiTensor) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+def cascaded_max(input_tensor: nl.NkiTensor) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Find global maximum value and its index across input tensor using cascaded reduction.
 
     This kernel implements a multi-stage parallel reduction algorithm optimized for
     NeuronCore architecture to efficiently find the maximum value and its corresponding
     index across large tensors.
+
+    TODO: Specify intended usage range
 
     Dimensions:
         B: Batch size
@@ -101,7 +102,7 @@ class CascadedMaxConfig(nl.NKIObject):
     algorithm constants.
 
     Args:
-        inp_shape (Tuple): Shape of input tensor (can be multi-dimensional)
+        inp_shape (tuple[int, ...]): Shape of input tensor (can be multi-dimensional)
         inp_dtype: Data type of input tensor (required)
 
     Attributes:
@@ -120,7 +121,7 @@ class CascadedMaxConfig(nl.NKIObject):
         padded_vocab_size (int): Padded vocabulary size
     """
 
-    def __init__(self, inp_shape: Tuple, inp_dtype=None) -> None:
+    def __init__(self, inp_shape: tuple[int, ...], inp_dtype: nl.DType | None = None) -> None:
         kernel_assert(inp_dtype is not None, "inp_dtype must be set")
         self.inp_dtype = inp_dtype
         self.index_dtype = nl.uint32
@@ -158,7 +159,7 @@ class CascadedMaxConfig(nl.NKIObject):
         self.stage_free_size = const_info[1]
         self.padded_vocab_size = const_info[2]
 
-    def _calculate_cascading_constants(self) -> Tuple[int, int, int]:
+    def _calculate_cascading_constants(self) -> tuple[int, int, int]:
         """
         Calculate cascading algorithm constants.
 
@@ -169,7 +170,7 @@ class CascadedMaxConfig(nl.NKIObject):
         max_n_stages = math.floor(P_MAX // self.per_lnc_BxS)
         n_stages = min(max_n_stages, self.vocab_size // P_MAX)
 
-        chunk_size = math.ceil(self.vocab_size / n_stages)
+        chunk_size = div_ceil(self.vocab_size, n_stages)
         padded_vocab_size = chunk_size * n_stages
 
         return n_stages, chunk_size, padded_vocab_size
@@ -184,7 +185,7 @@ class CascadedMaxConfig(nl.NKIObject):
 def cascaded_max_core(
     inp: nl.NkiTensor,
     config: CascadedMaxConfig,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Compute global maximum value and its index from input tensor using cascaded reduction.
 
@@ -320,7 +321,7 @@ def _grouped_reduce_max(
     input_tensor: nl.NkiTensor,
     index: nl.NkiTensor,
     fold_factor: int,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Compute grouped maximum values and their corresponding indices from input tensor.
 

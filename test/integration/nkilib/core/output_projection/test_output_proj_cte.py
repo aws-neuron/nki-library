@@ -55,6 +55,7 @@ from test.utils.common_dataclasses import (
 from test.utils.coverage_parametrized_tests import BoundedRange, FilterResult
 from test.utils.metrics_collector import IMetricsCollector
 from test.utils.pytest_parametrize import pytest_parametrize
+from test.utils.pytest_plugin import is_simulation_mode
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
 from test.utils.test_orchestrator import Orchestrator
 from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
@@ -77,11 +78,13 @@ def generate_output_proj_cte_inputs(
     quantization_type: QuantizationType = QuantizationType.NONE,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
     attention_layout: Optional[OProjAttentionLayout] = None,
+    test_out_gate: bool = False,
 ) -> dict:
     """Generate inputs for output projection CTE test.
 
     ``attention_layout=None`` is passed through to the kernel unchanged so tests exercise
     the pre-tag default; the generated tensor follows the layout that resolves to.
+    ``test_out_gate=True`` adds an ``out_gate`` input; otherwise the inputs do not change.
     """
     dtype = nl.bfloat16
     input_scales = None
@@ -138,7 +141,7 @@ def generate_output_proj_cte_inputs(
         # [B, N, D, S] -> [B, N, S, D]
         attention = np.ascontiguousarray(attention.transpose(0, 1, 3, 2))
 
-    return {
+    inputs = {
         "attention": attention,
         "weight": weight,
         "bias": bias,
@@ -148,6 +151,12 @@ def generate_output_proj_cte_inputs(
         "dtype_mode": dtype_mode,
         "attention_layout": attention_layout,
     }
+    if test_out_gate:
+        # A gate with a wide spread around 1.0, so a gate on the wrong H column changes the result.
+        inputs["out_gate"] = gaussian_tensor_generator(mean=1.0, std=0.5)(
+            shape=(1, hidden), dtype=dtype, name="out_gate"
+        )
+    return inputs
 
 
 def generate_output_proj_cte_mx_inputs(
@@ -378,6 +387,18 @@ OUTPUT_PROJ_CTE_HEADS_OUTER_ATTENTION_CASES = [
     (1, 1024, 8192, 4, 256, False),
 ]
 
+# out_gate cases: (batch, seqlen, hidden, n_head, d_head, test_bias, attention_layout)
+OUTPUT_PROJ_CTE_OUT_GATE_CASES = [
+    pytest.param(1, 128, 3072, 16, 10, True, OProjAttentionLayout.BNdS, marks=pytest.mark.fast),  # group_size 8
+    (1, 1024, 3072, 8, 192, True, OProjAttentionLayout.BNdS),  # D > 128 folded into N
+    (2, 256, 3072, 8, 64, False, OProjAttentionLayout.BNdS),
+    (1, 512, 6144, 16, 128, True, OProjAttentionLayout.BNdS),  # 2 H blocks per core, short last block
+    pytest.param(1, 512, 3072, 16, 10, True, OProjAttentionLayout.BSNd, marks=pytest.mark.fast),
+    (1, 1024, 4096, 8, 128, True, OProjAttentionLayout.BSNd),  # LTX-2 video attention, one TP4 rank
+    (1, 512, 6144, 16, 128, False, OProjAttentionLayout.BSNd),
+    (1, 512, 3072, 8, 64, True, OProjAttentionLayout.BNSd),
+]
+
 # Slow unit cases (>2min compile time), run in full pipeline but not dry-run
 OUTPUT_PROJ_CTE_SLOW_UNIT_CASES = [
     (1, 16384 + 4321, 16384, 9, 256, False),
@@ -390,6 +411,8 @@ OUTPUT_PROJ_CTE_SLOW_UNIT_CASES = [
 
 OUTPUT_PROJ_CTE_UNIT_PARAMS = "batch, seqlen, hidden, n_head, d_head, test_bias"
 _ABBREVS = {"batch": "b", "seqlen": "s", "hidden": "h", "n_head": "nh", "d_head": "dh", "test_bias": "bias"}
+OUTPUT_PROJ_CTE_OUT_GATE_PARAMS = OUTPUT_PROJ_CTE_UNIT_PARAMS + ", attention_layout"
+_OUT_GATE_ABBREVS = {**_ABBREVS, "attention_layout": "layout"}
 
 
 # Each method that consumes OUTPUT_PROJ_CTE_UNIT_CASES has its own set of fast keys
@@ -705,6 +728,52 @@ class TestOutputProjCteKernel:
                 d_head=d_head,
                 test_bias=test_bias,
                 attention_layout=OProjAttentionLayout.BNSd,
+            )
+
+        def output_tensors(kernel_input):
+            return {"out": np.zeros((batch, seqlen, hidden), dtype=dtype)}
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=output_projection_cte,
+            torch_ref=torch_ref_wrapper(output_projection_cte_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensors,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=CompilerArgs(platform_target=platform_target),
+            rtol=2e-2,
+            atol=1e-5,
+        )
+
+    @pytest_parametrize(OUTPUT_PROJ_CTE_OUT_GATE_PARAMS, OUTPUT_PROJ_CTE_OUT_GATE_CASES, abbrevs=_OUT_GATE_ABBREVS)
+    def test_output_proj_cte_bf16_out_gate_unit(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        batch: int,
+        seqlen: int,
+        hidden: int,
+        n_head: int,
+        d_head: int,
+        test_bias: bool,
+        attention_layout: OProjAttentionLayout,
+        platform_target: Platforms,
+    ):
+        """bf16 projection with a per-output-channel gate: out = out_gate * (attention @ weight + bias)."""
+        dtype = nl.bfloat16
+
+        def input_generator(test_config):
+            return generate_output_proj_cte_inputs(
+                batch=batch,
+                seqlen=seqlen,
+                hidden=hidden,
+                n_head=n_head,
+                d_head=d_head,
+                test_bias=test_bias,
+                attention_layout=attention_layout,
+                test_out_gate=True,
             )
 
         def output_tensors(kernel_input):
@@ -1058,6 +1127,82 @@ class TestOutputProjCteKernel:
         )
 
     # ============================================================================
+    # Odd-seqlen MX tests: reach the ``curr_s_tile_size % 2 == 1`` S-padding arcs
+    # in load_mx_input_interleaved (tensor_io L584) and load_mx_prequantized_input
+    # (L657), plus the ``padded_f > scale_f`` scale-pad arc in
+    # load_mx_scales_strided (L352). Small H=512 avoids large-shape sim skip.
+    # ============================================================================
+    @pytest.mark.fast
+    @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+    def test_output_proj_cte_mxfp4_odd_seqlen_unit(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+    ):
+        """Online MX FP4 with odd seqlen -> S-pad arc in load_mx_input_interleaved."""
+        batch, seqlen, hidden, n_head, d_head = 1, 127, 512, 1, 128
+        dtype = nl.bfloat16
+
+        def input_generator(test_config):
+            return generate_output_proj_cte_mx_inputs(batch, seqlen, hidden, n_head, d_head, test_bias=False)
+
+        def output_tensors(kernel_input):
+            return {"out": np.zeros((batch, seqlen, hidden), dtype=dtype)}
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=output_projection_cte,
+            torch_ref=output_projection_cte_mx_torch_ref,
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensors,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=CompilerArgs(
+                platform_target=platform_target,
+                additional_cmd_args=["--enable-ocp-compliant-scale-computation"],
+            ),
+            rtol=5e-2,
+            atol=1e-5,
+        )
+
+    @pytest.mark.fast
+    @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+    def test_output_proj_cte_mxfp4_prequantized_odd_seqlen_unit(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+    ):
+        """Pre-quantized MX FP4 with odd seqlen -> S-pad + scale-pad arcs in
+        load_mx_prequantized_input / load_mx_scales_strided."""
+        batch, seqlen, hidden, n_head, d_head = 1, 127, 512, 1, 128
+        dtype = nl.bfloat16
+
+        def input_generator(test_config):
+            return generate_output_proj_cte_mx_inputs(
+                batch, seqlen, hidden, n_head, d_head, input_prequantized=True, test_bias=False
+            )
+
+        def output_tensors(kernel_input):
+            return {"out": np.zeros((batch, seqlen, hidden), dtype=dtype)}
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=output_projection_cte,
+            torch_ref=output_projection_cte_mx_torch_ref,
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensors,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=CompilerArgs(platform_target=platform_target),
+            rtol=5e-2,
+            atol=1e-5,
+        )
+
+    # ============================================================================
     # MX FP8 Compact (block-128) Tests
     # ============================================================================
 
@@ -1337,6 +1482,70 @@ class TestOutputProjCteKernel:
         )
 
     # ============================================================================
+    # Multi-h-block quantized tests (NOT @pytest.mark.fast — >2min compile, but
+    # fast in sim). H=9664, N=17 makes the per-shard weight exceed the 10MB
+    # _MAX_WEIGHT_SBUF_BYTES budget => num_h_blocks > 1 (even at LNC=2), which is
+    # the ONLY way to reach the h_subtile ``<=0`` break in the ROW / STATIC_MX /
+    # ROW_MX compute loops (L820 / L1539 / L1797). Left un-fast-marked so it is
+    # collected by run_coverage.sh (full sim suite) but excluded from the fast
+    # dry-run and its slow compile only runs in the full HW pipeline.
+    # ============================================================================
+    @pytest.mark.parametrize(
+        "quantization_type",
+        [QuantizationType.ROW, QuantizationType.STATIC_MX, QuantizationType.ROW_MX],
+    )
+    def test_output_proj_cte_multi_hblock_quant(
+        self,
+        request,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+        quantization_type: QuantizationType,
+    ):
+        if quantization_type in (QuantizationType.STATIC_MX, QuantizationType.ROW_MX) and not platform_target.is_trn3():
+            pytest.skip("STATIC_MX/ROW_MX only supported on TRN3")
+
+        # ROW_MX multi-h-block is a real accuracy bug on trn3 hardware (rel diff
+        # ~4.4% vs 3.6% tol) but passes in simulation, so xfail on hardware only.
+        # Tracked in NKILIB-2259.
+        if quantization_type is QuantizationType.ROW_MX and not is_simulation_mode(request.config):
+            pytest.xfail("ROW_MX multi-h-block accuracy bug on trn3 HW (rel diff ~4.4% vs 3.6% tol) — NKILIB-2259")
+
+        batch, seqlen, hidden, n_head, d_head = 1, 128, 9664, 17, 128
+        dtype = nl.bfloat16
+        extra_args = (
+            ["--enable-ocp-compliant-scale-computation"] if quantization_type == QuantizationType.ROW_MX else []
+        )
+
+        def input_generator(test_config):
+            return generate_output_proj_cte_inputs(
+                batch=batch,
+                seqlen=seqlen,
+                hidden=hidden,
+                n_head=n_head,
+                d_head=d_head,
+                test_bias=True,
+                quantization_type=quantization_type,
+            )
+
+        def output_tensors(kernel_input):
+            return {"out": np.zeros((batch, seqlen, hidden), dtype=dtype)}
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=output_projection_cte,
+            torch_ref=torch_ref_wrapper(output_projection_cte_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensors,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=CompilerArgs(platform_target=platform_target, additional_cmd_args=extra_args),
+            rtol=0.036,
+            atol=1e-5,
+        )
+
+    # ============================================================================
     # Opt-in FP8 E4M3 canary (dtype_mode).
     #
     # Parametrized over STATIC and ROW × [NON_OCP, OCP, AUTO]. Both reach
@@ -1407,6 +1616,54 @@ class TestOutputProjCteKernel:
             compiler_args=CompilerArgs(platform_target=platform_target),
             rtol=5e-2,
             atol=1e-3,
+        )
+
+    # ============================================================================
+    # Explicit output_dtype override (covers the ``output_dtype != None`` arc in
+    # output_projection_cte). Small H=512 (not a large-shape sim-skip pattern).
+    # ============================================================================
+    @pytest.mark.fast
+    def test_output_proj_cte_output_dtype_override(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+    ):
+        """Pass output_dtype=nl.float16 to reach the explicit-output-dtype arc."""
+        import torch
+
+        batch, seqlen, hidden, n_head, d_head = 1, 512, 512, 8, 64
+        dtype = nl.float16
+
+        def input_generator(test_config):
+            inp = generate_output_proj_cte_inputs(
+                batch=batch, seqlen=seqlen, hidden=hidden, n_head=n_head, d_head=d_head, test_bias=True
+            )
+            inp["output_dtype"] = nl.float16
+            return inp
+
+        def output_tensors(kernel_input):
+            return {"out": np.zeros((batch, seqlen, hidden), dtype=dtype)}
+
+        # The kernel takes nl.float16 for output_dtype; the torch ref does
+        # out.to(output_dtype) and needs a torch dtype instead.
+        @functools.wraps(output_projection_cte_torch_ref)
+        def _torch_ref_with_torch_output_dtype(**kwargs):
+            kwargs["output_dtype"] = torch.float16
+            return output_projection_cte_torch_ref(**kwargs)
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=output_projection_cte,
+            torch_ref=torch_ref_wrapper(_torch_ref_with_torch_output_dtype),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensors,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=CompilerArgs(platform_target=platform_target),
+            rtol=2e-2,
+            atol=1e-5,
         )
 
 

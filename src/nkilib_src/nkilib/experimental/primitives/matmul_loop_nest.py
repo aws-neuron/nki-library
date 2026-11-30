@@ -148,8 +148,7 @@ def matmul_loop_nest(
         moving_dims: dict mapping role → dim index for nD moving,
                      e.g. {"K": 1, "N": 2}. None = already 2D (K, N).
 
-    Parser mode: Callbacks must be module-level functions or bound methods
-    of an NKIObject. Use bound methods to pass state without closures:
+    Callbacks can use bound methods of an NKIObject to pass state:
 
         @dataclass
         class MyCb(nl.NKIObject):

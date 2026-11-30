@@ -43,7 +43,7 @@ def alloc_tiled_psum(shape, tile_size, dtype=nl.float32, num_banks=None):
     return TiledTensor.alloc(grid=grid, tile_size=tile_size, dtype=dtype, buffer=nl.psum, num_banks=n_banks)
 
 
-# ── NKIObject callback classes for parser mode ───────────────────────
+# ── Stateful NKIObject callback classes ─────────────────────────────
 
 
 @dataclass

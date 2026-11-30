@@ -23,6 +23,7 @@ from ....utils.kernel_helpers import get_program_sharding_info, is_launched_as_s
 from ....utils.logging import get_logger
 from ...mlp_parameters import (
     MLPParameters,
+    _mlpp_has_lora,
     mlpp_has_dma_xpose,
     mlpp_has_down_projection_bias,
     mlpp_has_gate_projection_bias,
@@ -37,6 +38,11 @@ from ..mlp_cte_constants import (
     MLPCTEConstants,
     build_mlp_cte_constants,
     cleanup_mlp_cte_constants,
+)
+from ..mlp_cte_multi_lora import (
+    _compute_cte_gate_up_lora_inter,
+    _perform_down_lora_contribution,
+    _prepare_cte_gate_up_lora,
 )
 from ..mlp_cte_sharding import (
     DimShard,
@@ -56,8 +62,8 @@ from .mlp_cte_basic_norm import (
     cleanup_heap_for_normalization,
 )
 from .mlp_cte_basic_projection import (
+    _perform_gate_up_projection,
     perform_down_projection,
-    perform_gate_up_projection,
     sync_down_proj_results_across_int_dim,
 )
 from .mlp_cte_basic_quantization import perform_intermediate_quantization
@@ -184,6 +190,18 @@ def _mlp_cte_single_shard(
     output_stored_add_tensor_hbm: nl.NkiTensor,
     sbm: SbufManager,
 ):
+    # LoRA is non-quantized only: on a quantized MLP the gate/up LoRA bias would be added to the raw
+    # PSUM before dequant (wrong scale), so fail loud rather than silently mis-compute.
+    lora = mlp_params.lora_params
+    if lora.enabled and mlp_params.quant_params.is_quant():
+        raise NotImplementedError("LoRA is not supported on the quantized MLP CTE path")
+
+    # Gate/up LoRA: select the adapters and load their B once. For each BxS tile, x @ A is computed
+    # below from the normalized hidden, and the gate/up projection accumulates (x @ A) @ B into its PSUM.
+    lora_state = None
+    if _mlpp_has_lora(mlp_params):
+        lora_state = _prepare_cte_gate_up_lora(mlp_params)
+
     if constants.sharded_dim == ShardedDim.BATCH_X_SEQUENCE_LENGTH:
         batch_range = 1
     else:
@@ -194,6 +212,8 @@ def _mlp_cte_single_shard(
             mlp_params.bias_params.gate_proj_bias_tensor,
             constants.compute_data_type,
             sbm.alloc_heap,
+            offset=constants.get_intermediate_offset(),
+            size=mlp_params.intermediate_size,
         )
         if mlpp_has_gate_projection_bias(mlp_params)
         else None
@@ -203,6 +223,8 @@ def _mlp_cte_single_shard(
             mlp_params.bias_params.up_proj_bias_tensor,
             constants.compute_data_type,
             sbm.alloc_heap,
+            offset=constants.get_intermediate_offset(),
+            size=mlp_params.intermediate_size,
         )
         if mlpp_has_up_projection_bias(mlp_params)
         else None
@@ -389,8 +411,16 @@ def _mlp_cte_single_shard(
                     sbm,
                 )
 
+            lora_gate_delta, lora_up_delta = None, None
+            if lora_state != None:
+                lora_inter = _compute_cte_gate_up_lora_inter(
+                    lora_state, hidden_tile_sbuf_list, mlp_params, tile_info, constants, indices
+                )
+                lora_gate_delta = {"inter": lora_inter["gate"], "B": lora_state["gate_B"], "rank": lora_state["rank"]}
+                lora_up_delta = {"inter": lora_inter["up"], "B": lora_state["up_B"], "rank": lora_state["rank"]}
+
             if not mlp_params.skip_gate_proj:
-                perform_gate_up_projection(
+                _perform_gate_up_projection(
                     mlp_params,
                     tile_info,
                     constants,
@@ -404,9 +434,10 @@ def _mlp_cte_single_shard(
                     hidden_tile_scales_sbuf_list,
                     src_proj_res_sbuf_list,
                     sbm,
+                    lora_delta=lora_gate_delta,
                 )
 
-            perform_gate_up_projection(
+            _perform_gate_up_projection(
                 mlp_params,
                 tile_info,
                 constants,
@@ -420,6 +451,7 @@ def _mlp_cte_single_shard(
                 hidden_tile_scales_sbuf_list,
                 src_proj_res_sbuf_list,
                 sbm,
+                lora_delta=lora_up_delta,
             )
 
             sbm.close_scope()  # gate_up_projection (free hidden_tile_scales_sbuf)
@@ -503,12 +535,27 @@ def _mlp_cte_single_shard(
                 intermediate_tensor_sbuf_list,
                 mlp_params.down_proj_weights_tensor,
                 down_proj_weights_sbuf_list,
-                down_proj_bias_tensor_sbuf,
+                # Sharded on I, the cores' partial sums are added together, so only program 0 adds the bias.
+                None
+                if constants.sharded_dim == ShardedDim.INTERMEDIATE and program_id != 0
+                else down_proj_bias_tensor_sbuf,
                 down_proj_static_weight_scales_sbuf,
                 intermediate_dequant_scales_sbuf_list,
                 output_tile_sbuf_list,
                 sbm,
             )
+
+            # LoRA down delta (intermediate @ down_A) @ down_B, added before the cross-shard sync so
+            # INTERMEDIATE-sharded partials are summed correctly.
+            if lora.has("down"):
+                _perform_down_lora_contribution(
+                    mlp_params,
+                    tile_info,
+                    constants,
+                    indices,
+                    intermediate_tensor_sbuf_list,
+                    output_tile_sbuf_list,
+                )
 
             for weight_buffer_idx in range(len(down_proj_weights_sbuf_list)):
                 sbm.pop_heap()

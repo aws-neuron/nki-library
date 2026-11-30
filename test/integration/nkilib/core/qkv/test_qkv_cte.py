@@ -41,11 +41,13 @@ except ImportError:
 import math
 from typing import Optional, TypedDict, cast, final
 
+import nki
 import nki.language as nl
 import numpy as np
 import pytest
 from nkilib_src.nkilib.core.qkv.qkv import qkv
 from nkilib_src.nkilib.core.qkv.qkv_torch import qkv_torch_ref
+from nkilib_src.nkilib.core.utils.allocator import SbufManager
 from nkilib_src.nkilib.core.utils.common_types import (
     DtypeMode,
     NormType,
@@ -55,6 +57,7 @@ from nkilib_src.nkilib.core.utils.common_types import (
     QuantizationType,
     StridedInputConfig,
 )
+from nkilib_src.nkilib.core.utils.logging import Logger
 from nkilib_src.nkilib.experimental.qkv.qkv_cte_mla import qkv_mla_mx, qkv_mla_mx_deepseek_v4
 from nkilib_src.nkilib.experimental.qkv.qkv_cte_mla_torch import qkv_mla_mx_deepseek_v4_torch_ref, qkv_mla_mx_torch_ref
 
@@ -77,6 +80,7 @@ from test.utils.common_dataclasses import (
     CompilerArgs,
     ModelTestType,
     Platforms,
+    TraceMode,
     prepare_model_parametrize,
 )
 from test.utils.coverage_parametrized_tests import BoundedRange
@@ -119,6 +123,79 @@ class QkvCteDtypeModeConfig(TypedDict):
     atol: float
 
 
+@nki.jit
+def _qkv_cte_explicit_sbm_wrapper(input, fused_qkv_weights, use_auto_allocation=False):
+    """Call the top-level qkv() with a caller-provided SbufManager so the
+    "sbm is not None" / "use_auto_allocation" branches (qkv_cte_utils.py L754,
+    L1189, L1191; qkv_cte.py L1379) run. use_auto_allocation must match the
+    SbufManager's own auto-alloc flag (validated by the kernel)."""
+    sbm = SbufManager(
+        0,
+        nl.tile_size.total_available_sbuf_size - 16 * 1024,
+        logger=Logger("qkv-cte-explicit-sbm-wrapper"),
+        use_auto_alloc=use_auto_allocation,
+    )
+    return qkv(
+        input=input,
+        fused_qkv_weights=fused_qkv_weights,
+        output_layout=QKVOutputLayout.BSD,
+        fused_norm_type=NormType.NO_NORM,
+        sbm=sbm,
+        use_auto_allocation=use_auto_allocation,
+    )
+
+
+def _qkv_cte_explicit_sbm_wrapper_ref(input, fused_qkv_weights, use_auto_allocation=False):  # noqa: ARG001
+    """Torch reference matching _qkv_cte_explicit_sbm_wrapper (sbm/auto-alloc are
+    device-only knobs with no effect on the numeric result)."""
+    return qkv_torch_ref(
+        input=input,
+        fused_qkv_weights=fused_qkv_weights,
+        output_layout=QKVOutputLayout.BSD,
+        fused_norm_type=NormType.NO_NORM,
+    )
+
+
+@nki.jit
+def _qkv_cte_mx_explicit_sbm_wrapper(input, fused_qkv_weights, qkv_w_scale, use_auto_allocation=False):
+    """Call the top-level qkv() on the MX path with a caller-provided SbufManager so the
+    MX-impl "sbm is not None" branch (qkv_cte.py L2756 false-arc) runs. use_auto_allocation
+    must match the SbufManager's own auto-alloc flag (validated by the kernel)."""
+    sbm = SbufManager(
+        0,
+        nl.tile_size.total_available_sbuf_size - 16 * 1024,
+        logger=Logger("qkv-cte-mx-explicit-sbm-wrapper"),
+        use_auto_alloc=use_auto_allocation,
+    )
+    return qkv(
+        input=input,
+        fused_qkv_weights=fused_qkv_weights,
+        output_layout=QKVOutputLayout.BSD,
+        fused_norm_type=NormType.NO_NORM,
+        quantization_type=QuantizationType.MX,
+        weight_layout=QKVWeightLayout.MX_CONTIGUOUS,
+        is_h_dim_4h_transposed=True,
+        qkv_w_scale=qkv_w_scale,
+        sbm=sbm,
+        use_auto_allocation=use_auto_allocation,
+    )
+
+
+def _qkv_cte_mx_explicit_sbm_wrapper_ref(input, fused_qkv_weights, qkv_w_scale, use_auto_allocation=False):  # noqa: ARG001
+    """Torch reference matching _qkv_cte_mx_explicit_sbm_wrapper (sbm/auto-alloc are
+    device-only knobs with no effect on the numeric result)."""
+    return qkv_torch_ref(
+        input=input,
+        fused_qkv_weights=fused_qkv_weights,
+        output_layout=QKVOutputLayout.BSD,
+        fused_norm_type=NormType.NO_NORM,
+        quantization_type=QuantizationType.MX,
+        weight_layout=QKVWeightLayout.MX_CONTIGUOUS,
+        is_h_dim_4h_transposed=True,
+        qkv_w_scale=qkv_w_scale,
+    )
+
+
 @pytest_test_metadata(name="QKV CTE", tags=["model"])
 @pytest_marks(["qkv", "cte", "mx"])
 @final
@@ -156,6 +233,7 @@ class TestQkvCteKernel:
         fp8_min: float = -240.0,
         use_block_kv: bool = False,
         fp8_packed: bool = False,
+        head_split_kv_cache: bool = False,
         transpose_k_cache: bool = False,
         num_blocks: int | None = None,
         block_size: int | None = None,
@@ -170,6 +248,10 @@ class TestQkvCteKernel:
         qk_norm_pre_rope_config: dict | None = None,
         qk_norm_post_rope_config: dict | None = None,
         dtype_mode: DtypeMode = DtypeMode.NON_OCP,
+        pre_broadcast_scales: bool = True,
+        use_auto_allocation: bool = False,
+        bias_pmax_rows: bool = False,
+        kv_dtype_override=None,
     ):
         """Run a QKV CTE test using the shared run_qkv_test helper."""
         run_qkv_test(
@@ -206,6 +288,7 @@ class TestQkvCteKernel:
             fp8_min=fp8_min,
             use_block_kv=use_block_kv,
             fp8_packed=fp8_packed,
+            head_split_kv_cache=head_split_kv_cache,
             num_blocks=num_blocks,
             block_size=block_size,
             slot_mapping=slot_mapping,
@@ -220,6 +303,10 @@ class TestQkvCteKernel:
             # CTE kernel does not return fused_hidden as a separate output
             expect_fused_hidden_output=False,
             dtype_mode=dtype_mode,
+            pre_broadcast_scales=pre_broadcast_scales,
+            use_auto_allocation=use_auto_allocation,
+            bias_pmax_rows=bias_pmax_rows,
+            kv_dtype_override=kv_dtype_override,
         )
 
     ################################################################################################
@@ -229,6 +316,9 @@ class TestQkvCteKernel:
     qkv_cte_kernel_fused_rope_test_params = \
         "vnc_degree, batch, seqlen, hidden_dim, n_q_heads, n_kv_heads, d_head, norm_type, use_dma_transpose, fused_add, add_bias, norm_bias, output_layout, eps, fused_rope"
     qkv_cte_kernel_fused_rope_test_perms = [
+        # S=1 with fused_rope (routes to CTE): BxS=1 < num_shards=2 so one shard gets
+        # S_shard==0 and takes the early-return guard (qkv_cte.py L1371 and MX L2748).
+        [2, 1, 1, 512, 2, 1, 128, NormType.NO_NORM, False, False, False, False, QKVOutputLayout.BSD, 1e-6, True],
         [2, 1, 128, 8192, 1, 1, 128, NormType.NO_NORM, False, False, False, False, QKVOutputLayout.BSD, 1e-6, True],
         [2, 1, 128, 8192, 2, 1, 128, NormType.NO_NORM, False, False, False, False, QKVOutputLayout.BSD, 1e-6, True],
         [2, 1, 128, 8192, 8, 1, 128, NormType.NO_NORM, False, False, False, False, QKVOutputLayout.BSD, 1e-6, True],
@@ -304,7 +394,7 @@ class TestQkvCteKernel:
         "vnc_degree, batch, seqlen, hidden_dim, hidden_actual, fused_qkv_dim, dtype, norm_type, fused_add, norm_bias, eps"
     qkv_cte_kernel_accuracy_test_perms = [
         # Data type test
-        pytest.param(1, 1, 128, 512, None, 512, nl.bfloat16, NormType.RMS_NORM, True, False, 1e-6, marks=pytest.mark.fast),
+        [1, 1, 128, 512, None, 512, nl.bfloat16, NormType.RMS_NORM, True, False, 1e-6],
         [1, 1, 128, 512, None, 512, np.float16, NormType.RMS_NORM, True, False, 1e-6],
         [1, 1, 128, 512, None, 512, np.float32, NormType.RMS_NORM, True, False, 1e-6],
         # d < 512
@@ -324,7 +414,7 @@ class TestQkvCteKernel:
         [1, 1, 512, 1024, None, 512, nl.bfloat16, NormType.RMS_NORM, True, False, 1e-6],
         pytest.param(1, 1, 512, 1024, None, 512, nl.bfloat16, NormType.NO_NORM, True, False, 1e-6, marks=pytest.mark.fast),
         [1, 1, 512, 1024, None, 512, nl.bfloat16, NormType.RMS_NORM, False, False, 1e-6],
-        pytest.param(1, 1, 512, 1024, None, 512, nl.bfloat16, NormType.NO_NORM, False, False, 1e-6, marks=pytest.mark.fast),
+        [1, 1, 512, 1024, None, 512, nl.bfloat16, NormType.NO_NORM, False, False, 1e-6],
         # Test large eps to verify eps is working
         [1, 1, 512, 1024, None, 512, nl.bfloat16, NormType.RMS_NORM, True, False, 77.0],
         ### Large hidden QKV kernel test parameters
@@ -677,6 +767,14 @@ class TestQkvCteKernel:
         [2, 1, 128, 8192, 8, 1, 128, NormType.NO_NORM, False, False, True, False, QKVOutputLayout.BSD, 1e-6],
         [2, 1, 1024, 8192, 8, 1, 128, NormType.RMS_NORM, False, False, False, False, QKVOutputLayout.BSD, 1e-6],
         [2, 1, 128, 8192, 8, 1, 128, NormType.RMS_NORM, False, True, False, False, QKVOutputLayout.BSD, 1e-6],
+        # Small-shape mirror so the STATIC path runs under simulation (all above
+        # use H=8192 and are large-shape-skipped). Covers non-fp8 STATIC reciprocal
+        # + input-quant-after-norm branches (qkv_cte.py L1464, L1824).
+        # NOTE: STATIC + RMS_NORM produces nan in the simulator (same finite-infinite
+        # signature as the pre-existing large-shape STATIC RMS_NORM sim failures — see
+        # sim_bugs_core_qkv.md), so this mirror uses NO_NORM, which covers the same
+        # STATIC branches and passes in sim.
+        [2, 1, 128, 512, 2, 1, 128, NormType.NO_NORM, True, False, False, False, QKVOutputLayout.BSD, 1e-6],
     ]
     # fmt: on
 
@@ -741,6 +839,10 @@ class TestQkvCteKernel:
         [2, 1, 128, 8192, 8, 1, 128, QKVOutputLayout.BSD, 1e-6],
         [2, 1, 1024, 8192, 8, 1, 128, QKVOutputLayout.BSD, 1e-6],
         [2, 1, 16384, 8192, 8, 1, 128, QKVOutputLayout.BSD, 1e-6],
+        # Small-shape mirror so the STATIC fp8-input path runs under simulation
+        # (all above use H=8192 and are large-shape-skipped). Covers the
+        # _is_fp8_input STATIC branches (qkv_cte.py L1464 false-arc, L1858).
+        [2, 1, 128, 512, 2, 1, 128, QKVOutputLayout.BSD, 1e-6],
     ]
     # fmt: on
 
@@ -863,6 +965,8 @@ class TestQkvCteKernel:
         [2, 1, 128, 8192, 8, 1, 128, NormType.NO_NORM, False, False, True, False, QKVOutputLayout.BSD, 1e-6],
         [2, 1, 1024, 8192, 8, 1, 128, NormType.RMS_NORM, False, False, False, False, QKVOutputLayout.BSD, 1e-6],
         [2, 1, 128, 8192, 8, 1, 128, NormType.RMS_NORM, False, True, False, False, QKVOutputLayout.BSD, 1e-6],
+        # Small-shape mirror so the ROW path runs under simulation.
+        [2, 1, 128, 512, 2, 1, 128, NormType.NO_NORM, True, False, False, False, QKVOutputLayout.BSD, 1e-6],
     ]
     # fmt: on
 
@@ -915,6 +1019,39 @@ class TestQkvCteKernel:
             n_kv_heads=n_kv_heads,
             rtol=5e-2,
             atol=2e-2,
+        )
+
+    def test_qkv_cte_row_quantization_scale_broadcast(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+    ):
+        # ROW quant with a non-pre-broadcast weight scale ([1, I] instead of
+        # [128, I]) so the single-row-load + stream_shuffle_broadcast scale path
+        # runs (qkv_cte.py L1470 shape[0] == 1 branch). Small shape → runs in sim.
+        compiler_args = CompilerArgs(logical_nc_config=2, platform_target=platform_target)
+        self.run_qkv_cte_test_utf(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            B=1,
+            H=512,
+            S=128,
+            fused_qkv_dim=512,
+            lnc_degree=2,
+            dtype=nl.bfloat16,
+            eps=1e-6,
+            norm_type=NormType.NO_NORM,
+            use_dma_transpose=True,
+            fused_add=False,
+            output_layout=QKVOutputLayout.BSD,
+            hidden_actual=None,
+            d_head=128,
+            quantization_type=QuantizationType.ROW,
+            n_q_heads=2,
+            n_kv_heads=1,
+            rtol=5e-2,
+            atol=2e-2,
+            pre_broadcast_scales=False,
         )
 
     ####################################################################################################################
@@ -990,6 +1127,18 @@ class TestQkvCteKernel:
         [2, 1, 8192, 16384, 1, 1, 128, NormType.NO_NORM, False, False, False, QKVOutputLayout.BSD, 1e-6, False, True],
         [2, 1, 8192, 16384, 1, 1, 128, NormType.NO_NORM, False, True, False, QKVOutputLayout.BSD, 1e-6, True, True],
         [2, 1, 512, 2048, 2, 1, 128, NormType.NO_NORM, False, False, False, QKVOutputLayout.BSD, 77.0, True, True],
+        # Large H (9216 = 18 H-tiles, not a large-shape-skip substring) with large I
+        # (fused_qkv_dim=(24+2*4)*128=4096) forces the MX chunked weight-load path
+        # (prefetch space = H_tiles*I*5B exceeds SBUF) so its branches run
+        # (qkv_cte.py L2822/L2827/L2869/L2935/L2936/L3290/L3296/L3297). Runs in sim.
+        [2, 1, 128, 9216, 24, 4, 128, NormType.NO_NORM, False, False, False, QKVOutputLayout.BSD, 1e-6, False, True],
+        # S=1 swizzled MX (routes to qkv_tkg via the dispatcher, not qkv_cte). NOTE: the
+        # MX-impl S_shard==0 early-return (qkv_cte.py L2748) is NOT reachable with a HW-valid
+        # config: S_shard==0 needs S < num_shards (S=1, num_shards=2 -> shard0=0), but then
+        # shard1 gets S//2+1=1 (odd), and MX matmul requires an EVEN stationary free dim
+        # ('matmul_mx: stationary free dimension product must be even') -> HW compile failure.
+        # So MX S_shard==0 is a defensive guard, handled via # pragma: no branch on the source.
+        [2, 1, 1, 512, 2, 1, 128, NormType.NO_NORM, False, False, False, QKVOutputLayout.BSD, 1e-6, False, True],
     ]
     # fmt: on
     @pytest_parametrize(
@@ -1181,61 +1330,73 @@ class TestQkvCteKernel:
     # fmt: off
     qkv_cte_mxfp8_static_dequant_test_params = \
         "batch, seqlen, hidden_dim, n_q_heads, n_kv_heads, d_head, output_layout, " \
-        "qkv_bias, in_scale_shape, w_scale_shape, fused_rope"
+        "qkv_bias, in_scale_shape, w_scale_shape, fused_rope, weight_layout"
     qkv_cte_mxfp8_static_dequant_test_perms = [
         # --- Broadcast combinations ---
         # Both broadcast
-        [1, 128, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
+        [1, 128, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # in_scale broadcast, w_scale pre-broadcast
-        [1, 128, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (128, 3), False],
+        [1, 128, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (128, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # in_scale pre-broadcast, w_scale broadcast
-        [1, 128, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (128, 1), (1, 3), False],
+        [1, 128, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (128, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # Both pre-broadcast
-        [1, 128, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (128, 1), (128, 3), False],
+        [1, 128, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (128, 1), (128, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # --- With bias ---
-        [1, 128, 512, 2, 1, 128, QKVOutputLayout.BSD, True, (1, 1), (1, 3), False],
-        [1, 128, 2048, 2, 1, 128, QKVOutputLayout.BSD, True, (128, 1), (128, 3), False],
+        [1, 128, 512, 2, 1, 128, QKVOutputLayout.BSD, True, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
+        [1, 128, 2048, 2, 1, 128, QKVOutputLayout.BSD, True, (128, 1), (128, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # --- Various H/S/head configs ---
-        [1, 512, 2048, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
-        [1, 2048, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
-        [1, 128, 1024, 5, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
+        [1, 512, 2048, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
+        [1, 2048, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
+        [1, 128, 1024, 5, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # --- NBSd output layout ---
-        [1, 128, 1024, 2, 1, 128, QKVOutputLayout.NBSd, False, (1, 1), (1, 3), False],
-        [1, 128, 1024, 2, 1, 128, QKVOutputLayout.NBSd, True, (128, 1), (128, 3), False],
+        [1, 128, 1024, 2, 1, 128, QKVOutputLayout.NBSd, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
+        [1, 128, 1024, 2, 1, 128, QKVOutputLayout.NBSd, True, (128, 1), (128, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # --- Large H / large S (chunked weight loading, multi-S-tile buffering) ---
-        [1, 128, 4096, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
-        [1, 128, 8192, 2, 2, 128, QKVOutputLayout.BSD, False, (128, 1), (128, 3), False],
-        [1, 2048, 2048, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
-        [1, 128, 16384, 3, 1, 128, QKVOutputLayout.BSD, True, (1, 1), (1, 3), False],
-        [1, 4096, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (128, 1), (128, 3), False],
+        [1, 128, 4096, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
+        [1, 128, 8192, 2, 2, 128, QKVOutputLayout.BSD, False, (128, 1), (128, 3), False, QKVWeightLayout.MX_INTERLEAVED],
+        [1, 2048, 2048, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
+        [1, 128, 16384, 3, 1, 128, QKVOutputLayout.BSD, True, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
+        [1, 4096, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (128, 1), (128, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # --- Fused RoPE ---
-        [1, 128, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), True],
-        [1, 128, 1024, 5, 1, 128, QKVOutputLayout.BSD, True, (1, 1), (1, 3), True],
-        [1, 128, 1024, 2, 1, 128, QKVOutputLayout.NBSd, False, (128, 1), (128, 3), True],
-        [1, 128, 1024, 2, 1, 128, QKVOutputLayout.NBSd, True, (128, 1), (128, 3), True],
+        [1, 128, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), True, QKVWeightLayout.MX_INTERLEAVED],
+        [1, 128, 1024, 5, 1, 128, QKVOutputLayout.BSD, True, (1, 1), (1, 3), True, QKVWeightLayout.MX_INTERLEAVED],
+        [1, 128, 1024, 2, 1, 128, QKVOutputLayout.NBSd, False, (128, 1), (128, 3), True, QKVWeightLayout.MX_INTERLEAVED],
+        [1, 128, 1024, 2, 1, 128, QKVOutputLayout.NBSd, True, (128, 1), (128, 3), True, QKVWeightLayout.MX_INTERLEAVED],
         # --- Non-aligned seqlen (not a multiple of 128, must be multiple of 4 for even S_shard with vnc_degree=2) ---
-        [1, 132, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
-        [1, 200, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
-        [1, 1000, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
+        [1, 132, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
+        [1, 200, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
+        [1, 1000, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # --- Llama3 70B TP16 S=10240 ---
-        [1, 10240, 8192, 4, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
+        [1, 10240, 8192, 4, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # --- Qwen3 32B TP16 S=10240 ---
-        [1, 10240, 5120, 4, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
+        [1, 10240, 5120, 4, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # --- Gemma3 27B TP16 S=10240 ---
-        [1, 10240, 5632, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
+        [1, 10240, 5632, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # --- Partial H (non-512-aligned) ---
         # H=896: 1 full + 1 partial (h_pack_last=3)
-        [1, 128, 896, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
+        [1, 128, 896, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # H=896 + RoPE
-        [1, 128, 896, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), True],
+        [1, 128, 896, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), True, QKVWeightLayout.MX_INTERLEAVED],
         # H=896 + bias
-        [1, 128, 896, 2, 1, 128, QKVOutputLayout.BSD, True, (1, 1), (1, 3), False],
+        [1, 128, 896, 2, 1, 128, QKVOutputLayout.BSD, True, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # H=640 (h_pack_last=1)
-        [1, 128, 640, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
+        [1, 128, 640, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # H=768 (h_pack_last=2)
-        [1, 128, 768, 2, 2, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
+        [1, 128, 768, 2, 2, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
         # H=1152: 2 full + 1 partial
-        [1, 128, 1152, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False],
+        [1, 128, 1152, 2, 1, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
+        # Large H (9216, not a large-shape-skip substring) + large I forces the MX
+        # chunked weight-load path AND uses the bf16 STATIC_MX DMA-transpose path,
+        # covering qkv_cte.py L2936/L3296.
+        [1, 128, 9216, 24, 4, 128, QKVOutputLayout.BSD, False, (1, 1), (1, 3), False, QKVWeightLayout.MX_INTERLEAVED],
+        # NOTE: MX_CONTIGUOUS on the fp8/STATIC_MX DMA-transpose path (qkv_cte.py L2827)
+        # is NOT exercised here — a param feeding [B,S,H] fp8 input with weight_layout=
+        # MX_CONTIGUOUS produces a HALF-SIZE output with NaNs in the simulator (the
+        # seq_mult=1 / float32-view / row_stride=H//4 read reinterprets 4 fp8 bytes as one
+        # float32, so the plain fp8 input is mis-strided). No committed test ever exercised
+        # this sub-branch (added in CR-279294185 with no accompanying test), so its correct
+        # input layout is unverified. Tracked as a suspected kernel bug in sim_bugs; L2827
+        # left uncovered rather than shipping a failing test.
     ]
     # fmt: on
     # NOTE: test_qkv_cte_mxfp8_static_dequant and test_qkv_cte_mx_bf16_static_dequant use
@@ -1263,6 +1424,7 @@ class TestQkvCteKernel:
         in_scale_shape,
         w_scale_shape,
         fused_rope,
+        weight_layout,
     ):
         if not platform_target.is_trn3():
             pytest.skip("MX Quantization is only supported on TRN3.")
@@ -1282,7 +1444,6 @@ class TestQkvCteKernel:
         weights_f32 = (np.random.randn(H, fused_qkv_dim) / np.sqrt(H)).astype(np.float32)
         weights_fp8_orig = weights_f32.astype(nl.float8_e4m3fn)
 
-        weight_layout = QKVWeightLayout.MX_INTERLEAVED
         if weight_layout == QKVWeightLayout.MX_INTERLEAVED:
             h_idx = np.empty(H, dtype=np.int64)
             for p in range(H // 4):
@@ -1636,6 +1797,454 @@ class TestQkvCteKernel:
         )
 
     ####################################################################################################################
+    # QKV CTE config-coverage tests: exercise qkv_cte_utils.py config branches that
+    # the standard params leave uncovered.
+    ####################################################################################################################
+    # fmt: off
+    # d_head=None -> qkv_cte_utils.py L1307 (d_head inferred from heads).
+    # Odd seqlen (S % num_shards != 0) with LNC2 -> L1332 (last shard += 1).
+    # NBSd + small S (use_BxS_input_reshape) -> qkv_cte.py L622 NBSd reshape.
+    qkv_cte_dhead_none_and_odd_seqlen_test_params = \
+        "vnc_degree, batch, seqlen, hidden_dim, n_q_heads, n_kv_heads, d_head, norm_type, output_layout"
+    qkv_cte_dhead_none_and_odd_seqlen_test_perms = [
+        # d_head passed as None; inferred as H_I // (n_q + 2*n_kv). fused_qkv_dim = 512.
+        pytest.param(2, 1, 128, 512, 2, 1, None, NormType.NO_NORM, QKVOutputLayout.BSD, marks=pytest.mark.fast),
+        # Odd seqlen 129 (>96 -> CTE; 129 % 2 == 1 -> last shard gets +1).
+        pytest.param(2, 1, 129, 512, 2, 1, 128, NormType.RMS_NORM, QKVOutputLayout.BSD, marks=pytest.mark.fast),
+    ]
+    # fmt: on
+
+    @pytest_parametrize(
+        qkv_cte_dhead_none_and_odd_seqlen_test_params,
+        qkv_cte_dhead_none_and_odd_seqlen_test_perms,
+    )
+    def test_qkv_cte_dhead_none_and_odd_seqlen(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        vnc_degree,
+        batch,
+        seqlen,
+        hidden_dim,
+        n_q_heads,
+        n_kv_heads,
+        d_head,
+        norm_type,
+        output_layout,
+    ):
+        compiler_args = CompilerArgs(logical_nc_config=vnc_degree, platform_target=platform_target)
+        # fused_qkv_dim derived with a concrete d_head=128 even when d_head is
+        # passed to the kernel as None (the kernel must infer it from heads).
+        _d_head_for_dim = d_head if d_head is not None else 128
+        fused_qkv_dim = (n_q_heads + 2 * n_kv_heads) * _d_head_for_dim
+        self.run_qkv_cte_test_utf(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            B=batch,
+            H=hidden_dim,
+            S=seqlen,
+            fused_qkv_dim=fused_qkv_dim,
+            lnc_degree=vnc_degree,
+            dtype=nl.bfloat16,
+            eps=1e-6,
+            norm_type=norm_type,
+            fused_add=False,
+            output_layout=output_layout,
+            n_q_heads=n_q_heads,
+            n_kv_heads=n_kv_heads,
+            d_head=d_head,
+        )
+
+    @pytest.mark.fast
+    def test_qkv_cte_bias_pmax_rows(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+    ):
+        # Bias pre-broadcast to [pmax, I] (instead of [1, I]) so the "bias already
+        # [pmax, I], load directly" branch runs (qkv_cte.py L4079). Small non-MX config.
+        compiler_args = CompilerArgs(logical_nc_config=2, platform_target=platform_target)
+        self.run_qkv_cte_test_utf(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            B=1,
+            H=512,
+            S=128,
+            fused_qkv_dim=512,
+            lnc_degree=2,
+            dtype=nl.bfloat16,
+            eps=1e-6,
+            norm_type=NormType.NO_NORM,
+            fused_add=False,
+            qkv_bias=True,
+            output_layout=QKVOutputLayout.BSD,
+            n_q_heads=2,
+            n_kv_heads=1,
+            d_head=128,
+            bias_pmax_rows=True,
+            rtol=2e-2,
+            atol=1e-5,
+        )
+
+    ####################################################################################################################
+    # QKV CTE Test - I-group tiling (I > 4096)
+    ####################################################################################################################
+    # I > 4096 needs more than the 8 PSUM banks, so the matmul tiles the output width into I-groups of
+    # 8 // degree banks (degree = S tiles in flight per block, so a short last block keeps the width).
+    # fused_qkv_dim = (n_q_heads + 2 * n_kv_heads) * d_head; 4608 = 9 banks gives a partial last group,
+    # 4224 = 9 banks with a 128-wide last bank. H stays off the simulator's
+    # large-shape skip list. H<=2048 prefetches the weights; H=3072 (I = 6144) takes the chunked weight reload.
+    # fmt: off
+    qkv_cte_i_tiling_test_params = \
+        "vnc_degree, batch, seqlen, hidden_dim, n_q_heads, n_kv_heads, d_head, norm_type, use_dma_transpose, fused_add, add_bias, output_layout, quantization_type"
+    qkv_cte_i_tiling_test_perms = [
+        # 1 S tile -> 8 banks per group, groups (8, 1)
+        [1, 1, 128, 512, 32, 2, 128, NormType.NO_NORM, True, False, False, QKVOutputLayout.BSD, QuantizationType.NONE],
+        # RMS norm + residual add + bias, 2 S tiles per shard -> groups (4, 4, 1)
+        pytest.param(2, 1, 512, 2048, 32, 2, 128, NormType.RMS_NORM, True, True, True, QKVOutputLayout.BSD, QuantizationType.NONE, marks=pytest.mark.fast),
+        # 5 S tiles -> 1 bank per group, 9 groups; non-512-aligned last bank
+        [1, 1, 640, 2048, 29, 2, 128, NormType.NO_NORM, True, False, True, QKVOutputLayout.BSD, QuantizationType.NONE],
+        # PE-transpose input path, LayerNorm, NBSd, I = 6144 (12 banks); chunked weights, 3 S tiles at
+        # degree 2 -> the short last S block keeps the degree-2 group width (4 banks)
+        [1, 1, 384, 3072, 40, 4, 128, NormType.LAYER_NORM, False, False, False, QKVOutputLayout.NBSd, QuantizationType.NONE],
+        # multi-batch, non-tile-aligned S
+        [2, 2, 300, 1024, 29, 2, 128, NormType.RMS_NORM, True, False, False, QKVOutputLayout.BSD, QuantizationType.NONE],
+        # STATIC: per-Q/K/V dequant runs after the last group
+        [1, 1, 256, 2048, 32, 2, 128, NormType.NO_NORM, True, False, True, QKVOutputLayout.BSD, QuantizationType.STATIC],
+        # STATIC with chunked weights: H = 3072 (I = 6144), 3 S tiles at degree 2 like the BF16 row above
+        [1, 1, 384, 3072, 40, 4, 128, NormType.NO_NORM, True, False, True, QKVOutputLayout.BSD, QuantizationType.STATIC],
+        [2, 1, 512, 512, 32, 2, 128, NormType.NO_NORM, False, False, False, QKVOutputLayout.BSD, QuantizationType.STATIC],
+        # ROW: per-column dequant runs after the last group
+        [2, 1, 512, 2048, 32, 2, 128, NormType.NO_NORM, True, False, True, QKVOutputLayout.BSD, QuantizationType.ROW],
+    ]
+    # fmt: on
+
+    @pytest_parametrize(qkv_cte_i_tiling_test_params, qkv_cte_i_tiling_test_perms)
+    def test_qkv_cte_i_tiling_unit(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        vnc_degree,
+        batch,
+        seqlen,
+        hidden_dim,
+        n_q_heads,
+        n_kv_heads,
+        d_head,
+        norm_type,
+        use_dma_transpose,
+        fused_add,
+        add_bias,
+        output_layout,
+        quantization_type,
+    ):
+        compiler_args = CompilerArgs(logical_nc_config=vnc_degree, platform_target=platform_target)
+        is_quantized = quantization_type != QuantizationType.NONE
+        self.run_qkv_cte_test_utf(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            B=batch,
+            H=hidden_dim,
+            S=seqlen,
+            fused_qkv_dim=(n_q_heads + 2 * n_kv_heads) * d_head,
+            lnc_degree=vnc_degree,
+            dtype=nl.bfloat16,
+            eps=1e-6,
+            norm_type=norm_type,
+            use_dma_transpose=use_dma_transpose,
+            fused_add=fused_add,
+            qkv_bias=add_bias,
+            output_layout=output_layout,
+            n_q_heads=n_q_heads,
+            n_kv_heads=n_kv_heads,
+            d_head=d_head,
+            quantization_type=quantization_type,
+            rtol=5e-2 if is_quantized else 2e-2,
+            atol=2e-2 if is_quantized else 1e-5,
+        )
+
+    # fmt: off
+    qkv_cte_mx_i_tiling_test_params = \
+        "vnc_degree, batch, seqlen, hidden_dim, n_q_heads, n_kv_heads, d_head, norm_type, add_bias, output_layout, is_h_dim_4h_transposed"
+    qkv_cte_mx_i_tiling_test_perms = [
+        # 1 S tile per shard -> groups (8, 1); H=512 prefetches the weights
+        [2, 1, 256, 512, 32, 2, 128, NormType.NO_NORM, False, QKVOutputLayout.BSD, False],
+        # H=6656 (13 H tiles) takes the chunked weight reload; 2 S tiles -> groups (4, 4, 1)
+        [2, 1, 512, 6656, 32, 2, 128, NormType.RMS_NORM, True, QKVOutputLayout.BSD, False],
+        # H=13312 chunked weights, 3 S tiles at degree 2 -> the short last S block keeps the degree-2
+        # group width (4 banks)
+        [1, 1, 384, 13312, 32, 2, 128, NormType.NO_NORM, False, QKVOutputLayout.BSD, False],
+        # swizzled input, NBSd, I = 6144
+        [2, 1, 1024, 1024, 40, 4, 128, NormType.NO_NORM, False, QKVOutputLayout.NBSd, True],
+        # non-512-aligned last bank, bias
+        [2, 1, 384, 1024, 29, 2, 128, NormType.NO_NORM, True, QKVOutputLayout.BSD, False],
+    ]
+    # fmt: on
+
+    @pytest_parametrize(qkv_cte_mx_i_tiling_test_params, qkv_cte_mx_i_tiling_test_perms)
+    @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+    def test_qkv_cte_mx_i_tiling_unit(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        vnc_degree,
+        batch,
+        seqlen,
+        hidden_dim,
+        n_q_heads,
+        n_kv_heads,
+        d_head,
+        norm_type,
+        add_bias,
+        output_layout,
+        is_h_dim_4h_transposed,
+    ):
+        compiler_args = CompilerArgs(logical_nc_config=vnc_degree, platform_target=platform_target)
+        self.run_qkv_cte_test_utf(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            B=batch,
+            H=hidden_dim,
+            S=seqlen,
+            fused_qkv_dim=(n_q_heads + 2 * n_kv_heads) * d_head,
+            lnc_degree=vnc_degree,
+            dtype=nl.bfloat16,
+            eps=1e-6,
+            norm_type=norm_type,
+            quantization_type=QuantizationType.MX,
+            fused_add=False,
+            qkv_bias=add_bias,
+            output_layout=output_layout,
+            n_q_heads=n_q_heads,
+            n_kv_heads=n_kv_heads,
+            d_head=d_head,
+            tensor_gen=rope_gaussian_tensor_generator(),
+            is_h_dim_4h_transposed=is_h_dim_4h_transposed,
+            rtol=5e-2,
+            atol=1e-4,
+        )
+
+    # fmt: off
+    qkv_cte_i_tiling_rejects_test_params = "fused_rope, qk_norm, quantization_type"
+    qkv_cte_i_tiling_rejects_test_perms = [
+        # Per-head and per-segment epilogues read every I bank at once, so I > 4096 is rejected.
+        pytest.param(True, False, QuantizationType.NONE, marks=pytest.mark.fast),
+        [False, True, QuantizationType.NONE],
+        [False, False, QuantizationType.STATIC_MX],
+    ]
+    # fmt: on
+
+    @pytest_parametrize(qkv_cte_i_tiling_rejects_test_params, qkv_cte_i_tiling_rejects_test_perms)
+    def test_qkv_cte_i_tiling_rejects_per_head_epilogue(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        fused_rope,
+        qk_norm,
+        quantization_type,
+    ):
+        if quantization_type.is_mx() and not platform_target.is_trn3():
+            pytest.skip("MX quantization is only supported on TRN3.")
+        compiler_args = CompilerArgs(logical_nc_config=2, platform_target=platform_target)
+        n_q_heads, n_kv_heads, d_head = 32, 2, 128
+        qk_norm_pre_rope_config = (
+            {"eps": 1e-6, "q_norm": NormType.RMS_NORM, "k_norm": NormType.RMS_NORM} if qk_norm else None
+        )
+        self.run_qkv_cte_test_utf(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            B=1,
+            H=512,
+            S=256,
+            fused_qkv_dim=(n_q_heads + 2 * n_kv_heads) * d_head,
+            lnc_degree=2,
+            dtype=nl.bfloat16,
+            eps=1e-6,
+            norm_type=NormType.NO_NORM,
+            fused_add=False,
+            fused_rope=fused_rope,
+            n_q_heads=n_q_heads,
+            n_kv_heads=n_kv_heads,
+            d_head=d_head,
+            quantization_type=quantization_type,
+            tensor_gen=rope_gaussian_tensor_generator(),
+            qk_norm_pre_rope_config=qk_norm_pre_rope_config,
+            is_negative_test=True,
+        )
+
+    @pytest.mark.fast
+    @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+    @pytest.mark.parametrize("quantization_type", [QuantizationType.MX, QuantizationType.STATIC_MX])
+    def test_qkv_cte_mx_no_dma_transpose(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        quantization_type,
+    ):
+        # MX (fp8 input) / STATIC_MX (bf16 input) with use_dma_transpose=False so the
+        # "DMA transpose disabled -> PE transpose fallback" info-log branches run
+        # (qkv_cte_utils.py L1135 for fp8 MX, L1143 for bf16 STATIC_MX). Small shape.
+        # is_input_swizzled (is_h_dim_4h_transposed) is only supported for MX, not STATIC_MX.
+        compiler_args = CompilerArgs(logical_nc_config=2, platform_target=platform_target)
+        self.run_qkv_cte_test_utf(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            B=1,
+            H=512,
+            S=128,
+            fused_qkv_dim=512,
+            lnc_degree=2,
+            dtype=nl.bfloat16,
+            eps=1e-6,
+            norm_type=NormType.NO_NORM,
+            fused_add=False,
+            use_dma_transpose=False,
+            output_layout=QKVOutputLayout.BSD,
+            n_q_heads=2,
+            n_kv_heads=1,
+            d_head=128,
+            quantization_type=quantization_type,
+            is_h_dim_4h_transposed=(quantization_type == QuantizationType.MX),
+            rtol=5e-2,
+            atol=2e-2,
+        )
+
+    @pytest.mark.fast
+    @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+    @pytest.mark.parametrize("is_h_dim_4h_transposed", [True, False])
+    def test_qkv_cte_mxfp8_auto_allocation(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        is_h_dim_4h_transposed,
+    ):
+        # MX with use_auto_allocation=True so the auto-alloc PSUM/transpose bank
+        # branches run (qkv_cte.py L3179, L3277). The is_h_dim_4h_transposed=False
+        # (non-swizzled) variant routes through the else-branch at L3169 so the
+        # per-bank auto-alloc arc at L3179 -> L3180 runs. Small shape; trn3_a0 (gen4) only.
+        compiler_args = CompilerArgs(logical_nc_config=2, platform_target=platform_target)
+        self.run_qkv_cte_test_utf(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            B=1,
+            H=512,
+            S=128,
+            fused_qkv_dim=512,
+            lnc_degree=2,
+            dtype=nl.bfloat16,
+            eps=1e-6,
+            norm_type=NormType.NO_NORM,
+            fused_add=False,
+            output_layout=QKVOutputLayout.BSD,
+            n_q_heads=2,
+            n_kv_heads=1,
+            d_head=128,
+            quantization_type=QuantizationType.MX,
+            is_h_dim_4h_transposed=is_h_dim_4h_transposed,
+            use_auto_allocation=True,
+            rtol=5e-2,
+            atol=2e-2,
+        )
+
+    @pytest.mark.parametrize("use_auto_allocation", [True, False])
+    def test_qkv_cte_explicit_sbm(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        use_auto_allocation,
+    ):
+        # Pass an explicit caller-built SbufManager to qkv_cte so the
+        # "sbm is not None" + "use_auto_allocation" branches run (qkv_cte_utils.py
+        # L754/L1189/L1191, qkv_cte.py L1379). Both auto and non-auto allocation.
+        np.random.seed(42)
+        compiler_args = CompilerArgs(logical_nc_config=2, platform_target=platform_target)
+        B, S, H, fused_qkv_dim = 1, 128, 512, 512
+
+        def input_generator(test_config):
+            full_input = build_qkv_input(
+                batch=B,
+                seqlen=S,
+                hidden_dim=H,
+                fused_qkv_dim=fused_qkv_dim,
+                dtype=nl.bfloat16,
+                eps=1e-6,
+                norm_type=NormType.NO_NORM,
+                fused_add=False,
+                output_layout=QKVOutputLayout.BSD,
+                lnc_degree=2,
+                quantization_type=QuantizationType.NONE,
+            )
+            return {
+                "input": full_input["input"],
+                "fused_qkv_weights": full_input["fused_qkv_weights"],
+                "use_auto_allocation": use_auto_allocation,
+            }
+
+        def output_tensor_descriptor(kernel_input):
+            return {"out": np.zeros((B, S, fused_qkv_dim), dtype=nl.bfloat16)}
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=_qkv_cte_explicit_sbm_wrapper,
+            torch_ref=torch_ref_wrapper(_qkv_cte_explicit_sbm_wrapper_ref, preserve_lower_precision=True),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensor_descriptor,
+        )
+        framework.run_test(test_config=None, compiler_args=compiler_args, rtol=2e-2, atol=1e-5)
+
+    @pytest.mark.parametrize("use_auto_allocation", [True, False])
+    @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+    def test_qkv_cte_mx_explicit_sbm(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        use_auto_allocation,
+    ):
+        # Pass an explicit caller-built SbufManager to the MX path so the MX-impl
+        # "sbm is not None" branch runs (qkv_cte.py L2756 false-arc). Both auto and
+        # non-auto allocation. Small swizzled MX; trn3_a0 (gen4) only.
+        np.random.seed(42)
+        compiler_args = CompilerArgs(logical_nc_config=2, platform_target=platform_target)
+        B, S, H, fused_qkv_dim = 1, 128, 512, 512
+
+        def input_generator(test_config):
+            full_input = build_qkv_input(
+                batch=B,
+                seqlen=S,
+                hidden_dim=H,
+                fused_qkv_dim=fused_qkv_dim,
+                dtype=nl.bfloat16,
+                eps=1e-6,
+                norm_type=NormType.NO_NORM,
+                fused_add=False,
+                output_layout=QKVOutputLayout.BSD,
+                lnc_degree=2,
+                quantization_type=QuantizationType.MX,
+                is_h_dim_4h_transposed=True,
+                num_q_heads=2,
+                num_kv_heads=1,
+                d_head=128,
+            )
+            return {
+                "input": full_input["input"],
+                "fused_qkv_weights": full_input["fused_qkv_weights"],
+                "qkv_w_scale": full_input["qkv_w_scale"],
+                "use_auto_allocation": use_auto_allocation,
+            }
+
+        def output_tensor_descriptor(kernel_input):
+            return {"out": np.zeros((B, S, fused_qkv_dim), dtype=nl.bfloat16)}
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=_qkv_cte_mx_explicit_sbm_wrapper,
+            torch_ref=torch_ref_wrapper(_qkv_cte_mx_explicit_sbm_wrapper_ref, preserve_lower_precision=True),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensor_descriptor,
+        )
+        framework.run_test(test_config=None, compiler_args=compiler_args, rtol=5e-2, atol=2e-2)
+
+    ####################################################################################################################
     # QKV CTE Test - FP8 KV Cache Quantization Tests
     ####################################################################################################################
 
@@ -1711,6 +2320,16 @@ class TestQkvCteKernel:
         [2, 1, 1024, 2048, 1, 1, 128, 8192, None, None, True],
         [2, 1, 512, 2048, 4, 4, 128, 4096, None, None, True],
         [2, 1, 2048, 2048, 2, 1, 128, 8192, None, None, True],
+        # Small max_seq_len (2048, not a large-shape-skip substring) with S<1280 so
+        # use_BxS_input_reshape=True runs in simulation. transpose_k_cache=True covers
+        # the flat-KV transpose reshape branches (qkv_cte.py L611/L613, L690/L692) and
+        # the flat-KV transposed store (L938); the non-transpose mirror covers L616.
+        [2, 1, 128, 512, 1, 1, 128, 2048, None, None, True],
+        [2, 1, 128, 512, 1, 1, 128, 2048, None, None, False],
+        # KV-only projection: n_q_heads=0 (q_dim==0) so the kernel skips the Q output
+        # (returns q_tensor_hbm=None) and takes the q_dim==0 else-arcs (qkv_cte.py L567,
+        # L608, L687). BF16 cache, small max_seq_len (2048) so it runs in simulation.
+        [2, 1, 128, 512, 0, 1, 128, 2048, None, None, False],
     ]
 
     @pytest_parametrize(
@@ -1721,6 +2340,7 @@ class TestQkvCteKernel:
         self,
         test_manager: Orchestrator,
         platform_target: Platforms,
+        session_trace_mode: TraceMode,
         vnc_degree,
         batch,
         seqlen,
@@ -1733,6 +2353,12 @@ class TestQkvCteKernel:
         v_scale_val,
         transpose_k_cache,
     ):
+        if n_q_heads == 0 and session_trace_mode is not TraceMode.Simulator:
+            # KV-only (n_q_heads=0, q_dim==0) crashes neuronx-cc with an internal
+            # IndexError during BIR->NEFF lowering on both trn2 and trn3_a0 with the
+            # current toolchain; the q_dim==0 else-arcs are covered in simulation
+            # (which skips compilation). Runs in sim; skipped in compile/HW modes.
+            pytest.skip("KV-only (n_q_heads=0) compile crashes neuronx-cc; sim-covered only.")
         compiler_args = CompilerArgs(logical_nc_config=vnc_degree, platform_target=platform_target)
         fused_qkv_dim = (n_q_heads + n_kv_heads * 2) * d_head
         _is_bf16 = k_scale_val is None
@@ -1761,6 +2387,47 @@ class TestQkvCteKernel:
             v_scale_val=v_scale_val,
             tensor_gen=gaussian_tensor_generator(seed=42),
             rtol=2e-2 if _is_bf16 else 1e-1,
+            atol=1e-5,
+        )
+
+    @pytest.mark.fast
+    @pytest.mark.parametrize("dtype", [nl.bfloat16, np.float16, np.float32])
+    @pytest.mark.parametrize("transpose_k_cache", [False, True])
+    def test_qkv_cte_fp8_cache_rounds_projection_before_scaling(
+        self, test_manager: Orchestrator, platform_target: Platforms, dtype, transpose_k_cache
+    ):
+        def boundary_tensor_gen(shape, dtype, name):
+            values = np.zeros(shape, dtype=dtype)
+            if name == "input":
+                values[..., :2] = 1.0
+            elif name == "fused_qkv_weights":
+                values[0, :] = -227.0
+                values[1, :] = -0.25
+            return values
+
+        self.run_qkv_cte_test_utf(
+            test_manager=test_manager,
+            compiler_args=CompilerArgs(logical_nc_config=2, platform_target=platform_target),
+            B=1,
+            H=256,
+            S=128,
+            fused_qkv_dim=384,
+            lnc_degree=2,
+            dtype=dtype,
+            eps=1e-6,
+            norm_type=NormType.NO_NORM,
+            fused_add=False,
+            output_layout=QKVOutputLayout.BSD,
+            n_q_heads=1,
+            n_kv_heads=1,
+            d_head=128,
+            tensor_gen=boundary_tensor_gen,
+            fp8_kv_cache=True,
+            transpose_k_cache=transpose_k_cache,
+            max_seq_len=256,
+            k_scale_val=1.67,
+            v_scale_val=1.67,
+            rtol=1e-1,
             atol=1e-5,
         )
 
@@ -1857,6 +2524,9 @@ class TestQkvCteKernel:
         [2, 1, 1024, 2048, 1, 1, 128, 32, 64, None, None, None, None, True],
         [2, 1, 1024, 2048, 4, 4, 128, 16, 128, None, None, None, None, True],
         [2, 1, 2048, 2048, 1, 2, 128, 16, 128, None, None, None, None, True],
+        # KV-only projection: n_q_heads=0 (q_dim==0) so the block-KV store skips the Q
+        # dma_copy and takes the q_dim==0 else-arc (qkv_cte.py L2390 -> L2402). BF16 cache.
+        [2, 1, 128, 2048, 0, 1, 128, 128, 16, None, None, None, None, False],
     ]
 
     @pytest_parametrize(
@@ -1867,6 +2537,7 @@ class TestQkvCteKernel:
         self,
         test_manager: Orchestrator,
         platform_target: Platforms,
+        session_trace_mode: TraceMode,
         vnc_degree,
         batch,
         seqlen,
@@ -1882,6 +2553,12 @@ class TestQkvCteKernel:
         fp8_min,
         transpose_k_cache,
     ):
+        if n_q_heads == 0 and session_trace_mode is not TraceMode.Simulator:
+            # KV-only (n_q_heads=0, q_dim==0) crashes neuronx-cc with an internal
+            # IndexError during BIR->NEFF lowering on both trn2 and trn3_a0 with the
+            # current toolchain; the q_dim==0 else-arcs are covered in simulation
+            # (which skips compilation). Runs in sim; skipped in compile/HW modes.
+            pytest.skip("KV-only (n_q_heads=0) compile crashes neuronx-cc; sim-covered only.")
         compiler_args = CompilerArgs(logical_nc_config=vnc_degree, platform_target=platform_target)
         fused_qkv_dim = (n_q_heads + n_kv_heads * 2) * d_head
         _is_bf16 = k_scale_val is None
@@ -1994,6 +2671,7 @@ class TestQkvCteKernel:
             fused_qkv_dim=fused_qkv_dim,
             lnc_degree=vnc_degree,
             dtype=nl.bfloat16,
+            tensor_gen=gaussian_tensor_generator(seed=386),
             eps=1e-6,
             norm_type=NormType.NO_NORM,
             fused_add=False,
@@ -2012,6 +2690,85 @@ class TestQkvCteKernel:
             num_blocks=num_blocks,
             block_size=block_size,
             slot_mapping=slot_mapping,
+            rtol=2e-2 if _is_bf16 else 1e-1,
+            atol=1e-5,
+        )
+
+    ####################################################################################################################
+    # QKV CTE Head-Split Block KV Test
+    ####################################################################################################################
+
+    # fmt: off
+    # k_scale_val=None selects a BF16 cache; a value selects an unpacked FP8 cache.
+    qkv_cte_block_kv_head_split_test_params = "vnc_degree, batch, seqlen, hidden_dim, n_q_heads, n_kv_heads, d_head, num_blocks, block_size, k_scale_val"
+    qkv_cte_block_kv_head_split_test_perms = [
+        pytest.param(2, 1, 256, 2048, 4, 2, 128, 32, 32, None, marks=pytest.mark.fast),
+        [2, 1, 512, 2048, 8, 2, 64, 16, 128, None],
+        # GQA, multiple S tiles
+        [2, 1, 512, 2048, 8, 4, 64, 64, 32, None],
+        # Single KV head: head-split and default layouts coincide
+        [2, 1, 128, 2048, 1, 1, 128, 16, 64, None],
+        # Partial last tile and partial last block
+        [2, 1, 224, 2048, 4, 2, 128, 32, 64, None],
+        # FP8 cache
+        [2, 1, 256, 2048, 4, 2, 128, 32, 32, 1.67],
+    ]
+    # fmt: on
+
+    @pytest_parametrize(
+        qkv_cte_block_kv_head_split_test_params,
+        qkv_cte_block_kv_head_split_test_perms,
+    )
+    def test_qkv_cte_block_kv_head_split(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        vnc_degree,
+        batch,
+        seqlen,
+        hidden_dim,
+        n_q_heads,
+        n_kv_heads,
+        d_head,
+        num_blocks,
+        block_size,
+        k_scale_val,
+    ):
+        """Test the head-major [num_blocks, num_kv_heads, block_size, d_head] block K/V cache
+        write through the qkv() dispatcher, with non-contiguous blocks."""
+        compiler_args = CompilerArgs(logical_nc_config=vnc_degree, platform_target=platform_target)
+        fused_qkv_dim = (n_q_heads + n_kv_heads * 2) * d_head
+        _is_bf16 = k_scale_val is None
+
+        np.random.seed(42)
+        slot_mapping = build_noncontiguous_slot_mapping(seqlen, batch, block_size, num_blocks)
+
+        self.run_qkv_cte_test_utf(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            B=batch,
+            H=hidden_dim,
+            S=seqlen,
+            fused_qkv_dim=fused_qkv_dim,
+            lnc_degree=vnc_degree,
+            dtype=nl.bfloat16,
+            eps=1e-6,
+            norm_type=NormType.NO_NORM,
+            fused_add=False,
+            output_layout=QKVOutputLayout.BSD,
+            n_q_heads=n_q_heads,
+            n_kv_heads=n_kv_heads,
+            d_head=d_head,
+            fp8_kv_cache=not _is_bf16,
+            bf16_kv_cache=_is_bf16,
+            k_scale_val=k_scale_val,
+            v_scale_val=k_scale_val,
+            use_block_kv=True,
+            head_split_kv_cache=True,
+            num_blocks=num_blocks,
+            block_size=block_size,
+            slot_mapping=slot_mapping,
+            tensor_gen=gaussian_tensor_generator(seed=42),
             rtol=2e-2 if _is_bf16 else 1e-1,
             atol=1e-5,
         )
@@ -3529,6 +4286,9 @@ class TestQkvCteKernel:
         [1, 128, 896, 2, 1, 128, QKVOutputLayout.BSD, False, (1, None), True, False, False],
         # large S
         [1, 2048, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, None), False, False, False],
+        # I-group tiling: I = 4608 (9 PSUM banks) with bias, I = 6144 NBSd with [128, I] w_scale
+        [1, 256, 512, 32, 2, 128, QKVOutputLayout.BSD, True, (1, None), False, False, False],
+        [1, 384, 1024, 40, 4, 128, QKVOutputLayout.NBSd, False, (128, None), False, False, False],
         # --- ROW_MX + QK-norm ---
         # QK-norm only (no RoPE)
         [1, 128, 512, 2, 1, 128, QKVOutputLayout.BSD, False, (1, None), False, True, True],
@@ -3676,8 +4436,10 @@ class TestQkvCteKernel:
         framework = UnitTestFramework(
             test_manager=test_manager,
             kernel_entry=qkv,
+            # Keep the golden in fp32. With preserve_lower_precision it is cast to the dtype of the
+            # first low-precision input, here the FP8 activations, which adds up to 6.25% rounding.
             torch_ref=row_mx_unpack_ref(
-                torch_ref_wrapper(qkv_torch_ref, preserve_lower_precision=True),
+                torch_ref_wrapper(qkv_torch_ref, preserve_lower_precision=False),
                 unpacked_fp8_data=fp8_data,
                 row_scales=row_scales,
             ),
@@ -3896,6 +4658,12 @@ class TestQkvCteKernel:
             k_squared_sum_out=None,
             q_squared_sum_out=None,
             v_squared_sum_out=None,
+            lora_q_A=None,
+            lora_k_A=None,
+            lora_v_A=None,
+            lora_qkv_B=None,
+            adapter_ids=None,
+            head_split_kv_cache=None,
         ):
             """Reference for native MX weights + row-quantized FP8 input.
 
@@ -4141,6 +4909,9 @@ class TestQkvCteKernel:
         [2, 1024, 2048, 512, NormType.NO_NORM,      64, 128, 64, 256, QuantizationType.NONE,   QKVOutputLayout.BSD,  None, None, None, False, False, None],
         # NBSd output layout (d_head=128 required); fused_qkv_dim = (n_q + 2*n_kv)*d_head = 4*128 = 512
         [2, 512, 8192, 512, NormType.NO_NORM,       16,  32,  0, 256, QuantizationType.NONE,   QKVOutputLayout.NBSd, 2,    1,    128,  False, False, None],
+        # Small-H NBSd (H=512, not large-shape-skipped in sim) so the strided-input NBSd
+        # output-shape validation branch runs under simulation (qkv_cte_utils.py L1066 else-arc).
+        [2, 512, 512, 512, NormType.NO_NORM,        16,  32,  0, 256, QuantizationType.NONE,   QKVOutputLayout.NBSd, 2,    1,    128,  False, False, None],
         # fused_rope + BSD with pre-gathered cos/sin caches (shape matches num_local_tokens)
         [2, 512, 8192, 512, NormType.NO_NORM,       16,  32,  0, 256, QuantizationType.NONE,   QKVOutputLayout.BSD,  2,    1,    128,  True,  False, None],
         # fused_rope + NBSd
@@ -4817,6 +5588,7 @@ class TestQkvCteModel:
                     in_scale_shape=tuple(in_scale_shape),
                     w_scale_shape=tuple(w_scale_shape),
                     fused_rope=fused_rope,
+                    weight_layout=QKVWeightLayout.MX_INTERLEAVED,
                 )
             elif model_name in QK_NORM_MODELS or model_name in FUSED_GAMMA_ROPE_MODELS:
                 kernel.test_qkv_cte_mxfp8_static_dequant_qk_norm(
@@ -4835,6 +5607,24 @@ class TestQkvCteModel:
                 )
             else:
                 pytest.skip(f"No MX variant defined for model {model_name}")
+        elif quant_config == QuantizationType.ROW_MX:
+            # RoPE stays outside the kernel: fused RoPE and QK-norm need a single I-group.
+            kernel.test_qkv_cte_row_mx(
+                test_manager=test_manager,
+                platform_target=platform_target,
+                batch=batch,
+                seqlen=seqlen,
+                hidden_dim=hidden_dim,
+                n_q_heads=n_q_heads,
+                n_kv_heads=n_kv_heads,
+                d_head=d_head,
+                output_layout=QKVOutputLayout.BSD,
+                qkv_bias=qkv_bias,
+                w_scale_shape=(1, None),
+                fused_rope=False,
+                qk_norm=False,
+                use_gamma=False,
+            )
 
     @pytest.mark.optimal
     @pytest.mark.parametrize(_QKV_MODEL_PARAMS, _OPTIMAL_PARAMS, ids=_OPTIMAL_IDS)

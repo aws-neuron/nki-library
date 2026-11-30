@@ -128,6 +128,21 @@ class AttnTKGConfig(nl.NKIObject):
     This packs four s-prior tiles into each 32-column hardware tile and executes four
     independent batch tiles together."""
 
+    seq_packed_slot_interleave_degree: int = 0
+    """Packed attention only: override the slot multi-buffering depth.
+
+    0 keeps the default min(num_slots, TileConstants.psum_b_max). Set to 1 to disable the
+    manual SBUF multi-buffering across schedule slots, so the manual allocator reuses one
+    address per slot as the automatic allocator does. No effect under automatic
+    allocation, where the degree is always 1.
+
+    This does not trade against PSUM depth uniformly. The per-slot QK matmul takes
+    floor(psum_b_max / degree) banks, so its depth falls as the degree rises; the PV matmul
+    addresses PSUM as (slot_index % degree), so it rotates over min(num_slots, degree) banks
+    and its depth rises. Any statement about "the" PSUM depth has to say which matmul it
+    means, and both are then subject to the SBUF clamp in _get_safe_batch_interleave_degree,
+    which can lower either independently."""
+
 
 ### Constants
 @dataclass

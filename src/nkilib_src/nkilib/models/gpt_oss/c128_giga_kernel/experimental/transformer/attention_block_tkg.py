@@ -56,6 +56,7 @@ except ImportError:
 from nki.isa.constants import oob_mode
 
 from ...core.attention.attention_tkg import AttnTKGConfig, attention_tkg
+from ...core.attention.attention_tkg_seq_packed import attention_tkg_seq_packed
 from ...core.attention.attention_tkg_utils import (
     get_qk_row_tile_factor,
     is_batch_sharded,
@@ -163,7 +164,7 @@ def attention_block_tkg(
     active_blocks_table: Optional[nl.NkiTensor],
     K_cache: nl.NkiTensor,
     V_cache: nl.NkiTensor,
-    attention_mask: nl.NkiTensor,
+    attention_mask: Optional[nl.NkiTensor],
     sink: Optional[nl.NkiTensor],
     # -- KV cache update
     update_cache: bool,
@@ -207,6 +208,12 @@ def attention_block_tkg(
     use_swdge_for_out_proj_weight_load: Optional[bool] = None,
     out_proj_weight_load_engine: Optional[str] = None,
     order_out_proj_after_v_prior_load: bool = False,
+    seq_packed_attention_mask: Optional[nl.NkiTensor] = None,
+    seq_packed_active_blocks_table: Optional[nl.NkiTensor] = None,
+    seq_packed_q_index_table: Optional[nl.NkiTensor] = None,
+    seq_packed_seq_id_table: Optional[nl.NkiTensor] = None,
+    seq_packed_accumulator_partial_route_table: Optional[nl.NkiTensor] = None,
+    seq_packed_accumulator_group_state_route_table: Optional[nl.NkiTensor] = None,
     queue_pin_attn: bool = False,
     queue_pin_early_after=None,
 ):
@@ -298,7 +305,9 @@ def attention_block_tkg(
             Block KV:
                 kv_heads == 1: [num_blocks, block_len, d_head] or [num_blocks, 1, block_len, d_head].
                 kv_heads >  1: [num_blocks, kv_heads, block_len, d_head].
-        attention_mask (nl.NkiTensor): Attention mask @ HBM.
+        attention_mask (Optional[nl.NkiTensor]): Attention mask @ HBM.
+            Required for ordinary attention. Sequence-packed attention uses
+            ``seq_packed_attention_mask`` instead, so this may be None.
             When pos_ids is provided: [S_tkg, B, q_heads_attn, S_tkg], active-only portion of the mask
             (the prior mask is generated in-kernel; layout is the same for swap and default).
             When pos_ids is None (full pre-generated mask): the layout MUST match the QK-swap decision.
@@ -420,6 +429,21 @@ def attention_block_tkg(
             Required when CP > 1.
         CP_collective_mode (Optional[CPCollectiveMode]): Collective mode for CP output
             redistribution (ALL_TO_ALL or REDUCE_SCATTER). Defaults to ALL_TO_ALL when None.
+        seq_packed_attention_mask (Optional[nl.NkiTensor]): Packed schedule-row mask.
+            When provided, the active-block, Q-index, and sequence-ID tables are required
+            and the kernel dispatches to attention_tkg_seq_packed. The two accumulator
+            route tables are an optional all-or-none pair. This is the only attention mask
+            consumed on the packed path; ``attention_mask`` may be None, because B and S_tkg
+            are then derived from X and the block table (see _validate_and_extract_config).
+            See nkilib/core/attention/attention_tkg_sequence_packing_design_spec.md for the
+            schedule contract.
+        seq_packed_active_blocks_table (Optional[nl.NkiTensor]): Packed physical block routes.
+        seq_packed_q_index_table (Optional[nl.NkiTensor]): Packed Q tensor-indirection routes.
+        seq_packed_seq_id_table (Optional[nl.NkiTensor]): Packed absolute sequence IDs.
+        seq_packed_accumulator_partial_route_table (Optional[nl.NkiTensor]): Tensor Indirection routes that
+            scatter each row's slot partials into sequence groups. Must be supplied with the group-state route.
+        seq_packed_accumulator_group_state_route_table (Optional[nl.NkiTensor]): Tensor Indirection routes that
+            gather and scatter each group's persistent sequence state. Must be supplied with the partial route.
 
     KV Data Parallelism (KVDP > 1):
         KV-DP partitions the KV cache across ranks along the batch dimension. Each rank holds
@@ -520,6 +544,7 @@ def attention_block_tkg(
     """
 
     # ========== Validation and Setup ==========
+    use_seq_packed_attention = seq_packed_attention_mask != None
     config = _validate_and_extract_config(
         X,
         W_qkv,
@@ -549,6 +574,7 @@ def attention_block_tkg(
         dtype_mode,
         CP,
         S_tkg,
+        use_seq_packed_attention,
     )
 
     B, S_tkg = config['B'], config['S_tkg']
@@ -595,6 +621,61 @@ def attention_block_tkg(
         f"In-kernel KV cache update (update_cache=True) is not supported for d_head > {nl.tile_size.pmax} "
         f"(got d_head={d_head}); pass update_cache=False and update the cache externally.",
     )
+    if use_seq_packed_attention:
+        # Sequence-packed dispatch. See attention_tkg_sequence_packing_design_spec.md in
+        # core/attention for the schedule invariant and the metadata contract validated
+        # below and inside attention_tkg_seq_packed.
+        kernel_assert(
+            seq_packed_active_blocks_table != None
+            and seq_packed_q_index_table != None
+            and seq_packed_seq_id_table != None,
+            "Packed attention requires active-block, Q-index, and sequence-ID tables.",
+        )
+        has_any_accumulator_route = (
+            seq_packed_accumulator_partial_route_table != None or seq_packed_accumulator_group_state_route_table != None
+        )
+        has_all_accumulator_routes = (
+            seq_packed_accumulator_partial_route_table != None
+            and seq_packed_accumulator_group_state_route_table != None
+        )
+        kernel_assert(
+            not has_any_accumulator_route or has_all_accumulator_routes,
+            "Packed accumulator route tables must be supplied together.",
+        )
+        kernel_assert(KVDP == 1, f"Packed attention requires KVDP=1, got {KVDP}")
+        kernel_assert(CP == 1, f"Packed attention requires CP=1, got {CP}")
+        kernel_assert(
+            swa_start_pos_ids == None,
+            "Packed attention does not support sliding-window positions.",
+        )
+        kernel_assert(is_block_kv, "Packed attention requires block KV cache.")
+        # Packed rows are batch-sharded across the two logical NCs, so the batch
+        # must split evenly. Row counts and per-slot routing are validated
+        # against the schedule metadata inside attention_tkg_seq_packed.
+        kernel_assert(B % 2 == 0, f"Packed attention requires an even batch size, got {B}")
+        kernel_assert(S_tkg == 1, f"Packed attention requires s_active=1, got {S_tkg}")
+        kernel_assert(kv_heads == 1, f"Packed attention requires one KV head, got {kv_heads}")
+        kernel_assert(enable_fa_s_prior_tiling, "Packed attention requires FA prior-sequence tiling.")
+        # attention_tkg_seq_packed takes none of these three dense-path options, so the
+        # call site drops them: it emits no v_prior_load schedule handle and has its own
+        # PV formulation. Rejecting them beats silently ignoring a flag the caller set.
+        kernel_assert(
+            not order_out_proj_after_v_prior_load,
+            "Packed attention cannot order the output projection after the v_prior load.",
+        )
+        kernel_assert(
+            not enable_pv_moving_free_dim_padding and not enable_pv_swapped_column_tiling,
+            "Packed attention does not support the dense PV padding or column-tiling options.",
+        )
+    else:
+        kernel_assert(
+            seq_packed_active_blocks_table == None
+            and seq_packed_q_index_table == None
+            and seq_packed_seq_id_table == None
+            and seq_packed_accumulator_partial_route_table == None
+            and seq_packed_accumulator_group_state_route_table == None,
+            "Packed attention metadata must be supplied all together.",
+        )
 
     sbm = sbm if sbm != None else create_auto_alloc_manager(logger=get_logger("attn-block-tkg"))
     sbm.open_scope(name="attn-blk-tkg-scope")
@@ -620,23 +701,30 @@ def attention_block_tkg(
         rmsnorm_post_enabled=rmsnorm_QK_post_rope_enabled,
     )
     fuse_packed_q_scale = use_packed_qk_rope and not skip_attention and not is_KVDP and not is_CP
-    row_tile_q_for_attention = fuse_packed_q_scale and _can_attention_consume_row_tiled_q(
-        qk_swapped=qk_swapped,
-        is_block_kv=is_block_kv,
-        K_cache=K_cache,
-        V_cache=V_cache,
-        active_blocks_table=active_blocks_table,
-        B_attn=B_attn,
-        q_heads_attn=q_heads_attn,
-        kv_heads=kv_heads,
-        S_tkg=S_tkg,
-        S_max_ctx=S_max_ctx,
-        d_head=d_head,
-        block_len=blk_len,
-        fp8_packed=fp8_packed,
-        kv_quant=kv_quant,
-        enable_fa_s_prior_tiling=enable_fa_s_prior_tiling,
-        sbm=sbm,
+    # The packed kernel folds the same replication into its own seq-id gather, and its
+    # TI index has d_head partitions, so a pre-duplicated 2*d_head Q fails the
+    # index/data partition-match assert instead of saving a pass.
+    row_tile_q_for_attention = (
+        not use_seq_packed_attention
+        and fuse_packed_q_scale
+        and _can_attention_consume_row_tiled_q(
+            qk_swapped=qk_swapped,
+            is_block_kv=is_block_kv,
+            K_cache=K_cache,
+            V_cache=V_cache,
+            active_blocks_table=active_blocks_table,
+            B_attn=B_attn,
+            q_heads_attn=q_heads_attn,
+            kv_heads=kv_heads,
+            S_tkg=S_tkg,
+            S_max_ctx=S_max_ctx,
+            d_head=d_head,
+            block_len=blk_len,
+            fp8_packed=fp8_packed,
+            kv_quant=kv_quant,
+            enable_fa_s_prior_tiling=enable_fa_s_prior_tiling,
+            sbm=sbm,
+        )
     )
     packed_q_scale = softmax_scale if softmax_scale != None else d_head ** (-0.5)
     packed_k_scale_sb = None
@@ -851,17 +939,19 @@ def attention_block_tkg(
             Q_folded = Q_tkg_sb.reshape((Q_tkg_sb.shape[0], B_folded * q_per_group * S_tkg))
             K_folded = K_tkg_sb.reshape((d_head, B_folded * S_tkg))
         V_folded = V_tkg_hbm.reshape((B_folded, 1, S_tkg, d_head))
-        # Swap consumes the mask bqh-major with s_prior last ([B, N, S, S_ctx]); default is s_prior-major
-        # ([S_ctx, B, N, S]). attention_tkg's swap _load_mask reshapes from [.., full_s_active_bqh, S_ctx].
-        if transposed_mask and swap_band_factor > 1:
-            # Partition banding: mask is already the fully-folded banded HBM array
-            # [bs_n_prgs * p_max, S_ctx // band_factor]; attention_tkg's banded _load_mask reshapes it to
-            # [bs_n_prgs, p_max, banded_sprior]. Pass through unchanged.
-            mask_folded = attention_mask
-        elif transposed_mask:
-            mask_folded = attention_mask.reshape((B_folded, q_per_group, S_tkg, attention_mask.shape[-1]))
-        else:
-            mask_folded = attention_mask.reshape((attention_mask.shape[0], B_folded, q_per_group, S_tkg))
+        mask_folded = None
+        if not use_seq_packed_attention:
+            # Swap consumes the mask bqh-major with s_prior last ([B, N, S, S_ctx]); default is s_prior-major
+            # ([S_ctx, B, N, S]). attention_tkg's swap _load_mask reshapes from [.., full_s_active_bqh, S_ctx].
+            if transposed_mask and swap_band_factor > 1:
+                # Partition banding: mask is already the fully-folded banded HBM array
+                # [bs_n_prgs * p_max, S_ctx // band_factor]; attention_tkg's banded _load_mask reshapes it to
+                # [bs_n_prgs, p_max, banded_sprior]. Pass through unchanged.
+                mask_folded = attention_mask
+            elif transposed_mask:
+                mask_folded = attention_mask.reshape((B_folded, q_per_group, S_tkg, attention_mask.shape[-1]))
+            else:
+                mask_folded = attention_mask.reshape((attention_mask.shape[0], B_folded, q_per_group, S_tkg))
         if is_block_kv and active_blocks_table is not None:
             # Memoize the fold view per (source table, shape) so the identity-keyed reuse of the
             # derived SBUF index tables downstream (attention_tkg._ABT_CACHE) can hit: a fresh
@@ -962,25 +1052,46 @@ def attention_block_tkg(
                 "fa_running_sum": sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf),
             }
 
-        attention_tkg(
-            q=Q_folded,
-            k_active=K_folded,
-            v_active=V_folded,  # Attention_tkg() wants V @ HBM
-            k_prior=k_prior,
-            v_prior=v_prior,
-            mask=mask_folded,
-            out=attn_out,  # OUT
-            cfg=attn_cfg,
-            sbm=sbm,
-            rope_pos_ids=pos_ids_folded,  # attention_tkg uses rope_pos_ids for in-kernel causal mask generation
-            start_pos_ids=swa_start_pos_ids_folded,
-            sink=sink_folded,
-            active_blocks_table=active_blocks_table_folded,
-            max_context_len=max_context_len,
-            dtype_mode=dtype_mode,
-            cp_softmax_stats_out=cp_softmax_stats_out,
-            schedule_handles=attention_schedule_handles,
-        )
+        if use_seq_packed_attention:
+            attention_tkg_seq_packed(
+                q=Q_folded,
+                k_active=K_folded,
+                v_active=V_folded,
+                k_prior=k_prior,
+                v_prior=v_prior,
+                mask=seq_packed_attention_mask,
+                out=attn_out,
+                cfg=attn_cfg,
+                sbm=sbm,
+                rope_pos_ids=pos_ids_folded,
+                sink=sink_folded,
+                active_blocks_table=seq_packed_active_blocks_table,
+                q_index_table=seq_packed_q_index_table,
+                seq_id_table=seq_packed_seq_id_table,
+                accumulator_partial_route_table=seq_packed_accumulator_partial_route_table,
+                accumulator_group_state_route_table=seq_packed_accumulator_group_state_route_table,
+                dtype_mode=dtype_mode,
+            )
+        else:
+            attention_tkg(
+                q=Q_folded,
+                k_active=K_folded,
+                v_active=V_folded,  # Attention_tkg() wants V @ HBM
+                k_prior=k_prior,
+                v_prior=v_prior,
+                mask=mask_folded,
+                out=attn_out,  # OUT
+                cfg=attn_cfg,
+                sbm=sbm,
+                rope_pos_ids=pos_ids_folded,  # attention_tkg uses rope_pos_ids for in-kernel causal mask generation
+                start_pos_ids=swa_start_pos_ids_folded,
+                sink=sink_folded,
+                active_blocks_table=active_blocks_table_folded,
+                max_context_len=max_context_len,
+                dtype_mode=dtype_mode,
+                cp_softmax_stats_out=cp_softmax_stats_out,
+                schedule_handles=attention_schedule_handles,
+            )
 
     # ========== Context Parallelism: Output Collectives ==========
     # CP output runs before KVDP output so that head reduction is:
@@ -1183,7 +1294,7 @@ def _validate_and_extract_config(
     W_qkv: nl.NkiTensor,
     K_cache: nl.NkiTensor,
     V_cache: nl.NkiTensor,
-    attention_mask: nl.NkiTensor,
+    attention_mask: Optional[nl.NkiTensor],
     cos: Optional[nl.NkiTensor],
     sin: Optional[nl.NkiTensor],
     rmsnorm_X_gamma: Optional[nl.NkiTensor],
@@ -1207,6 +1318,7 @@ def _validate_and_extract_config(
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
     CP: int = 1,
     S_tkg_param: Optional[int] = None,
+    use_seq_packed_attention: bool = False,
 ) -> Dict[str, Any]:
     """
     Validate inputs and extract configuration parameters for attention block.
@@ -1216,7 +1328,8 @@ def _validate_and_extract_config(
         W_qkv (nl.NkiTensor): QKV projection weights
         K_cache (nl.NkiTensor): Key cache
         V_cache (nl.NkiTensor): Value cache
-        attention_mask (nl.NkiTensor): Attention mask
+        attention_mask (Optional[nl.NkiTensor]): Ordinary attention mask. May be
+            None for sequence-packed attention.
         cos (Optional[nl.NkiTensor]): RoPE cosine embeddings
         sin (Optional[nl.NkiTensor]): RoPE sine embeddings
         rmsnorm_X_gamma (Optional[nl.NkiTensor]): RMSNorm weights
@@ -1248,6 +1361,10 @@ def _validate_and_extract_config(
     use_pos_id = pos_ids is not None
 
     is_block_kv = active_blocks_table != None
+    if use_seq_packed_attention:
+        kernel_assert(is_block_kv, "Packed attention requires block KV cache.")
+    else:
+        kernel_assert(attention_mask != None, "attention_mask is required for ordinary attention")
     if use_pos_id and not is_block_kv:
         kernel_assert(S_ctx_param is not None, "S_ctx is required when using pos_ids with flat KV")
     else:
@@ -1261,21 +1378,34 @@ def _validate_and_extract_config(
         kernel_assert(X.shape[1] >= 2, f"transposed_in requires LNC>=2, got n_prgs={X.shape[1]}")
         H = X.shape[0] * X.shape[1] * X.shape[2]  # H0 * n_prgs * H1_shard = full H
         BxS = X.shape[3]
-        S_tkg = attention_mask.shape[3]  # mask is (_, B_attn, q_heads, S_tkg)
-        kernel_assert(BxS % S_tkg == 0, f"transposed_in BxS={BxS} must be divisible by S_tkg={S_tkg}")
-        B = BxS // S_tkg
+        if use_seq_packed_attention:
+            # Packed masks encode schedule rows and prior-cache positions, not S_tkg.
+            # The ordinary block table still carries the per-sequence batch dimension.
+            B = active_blocks_table.shape[0] * KVDP
+            kernel_assert(BxS % B == 0, f"transposed_in BxS={BxS} must be divisible by B={B}")
+            S_tkg = BxS // B
+        else:
+            S_tkg = attention_mask.shape[3]  # mask is (_, B_attn, q_heads, S_tkg)
+            kernel_assert(BxS % S_tkg == 0, f"transposed_in BxS={BxS} must be divisible by S_tkg={S_tkg}")
+            B = BxS // S_tkg
     elif X.buffer == nl.sbuf:
         # X.shape = (pmax, B*S, H // pmax) @ SBUF
         kernel_assert(len(X.shape) == 3, "SBUF input X must have 3 dimensions")
         kernel_assert(X.shape[0] == nl.tile_size.pmax, f"SBUF input X dim0 must be {nl.tile_size.pmax}")
         H = X.shape[2] * nl.tile_size.pmax
-        kernel_assert(
-            S_tkg_param is not None or len(attention_mask.shape) >= 4,
-            "S_tkg is required for SBUF input when attention_mask is not 4D",
-        )
-        S_tkg = S_tkg_param if S_tkg_param is not None else attention_mask.shape[3]
-        kernel_assert(X.shape[1] % S_tkg == 0, f"SBUF input X dim1={X.shape[1]} must be divisible by S_tkg={S_tkg}")
-        B = X.shape[1] // S_tkg
+        BxS = X.shape[1]
+        if use_seq_packed_attention:
+            B = active_blocks_table.shape[0] * KVDP
+            kernel_assert(BxS % B == 0, f"SBUF input X dim1={BxS} must be divisible by B={B}")
+            S_tkg = BxS // B
+        else:
+            kernel_assert(
+                S_tkg_param is not None or len(attention_mask.shape) >= 4,
+                "S_tkg is required for SBUF input when attention_mask is not 4D",
+            )
+            S_tkg = S_tkg_param if S_tkg_param is not None else attention_mask.shape[3]
+            kernel_assert(BxS % S_tkg == 0, f"SBUF input X dim1={BxS} must be divisible by S_tkg={S_tkg}")
+            B = BxS // S_tkg
     else:
         # X.shape = (B,S,H) @ HBM
         kernel_assert(is_hbm_buffer(X), "Input X must be in HBM or SBUF")
@@ -1422,6 +1552,7 @@ def _validate_and_extract_config(
                 f"Block KV cache shape mismatch: K={K_cache.shape} vs V={V_cache.shape}",
             )
     else:
+        kernel_assert(not use_seq_packed_attention, "Packed attention requires block KV cache.")
         S_ctx = attention_mask.shape[0] if not use_pos_id else S_ctx_param
         blk_len = 0
         # After the head-dim merge, flat KV is uniformly [B_folded, S_max, d] (B_folded = B_attn * kv_heads)
@@ -1459,7 +1590,9 @@ def _validate_and_extract_config(
         fuse_rope=False,
         kv_heads=kv_heads,
     )
-    transposed_mask = qk_swapped and not use_pos_id
+    # qk_swapped stays derived for every path (it is shape-only and the caller reads it back),
+    # but packed attention consumes seq_packed_attention_mask, so no ordinary-mask layout applies.
+    transposed_mask = qk_swapped and not use_pos_id and not use_seq_packed_attention
     # Partition banding (small per-NC batch): the swap mask arrives fully folded as
     # [bs_n_prgs * p_max, S_ctx // band_factor] instead of the logical [B, N, S, S_ctx]. Detect it the
     # same way attention_tkg does (bs_per_nc < batches_per_psum) so the shape check + fold below accept it.
@@ -1474,20 +1607,21 @@ def _validate_and_extract_config(
         bs_per_nc_ = bs_folded_ // (lnc_ if _bshard else 1)
         swap_band_factor = batches_per_psum // min(bs_per_nc_, batches_per_psum)
         _bs_n_prgs = lnc_ if _bshard else 1
-    if transposed_mask and swap_band_factor > 1:
-        expected_mask_shape = (_bs_n_prgs * nl.tile_size.pmax, S_ctx // swap_band_factor)
-    elif transposed_mask:
-        expected_mask_shape = (B_attn, q_heads_attn, S_tkg, S_ctx)
-    else:
-        expected_mask_dim0 = S_tkg if use_pos_id else S_ctx
-        expected_mask_shape = (expected_mask_dim0, B_attn, q_heads_attn, S_tkg)
-    mask_layout = "transposed (QK-swap)" if transposed_mask else "default"
-    kernel_assert(
-        tuple(attention_mask.shape) == expected_mask_shape,
-        f"attention_mask shape mismatch for {mask_layout} layout: expected {expected_mask_shape}, "
-        f"got {attention_mask.shape}. QK-swap (pre-generated mask) expects the transposed "
-        f"[B, N, S, S_ctx] mask; the default path expects [S_ctx, B, N, S] (or [S_tkg, B, N, S] with pos_ids).",
-    )
+    if not use_seq_packed_attention:
+        if transposed_mask and swap_band_factor > 1:
+            expected_mask_shape = (_bs_n_prgs * nl.tile_size.pmax, S_ctx // swap_band_factor)
+        elif transposed_mask:
+            expected_mask_shape = (B_attn, q_heads_attn, S_tkg, S_ctx)
+        else:
+            expected_mask_dim0 = S_tkg if use_pos_id else S_ctx
+            expected_mask_shape = (expected_mask_dim0, B_attn, q_heads_attn, S_tkg)
+        mask_layout = "transposed (QK-swap)" if transposed_mask else "default"
+        kernel_assert(
+            tuple(attention_mask.shape) == expected_mask_shape,
+            f"attention_mask shape mismatch for {mask_layout} layout: expected {expected_mask_shape}, "
+            f"got {attention_mask.shape}. QK-swap (pre-generated mask) expects the transposed "
+            f"[B, N, S, S_ctx] mask; the default path expects [S_ctx, B, N, S] (or [S_tkg, B, N, S] with pos_ids).",
+        )
     if swa_start_pos_ids is not None:
         kernel_assert(
             use_pos_id,
@@ -2892,10 +3026,14 @@ def _update_block_cache_vectorized(
     """Update block KV cache with new tokens using vectorized scatter DMA.
 
     When fp8_packed=False, K and V are both scattered directly.
-    When fp8_packed=True, K uses parity-split load-modify-store: two sequential
-    passes (even then odd) are required because each pass does gather-modify-scatter
-    on full packed rows. The odd pass must gather rows after the even pass has
-    scattered them back, otherwise it would overwrite the even byte that was just updated.
+    When fp8_packed=True, K does load-modify-store on full packed rows (two fp8 slots per row):
+      - S_tkg == 1: parity-split, even then odd pass (_k_update_fp8_packed). A sequence's
+        blocks are private to it, so with one new token per sequence no packed row is written
+        by two tokens of the call and the passes never touch the same row.
+      - S_tkg > 1: one pass that writes both bytes of every row it touches
+        (_k_update_fp8_packed_merged). Two tokens of a sequence can share a packed row, and
+        hardware does not order a gather after an earlier scatter to the same row, so a second
+        pass over that row could read it stale and drop the first pass's byte.
 
     Args:
         K_cache: [num_blocks, block_len, d_head] or [num_blocks, block_len//2, d_head, 2] fp8 when fp8_packed
@@ -3000,7 +3138,20 @@ def _update_block_cache_vectorized(
             K_tile_sb = nl.ndarray((tile_B, d_head), dtype=K_tkg.dtype, buffer=nl.sbuf)
             _transpose_sbuf(K_tkg[:, nl.ds(b_start, tile_B)], K_tile_sb)
 
-            if fp8_packed:
+            if fp8_packed and S_tkg > 1:
+                _k_update_fp8_packed_merged(
+                    K_cache_bf16,
+                    K_tile_sb,
+                    idx_tile,
+                    tile_B,
+                    b_start,
+                    K_tkg,
+                    kv_cache_update_idx,
+                    BxS,
+                    d_head,
+                    name_tag=f"b{b_start}",
+                )
+            elif fp8_packed:
                 _k_update_fp8_packed(
                     K_cache_bf16,
                     K_tile_sb,
@@ -3158,6 +3309,151 @@ def _k_update_fp8_packed(
         src=row_buf_odd,
         oob_mode=oob_mode.skip,
         name=dma_name(f"kv_k_packed_scatter_odd_{name_tag}"),
+    )
+
+
+def _k_update_fp8_packed_merged(
+    K_cache_bf16: nl.NkiTensor,
+    K_tile_sb: nl.NkiTensor,
+    idx_tile: nl.NkiTensor,
+    tile_B: int,
+    tile_start: int,
+    K_tkg: nl.NkiTensor,
+    kv_cache_update_idx: nl.NkiTensor,
+    BxS: int,
+    d_head: int,
+    name_tag: str = "",
+) -> None:
+    """Single-pass load-modify-store for fp8_packed K when one call writes several tokens per sequence.
+
+    Each token of the tile gathers its packed row, writes its own fp8 K into its byte (slot & 1),
+    and, when the other slot of the row (slot ^ 1) is written by any token of the call, that
+    token's fp8 K into the other byte. Tokens that share a row therefore scatter identical rows,
+    so the order of their scatters, and which tile or core issues them, does not matter, and no
+    gather depends on a scatter of this call. Rows with one token in the call keep the other
+    byte from the gather.
+
+    The partner's K is selected with a one-hot matmul over all BxS tokens of the call:
+    M[j, i] = ((slot[j] ^ slot[i]) == 1), and M.T @ [bytes(K) | 1] gives each token i its
+    partner's fp8 K bytes and a partner count (0 or 1). Slots are compared with integer
+    bitwise ops, and the bytes travel as integers 0..255, so the selection is exact. The
+    partner can be any token of the call, in any order and on either core.
+
+    Args:
+        K_cache_bf16: [num_packed_rows, d_head] bf16 view of the packed fp8 K cache @ HBM
+        K_tile_sb: [tile_B, d_head] new K of the tile's tokens @ SBUF
+        idx_tile: [tile_B, 1] slot indices of the tile's tokens @ SBUF (uint32 max = skip)
+        tile_B: number of tokens in the tile
+        tile_start: index of the tile's first token among the BxS tokens
+        K_tkg: [d_head, BxS] new K of all tokens of the call @ SBUF
+        kv_cache_update_idx: [B, S_tkg] slot indices of all tokens of the call @ HBM
+        BxS: number of tokens in the call
+        d_head: head dimension
+        name_tag: suffix of the DMA instruction names
+    """
+    kernel_assert(
+        kv_cache_update_idx.buffer != nl.sbuf and kv_cache_update_idx.buffer != nl.psum,
+        "fp8_packed multi-token K update requires kv_cache_update_idx in HBM",
+    )
+    tile_sz = nl.tile_size.pmax
+    idx_col_hbm = kv_cache_update_idx.reshape((BxS, 1)).view(nl.int32)
+    idx_row_hbm = kv_cache_update_idx.reshape((1, BxS)).view(nl.int32)
+    idx_tile_i32 = idx_tile.view(nl.int32)
+
+    # Partner K and partner count of every tile token: psum[i, :d_head] = K of the token in slot
+    # (slot[i] ^ 1), psum[i, d_head] = 1 if that token is in the call, else 0.
+    partner_psum = nl.ndarray((tile_B, d_head + 1), dtype=nl.float32, buffer=nl.psum)
+    # Slots of the tile tokens, replicated on every partition: one row per contraction token j.
+    idx_i_rows = nl.ndarray((tile_sz, tile_B), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(
+        dst=idx_i_rows,
+        src=idx_row_hbm[:, nl.ds(tile_start, tile_B)].broadcast(dim=0, size=tile_sz),
+        name=dma_name(f"kv_k_packed_merged_idx_rows_{name_tag}"),
+    )
+    for j_tile, j_start in enumerate(range(0, BxS, tile_sz)):
+        tile_j = min(tile_sz, BxS - j_start)
+        idx_j = nl.ndarray((tile_j, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(
+            dst=idx_j,
+            src=idx_col_hbm[nl.ds(j_start, tile_j)],
+            name=dma_name(f"kv_k_packed_merged_idx_j{j_start}_{name_tag}"),
+        )
+        slot_xor = nl.ndarray((tile_j, tile_B), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.tensor_tensor(slot_xor, idx_i_rows[nl.ds(0, tile_j), :], idx_j.broadcast(1, tile_B), nl.bitwise_xor)
+        is_partner = nl.ndarray((tile_j, tile_B), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_scalar(is_partner, slot_xor, nl.equal, 1)
+
+        # [bytes(K_j) | 1] in bf16: K_j rounded to fp8 as the token's own write rounds it, then
+        # its raw bytes as integers 0..255, which bf16 and fp32 hold exactly. Selecting bytes
+        # rather than fp8 values keeps -0.0 (a sum of -0.0 and +0.0 is +0.0) and NaN encodings.
+        k_j = nl.ndarray((tile_j, d_head), dtype=K_tkg.dtype, buffer=nl.sbuf)
+        _transpose_sbuf(K_tkg[:, nl.ds(j_start, tile_j)], k_j)
+        k_j_bytes = nl.ndarray((tile_j, d_head), dtype=nl.uint8, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=k_j_bytes.view(nl.float8_e4m3), src=k_j)
+        k_j_ext = nl.ndarray((tile_j, d_head + 1), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=k_j_ext[:, nl.ds(0, d_head)], src=k_j_bytes)
+        nisa.memset(dst=k_j_ext[:, nl.ds(d_head, 1)], value=1.0)
+        nisa.nc_matmul(partner_psum, stationary=is_partner, moving=k_j_ext, accumulate=j_tile > 0)
+
+    partner_bytes = nl.ndarray((tile_B, d_head), dtype=nl.uint8, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=partner_bytes, src=partner_psum[:, nl.ds(0, d_head)])
+    partner_fp8 = partner_bytes.view(nl.float8_e4m3)
+    has_partner = nl.ndarray((tile_B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=has_partner, src=partner_psum[:, nl.ds(d_head, 1)])
+
+    # Per-token byte masks as float32 columns: own byte low (even slot) or high (odd slot), and
+    # the partner byte opposite to the own byte when a partner is present.
+    parity_i32 = nl.ndarray((tile_B, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(parity_i32, idx_tile_i32, nl.bitwise_and, 1)
+    is_odd = nl.ndarray((tile_B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=is_odd, src=parity_i32)
+    is_even = nl.ndarray((tile_B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(is_even, is_odd, nl.subtract, 1.0, reverse0=True)
+    partner_high = nl.ndarray((tile_B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_tensor(partner_high, is_even, has_partner, nl.multiply)
+    partner_low = nl.ndarray((tile_B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_tensor(partner_low, is_odd, has_partner, nl.multiply)
+
+    # Predicates must match the destination's elements per partition: broadcast each column
+    # across d_head with a float32 add (the per-partition operand of tensor_scalar is float32).
+    zeros = nl.ndarray((tile_B, d_head), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(dst=zeros, value=0.0)
+
+    def _byte_predicate(mask_col):
+        pred = nl.ndarray((tile_B, d_head), dtype=nl.uint32, buffer=nl.sbuf)
+        nisa.tensor_scalar(pred, zeros, nl.add, mask_col)
+        return pred
+
+    own_low, own_high = _byte_predicate(is_even), _byte_predicate(is_odd)
+    other_high, other_low = _byte_predicate(partner_high), _byte_predicate(partner_low)
+
+    own_fp8 = nl.ndarray((tile_B, d_head), dtype=nl.uint8, buffer=nl.sbuf).view(nl.float8_e4m3)
+    nisa.tensor_copy(dst=own_fp8, src=K_tile_sb)
+
+    # Pad tokens (slot uint32 max -> -1) shift to row -1, which the OOB-skip DMAs drop.
+    packed_row_idx = nl.ndarray((tile_B, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(packed_row_idx, idx_tile_i32, nl.right_shift, 1)
+    row_pattern = [[d_head, tile_B], [1, d_head]]
+    row_buf = nl.ndarray((tile_B, d_head), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.memset(dst=row_buf, value=0.0)
+    nisa.dma_copy(
+        dst=row_buf,
+        src=K_cache_bf16.ap(pattern=row_pattern, offset=0, vector_offset=packed_row_idx, indirect_dim=0),
+        oob_mode=oob_mode.skip,
+        name=dma_name(f"kv_k_packed_gather_merged_{name_tag}"),
+    )
+    row_fp8 = row_buf.view(nl.float8_e4m3)
+    low_bytes = row_fp8.slice(1, start=0, end=d_head * 2, step=2)
+    high_bytes = row_fp8.slice(1, start=1, end=d_head * 2, step=2)
+    nisa.tensor_copy_predicated(dst=low_bytes, src=own_fp8, predicate=own_low)
+    nisa.tensor_copy_predicated(dst=high_bytes, src=own_fp8, predicate=own_high)
+    nisa.tensor_copy_predicated(dst=high_bytes, src=partner_fp8, predicate=other_high)
+    nisa.tensor_copy_predicated(dst=low_bytes, src=partner_fp8, predicate=other_low)
+    nisa.dma_copy(
+        dst=K_cache_bf16.ap(pattern=row_pattern, offset=0, vector_offset=packed_row_idx, indirect_dim=0),
+        src=row_buf,
+        oob_mode=oob_mode.skip,
+        name=dma_name(f"kv_k_packed_scatter_merged_{name_tag}"),
     )
 
 

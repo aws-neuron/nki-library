@@ -24,12 +24,11 @@ LNC Sharding Strategy: H dimension
 These sub-kernels can be used by any algorithm that requires H-sharded gate/up projection.
 """
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
 from ...quantization.fp8_quantize import pre_combine_dequant_scales
+from ...utils.allocator import SbufManager
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import (
     PSUM_BANK_SIZE,
@@ -58,13 +57,13 @@ def gate_up_projection_mx_tp_shard_H(
     weight_scale: nl.NkiTensor,
     bias_sb: nl.NkiTensor,
     cfg: ProjConfig,
-    w_dequant_scale=None,
-    input_dequant_scale=None,
-    sbm=None,
+    w_dequant_scale: nl.NkiTensor | None = None,
+    input_dequant_scale: nl.NkiTensor | None = None,
+    sbm: SbufManager | None = None,
     psum_bank_offset: int = 0,
     name_prefix: str = None,
-    out_sb=None,
-    activation_op=None,
+    out_sb: nl.NkiTensor | None = None,
+    activation_op: nl.Op | None = None,
     pre_quantized: bool = False,
 ) -> nl.NkiTensor:
     """
@@ -144,7 +143,7 @@ def gate_up_projection_mx_tp_shard_H(
         return hidden_qtz_sb, hidden_scale_sb
 
     if pre_quantized:
-        # Software quant: use weight_qtz_tv as placeholder for parser (3D, never actually read as scale)
+        # Software quant: use weight_qtz_tv as a 3D placeholder; never read as a scale.
         weight_scale_3d = weight_qtz_tv
         hidden_scale_3d = hidden_qtz_sb
     elif weight_scale.buffer == nl.sbuf:
@@ -420,11 +419,11 @@ def process_fused_gate_up_projection_mxfp4(
     output: nl.NkiTensor,
     attrs: MLPParameters,
     dims: MLPTKGConstantsDimensionSizes,
-    gate_up_weights_E_offset: Optional[nl.NkiTensor],
-    gate_up_bias_E_offset: Optional[nl.NkiTensor],
-    gate_dequant_scale: Optional[nl.NkiTensor] = None,
-    up_dequant_scale: Optional[nl.NkiTensor] = None,
-    input_dequant_scale: Optional[nl.NkiTensor] = None,
+    gate_up_weights_E_offset: nl.NkiTensor | None,
+    gate_up_bias_E_offset: nl.NkiTensor | None,
+    gate_dequant_scale: nl.NkiTensor | None = None,
+    up_dequant_scale: nl.NkiTensor | None = None,
+    input_dequant_scale: nl.NkiTensor | None = None,
 ):
     """
     Process gate and up projection, including the activation of gate projection and the final elem-wise multiply:

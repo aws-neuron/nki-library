@@ -14,15 +14,13 @@
 
 """RMSNorm kernel optimized for token generation (decoding) phase with efficient sharding and memory management."""
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
 from ...utils.allocator import SbufManager
 from ...utils.common_types import HiddenLayout
 from ...utils.kernel_assert import kernel_assert
-from ...utils.kernel_helpers import get_verified_program_sharding_info
+from ...utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
 from ...utils.logging import get_logger
 from ...utils.tiled_range import TiledRange
 
@@ -61,7 +59,7 @@ def _transpose_th_fused(
     """
     _psum_fmax = nl.tile_size.psum_fmax
 
-    padded_tile_T = ((tile_T * 2 + 3) // 4) * 4 // 2
+    padded_tile_T = (div_ceil(tile_T * 2, 4)) * 4 // 2
     tiles_per_psum = _psum_fmax // padded_tile_T
 
     for batch_start in range(0, H2, tiles_per_psum):
@@ -98,7 +96,7 @@ def rmsnorm_tkg(
     hidden_scale: float,
     eps: float = 1e-6,
     hidden_dim_tp: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     """
     RMSNorm implementation optimized for inference token generation (decoding) phase.
@@ -121,7 +119,7 @@ def rmsnorm_tkg(
     _H0 = nl.tile_size.pmax
     kernel_assert(len(output.shape) in (2, 3), f"output must be 2D or 3D, got {len(output.shape)}D")
     kernel_assert(output.shape[0] == _H0, f"output partition dim must be {_H0}, got {output.shape[0]}")
-    kernel_assert((output.buffer == nl.sbuf), "output should be in sbuf")
+    kernel_assert((output.buffer == nl.sbuf), f"output should be in sbuf ({output.buffer=})")
 
     if not sbm:
         sbm = SbufManager(
@@ -219,7 +217,7 @@ def _rmsnorm_tkg_th(
     eps: float = 1e-6,
     hidden_dim_tp: bool = False,
     shard_on_h: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     """
     RMSNorm in [T, H] layout (T on partition dim, H on free dim).
@@ -395,7 +393,7 @@ def _rmsnorm_tkg_ht(
     eps: float = 1e-6,
     hidden_dim_tp: bool = False,
     shard_on_h: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     """
     RMSNorm in [H, T] layout (H on partition dim, T on free dim).

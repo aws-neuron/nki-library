@@ -19,6 +19,7 @@ options, fixtures, and hooks.  This conftest adds nkilib-internal behavior only.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -68,6 +69,7 @@ from .utils.feature_flag_helper import (
     get_feature_flag,
     resolve_base_output_directory,
 )
+from .utils.fetched_weights import FETCHED_WEIGHT_BINDING_KEY, resolve_fetched_weight
 from .utils.host_management import HostManager
 from .utils.host_state import OwnerHostStateStore
 from .utils.memory_monitor import ProcessTreeMemoryMonitor
@@ -82,6 +84,7 @@ from .utils.pytest_plugin import (
     CONTROLLER_SETUP_COLLECTOR_KEY,
     QOR_SESSION_ID_KEY,
     SESSION_CONTEXT_KEY,
+    add_junit_property,
     apply_host_provisioning_result,
     get_platform_targets,
     is_recoverable_run,
@@ -124,6 +127,12 @@ def pytest_addoption(parser):
         help="SQS Standard queue URL for metrics ingestion (enables OpenSearch storage)",
     )
 
+    group.addoption(
+        "--pytest-outcome-file",
+        action="store",
+        default=None,
+        help="Write the final controller exit status as JSON (env: NKILIB_PYTEST_OUTCOME_FILE)",
+    )
     group.addoption(
         "--disable-no-tests-failure",
         action="store_true",
@@ -297,7 +306,7 @@ def host_manager(request: pytest.FixtureRequest) -> HostManager:
 
 @pytest.fixture(scope="session")
 def session_trace_mode(request: pytest.FixtureRequest) -> TraceMode:
-    """Session-wide trace mode from CLI flags. Individual tests may override via markers."""
+    """Session-wide trace mode from CLI flags. Markers override it only when --test-mode is not given."""
     return resolve_session_trace_mode(request.config)
 
 
@@ -344,6 +353,12 @@ def test_manager(
 
     dice_endpoint = os.environ.get("DICE_ENDPOINT")
     if dice_endpoint:
+        # The container service re-dumps every input as a .npy file, which would write out the stand-ins of the
+        # stored arguments and ignore the store, so a test bound to a store cannot run on it.
+        if request.node.stash.get(FETCHED_WEIGHT_BINDING_KEY, None) is not None:
+            reason = "fetched weights are not supported by the container-service inference backend"
+            pytest.fail(reason)
+
         from .utils.container_service_private import DiceOrchestrator
 
         return DiceOrchestrator(
@@ -357,6 +372,7 @@ def test_manager(
             dice_endpoint=dice_endpoint,
             nki_compilation_mode=NKICompilationMode[get_feature_flag(request.config, "nki_compilation_mode")],
             compile_mode=get_feature_flag(request.config, "compile_mode"),
+            record_property=functools.partial(add_junit_property, request.node),
         )
 
     return make_test_manager(
@@ -367,6 +383,10 @@ def test_manager(
         perf_analysis_enabled=perf_analysis_enabled,
         hw_profile_enabled=hw_profile_enabled,
         kernel_name=kernel_name,
+        record_property=functools.partial(add_junit_property, request.node),
+        fetched_weight=resolve_fetched_weight(
+            request.node, collector, profile=get_feature_flag(request.config, "aws_profile")
+        ),
     )
 
 
@@ -555,9 +575,20 @@ def _duration_monitor(request: pytest.FixtureRequest) -> Generator[None, None, N
 
 
 def pytest_ignore_collect(collection_path, config):
-    """Skip collecting model_config modules directly when --skip-model-tests is active."""
+    """Skip collecting model config modules directly when --skip-model-tests is active.
+
+    Matched two ways because the layout is in transition: the older modules are named
+    ``*_model_config.py`` and sit beside their tests, the newer ones sit in a ``config/``
+    subpackage. Both raise ImportError under SKIP_MODEL_TESTS, and an ImportError during
+    collection is a hard error rather than a skip, so collection has to be prevented rather
+    than left to fail. Keying only on the basename is what broke when the first module moved
+    into ``config/``: it kept the ``test_`` prefix that pytest collects on, but lost the
+    ``model_config`` substring that suppressed it.
+    """
     if config.getoption("--skip-model-tests", default=False):
         if "model_config" in collection_path.name:
+            return True
+        if collection_path.parent.name == "config":
             return True
 
 
@@ -704,6 +735,26 @@ def pytest_configure_node(node):
         recoverable=is_recoverable_run(node.config),
     )
     node.workerinput["host_provisioning_result"] = asdict(result)
+
+
+@pytest.hookimpl(specname="pytest_sessionfinish", hookwrapper=True, tryfirst=True)
+def pytest_record_session_outcome(session: pytest.Session):
+    """Expose the final controller status to an opt-in external test runner."""
+    result = yield
+    # Do not publish a result if session-finish reporting failed. A wrapper runs after
+    # ordinary hooks, including the no-tests override below.
+    if result.excinfo is not None or hasattr(session.config, "workerinput"):
+        return
+    output_path = get_feature_flag(session.config, "pytest_outcome_file")
+    if not output_path:
+        return
+    try:
+        path = Path(output_path)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps({"exitstatus": int(session.exitstatus)}), encoding="utf-8")
+        temporary.replace(path)
+    except (OSError, ValueError):
+        logging.warning("Could not record pytest session outcome at %s", output_path, exc_info=True)
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:

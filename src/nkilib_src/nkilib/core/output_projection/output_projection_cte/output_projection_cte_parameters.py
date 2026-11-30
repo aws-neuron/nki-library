@@ -15,7 +15,6 @@
 """Configuration parameters, constants, and tiling strategies for output projection CTE kernels."""
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
 
 import nki.language as nl
 
@@ -62,10 +61,10 @@ class QuantizationConfig(nl.NKIObject):
         is_enabled (bool): Whether quantization is enabled.
         input_scales (Optional[nl.NkiTensor]): Input quantization scales.
         weight_scales (Optional[nl.NkiTensor]): Weight quantization scales.
-        quant_data_type (Optional[type]): Quantized data type (e.g., nl.float8_e4m3).
+        quant_data_type (nl.DType | None): Quantized data type (e.g., nl.float8_e4m3).
         input_quantized (bool): Whether input is already quantized.
-        input_data_type (Optional[type]): Original input data type.
-        weight_data_type (Optional[type]): Original weight data type.
+        input_data_type (nl.DType | None): Original input data type.
+        weight_data_type (nl.DType | None): Original weight data type.
         use_double_row (bool): Whether to use double row matmul optimization.
         is_fp8_quantized (bool): Whether FP8 quantization is enabled.
         is_mxfp4_quantized (bool): Whether MX FP4 quantization is enabled.
@@ -76,12 +75,12 @@ class QuantizationConfig(nl.NKIObject):
     """
 
     is_enabled: bool
-    input_scales: Optional[nl.NkiTensor] = None
-    weight_scales: Optional[nl.NkiTensor] = None
-    quant_data_type: Optional[type] = None
+    input_scales: nl.NkiTensor | None = None
+    weight_scales: nl.NkiTensor | None = None
+    quant_data_type: nl.DType | None = None
     input_quantized: bool = False
-    input_data_type: Optional[type] = None
-    weight_data_type: Optional[type] = None
+    input_data_type: nl.DType | None = None
+    weight_data_type: nl.DType | None = None
     use_double_row: bool = False
     is_fp8_quantized: bool = False
     is_mxfp4_quantized: bool = False
@@ -107,7 +106,7 @@ class PaddedTileInfo(nl.NKIObject):
     tile_info: TiledDimInfo
     padding_size: int = 0
 
-    def get_bounds(self, tile_idx: int) -> Tuple[int, int]:
+    def get_bounds(self, tile_idx: int) -> tuple[int, int]:
         """Returns (padded_size, actual_size) for the tile."""
         padded = self.tile_info.get_tile_bound(tile_idx)
         actual = padded - self.padding_size if tile_idx == self.tile_info.tile_count - 1 else padded
@@ -163,7 +162,7 @@ class TilingConfig(nl.NKIObject):
     d_tile: PaddedTileInfo
 
 
-def _get_dtype_size(dtype) -> int:
+def _get_dtype_size(dtype: nl.DType) -> int:
     """
     Return size in bytes for NKI dtype.
 
@@ -182,7 +181,7 @@ def _get_dtype_size(dtype) -> int:
     return 2
 
 
-def _calculate_head_packing(n_size: int, d_size: int, partition_size: int) -> Tuple[int, int, int]:
+def _calculate_head_packing(n_size: int, d_size: int, partition_size: int) -> tuple[int, int, int]:
     """
     Optimize contraction dimension by folding N into D when D < partition_size,
     or folding D back into N when D > partition_size.
@@ -233,7 +232,7 @@ def _calculate_double_row_head_packing(
     d_size: int,
     h_size: int,
     is_fp8_quantized: bool,
-) -> Tuple[int, int, bool]:
+) -> tuple[int, int, bool]:
     """
     Adjust N and D dimensions for double row matmul when N is odd.
 
@@ -272,9 +271,9 @@ def _calculate_h_block_size(
     n_size: int,
     d_size: int,
     h_sharded_size: int,
-    weight_dtype,
+    weight_dtype: nl.DType,
     max_sbuf_bytes: int = _MAX_WEIGHT_SBUF_BYTES,
-) -> Tuple[int, int]:
+) -> tuple[int, int]:
     """
     Calculate H dimension tiling to fit weight tensors within SBUF budget.
 
@@ -302,7 +301,7 @@ def _calculate_h_block_size(
     _H_ALIGNMENT = 16
 
     # If h_sharded_size fits in SBUF, use it directly (no blocking needed)
-    aligned_h_sharded_size = ((h_sharded_size + _H_ALIGNMENT - 1) // _H_ALIGNMENT) * _H_ALIGNMENT
+    aligned_h_sharded_size = (div_ceil(h_sharded_size, _H_ALIGNMENT)) * _H_ALIGNMENT
     full_sbuf_bytes = n_size * d_size * aligned_h_sharded_size * dtype_size
     if full_sbuf_bytes <= max_sbuf_bytes:
         return aligned_h_sharded_size, 1
@@ -328,7 +327,7 @@ def build_tiling_config(
     h_size: int,
     n_prgs: int,
     quant_config: QuantizationConfig,
-    weight_dtype=nl.bfloat16,
+    weight_dtype: nl.DType = nl.bfloat16,
 ) -> TilingConfig:
     """
     Create TilingConfig with dimension sizes and tiling decisions.
@@ -438,10 +437,10 @@ def build_tiling_config(
 
 def build_quantization_config(
     quantization_type: QuantizationType,
-    input_scales: Optional[nl.NkiTensor],
-    weight_scales: Optional[nl.NkiTensor],
-    input_data_type: Optional[type],
-    weight_data_type: Optional[type],
+    input_scales: nl.NkiTensor | None,
+    weight_scales: nl.NkiTensor | None,
+    input_data_type: nl.DType | None,
+    weight_data_type: nl.DType | None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
     compact_weight_scales: bool = False,
 ) -> QuantizationConfig:
@@ -452,8 +451,8 @@ def build_quantization_config(
         quantization_type (QuantizationType): Type of quantization to use.
         input_scales (Optional[nl.NkiTensor]): Input quantization scales.
         weight_scales (Optional[nl.NkiTensor]): Weight quantization scales.
-        input_data_type (Optional[type]): Data type of input tensor.
-        weight_data_type (Optional[type]): Data type of weight tensor.
+        input_data_type (nl.DType | None): Data type of input tensor.
+        weight_data_type (nl.DType | None): Data type of weight tensor.
         dtype_mode (DtypeMode): Quantization dtype policy for STATIC/ROW.
             - ``DtypeMode.NON_OCP`` (default): ``nl.float8_e4m3`` (max=240).
             - ``DtypeMode.OCP``: ``nl.float8_e4m3fn`` (max=448). TRN3 only.
@@ -513,7 +512,9 @@ def build_quantization_config(
     elif quantization_type == QuantizationType.ROW_MX:
         quant_data_type = nl.float8_e4m3fn_x4
         is_row_mxfp8_quantized = True
-    elif quantization_type == QuantizationType.ROW:
+    elif (
+        quantization_type == QuantizationType.ROW
+    ):  # pragma: no branch - exhaustive: NONE returns early above; STATIC/MX/STATIC_MX/ROW_MX/ROW cover all remaining enum values, so ROW is always true when reached
         quant_data_type = _resolved_e4m3_for_static_row
         is_row_fp8_quantized = True
 
@@ -536,7 +537,7 @@ def build_quantization_config(
 
 
 def resolve_attention_layout(
-    attention_layout: Optional[OProjAttentionLayout],
+    attention_layout: OProjAttentionLayout | None,
     quantization_type: QuantizationType,
 ) -> OProjAttentionLayout:
     """
@@ -584,7 +585,7 @@ def resolve_attention_layout(
 def unpack_attention_shape(
     attention: nl.NkiTensor,
     attention_layout: OProjAttentionLayout,
-) -> Tuple[int, int, int, int]:
+) -> tuple[int, int, int, int]:
     """
     Unpack attention's dimensions in the order the declared layout says they appear.
 
@@ -620,11 +621,11 @@ def validate_output_projection_inputs(
     s_size: int,
     h_size: int,
     n_prgs: int,
-    attention_dtype,
-    weight_dtype,
+    attention_dtype: nl.DType,
+    weight_dtype: nl.DType,
     quantization_type: QuantizationType = QuantizationType.NONE,
-    input_scales: Optional[nl.NkiTensor] = None,
-    weight_scales: Optional[nl.NkiTensor] = None,
+    input_scales: nl.NkiTensor | None = None,
+    weight_scales: nl.NkiTensor | None = None,
     compact_weight_scales: bool = False,
 ) -> None:
     """

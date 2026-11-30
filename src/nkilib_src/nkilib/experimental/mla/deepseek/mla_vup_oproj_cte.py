@@ -225,9 +225,10 @@ def _vup_oproj_stage_bf16(
     per 128-column group). Here ``d_v`` is tiled at 128 on the stationary free axis, so 256
     is just two tiles. ``H % 4 == 0`` also drops away with the 4-pack.
 
-    Weight residency: W_o is K-slab-streamed (single-buffered) and W_uv is loaded per head
-    group. bf16 costs 2 B/elem against MX's ~1.25, so the MX path's TIER-1 full-W_o residency
-    almost never applies here. See the same note on ``_qkv_stage_bf16``.
+    Weight residency: W_o is K-slab-streamed, double-buffered when the slab depth survives the
+    second buffer (see the slab-depth block below), and W_uv is loaded per head group. bf16
+    costs 2 B/elem against MX's ~1.25, so the MX path's TIER-1 full-W_o residency almost never
+    applies here. See the same note on ``_qkv_stage_bf16``.
     """
     d_v = wuv_hbm.shape[1]
     HID = wo_hbm.shape[1]
@@ -288,9 +289,7 @@ def _vup_oproj_stage_bf16(
     its stationary operand. [P_MAX, Hdv/128, s_pad] bf16 = Hdv/128 * s_pad * 2 B/partition
     (32KB at GLM's unsharded Hdv=16384, s=128).
     """
-    attn_vt = sbm.alloc_stack(
-        (_P_MAX, HDV_K_TILES, oproj_s_tile_pad), dtype=nl.bfloat16, buffer=nl.sbuf, name="vup_attn_vt"
-    )
+    attn_vt = None  # allocated below, once S_GROUP is known (one buffer per s-tile in flight)
 
     """
     Head-group size for the V-up: the latent stage buffer, its transpose and the W_uv slice all
@@ -300,13 +299,8 @@ def _vup_oproj_stage_bf16(
     """
     _VUP_GROUP_BUDGET = 96 * 1024
     _per_head_bytes = L * 2 + L * 2 + L_K_TILES * d_v * 2
-    VUP_HEAD_GROUP = 1
-    for group_size in range(H, 0, -1):
-        if H % group_size != 0:
-            continue
-        if group_size * _per_head_bytes <= _VUP_GROUP_BUDGET:
-            VUP_HEAD_GROUP = group_size
-            break
+    _head_group_choices = [g for g in range(H, 0, -1) if H % g == 0 and g * _per_head_bytes <= _VUP_GROUP_BUDGET] or [1]
+    VUP_HEAD_GROUP = _head_group_choices[0]
     num_vup_groups = div_ceil(H, VUP_HEAD_GROUP)
 
     """
@@ -315,14 +309,72 @@ def _vup_oproj_stage_bf16(
     at GLM's unsharded Hdv=16384, HID=6144), so it always slabs. Reserve attn_vt, the
     accumulator + drain buffers and the V-up group working set.
     """
-    _reserve = (
+    _reserve_common = (
         HDV_K_TILES * oproj_s_tile_pad * 2  # attn_vt
         + 2 * hid_per_core * 2  # out_acc + out_sb
         + VUP_HEAD_GROUP * _per_head_bytes  # V-up group working set
-        + 32 * 1024  # allocator slack
     )
+    _reserve = _reserve_common + 32 * 1024  # allocator slack
     slab_tiles = _bf16_compute_k_slab_tiles(Hdv, hid_per_core, _sbuf_budget, _reserve)
+    """
+    ---- W_o slab double-buffering ----
+    Single-buffering serializes the slab DMA against the slab's matmuls: slab N+1 cannot start
+    loading until every matmul reading slab N has retired (WAR on the one buffer).
+
+    Two rules keep this from costing more than it buys:
+      * Full residency (num_k_slabs == 1) has nothing to prefetch, so stay single-buffered.
+      * Never buy the second buffer by shrinking the slab. Halving slab_tiles doubles
+        num_k_slabs, and every extra slab is another full PSUM->SBUF accumulate pass over
+        [s_tile, hid_per_core] on the Vector engine. Only double-buffer if the depth survives;
+        the probe spends half the allocator slack to make that fit at the current depth.
+    """
+    n_wo_buf = 1
+    if HDV_K_TILES // slab_tiles > 1:
+        slab_tiles_db = _bf16_compute_k_slab_tiles(Hdv, hid_per_core * 2, _sbuf_budget, _reserve_common + 16 * 1024)
+        if slab_tiles_db >= slab_tiles:
+            n_wo_buf, slab_tiles = 2, slab_tiles_db
     num_k_slabs = HDV_K_TILES // slab_tiles
+
+    """
+    ---- s-tile grouping (W_o re-stream amortization) ----
+    W_o streams once per s-batch, so the same [Hdv, HID] weight is re-read num_s_batches times:
+    at the GLM 128k row that is 201 MB x 8 = 1.6 GB, 88% of the kernel's entire DMA traffic.
+    Double-buffering hides that DMA but cannot shrink it, so once overlap is in place the
+    re-stream IS the memory roofline.
+
+    Fix: process ``S_GROUP`` s-tiles per W_o pass. Phase B keeps the slab loop outer and adds an
+    inner s-tile loop, so one resident slab feeds S_GROUP stationary operands and W_o traffic
+    falls by S_GROUP. Phase V likewise hoists the head-group loop above the s-tile loop so W_uv
+    is fetched once per group instead of once per s-batch.
+
+    Cost: S_GROUP live ``attn_vt`` + ``out_acc`` buffers. Funded by shrinking VUP_HEAD_GROUP
+    when needed but NEVER by shrinking the slab depth or dropping the second W_o buffer.
+
+    No unroll budget is needed alongside this: the s-group driver below is an ``nl.fori_loop``,
+    so the traced graph is O(S_GROUP) rather than O(S) and even the deepest shapes (S_local =
+    16384) trace the same size as the shortest. S_GROUP is therefore chosen purely on SBUF.
+    """
+
+    def _group_fits(s_grp, head_grp, slack_bytes):
+        return (
+            s_grp * HDV_K_TILES * oproj_s_tile_pad * 2  # attn_vt, one per s-tile in flight
+            + s_grp * hid_per_core * 2  # out_acc, one per s-tile in flight
+            + hid_per_core * 2  # out_sb (shared drain staging)
+            + head_grp * _per_head_bytes  # V-up group working set
+            + n_wo_buf * slab_tiles * hid_per_core * 2  # W_o slab buffer(s)
+            + slack_bytes
+        ) <= _sbuf_budget
+
+    S_GROUP = 1
+    for s_grp in range(num_s_batches, 0, -1):
+        if num_s_batches % s_grp != 0:
+            continue
+        head_grp = next((g for g in _head_group_choices if _group_fits(s_grp, g, 16 * 1024)), None)
+        if head_grp is not None:
+            S_GROUP, VUP_HEAD_GROUP = s_grp, head_grp
+            break
+    num_vup_groups = div_ceil(H, VUP_HEAD_GROUP)
+    num_s_groups = num_s_batches // S_GROUP
 
     hdv_k_tile_sizes = _bf16_k_tile_sizes(Hdv)
     wuv_k_tile_sizes = _bf16_k_tile_sizes(HL)
@@ -339,18 +391,81 @@ def _vup_oproj_stage_bf16(
         f"_vup_oproj_stage_bf16: d_v={d_v} needs {DV_TILES} V-up PSUM banks, only {n_psum_above} free",
     )
 
-    out_acc = sbm.alloc_stack((oproj_s_tile_pad, hid_per_core), dtype=nl.bfloat16, buffer=nl.sbuf, name="oproj_out_acc")
+    attn_vt = [
+        sbm.alloc_stack(
+            (_P_MAX, HDV_K_TILES, oproj_s_tile_pad), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"vup_attn_vt_{j}"
+        )
+        for j in range(S_GROUP)
+    ]
+    out_acc = [
+        sbm.alloc_stack((oproj_s_tile_pad, hid_per_core), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"oproj_out_acc_{j}")
+        for j in range(S_GROUP)
+    ]
     out_sb = sbm.alloc_stack((oproj_s_tile_pad, hid_per_core), dtype=nl.bfloat16, buffer=nl.sbuf, name="oproj_out")
-    wo_slab = sbm.alloc_stack(
-        (_P_MAX, slab_tiles, hid_per_core), dtype=nl.bfloat16, buffer=nl.sbuf, name="oproj_wo_slab"
-    )
+    wo_slab = [
+        sbm.alloc_stack(
+            (_P_MAX, slab_tiles, hid_per_core), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"oproj_wo_slab_{buf_idx}"
+        )
+        for buf_idx in range(n_wo_buf)
+    ]
 
-    for s_batch in range(num_s_batches):
-        s_off = s_batch * oproj_s_tile
-        attn_row_base = (s_start + s_off) * HL
+    """
+    ---- s-group driver: rolled (device) vs unrolled (python) ----
+    The s-group loop is the ONLY loop here whose trip count scales with S (everything else is
+    set by H, Hdv or HID). Driven by python `range` it is fully unrolled, so the traced graph
+    grows linearly in sequence length: ~2.7k instructions per s-batch means the 128k shape
+    traces ~22k and the 1M shape ~173k, and the latter takes ~14 min to compile (and dies
+    outright when several such compiles run concurrently).
+
+    `nl.fori_loop` emits the body ONCE, making the trace O(S_GROUP) instead of O(S). The cost is
+    a ~9 us scheduling barrier per iteration and no cross-iteration prefetching -- cheap here
+    because the kernel is PE-bound (80.9% MFU), so Phase V and Phase B were competing for the
+    tensor engine rather than overlapping. The loop also carries no state (attn_vt and out_acc
+    are fully rewritten every iteration), which is what makes Pallas-style `fori_loop` legal.
+
+    Both drivers share one body; the only difference is whether the s-group index reaching the
+    two S-dependent DMAs is a python int or a traced scalar, which `scalar_offset` accepts
+    either way. See `core/attention/dynamic_fa_design_spec.md` for the fori_loop contract.
+    """
+    s_chunk_rows = S_GROUP * oproj_s_tile
+    # Leading-dim index of this core's first s-group, so scalar_offset only has to add the
+    # iteration. s_start is a multiple of s_per_core == num_s_groups * s_chunk_rows.
+    s_group_base = s_start // s_chunk_rows
+    # A single s-group needs no loop at all, and `scalar_offset` rejects a plain python int
+    # (it must be a traced NkiScalar), so that case keeps the original static addressing.
+    _rolled = num_s_groups > 1
+    attn_flat = out_attn_hbm.reshape((out_attn_hbm.shape[1], HL))
+    attn_grouped = out_attn_hbm.reshape((out_attn_hbm.shape[1] // s_chunk_rows, s_chunk_rows, HL))
+    out_grouped = out_hbm.reshape((out_hbm.shape[1] // s_chunk_rows, s_chunk_rows, HID))
+
+    def _latent_src(sel, j, group_start, grp_l):
+        """Latent rows for s-tile ``j`` of the selected s-group, this head group's columns."""
+        within = j * oproj_s_tile * HL + group_start * L
+        pattern = [[HL, oproj_s_tile], [1, grp_l]]
+        if _rolled:
+            return attn_grouped.ap(pattern=pattern, offset=within, scalar_offset=sel, indirect_dim=0)
+        return attn_flat.ap(pattern=pattern, offset=s_start * HL + within)
+
+    def _out_dst(sel, j):
+        """This core's HID slice of the output rows for s-tile ``j`` of the selected s-group."""
+        within = j * oproj_s_tile * HID + hid_start
+        pattern = [[HID, oproj_s_tile], [1, hid_per_core]]
+        if _rolled:
+            return out_grouped.ap(pattern=pattern, offset=within, scalar_offset=sel, indirect_dim=0)
+        return out_hbm.ap(pattern=pattern, offset=s_start * HID + within)
+
+    def _s_group_body(s_group_idx):
+        """One s-group: V-up all S_GROUP s-tiles, then o_proj them against a shared W_o stream.
+
+        ``s_group_idx`` is the LOCAL iteration (python int when unrolled, traced scalar under
+        fori_loop); it reaches HBM only through ``scalar_offset``.
+        """
+        grp_sel = None if s_group_idx is None else s_group_base + s_group_idx
 
         """
         ---- Phase V: V-up, emitting attn_v TRANSPOSED straight into attn_vt. ----
+        Head group OUTER, s-tile INNER: W_uv for a head group is fetched once and reused by all
+        S_GROUP s-tiles, so W_uv traffic falls by S_GROUP alongside W_o's.
         """
         for group_idx in range(num_vup_groups):
             group_start = group_idx * VUP_HEAD_GROUP
@@ -359,28 +474,17 @@ def _vup_oproj_stage_bf16(
             grp_k_tiles = group_count * L_K_TILES
 
             sbm.open_scope()
-            lat_sb = sbm.alloc_stack(
-                (_P_MAX, grp_l), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"vup_lat_s{s_batch}_g{group_idx}"
-            )
+            lat_sb = sbm.alloc_stack((_P_MAX, grp_l), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"vup_lat_g{group_idx}")
             lat_t = sbm.alloc_stack(
                 (_P_MAX, grp_k_tiles, oproj_s_tile_pad),
                 dtype=nl.bfloat16,
                 buffer=nl.sbuf,
-                name=f"vup_lat_t_s{s_batch}_g{group_idx}",
+                name=f"vup_lat_t_g{group_idx}",
             )
             wuv_grp = sbm.alloc_stack(
-                (_P_MAX, grp_k_tiles, d_v), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"vup_wuv_s{s_batch}_g{group_idx}"
+                (_P_MAX, grp_k_tiles, d_v), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"vup_wuv_g{group_idx}"
             )
 
-            # This group's latent columns [group_start*L, +grp_l) for the real s rows.
-            nisa.dma_copy(
-                dst=lat_sb[0:oproj_s_tile, 0:grp_l],
-                src=out_attn_hbm.reshape((out_attn_hbm.shape[1], HL)).ap(
-                    pattern=[[HL, oproj_s_tile], [1, grp_l]],
-                    offset=attn_row_base + group_start * L,
-                ),
-                dge_mode=dge_mode.hwdge,
-            )
             _load_bf16_weights_k_slab(
                 wuv_hbm,
                 wuv_grp,
@@ -390,39 +494,49 @@ def _vup_oproj_stage_bf16(
                 k_tile_sizes=wuv_k_tile_sizes,
                 full_out_dim=d_v,
             )
-            # Latent -> K-major: the V-up contracts over L, which is on the latent's FREE axis.
-            _transpose_bf16_to_k_major(
-                lat_sb,
-                lat_t,
-                m_sz=oproj_s_tile,
-                m_pad=oproj_s_tile_pad,
-                k_tile_sizes=[_BF16_K_TILE] * grp_k_tiles,
-                src_row_stride=grp_l,
-            )
 
-            for local_h in range(group_count):
-                head_idx = group_start + local_h
-                for dv in range(DV_TILES):
-                    vup_psum = nl.ndarray(
-                        (_BF16_K_TILE, oproj_s_tile_pad),
-                        dtype=nl.bfloat16,
-                        buffer=nl.psum,
-                        address=(0, (_NUM_TRANSPOSE_BANKS + dv) * PSUM_BANK_SIZE),
-                    )
-                    for kt in range(L_K_TILES):
-                        k_local = local_h * L_K_TILES + kt
-                        nisa.nc_matmul(
-                            dst=vup_psum[0:_BF16_K_TILE, 0:oproj_s_tile_pad],
-                            stationary=wuv_grp[0:_BF16_K_TILE, k_local, nl.ds(dv * _BF16_K_TILE, _BF16_K_TILE)],
-                            moving=lat_t[0:_BF16_K_TILE, k_local, nl.ds(0, oproj_s_tile_pad)],
-                            accumulate=(kt > 0),
+            for j in range(S_GROUP):
+                # This group's latent columns [group_start*L, +grp_l) for the real s rows.
+                # scalar_offset walks the s-group chunk (runtime under fori_loop); `offset`
+                # carries the static within-chunk part (this s-tile and this head group).
+                nisa.dma_copy(
+                    dst=lat_sb[0:oproj_s_tile, 0:grp_l],
+                    src=_latent_src(grp_sel, j, group_start, grp_l),
+                    dge_mode=dge_mode.hwdge,
+                )
+                # Latent -> K-major: the V-up contracts over L, which is on the latent's FREE axis.
+                _transpose_bf16_to_k_major(
+                    lat_sb,
+                    lat_t,
+                    m_sz=oproj_s_tile,
+                    m_pad=oproj_s_tile_pad,
+                    k_tile_sizes=[_BF16_K_TILE] * grp_k_tiles,
+                    src_row_stride=grp_l,
+                )
+
+                for local_h in range(group_count):
+                    head_idx = group_start + local_h
+                    for dv in range(DV_TILES):
+                        vup_psum = nl.ndarray(
+                            (_BF16_K_TILE, oproj_s_tile_pad),
+                            dtype=nl.bfloat16,
+                            buffer=nl.psum,
+                            address=(0, (_NUM_TRANSPOSE_BANKS + dv) * PSUM_BANK_SIZE),
                         )
-                    # Head head_idx's dv-th 128-row slice of Hdv == K-major tile head_idx*DV_TILES+dv.
-                    nisa.tensor_copy(
-                        dst=attn_vt[0:_BF16_K_TILE, head_idx * DV_TILES + dv, 0:oproj_s_tile_pad],
-                        src=vup_psum[0:_BF16_K_TILE, 0:oproj_s_tile_pad],
-                        engine=nisa.engine.scalar if dv % 2 == 0 else nisa.engine.vector,
-                    )
+                        for kt in range(L_K_TILES):
+                            k_local = local_h * L_K_TILES + kt
+                            nisa.nc_matmul(
+                                dst=vup_psum[0:_BF16_K_TILE, 0:oproj_s_tile_pad],
+                                stationary=wuv_grp[0:_BF16_K_TILE, k_local, nl.ds(dv * _BF16_K_TILE, _BF16_K_TILE)],
+                                moving=lat_t[0:_BF16_K_TILE, k_local, nl.ds(0, oproj_s_tile_pad)],
+                                accumulate=(kt > 0),
+                            )
+                        # Head head_idx's dv-th 128-row slice of Hdv == K-major tile head_idx*DV_TILES+dv.
+                        nisa.tensor_copy(
+                            dst=attn_vt[j][0:_BF16_K_TILE, head_idx * DV_TILES + dv, 0:oproj_s_tile_pad],
+                            src=vup_psum[0:_BF16_K_TILE, 0:oproj_s_tile_pad],
+                            engine=nisa.engine.scalar if dv % 2 == 0 else nisa.engine.vector,
+                        )
             sbm.close_scope()
 
         """
@@ -436,59 +550,98 @@ def _vup_oproj_stage_bf16(
         bank — the same de-serialization the MX stage gets from its ping-pong buffers.
         """
         bank_rr = 0
-        for slab_id in range(num_k_slabs):
+        # Double-buffered prologue: prime buffer 0 with slab 0, then each iteration issues the
+        # NEXT slab's load into the alternate buffer before consuming the current one.
+        if n_wo_buf > 1:
             _load_bf16_weights_k_slab(
                 wo_hbm,
-                wo_slab,
+                wo_slab[0],
                 out_dim=hid_per_core,
-                k_tile_start=slab_id * slab_tiles,
+                k_tile_start=0,
                 k_tile_count=slab_tiles,
                 k_tile_sizes=hdv_k_tile_sizes,
                 full_out_dim=HID,
                 out_col_offset=hid_start,
             )
+        for slab_id in range(num_k_slabs):
+            wb = slab_id % n_wo_buf
+            if n_wo_buf > 1:
+                if slab_id + 1 < num_k_slabs:
+                    _load_bf16_weights_k_slab(
+                        wo_hbm,
+                        wo_slab[(slab_id + 1) % n_wo_buf],
+                        out_dim=hid_per_core,
+                        k_tile_start=(slab_id + 1) * slab_tiles,
+                        k_tile_count=slab_tiles,
+                        k_tile_sizes=hdv_k_tile_sizes,
+                        full_out_dim=HID,
+                        out_col_offset=hid_start,
+                    )
+            else:
+                _load_bf16_weights_k_slab(
+                    wo_hbm,
+                    wo_slab[0],
+                    out_dim=hid_per_core,
+                    k_tile_start=slab_id * slab_tiles,
+                    k_tile_count=slab_tiles,
+                    k_tile_sizes=hdv_k_tile_sizes,
+                    full_out_dim=HID,
+                    out_col_offset=hid_start,
+                )
             for hid_idx in range(num_hid_tiles):
                 hid_off = hid_idx * oproj_hid_tile
                 for i_n in range(num_n_tiles):
                     n_sz = min(_MM1_TILE, oproj_hid_tile - i_n * _MM1_TILE)
                     n_base = hid_off + i_n * _MM1_TILE
-                    ps = nl.ndarray(
-                        (_P_MAX, _MM1_TILE),
-                        dtype=nl.bfloat16,
-                        buffer=nl.psum,
-                        address=(0, (_NUM_TRANSPOSE_BANKS + bank_rr) * PSUM_BANK_SIZE),
-                    )
-                    for k_local in range(slab_tiles):
-                        k_global = slab_id * slab_tiles + k_local
-                        nisa.nc_matmul(
-                            dst=ps[0:oproj_s_tile_pad, 0:n_sz],
-                            stationary=attn_vt[0:_BF16_K_TILE, k_global, nl.ds(0, oproj_s_tile_pad)],
-                            moving=wo_slab[0:_BF16_K_TILE, k_local, nl.ds(n_base, n_sz)],
-                            accumulate=(k_local > 0),
+                    # S_GROUP stationary operands against the SAME resident slab: this is what
+                    # turns one W_o pass into S_GROUP s-tiles of output.
+                    for j in range(S_GROUP):
+                        ps = nl.ndarray(
+                            (_P_MAX, _MM1_TILE),
+                            dtype=nl.bfloat16,
+                            buffer=nl.psum,
+                            address=(0, (_NUM_TRANSPOSE_BANKS + bank_rr) * PSUM_BANK_SIZE),
                         )
-                    # First slab initializes out_acc (copy, no read-dep); later slabs add.
-                    if slab_id == 0:
-                        nisa.tensor_copy(
-                            dst=out_acc[0:oproj_s_tile_pad, nl.ds(n_base, n_sz)],
-                            src=ps[0:oproj_s_tile_pad, 0:n_sz],
-                            engine=nisa.engine.vector,
-                        )
-                    else:
-                        nisa.tensor_tensor(
-                            dst=out_acc[0:oproj_s_tile_pad, nl.ds(n_base, n_sz)],
-                            data1=out_acc[0:oproj_s_tile_pad, nl.ds(n_base, n_sz)],
-                            data2=ps[0:oproj_s_tile_pad, 0:n_sz],
-                            op=nl.add,
-                            engine=nisa.engine.vector,
-                        )
-                    bank_rr = (bank_rr + 1) % n_psum_above
+                        for k_local in range(slab_tiles):
+                            k_global = slab_id * slab_tiles + k_local
+                            nisa.nc_matmul(
+                                dst=ps[0:oproj_s_tile_pad, 0:n_sz],
+                                stationary=attn_vt[j][0:_BF16_K_TILE, k_global, nl.ds(0, oproj_s_tile_pad)],
+                                moving=wo_slab[wb][0:_BF16_K_TILE, k_local, nl.ds(n_base, n_sz)],
+                                accumulate=(k_local > 0),
+                            )
+                        # First slab initializes out_acc (copy, no read-dep); later slabs add.
+                        if slab_id == 0:
+                            nisa.tensor_copy(
+                                dst=out_acc[j][0:oproj_s_tile_pad, nl.ds(n_base, n_sz)],
+                                src=ps[0:oproj_s_tile_pad, 0:n_sz],
+                                engine=nisa.engine.vector,
+                            )
+                        else:
+                            nisa.tensor_tensor(
+                                dst=out_acc[j][0:oproj_s_tile_pad, nl.ds(n_base, n_sz)],
+                                data1=out_acc[j][0:oproj_s_tile_pad, nl.ds(n_base, n_sz)],
+                                data2=ps[0:oproj_s_tile_pad, 0:n_sz],
+                                op=nl.add,
+                                engine=nisa.engine.vector,
+                            )
+                        bank_rr = (bank_rr + 1) % n_psum_above
 
-        out_row_off = (s_start + s_off) * HID + hid_start
-        nisa.tensor_copy(dst=out_sb[0:oproj_s_tile, :], src=out_acc[0:oproj_s_tile, :], engine=nisa.engine.scalar)
-        nisa.dma_copy(
-            dst=out_hbm.ap(pattern=[[HID, oproj_s_tile], [1, hid_per_core]], offset=out_row_off),
-            src=out_sb[0:oproj_s_tile, :],
-        )
+        for j in range(S_GROUP):
+            nisa.tensor_copy(
+                dst=out_sb[0:oproj_s_tile, :], src=out_acc[j][0:oproj_s_tile, :], engine=nisa.engine.scalar
+            )
+            # hwdge is mandatory inside fori_loop (dge_mode.none is rejected there).
+            nisa.dma_copy(
+                dst=_out_dst(grp_sel, j),
+                src=out_sb[0:oproj_s_tile, :],
+                dge_mode=dge_mode.hwdge,
+            )
+
+    if _rolled:
+        nl.fori_loop(0, num_s_groups, _s_group_body, step=1)
+    else:
+        _s_group_body(None)  # static addressing; the selector is unused
 
     sbm.close_scope()
 

@@ -247,7 +247,7 @@ def _selective_expert_moe_tkg(
             sbm.set_name_prefix(f"T{global_token_idx}_K{expert_k_idx}_")
             # Gate Up projection
 
-            # Change back to scalar_offset=expert_idx[global_token_idx, expert_k_idx], after NKI-333 is fixed
+            # Change back to scalar_offset=expert_idx[global_token_idx, expert_k_idx] once the compiler issue is fixed
             expert_id_scalar_offset = expert_idx.ap(
                 pattern=[[dims.K, 1], [1, 1]], offset=global_token_idx * dims.K + expert_k_idx
             )
@@ -330,6 +330,9 @@ def _selective_expert_moe_tkg(
                 dims=dims,
                 sbm=sbm,
                 share_memory_scope=True,
+                gate_up_weights=initial_gate_proj_weights.select(dim=0, index=expert_id_scalar_offset).flatten_dims(
+                    start_dim=1, end_dim=2
+                ),
             )
 
             # Down projection

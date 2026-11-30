@@ -24,8 +24,6 @@ These sub-kernels can be used by any algorithm that requires LNC-sharded gate/up
 including all-expert, selective-load, or custom MoE implementations.
 """
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -54,19 +52,19 @@ def gate_up_projection_mx(
     up_weight_sb: nl.NkiTensor,
     gate_weight_scale_sb: nl.NkiTensor,
     up_weight_scale_sb: nl.NkiTensor,
-    gate_bias_sb: Optional[nl.NkiTensor],
-    up_bias_sb: Optional[nl.NkiTensor],
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
+    gate_bias_sb: nl.NkiTensor | None,
+    up_bias_sb: nl.NkiTensor | None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
     hidden_act_fn: ActFnType = ActFnType.Swish,
-    activation_compute_dtype=nl.bfloat16,
-    gate_dequant_scale: Optional[nl.NkiTensor] = None,
-    up_dequant_scale: Optional[nl.NkiTensor] = None,
-    input_dequant_scale: Optional[nl.NkiTensor] = None,
-    input_quant_hbm: Optional[nl.NkiTensor] = None,
-    input_scale_hbm: Optional[nl.NkiTensor] = None,
+    activation_compute_dtype: nl.DType = nl.bfloat16,
+    gate_dequant_scale: nl.NkiTensor | None = None,
+    up_dequant_scale: nl.NkiTensor | None = None,
+    input_dequant_scale: nl.NkiTensor | None = None,
+    input_quant_hbm: nl.NkiTensor | None = None,
+    input_scale_hbm: nl.NkiTensor | None = None,
     is_software_quant: bool = False,
 ) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
@@ -373,7 +371,7 @@ def gate_up_projection_mx(
 def load_gate_up_weight_scale_bias(
     weight: nl.NkiTensor,
     scale: nl.NkiTensor,
-    bias: Optional[nl.NkiTensor],
+    bias: nl.NkiTensor | None,
     expert_idx: int,
     gate_or_up_idx: int,
     H: int,
@@ -382,7 +380,7 @@ def load_gate_up_weight_scale_bias(
     I_offset: int,
     I_local_padded: int = 0,
     skip_scale_load: bool = False,
-) -> tuple[nl.NkiTensor, nl.NkiTensor, Optional[nl.NkiTensor]]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor | None]:
     """
     Load gate or up projection weight, scale, and bias (optional) for one expert using static DMA.
 
@@ -557,15 +555,15 @@ def _token_broadcast_access(
 def _evict_projection_tile(
     dst: nl.NkiTensor,
     psum_access: nl.NkiTensor,
-    static_dequant_vec: Optional[nl.NkiTensor] = None,
-    row_w_dequant_ap: Optional[nl.NkiTensor] = None,
-    row_in_dequant_ap: Optional[nl.NkiTensor] = None,
-    bias_ap: Optional[nl.NkiTensor] = None,
-    clamp_upper_limit: Optional[float] = None,
-    clamp_lower_limit: Optional[float] = None,
-    act_fn=None,
-    mul_operand: Optional[nl.NkiTensor] = None,
-    scratch: Optional[nl.NkiTensor] = None,
+    static_dequant_vec: nl.NkiTensor | None = None,
+    row_w_dequant_ap: nl.NkiTensor | None = None,
+    row_in_dequant_ap: nl.NkiTensor | None = None,
+    bias_ap: nl.NkiTensor | None = None,
+    clamp_upper_limit: float | None = None,
+    clamp_lower_limit: float | None = None,
+    act_fn: nl.Op | None = None,
+    mul_operand: nl.NkiTensor | None = None,
+    scratch: nl.NkiTensor | None = None,
 ) -> None:
     """
     Evict one projection PSUM tile to SBUF, computing
@@ -663,10 +661,10 @@ def _evict_projection_tile(
 
 
 def _is_gate_multiply_foldable(
-    up_dequant_scale: Optional[nl.NkiTensor],
-    up_bias_sb: Optional[nl.NkiTensor],
-    up_clamp_upper_limit: Optional[float],
-    up_clamp_lower_limit: Optional[float],
+    up_dequant_scale: nl.NkiTensor | None,
+    up_bias_sb: nl.NkiTensor | None,
+    up_clamp_upper_limit: float | None,
+    up_clamp_lower_limit: float | None,
 ) -> bool:
     """
     Whether the gate * up multiply can be folded into the up projection PSUM eviction instruction.
@@ -682,8 +680,8 @@ def _is_gate_multiply_foldable(
 
 def _clamp_tensor(
     tensor: nl.NkiTensor,
-    clamp_upper_limit: Optional[float],
-    clamp_lower_limit: Optional[float],
+    clamp_upper_limit: float | None,
+    clamp_lower_limit: float | None,
 ) -> None:
     """
     Apply optional clamping to a tensor in-place.
@@ -713,7 +711,7 @@ def _projection_matmul_mx(
     weight_scale_sb: nl.NkiTensor,
     input_quant_sb: nl.NkiTensor,
     input_scale_sb: nl.NkiTensor,
-    tile_T_slice,
+    tile_T_slice: nl.DynamicSlice,
     tile_T_actual: int,
     n_H512_tiles: int,
     n_total_I512_tiles: int,

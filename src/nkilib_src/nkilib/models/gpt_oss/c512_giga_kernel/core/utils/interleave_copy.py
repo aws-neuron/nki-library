@@ -33,6 +33,7 @@ helper emits the cheapest legal instruction for the operand shapes:
 import nki.isa as nisa
 import nki.language as nl
 
+from .dma_names import inst_name
 from .kernel_assert import kernel_assert
 
 
@@ -55,22 +56,23 @@ def _validate_partition_dim(name, tensor, expected_p):
     )
 
 
-def _emit_scalar_engine(dst, src, scale, bias):
+def _emit_scalar_engine(dst, src, scale, bias, name_tag=None):
     """One-instruction copy on Scalar (activation) engine.
 
     Requires any non-None ``scale`` / ``bias`` to be per-partition shaped.
     """
+    act_name = inst_name(f"{name_tag}_act") if name_tag is not None else None
     if scale is not None and bias is not None:
-        nisa.activation(dst=dst, data=src, scale=scale, bias=bias, op=nl.copy)
+        nisa.activation(dst=dst, data=src, scale=scale, bias=bias, op=nl.copy, name=act_name)
     elif scale is not None:
-        nisa.activation(dst=dst, data=src, scale=scale, op=nl.copy)
+        nisa.activation(dst=dst, data=src, scale=scale, op=nl.copy, name=act_name)
     elif bias is not None:
-        nisa.activation(dst=dst, data=src, bias=bias, op=nl.copy)
+        nisa.activation(dst=dst, data=src, bias=bias, op=nl.copy, name=act_name)
     else:
-        nisa.activation(dst=dst, data=src, op=nl.copy)
+        nisa.activation(dst=dst, data=src, op=nl.copy, name=act_name)
 
 
-def _emit_vector_engine(dst, src, scale, bias):
+def _emit_vector_engine(dst, src, scale, bias, name_tag=None):
     """Copy (with optional scale/bias) on Vector engine.
 
     Picks the cheapest legal instruction given the operand shapes:
@@ -98,6 +100,9 @@ def _emit_vector_engine(dst, src, scale, bias):
     scale_pp = _is_per_partition_vector(scale)
     bias_pp = _is_per_partition_vector(bias)
 
+    def _name(base):
+        return inst_name(f"{name_tag}_{base}") if name_tag is not None else None
+
     # Both present, both per-partition → single fused tensor_scalar.
     if scale is not None and bias is not None and scale_pp and bias_pp:
         nisa.tensor_scalar(
@@ -108,6 +113,7 @@ def _emit_vector_engine(dst, src, scale, bias):
             op1=nl.add,
             operand1=bias,
             engine=nisa.vector_engine,
+            name=_name("ts_mul_add"),
         )
         return
 
@@ -120,33 +126,40 @@ def _emit_vector_engine(dst, src, scale, bias):
             operand0=scale,
             op1=nl.add,
             operand1=bias,
+            name=_name("stt"),
         )
         return
 
     # First op: apply scale (multiply) into dst. If no scale, fall through to bias/copy.
     if scale is not None:
         if scale_pp:
-            nisa.tensor_scalar(dst=dst, data=src, op0=nl.multiply, operand0=scale, engine=nisa.vector_engine)
+            nisa.tensor_scalar(
+                dst=dst, data=src, op0=nl.multiply, operand0=scale, engine=nisa.vector_engine, name=_name("ts_mul")
+            )
         else:
-            nisa.tensor_tensor(dst=dst, data1=src, data2=scale, op=nl.multiply)
+            nisa.tensor_tensor(dst=dst, data1=src, data2=scale, op=nl.multiply, name=_name("tt_mul"))
         # dst now holds src * scale. If bias present, accumulate below.
         if bias is not None:
             if bias_pp:
-                nisa.tensor_scalar(dst=dst, data=dst, op0=nl.add, operand0=bias, engine=nisa.vector_engine)
+                nisa.tensor_scalar(
+                    dst=dst, data=dst, op0=nl.add, operand0=bias, engine=nisa.vector_engine, name=_name("ts_add")
+                )
             else:
-                nisa.tensor_tensor(dst=dst, data1=dst, data2=bias, op=nl.add)
+                nisa.tensor_tensor(dst=dst, data1=dst, data2=bias, op=nl.add, name=_name("tt_add"))
         return
 
     # Bias only
     if bias is not None:
         if bias_pp:
-            nisa.tensor_scalar(dst=dst, data=src, op0=nl.add, operand0=bias, engine=nisa.vector_engine)
+            nisa.tensor_scalar(
+                dst=dst, data=src, op0=nl.add, operand0=bias, engine=nisa.vector_engine, name=_name("ts_bias")
+            )
         else:
-            nisa.tensor_tensor(dst=dst, data1=src, data2=bias, op=nl.add)
+            nisa.tensor_tensor(dst=dst, data1=src, data2=bias, op=nl.add, name=_name("tt_bias"))
         return
 
     # Pure copy
-    nisa.tensor_copy(dst=dst, src=src, engine=nisa.vector_engine)
+    nisa.tensor_copy(dst=dst, src=src, engine=nisa.vector_engine, name=_name("copy"))
 
 
 def interleave_copy(
@@ -155,6 +168,7 @@ def interleave_copy(
     scale: nl.NkiTensor = None,
     bias: nl.NkiTensor = None,
     index: int = 0,
+    name_tag: str | None = None,
 ):
     """Copy ``src`` into ``dst`` with optional fused scale/bias, alternating engines.
 
@@ -175,7 +189,12 @@ def interleave_copy(
         bias: Optional additive term. Same shape constraints as ``scale``.
         index: Engine-selection counter. Callers should pass monotonically
             increasing values so consecutive copies alternate engines.
+        name_tag: Naming-only prefix for stable instruction names. When None (default),
+            emitted ops stay positional/inert; a non-None tag is combined with ``index``
+            to form per-call-site-unique instruction names.
     """
+
+    op_tag = f"{name_tag}_ic{index}" if name_tag is not None else None
 
     expected_p = dst.shape[0]
     _validate_partition_dim("src", src, expected_p)
@@ -188,6 +207,6 @@ def interleave_copy(
     )
 
     if index % 2 == 0 and scalar_engine_legal:
-        _emit_scalar_engine(dst, src, scale, bias)
+        _emit_scalar_engine(dst, src, scale, bias, name_tag=op_tag)
     else:
-        _emit_vector_engine(dst, src, scale, bias)
+        _emit_vector_engine(dst, src, scale, bias, name_tag=op_tag)

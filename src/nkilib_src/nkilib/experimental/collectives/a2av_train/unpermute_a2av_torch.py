@@ -28,6 +28,9 @@ def unpermute_a2av_torch_ref(
     send_counts: np.ndarray,
     recv_counts: np.ndarray,
     replica_group: ReplicaGroup,
+    regroup_indices: np.ndarray = None,
+    num_local_experts: int = 1,
+    graph_owned_buffers: bool = False,
 ) -> dict:
     """Emulate packed reverse A2AV and restore unique routed rows."""
     N = packed_source_indices.shape[0]
@@ -36,6 +39,17 @@ def unpermute_a2av_torch_ref(
     dtype = output.dtype
     pg = get_pg(replica_group)
     _validate_routed_row_permutation(packed_source_indices, send_counts)
+
+    if not 1 <= num_local_experts <= 128:
+        raise ValueError("num_local_experts must be in [1, 128]")
+    if num_local_experts > 1:
+        if regroup_indices is None or regroup_indices.shape != (output.shape[0],):
+            raise ValueError("regroup_indices must have shape [C] for multiple local experts")
+        if not np.array_equal(np.sort(regroup_indices), np.arange(output.shape[0])):
+            raise ValueError("regroup_indices must be a full-capacity row permutation")
+        source_major = np.empty_like(output)
+        source_major[regroup_indices.astype(np.intp)] = output
+        output = source_major
 
     send_total = int(recv_counts.sum())
     send_flat = _to_torch(output[:send_total, :]).reshape(-1)

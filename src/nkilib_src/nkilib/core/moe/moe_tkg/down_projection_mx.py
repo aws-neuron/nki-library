@@ -27,9 +27,6 @@ These sub-kernels can be used by any algorithm that requires LNC-sharded down pr
 including all-expert, selective-load, or custom MoE implementations.
 """
 
-from typing import Optional
-
-import nki
 import nki.isa as nisa
 import nki.language as nl
 
@@ -52,18 +49,18 @@ from .projection_mx_constants import (
 def load_broadcast_down_weight_scale_bias(
     weight: nl.NkiTensor,
     scale: nl.NkiTensor,
-    bias: Optional[nl.NkiTensor],
+    bias: nl.NkiTensor | None,
     expert_idx: int,
     H: int,
     tile_I: int,
     n_I512_tiles: int,
     tile_offset: int,
     tile_T: int,
-    activation_compute_dtype=nl.bfloat16,
+    activation_compute_dtype: nl.DType = nl.bfloat16,
     use_PE_bias_broadcast: bool = True,
     sharding_strategy: MoELNCShardingStrategy = MoELNCShardingStrategy.SHARD_I,
     skip_scale_load: bool = False,
-) -> tuple[nl.NkiTensor, nl.NkiTensor, Optional[nl.NkiTensor]]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor | None]:
     """
     Load down projection weight, scale, and bias (optional) for one expert using static DMA.
 
@@ -107,7 +104,7 @@ def load_broadcast_down_weight_scale_bias(
     weight_sb = nl.ndarray(weight_sb_shape, dtype=base_weight.dtype, buffer=nl.sbuf)
     scale_dtype = nl.uint8 if skip_scale_load else scale.dtype
     scale_sb = nl.ndarray(weight_sb_shape, dtype=scale_dtype, buffer=nl.sbuf)
-    bias_sb: Optional[nl.NkiTensor] = None
+    bias_sb: nl.NkiTensor | None = None
 
     actual_prg_offset = tile_offset
     I_p_in_hbm = base_weight.shape[1]
@@ -237,20 +234,20 @@ def down_projection_mx(
     act_scale_sb: nl.NkiTensor,
     weight_sb: nl.NkiTensor,
     weight_scale_sb: nl.NkiTensor,
-    bias_sb: Optional[nl.NkiTensor],
+    bias_sb: nl.NkiTensor | None,
     expert_affinities_masked_sb: nl.NkiTensor,
     expert_idx: int,
     out_sb: nl.NkiTensor,
-    out_hbm: Optional[nl.NkiTensor] = None,
-    token_position_to_id_T: Optional[nl.NkiTensor] = None,
+    out_hbm: nl.NkiTensor | None = None,
+    token_position_to_id_T: nl.NkiTensor | None = None,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.POST_SCALE,
-    activation_compute_dtype=nl.bfloat16,
+    activation_compute_dtype: nl.DType = nl.bfloat16,
     is_first_expert: bool = False,
     is_last_expert: bool = False,
     sharding_strategy: MoELNCShardingStrategy = MoELNCShardingStrategy.SHARD_I,
     T_offset: int = 0,
-    down_dequant_scale: Optional[nl.NkiTensor] = None,
-    down_input_dequant_scale: Optional[nl.NkiTensor] = None,
+    down_dequant_scale: nl.NkiTensor | None = None,
+    down_input_dequant_scale: nl.NkiTensor | None = None,
     output_t_offset: int = 0,
     is_software_quant: bool = False,
     T_physical: int = None,
@@ -480,7 +477,7 @@ def down_projection_mx(
                     sharding_strategy == MoELNCShardingStrategy.SHARD_I
                     or sharding_strategy == MoELNCShardingStrategy.SHARD_T
                     or sharding_strategy == MoELNCShardingStrategy.SHARD_E,
-                    "Blockwise down_projection_mx must use shard_on_I, shard_on_T, or shard_on_E",
+                    f"Blockwise down_projection_mx must use shard_on_I, shard_on_T, or shard_on_E ({sharding_strategy=})",
                 )
 
                 if n_prgs == 1:
@@ -655,7 +652,7 @@ def _lnc_reduce_and_write(
     TILE_T: int,
     H_local: int,
     prg_id: int,
-    activation_compute_dtype: nki.dtype,
+    activation_compute_dtype: nl.DType,
     accumulate: bool,
 ):
     """LNC2 cross-NC reduction + HBM write with pre-sliced source tensors.
@@ -706,8 +703,8 @@ def _apply_down_dequant(
     expert_out_tile_sb: nl.NkiTensor,
     out_psum: nl.NkiTensor,
     down_dequant_scale: nl.NkiTensor,
-    down_input_dequant_scale: Optional[nl.NkiTensor],
-    bias_sb: Optional[nl.NkiTensor],
+    down_input_dequant_scale: nl.NkiTensor | None,
+    bias_sb: nl.NkiTensor | None,
     tile_T_actual: int,
     tile_T_offset: int,
     tile_H_offset: int,
@@ -797,10 +794,10 @@ def _down_proj_tile_compute(
     act_scale_sb: nl.NkiTensor,
     weight_sb: nl.NkiTensor,
     weight_scale_sb: nl.NkiTensor,
-    bias_sb: Optional[nl.NkiTensor],
+    bias_sb: nl.NkiTensor | None,
     expert_affinities_masked_fp32_sb: nl.NkiTensor,
-    down_dequant_scale: Optional[nl.NkiTensor],
-    down_input_dequant_scale: Optional[nl.NkiTensor],
+    down_dequant_scale: nl.NkiTensor | None,
+    down_input_dequant_scale: nl.NkiTensor | None,
     t_tile_idx: int,
     tile_T_offset: int,
     tile_T_actual: int,
@@ -812,10 +809,10 @@ def _down_proj_tile_compute(
     n_I512_tiles: int,
     pmax: int,
     need_down_dequant: bool,
-    activation_compute_dtype: nki.dtype,
+    activation_compute_dtype: nl.DType,
     is_software_quant: bool = False,
     perform_accumulation: bool = False,
-    accumulation_result_tile: Optional[nl.NkiTensor] = None,
+    accumulation_result_tile: nl.NkiTensor | None = None,
     overwrite_accum_result: bool = False,
 ) -> nl.NkiTensor:
     """Compute one (T-tile, H-tile) of the down projection for a single expert.

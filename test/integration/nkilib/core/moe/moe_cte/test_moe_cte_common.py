@@ -1020,8 +1020,9 @@ def _shard_on_block_mx_output_validator(
     lnc_degree,
     rtol=5e-2,
     atol=1e-5,
+    stacked=True,
 ):
-    """Validator for the MX shard-on-block output layout [lnc, T_out, H].
+    """Validator for the MX shard-on-block output layout [lnc, T_out, H] ([T_out, H] if not stacked).
 
     Calls bwmm_shard_on_block_mx_torch_ref directly (matching the standalone
     direct test) — its layout matches the kernel output, unlike the
@@ -1066,11 +1067,8 @@ def _shard_on_block_mx_output_validator(
     class ShardOnBlockMxOutputValidator(CustomValidator):
         @override
         def validate(self, inference_output: npt.NDArray[Any]) -> bool:
-            actual = (
-                np.frombuffer(inference_output, dtype=ml_dtypes.bfloat16)
-                .reshape(lnc_degree, -1, hidden)
-                .astype(np.float32)
-            )
+            actual = np.frombuffer(inference_output, dtype=ml_dtypes.bfloat16).astype(np.float32)
+            actual = actual.reshape(lnc_degree, -1, hidden) if stacked else actual.reshape(1, -1, hidden)
             golden = bwmm_shard_on_block_mx_torch_ref(**ref_kwargs)["output"]
             if hasattr(golden, "numpy"):
                 golden = golden.numpy()
@@ -1217,7 +1215,11 @@ def generate_moe_cte_unified_inputs(
     dma_skip = map_skip_mode(skip)
 
     # Build spec
-    if impl in (MoECTEImplementation.shard_on_block, MoECTEImplementation.shard_on_block_mx):
+    if impl in (
+        MoECTEImplementation.shard_on_block,
+        MoECTEImplementation.shard_on_block_mx,
+        MoECTEImplementation.shard_on_block_mx_v2,
+    ):
         _strategy = BlockShardStrategy.HI_LO if non_overlapping_shards else BlockShardStrategy.PING_PONG
         spec = MoECTESpec(
             implementation=impl,
@@ -1442,11 +1444,13 @@ def moe_cte_unified_output_tensors(
     is_block_parallel = impl in (
         MoECTEImplementation.shard_on_block,
         MoECTEImplementation.shard_on_block_mx,
+        MoECTEImplementation.shard_on_block_mx_v2,
     )
     is_dropping = impl == MoECTEImplementation.shard_on_i_dropping
     is_shard_block = impl == MoECTEImplementation.shard_on_block
     is_mx = impl in (
         MoECTEImplementation.shard_on_block_mx,
+        MoECTEImplementation.shard_on_block_mx_v2,
         MoECTEImplementation.shard_on_i_mx,
         MoECTEImplementation.shard_on_i_mx_hybrid,
     )

@@ -25,6 +25,7 @@ from ..quantization.fp8_quantize import row_quantization, static_quantization
 from ..subkernels.rmsnorm_tkg import rmsnorm_tkg as _rmsnorm_tkg
 from ..utils.allocator import SbufManager, sizeinbytes
 from ..utils.common_types import NormType, QKVOutputLayout, QuantizationType
+from ..utils.dma_names import dma_name, inst_name
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil
 from ..utils.stream_shuffle_broadcast import stream_shuffle_broadcast
@@ -343,7 +344,7 @@ def _load_hidden_and_apply_rms_norm(
         # The key is to view H as H1 * H0 with H1 being outer-dimension.
         hidden_for_transpose = hidden_hbm.reshape((BxS * H1, H0)).reshape((BxS * H1, 1, 1, H0))
         hidden_sb_flat = output_sb.reshape((H0, BxS * H1)).reshape((H0, 1, 1, BxS * H1))
-        nisa.dma_transpose(dst=hidden_sb_flat, src=hidden_for_transpose)
+        nisa.dma_transpose(dst=hidden_sb_flat, src=hidden_for_transpose, name=dma_name("hidden_dma_transpose_load"))
     else:  # cfg.fused_norm_type == NormType.RMS_NORM:
         # In case of RMSNorm we use hidden_dim_tp=True to indicate H1 needs to be viewed as the outer-dimension.
         output_sb = _rmsnorm_tkg(
@@ -410,7 +411,9 @@ def _quantize_mx_input(
     # Apply quantize_mx (_layout_adapter_sb returned sharded tensor)
     hidden_qtz_sb = nl.ndarray((H0, H1_packed_shard, T_padded), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf)
     hidden_scales_sb = nl.ndarray((H0, H1_packed_shard, T_padded), dtype=nl.uint8, buffer=nl.sbuf)
-    nisa.quantize_mx(dst=hidden_qtz_sb, src=hidden_swizzled_sb, dst_scale=hidden_scales_sb)
+    nisa.quantize_mx(
+        dst=hidden_qtz_sb, src=hidden_swizzled_sb, dst_scale=hidden_scales_sb, name=inst_name("quant_hidden_mx")
+    )
 
     return hidden_qtz_sb, hidden_scales_sb
 
@@ -444,10 +447,10 @@ def _quantize_static_mx_input(
     # Load input scale to SBUF and broadcast to all partitions via DVE
     input_scale = nl.ndarray((P_MAX, 1), dtype=nl.float32, buffer=nl.sbuf)
     if input_scale_hbm.shape[0] == 1:
-        nisa.dma_copy(dst=input_scale[0:1, 0:1], src=input_scale_hbm[0:1, 0:1])
+        nisa.dma_copy(dst=input_scale[0:1, 0:1], src=input_scale_hbm[0:1, 0:1], name=dma_name("mx_input_scale_load"))
         stream_shuffle_broadcast(input_scale, input_scale)
     else:
-        nisa.dma_copy(dst=input_scale, src=input_scale_hbm)
+        nisa.dma_copy(dst=input_scale, src=input_scale_hbm, name=dma_name("mx_input_scale_load"))
 
     # Software static quantization on the full hidden_sb (before layout adapter)
     # Flatten to 2D [H0, BxS * H1] for static_quantization
@@ -469,7 +472,7 @@ def _quantize_static_mx_input(
 
     # Dummy MX scales (127 = identity in UE8M0) — minimal free dim, reused at index 0
     hidden_scales_sb = nl.ndarray((H0, 1, T_padded), dtype=nl.uint8, buffer=nl.sbuf)
-    nisa.memset(dst=hidden_scales_sb, value=127)
+    nisa.memset(dst=hidden_scales_sb, value=127, name=inst_name("static_dummy_scales_memset"))
 
     return hidden_qtz_sb, hidden_scales_sb, input_scale
 
@@ -518,7 +521,7 @@ def _quantize_row_mx_input(
 
     # Dummy MX scales (127 = identity in UE8M0) — minimal free dim, reused at index 0
     hidden_scales_sb = nl.ndarray((H0, 1, T_padded), dtype=nl.uint8, buffer=nl.sbuf)
-    nisa.memset(dst=hidden_scales_sb, value=127)
+    nisa.memset(dst=hidden_scales_sb, value=127, name=inst_name("row_dummy_scales_memset"))
 
     return hidden_qtz_sb, hidden_scales_sb, input_dequant_scale
 
@@ -626,12 +629,22 @@ def _qkv_tkg_projection_mxfp(
     if cfg.is_static_quant:
         w_scale_sb = nl.ndarray((T_padded, 3), dtype=nl.float32, buffer=nl.sbuf)
         if weight_scales_hbm.shape[0] == 1:
-            nisa.dma_copy(dst=w_scale_sb[0:1, 0:3], src=weight_scales_hbm[0:1, 0:3])
+            nisa.dma_copy(
+                dst=w_scale_sb[0:1, 0:3], src=weight_scales_hbm[0:1, 0:3], name=dma_name("mx_static_weight_scale_load")
+            )
             stream_shuffle_broadcast(w_scale_sb, w_scale_sb)
         else:
-            nisa.dma_copy(dst=w_scale_sb, src=weight_scales_hbm[:BxS, 0:3])
+            nisa.dma_copy(
+                dst=w_scale_sb, src=weight_scales_hbm[:BxS, 0:3], name=dma_name("mx_static_weight_scale_load")
+            )
         # combined_dequant_scale[P, i] = w_scale[P, i] * input_scale[P, 0]
-        nisa.activation(dst=w_scale_sb, op=nl.copy, data=w_scale_sb, scale=input_scale[:T_padded, 0:1])
+        nisa.activation(
+            dst=w_scale_sb,
+            op=nl.copy,
+            data=w_scale_sb,
+            scale=input_scale[:T_padded, 0:1],
+            name=inst_name("static_combined_dequant_scale"),
+        )
         combined_dequant_scale = w_scale_sb  # [BxS, 3]
 
     # For ROW_MX: transpose input_dequant_scale from [H0, BxS] to [BxS, 1] for output layout.
@@ -644,11 +657,15 @@ def _qkv_tkg_projection_mxfp(
         """
         input_scale_2d = input_scale.reshape((H0, BxS))
         row_input_dequant_psum = nl.ndarray((BxS, 1), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_transpose(dst=row_input_dequant_psum, data=input_scale_2d[0:1, 0:BxS])
+        nisa.nc_transpose(
+            dst=row_input_dequant_psum, data=input_scale_2d[0:1, 0:BxS], name=inst_name("row_input_dequant_transpose")
+        )
         row_input_dequant_sb = nl.ndarray((T_padded, 1), dtype=nl.float32, buffer=nl.sbuf)
         if BxS != T_padded:
-            nisa.memset(dst=row_input_dequant_sb, value=0)
-        nisa.tensor_copy(dst=row_input_dequant_sb[:BxS, :], src=row_input_dequant_psum)
+            nisa.memset(dst=row_input_dequant_sb, value=0, name=inst_name("row_input_dequant_memset"))
+        nisa.tensor_copy(
+            dst=row_input_dequant_sb[:BxS, :], src=row_input_dequant_psum, name=inst_name("row_input_dequant_copy")
+        )
 
     # QKV Projection loop - process each I_BLOCK_SIZE=4096 block (independent columns accumulated separately)
     for i_block in TiledRange(I, I_BLOCK_SIZE):
@@ -693,7 +710,12 @@ def _qkv_tkg_projection_mxfp(
                 dtype=nl.uint8,
                 buffer=nl.sbuf,
             )
-            nisa.memset(dst=weight_scales_sb, value=127, engine=nisa.gpsimd_engine)
+            nisa.memset(
+                dst=weight_scales_sb,
+                value=127,
+                engine=nisa.gpsimd_engine,
+                name=inst_name(f"dummy_weight_scales_memset_i{i_block.index}"),
+            )
         else:
             weight_scales_sb = nl.ndarray(
                 (H0, NUM_W_BUFFERS, NUM_128_TILES_PER_WEIGHT_LOAD_BLOCK, i_block.size),
@@ -747,6 +769,7 @@ def _qkv_tkg_projection_mxfp(
             nisa.dma_copy(
                 dst=weights_qtz_sb.ap(pattern=weights_sb_load_pattern, offset=weights_sb_load_offset),
                 src=weights_qtz_hbm.ap(pattern=weights_hbm_load_pattern, offset=weights_hbm_load_offset),
+                name=dma_name(f"qkv_w_i{i_block.index}_h{h_weight_block.index}"),
             )
 
             """
@@ -793,6 +816,10 @@ def _qkv_tkg_projection_mxfp(
                                 offset=hbm_row_offset,
                                 dtype=nl.uint8,
                             ),
+                            name=dma_name(
+                                f"qkv_w_scale_i{i_block.index}_h{h_weight_block.index}"
+                                f"_t{h_tile_in_block.index}_q{quad_idx}"
+                            ),
                         )
 
             # Matmul for current weight load
@@ -828,6 +855,10 @@ def _qkv_tkg_projection_mxfp(
                         ],
                         stationary_scale=stat_scale,
                         moving_scale=mov_scale,
+                        name=inst_name(
+                            f"qkv_matmul_i{i_block.index}_h{h_weight_block.index}"
+                            f"_t{h_tile_in_block.index}_it{i_tile.index}"
+                        ),
                     )
 
         # Copy PSUM results to SBUF.
@@ -839,6 +870,7 @@ def _qkv_tkg_projection_mxfp(
                     op=nl.copy,
                     data=mm_result_psum[i_tile.index][:T_padded, 0 : i_tile.size],
                     scale=row_input_dequant_sb,
+                    name=inst_name(f"row_dequant_psum_copy_i{i_block.index}_it{i_tile.index}"),
                 )
             elif cfg.is_static_quant:
                 # STATIC_MX: fuse PSUM→SBUF copy with per-Q/K/V dequant scale multiply
@@ -864,11 +896,13 @@ def _qkv_tkg_projection_mxfp(
                             + i_tile.size,
                         ],
                         op=nl.add,
+                        name=inst_name(f"mx_psum_bias_add_i{i_block.index}_it{i_tile.index}"),
                     )
                 else:
                     nisa.tensor_copy(
                         dst=qkv_out_sb[:T_padded, i_tile.start_offset : i_tile.start_offset + i_tile.size],
                         src=mm_result_psum[i_tile.index][:T_padded, 0 : i_tile.size],
+                        name=inst_name(f"mx_psum_copy_i{i_block.index}_it{i_tile.index}"),
                     )
 
         # STATIC_MX: bias after dequant (dequant already fused into PSUM copy above)
@@ -878,6 +912,7 @@ def _qkv_tkg_projection_mxfp(
                 data1=qkv_out_sb[:T_padded, 0 : i_block.size],
                 data2=bias_sb[:T_padded, i_block.start_offset : i_block.start_offset + i_block.size],
                 op=nl.add,
+                name=inst_name(f"static_bias_add_i{i_block.index}"),
             )
 
         # ROW_MX: apply per-column weight dequant scale, then bias
@@ -887,6 +922,7 @@ def _qkv_tkg_projection_mxfp(
             nisa.dma_copy(
                 dst=row_w_scale_sb[0:1, 0 : i_block.size],
                 src=weight_scales_hbm[0:1, i_block.start_offset : i_block.start_offset + i_block.size],
+                name=dma_name(f"qkv_row_weight_scale_i{i_block.index}"),
             )
             stream_shuffle_broadcast(row_w_scale_sb, row_w_scale_sb)
             nisa.tensor_tensor(
@@ -894,6 +930,7 @@ def _qkv_tkg_projection_mxfp(
                 data1=qkv_out_sb[:T_padded, 0 : i_block.size],
                 data2=row_w_scale_sb[:T_padded, 0 : i_block.size],
                 op=nl.multiply,
+                name=inst_name(f"row_weight_dequant_mul_i{i_block.index}"),
             )
             if cfg.add_bias and cfg.shard_id == 0:
                 nisa.tensor_tensor(
@@ -901,6 +938,7 @@ def _qkv_tkg_projection_mxfp(
                     data1=qkv_out_sb[:T_padded, 0 : i_block.size],
                     data2=bias_sb[:T_padded, i_block.start_offset : i_block.start_offset + i_block.size],
                     op=nl.add,
+                    name=inst_name(f"row_bias_add_i{i_block.index}"),
                 )
 
         # Cross-core reduction via sendrecv when LNC > 1
@@ -914,13 +952,21 @@ def _qkv_tkg_projection_mxfp(
                 send_to_rank=other_core,
                 recv_from_rank=other_core,
                 pipe_id=0,
+                name=inst_name(f"qkv_sendrecv_i{i_block.index}"),
             )
-            nisa.tensor_tensor(dst=qkv_out_sb, data1=qkv_out_sb, data2=qkv_recv_sb, op=nl.add)
+            nisa.tensor_tensor(
+                dst=qkv_out_sb,
+                data1=qkv_out_sb,
+                data2=qkv_recv_sb,
+                op=nl.add,
+                name=inst_name(f"qkv_reduce_add_i{i_block.index}"),
+            )
 
         # Store to HBM (only physical BxS rows, discarding padding)
         nisa.dma_copy(
             dst=output_hbm[:BxS, i_block.start_offset : i_block.start_offset + i_block.size],
             src=qkv_out_sb[:BxS, 0 : i_block.size],
+            name=dma_name(f"qkv_out_store_i{i_block.index}"),
         )
 
     return output_hbm
@@ -958,6 +1004,7 @@ def _static_mx_dequantize_from_psum(
             op=nl.copy,
             data=src_psum[:pdim, q_start:q_end],
             scale=dequant_scale_sb[:pdim, 0:1],
+            name=inst_name(f"static_q_dequant_i{I_start}"),
         )
 
     # K heads dequant (vector engine — uses different engine than Q for variety,
@@ -970,6 +1017,7 @@ def _static_mx_dequantize_from_psum(
             data=src_psum[:pdim, k_start:k_end],
             op0=nl.multiply,
             operand0=dequant_scale_sb[:pdim, 1:2],
+            name=inst_name(f"static_k_dequant_i{I_start}"),
         )
 
     # V heads dequant (activation engine)
@@ -981,6 +1029,7 @@ def _static_mx_dequantize_from_psum(
             op=nl.copy,
             data=src_psum[:pdim, v_start:v_end],
             scale=dequant_scale_sb[:pdim, 2:3],
+            name=inst_name(f"static_v_dequant_i{I_start}"),
         )
 
 
@@ -1008,6 +1057,7 @@ def _load_and_broadcast_bias(
     nisa.dma_copy(
         dst=bias_sb[0:1, 0:I],
         src=bias_hbm[0:1, 0:I],
+        name=dma_name("qkv_bias_bcast_load"),
     )
 
     # Stream Shuffle works on 32 partitions only, apply it nl.tile_size.pmax // 32 = 4 times.
@@ -1021,5 +1071,6 @@ def _load_and_broadcast_bias(
             ],
             src=bias_sb[0:1, 0:I],
             shuffle_mask=[0] * MAX_STREAM_SHUFFLE_PARTITIONS,
+            name=inst_name(f"qkv_bias_bcast_shuffle_q{broadcast_idx}"),
         )
     return bias_sb

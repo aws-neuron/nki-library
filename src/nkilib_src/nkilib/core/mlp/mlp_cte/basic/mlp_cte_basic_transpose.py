@@ -14,8 +14,6 @@
 
 """MLP CTE basic transpose operations for non-MX quantization types."""
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -35,10 +33,10 @@ def transpose_source_tensor_tile(
     constants: MLPCTEConstants,
     indices: MlpBxsIndices,
     source_tile_sbuf_list: list[nl.NkiTensor],
-    scale_sbuf: Optional[nl.NkiTensor],
-    bias_sbuf: Optional[nl.NkiTensor],
+    scale_sbuf: nl.NkiTensor | None,
+    bias_sbuf: nl.NkiTensor | None,
     output_tile_sbuf_list: list[nl.NkiTensor],
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ):
     apply_scale = scale_sbuf != None
     apply_bias = bias_sbuf != None
@@ -56,15 +54,15 @@ def transpose_source_tensor_tile(
     tensor_bxs_size = constants.get_bxs_size(mlp_params)
 
     if apply_scale or apply_bias:
-        if apply_scale:
+        if apply_scale:  # pragma: no branch - apply_bias implies apply_scale (LayerNorm weights), false arc dead
             kernel_assert(
                 (scale_sbuf.shape[0] == nl.tile_size.pmax) and (H_SUBTILE_SIZE == nl.tile_size.pmax),
-                "Scale tile must equal the hidden dimension subtile size and they must equal PMAX",
+                f"Scale tile must equal the hidden dimension subtile size and they must equal PMAX ({scale_sbuf.shape[0]=}, {H_SUBTILE_SIZE=})",
             )
         if apply_bias:
             kernel_assert(
                 (bias_sbuf.shape[0] == nl.tile_size.pmax) and (H_SUBTILE_SIZE == nl.tile_size.pmax),
-                "Bias tile must equal the hidden dimension subtile size and they must equal PMAX",
+                f"Bias tile must equal the hidden dimension subtile size and they must equal PMAX ({bias_sbuf.shape[0]=}, {H_SUBTILE_SIZE=})",
             )
 
     res_psum_list = []
@@ -93,7 +91,7 @@ def transpose_source_tensor_tile(
 
         for hidden_tile_idx in range(hidden_dim_tile.tile_count):
             hidden_tile_rest = mlp_params.hidden_size - (hidden_tile_idx * hidden_dim_tile.tile_size)
-            if hidden_tile_rest > 0:
+            if hidden_tile_rest > 0:  # pragma: no branch - tile index < tile_count implies remainder>0, false arc dead
                 psum_bank = (bxs_subtile_idx * hidden_dim_tile.tile_count + hidden_tile_idx) % NUM_HW_PSUM_BANKS
 
                 _perform_hidden_transpose(
@@ -172,7 +170,7 @@ def transpose_intermediate_tensor_tile(
             for int_tile_idx in range(int_dim_tile.tile_count):
                 int_tile_rest = mlp_params.intermediate_size - (int_tile_idx * int_dim_tile.tile_size)
 
-                if int_tile_rest > 0:
+                if int_tile_rest > 0:  # pragma: no branch - tile index < tile_count implies remainder>0, false arc dead
                     psum_bank = (bxs_subtile_idx * int_dim_tile.tile_count + int_tile_idx) % NUM_HW_PSUM_BANKS
 
                     _perform_intermediate_transpose(
@@ -212,7 +210,7 @@ def _perform_hidden_transpose(
     psum_step_size: int,
     source_tile_sbuf: nl.NkiTensor,
     res_psum_tensor: nl.NkiTensor,
-    psum_tile_info,
+    psum_tile_info: TiledDimInfo,
 ):
     bxs_dim_tile = tile_info.bxs_dim_tile
     hidden_dim_tile = tile_info.xpose_hidden_dim_tile
@@ -256,8 +254,8 @@ def _apply_scale_bias_if_necessary(
     psum_step_size: int,
     res_psum_tensor: nl.NkiTensor,
     output_tile_sbuf: nl.NkiTensor,
-    scale_sbuf: Optional[nl.NkiTensor],
-    bias_sbuf: Optional[nl.NkiTensor],
+    scale_sbuf: nl.NkiTensor | None,
+    bias_sbuf: nl.NkiTensor | None,
 ):
     bxs_dim_tile = tile_info.bxs_dim_tile
     hidden_dim_tile = tile_info.xpose_hidden_dim_tile
@@ -326,7 +324,7 @@ def _perform_intermediate_transpose(
     psum_step_size: int,
     int_tile_sbuf: nl.NkiTensor,
     res_psum_tensor: nl.NkiTensor,
-    psum_tile_info,
+    psum_tile_info: TiledDimInfo,
 ):
     bxs_dim_tile = tile_info.bxs_dim_tile
     int_dim_tile = tile_info.xpose_intermediate_dim_tile

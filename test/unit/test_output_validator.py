@@ -14,7 +14,9 @@
 """Unit tests for output validator and terminal visualizer."""
 
 import os
+import re
 import tempfile
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -27,11 +29,14 @@ from ..utils.common_dataclasses import (
     CompilerArgs,
     CustomValidator,
     CustomValidatorWithOutputTensorData,
+    InferenceArgs,
     KernelArgs,
     LazyGoldenGenerator,
+    PerRankLazyGoldenGenerator,
     Platforms,
     ValidationArgs,
 )
+from ..utils.metrics_collector import MetricName, NoopMetricsCollector
 from ..utils.output_validator import OutputValidator
 from ..utils.rng import NKITestsRNG
 from ..utils.tensor_histogram import TensorHistogram
@@ -317,3 +322,129 @@ class TestOutputValidatorEqualNanInf:
         )
         with pytest.raises(AssertionError, match="Validation failed"):
             validator.validate()
+
+
+# Ranks of the collective run the rank-policy tests validate. Each rank writes the kernel's one output, ``out``, into
+# its own output directory.
+_COLLECTIVE_RANKS = 2
+# What a shared golden expects from every rank; a per-rank golden expects ``_OUT + rank`` from each rank.
+_OUT = np.arange(8, dtype=np.float32)
+# Added to a rank's output to put it far outside the default accuracy tolerance.
+_CORRUPTION = 100.0
+
+
+class _RecordingCollector(NoopMetricsCollector):
+    """Keeps every value recorded for a metric or timer, in order, so the values a validation emits can be read back."""
+
+    def __init__(self) -> None:
+        self.recorded: list[tuple[str, float]] = []
+
+    def record_metric(self, name: str, value: float, unit: str = "None") -> None:
+        self.recorded.append((name, value))
+
+    def record_timer(self, name: str, duration_seconds: float) -> None:
+        self.recorded.append((name, duration_seconds))
+
+    def values(self, name: str) -> list[float]:
+        """Every value recorded for ``name``, in the order recorded."""
+        return [value for recorded, value in self.recorded if recorded == name]
+
+
+def _shared_golden() -> ValidationArgs:
+    """Validation arguments whose one golden, ``_OUT``, applies to every rank."""
+    return ValidationArgs(
+        golden_output=LazyGoldenGenerator(
+            output_ndarray={"out": np.zeros_like(_OUT)},
+            lazy_golden_generator=lambda: {"out": _OUT},
+        )
+    )
+
+
+def _per_rank_golden() -> ValidationArgs:
+    """Validation arguments whose golden for rank ``r`` is ``_OUT + r``."""
+    return ValidationArgs(
+        golden_output=PerRankLazyGoldenGenerator(generator=lambda *, rank_id: {"out": _OUT + rank_id})
+    )
+
+
+def _write_rank_outputs(directory: Path, outputs: dict[int, npt.NDArray[Any]]) -> list[str]:
+    """Write each rank's ``out`` into ``output_worker_<rank>/`` under ``directory``, the layout of a collective run's
+    downloaded outputs, and return the written paths."""
+    paths = []
+    for rank, values in outputs.items():
+        path = directory / f"output_worker_{rank}" / "out"
+        path.parent.mkdir()
+        values.astype(np.float32).tofile(path)
+        paths.append(str(path))
+    return paths
+
+
+def _collective_kernel_args(collector: _RecordingCollector, validation_args: ValidationArgs | None) -> KernelArgs:
+    """Arguments of a ``_COLLECTIVE_RANKS``-rank kernel run, validated with ``validation_args``."""
+    return KernelArgs(
+        kernel_func=lambda: None,
+        compiler_input=CompilerArgs(platform_target=Platforms.TRN2),
+        collector=collector,
+        validation_args=validation_args,
+        inference_args=InferenceArgs(collective_ranks=_COLLECTIVE_RANKS),
+    )
+
+
+# Validation information that leaves nothing to validate against: no validation arguments at all, or a golden output
+# without a generator.
+_MISSING_VALIDATION_INFORMATION = pytest.mark.parametrize(
+    "validation_args",
+    [
+        pytest.param(None, id="no_validation_args"),
+        pytest.param(
+            ValidationArgs(golden_output=LazyGoldenGenerator(output_ndarray={"out": np.zeros_like(_OUT)})),
+            id="golden_without_generator",
+        ),
+    ],
+)
+
+
+class TestRankSelection:
+    """Which ranks of a collective run the validator compares, and how it treats missing validation information."""
+
+    def test_a_shared_golden_is_compared_on_rank_zero_only(self, tmp_path):
+        """A shared golden is compared on rank 0 alone, so a corrupted rank 1 still passes."""
+        output_files = _write_rank_outputs(tmp_path, {0: _OUT, 1: _OUT + _CORRUPTION})
+        collector = _RecordingCollector()
+
+        OutputValidator(_collective_kernel_args(collector, _shared_golden()), output_files).validate()
+
+        # One accuracy sample: rank 0's comparison.
+        assert len(collector.values(MetricName.ACCURACY_HW)) == 1
+
+    def test_per_rank_golden_passes_when_each_rank_matches_its_own_golden(self, tmp_path):
+        """Rank 1's output matches only rank 1's golden, so passing proves each rank is compared with its own."""
+        output_files = _write_rank_outputs(tmp_path, {0: _OUT, 1: _OUT + 1})
+        collector = _RecordingCollector()
+
+        OutputValidator(_collective_kernel_args(collector, _per_rank_golden()), output_files).validate()
+
+        assert len(collector.values(MetricName.ACCURACY_HW)) == _COLLECTIVE_RANKS
+
+    def test_per_rank_golden_fails_a_rank_that_differs_from_its_own_golden(self, tmp_path):
+        output_files = _write_rank_outputs(tmp_path, {0: _OUT, 1: _OUT + 1 + _CORRUPTION})
+        validator = OutputValidator(_collective_kernel_args(_RecordingCollector(), _per_rank_golden()), output_files)
+
+        with pytest.raises(AssertionError, match=re.escape("Validation failed for ['rank1:out']")):
+            validator.validate()
+
+    def test_per_rank_golden_fails_a_rank_without_outputs(self, tmp_path):
+        output_files = _write_rank_outputs(tmp_path, {0: _OUT})
+        validator = OutputValidator(_collective_kernel_args(_RecordingCollector(), _per_rank_golden()), output_files)
+
+        with pytest.raises(AssertionError, match="No output files found for rank 1"):
+            validator.validate()
+
+    @_MISSING_VALIDATION_INFORMATION
+    def test_validation_is_skipped_without_validation_information(self, tmp_path, validation_args):
+        output_files = _write_rank_outputs(tmp_path, {0: _OUT, 1: _OUT})
+        collector = _RecordingCollector()
+
+        OutputValidator(_collective_kernel_args(collector, validation_args), output_files).validate()
+
+        assert collector.values(MetricName.IS_VALIDATION_SKIPPED) == [1]

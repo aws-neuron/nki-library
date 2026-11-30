@@ -14,9 +14,7 @@
 
 """Parameter dataclasses, supported-dtype definitions, and argument validation for the token-generation MoE MLP kernel."""
 
-import math
 from dataclasses import dataclass
-from typing import Optional
 
 import nki.language as nl
 import numpy as np
@@ -32,7 +30,7 @@ from ...utils.common_types import (
     QuantizationType,
 )
 from ...utils.kernel_assert import kernel_assert
-from ...utils.kernel_helpers import is_rms_normalization, normalization_uses_weights, resolve_dtype_to_nki
+from ...utils.kernel_helpers import div_ceil, is_rms_normalization, normalization_uses_weights, resolve_dtype_to_nki
 
 SUPPORTED_DTYPES = [
     nl.bfloat16,
@@ -55,7 +53,7 @@ SUPPORTED_QUANT_TYPES = [
 ]
 
 
-def get_T_from_hidden_input(hidden_input: nl.NkiTensor, hidden_input_scale: Optional[nl.NkiTensor] = None) -> int:
+def get_T_from_hidden_input(hidden_input: nl.NkiTensor, hidden_input_scale: nl.NkiTensor | None = None) -> int:
     """
     Extract T (number of tokens) from hidden_input tensor based on its layout.
 
@@ -87,7 +85,7 @@ TKG_BS_SEQLEN_THRESHOLD = 96
 BS_TILE_SIZE = 128
 
 # MX quantization constants
-_PMAX = 128  # Partition dimension size (nl.tile_size.pmax resolves to -1 on host, so hardcode)
+_P_MAX = 128  # Partition dimension size (nl.tile_size.pmax resolves to -1 on host, so hardcode)
 _Q_WIDTH = 4  # Quantization width (elements per quantization group on free dimension)
 _Q_HEIGHT = 8  # Quantization height (elements per quantization group on partition dimension)
 
@@ -101,24 +99,24 @@ _Q_HEIGHT = 8  # Quantization height (elements per quantization group on partiti
 @dataclass
 class MLPQuantizationParameters(nl.NKIObject):
     quantization_type: QuantizationType
-    gate_w_scale: Optional[nl.NkiTensor]
-    up_w_scale: Optional[nl.NkiTensor]
-    down_w_scale: Optional[nl.NkiTensor]
-    gate_up_in_scale: Optional[nl.NkiTensor]
-    down_in_scale: Optional[nl.NkiTensor]
+    gate_w_scale: nl.NkiTensor | None
+    up_w_scale: nl.NkiTensor | None
+    down_w_scale: nl.NkiTensor | None
+    gate_up_in_scale: nl.NkiTensor | None
+    down_in_scale: nl.NkiTensor | None
     clipping_bound: float
-    mx_dummy_scale_hbm: Optional[nl.NkiTensor]
+    mx_dummy_scale_hbm: nl.NkiTensor | None
 
     def __init__(
         self,
         quantization_type: QuantizationType,
-        gate_w_scale: Optional[nl.NkiTensor],
-        up_w_scale: Optional[nl.NkiTensor],
-        down_w_scale: Optional[nl.NkiTensor],
-        gate_up_in_scale: Optional[nl.NkiTensor],
-        down_in_scale: Optional[nl.NkiTensor],
+        gate_w_scale: nl.NkiTensor | None,
+        up_w_scale: nl.NkiTensor | None,
+        down_w_scale: nl.NkiTensor | None,
+        gate_up_in_scale: nl.NkiTensor | None,
+        down_in_scale: nl.NkiTensor | None,
         clipping_bound: float,
-        mx_dummy_scale_hbm: Optional[nl.NkiTensor] = None,
+        mx_dummy_scale_hbm: nl.NkiTensor | None = None,
     ):
         self.quantization_type = quantization_type
         self.gate_w_scale = gate_w_scale
@@ -191,7 +189,7 @@ class MLPQuantizationParameters(nl.NKIObject):
                 f"Unsupported down_w_scale dtype: got {self.down_w_scale.dtype}, expected nl.uint8.",
             )
 
-    def _validate_shapes(self, params):
+    def _validate_shapes(self, params: "MLPParameters"):
         # Extract H and I from weight tensor shapes.
         # shape[-1] works for both regular [H, I] and MX-packed [_pmax, n_H512_tile, I] layouts.
         H = params.down_proj_weights_tensor.shape[-1]
@@ -232,24 +230,24 @@ class MLPQuantizationParameters(nl.NKIObject):
             )
         elif self.quantization_type == QuantizationType.ROW_MX:
             # ROW_MX: weights use per-row scaling.
-            # Logical scale: gate/up [1, I] broadcast to [_PMAX, I], down [1, H] broadcast to [_PMAX, H].
+            # Logical scale: gate/up [1, I] broadcast to [_P_MAX, I], down [1, H] broadcast to [_P_MAX, H].
             # Physical (pre-shuffled to match MX output layout):
-            #   gate/up: [_PMAX, n_I512 * _Q_WIDTH] where n_I512 = ceil(I / (_PMAX * _Q_WIDTH))
-            #   down:    [_PMAX, H // _PMAX]
-            n_I512 = math.ceil(I / (_PMAX * _Q_WIDTH))
+            #   gate/up: [_P_MAX, n_I512 * _Q_WIDTH] where n_I512 = ceil(I / (_P_MAX * _Q_WIDTH))
+            #   down:    [_P_MAX, H // _P_MAX]
+            n_I512 = div_ceil(I, _P_MAX * _Q_WIDTH)
             expected_gate_up_cols = n_I512 * _Q_WIDTH
-            expected_down_cols = H // _PMAX
+            expected_down_cols = H // _P_MAX
             kernel_assert(
-                self.gate_w_scale == None or self.gate_w_scale.shape == (_PMAX, expected_gate_up_cols),
-                f"Unsupported gate_w_scale shape: got {self.gate_w_scale.shape}, expected ({_PMAX}, {expected_gate_up_cols}).",
+                self.gate_w_scale == None or self.gate_w_scale.shape == (_P_MAX, expected_gate_up_cols),
+                f"Unsupported gate_w_scale shape: got {self.gate_w_scale.shape}, expected ({_P_MAX}, {expected_gate_up_cols}).",
             )
             kernel_assert(
-                self.up_w_scale == None or self.up_w_scale.shape == (_PMAX, expected_gate_up_cols),
-                f"Unsupported up_w_scale shape: got {self.up_w_scale.shape}, expected ({_PMAX}, {expected_gate_up_cols}).",
+                self.up_w_scale == None or self.up_w_scale.shape == (_P_MAX, expected_gate_up_cols),
+                f"Unsupported up_w_scale shape: got {self.up_w_scale.shape}, expected ({_P_MAX}, {expected_gate_up_cols}).",
             )
             kernel_assert(
-                self.down_w_scale == None or self.down_w_scale.shape == (_PMAX, expected_down_cols),
-                f"Unsupported down_w_scale shape: got {self.down_w_scale.shape}, expected ({_PMAX}, {expected_down_cols}).",
+                self.down_w_scale == None or self.down_w_scale.shape == (_P_MAX, expected_down_cols),
+                f"Unsupported down_w_scale shape: got {self.down_w_scale.shape}, expected ({_P_MAX}, {expected_down_cols}).",
             )
 
     def is_quant(self):
@@ -299,10 +297,10 @@ class MLPQuantizationParameters(nl.NKIObject):
 
 @dataclass
 class MLPFusedAddParameters(nl.NKIObject):
-    fused_add_tensor: Optional[nl.NkiTensor]
+    fused_add_tensor: nl.NkiTensor | None
     store_fused_add_result: bool
 
-    def __init__(self, fused_add_tensor: Optional[nl.NkiTensor], store_fused_add_result: bool):
+    def __init__(self, fused_add_tensor: nl.NkiTensor | None, store_fused_add_result: bool):
         self.fused_add_tensor = fused_add_tensor if fused_add_tensor != None else None
         self.store_fused_add_result = store_fused_add_result
 
@@ -330,14 +328,14 @@ class MLPFusedAddParameters(nl.NKIObject):
 @dataclass
 class MLPNormalizationParameters(nl.NKIObject):
     normalization_type: NormType
-    normalization_weights_tensor: Optional[nl.NkiTensor]
-    normalization_bias_tensor: Optional[nl.NkiTensor]
+    normalization_weights_tensor: nl.NkiTensor | None
+    normalization_bias_tensor: nl.NkiTensor | None
 
     def __init__(
         self,
         normalization_type: NormType,
-        normalization_weights_tensor: Optional[nl.NkiTensor],
-        normalization_bias_tensor: Optional[nl.NkiTensor],
+        normalization_weights_tensor: nl.NkiTensor | None,
+        normalization_bias_tensor: nl.NkiTensor | None,
     ):
         # If NO_NORM, set all fields to None
         if normalization_type == NormType.NO_NORM:
@@ -368,11 +366,11 @@ class MLPNormalizationParameters(nl.NKIObject):
 class MLPExpertParameters(nl.NKIObject):
     expert_affinities: nl.NkiTensor
     expert_index: nl.NkiTensor
-    expert_affinities_eager: Optional[nl.NkiTensor]
+    expert_affinities_eager: nl.NkiTensor | None
     expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.NO_SCALE
     is_all_expert_dynamic: bool = False
     all_to_all_v_strategy: MoEAllToAllVStrategy = MoEAllToAllVStrategy.DISABLED
-    block_size: Optional[int] = None
+    block_size: int | None = None
 
 
 #
@@ -384,15 +382,15 @@ class MLPExpertParameters(nl.NKIObject):
 
 @dataclass
 class MLPBiasParameters(nl.NKIObject):
-    gate_proj_bias_tensor: Optional[nl.NkiTensor]
-    up_proj_bias_tensor: Optional[nl.NkiTensor]
-    down_proj_bias_tensor: Optional[nl.NkiTensor]
+    gate_proj_bias_tensor: nl.NkiTensor | None
+    up_proj_bias_tensor: nl.NkiTensor | None
+    down_proj_bias_tensor: nl.NkiTensor | None
 
     def __init__(
         self,
-        gate_proj_bias_tensor: Optional[nl.NkiTensor],
-        up_proj_bias_tensor: Optional[nl.NkiTensor],
-        down_proj_bias_tensor: Optional[nl.NkiTensor],
+        gate_proj_bias_tensor: nl.NkiTensor | None,
+        up_proj_bias_tensor: nl.NkiTensor | None,
+        down_proj_bias_tensor: nl.NkiTensor | None,
     ):
         self.gate_proj_bias_tensor = gate_proj_bias_tensor
         self.up_proj_bias_tensor = up_proj_bias_tensor
@@ -442,30 +440,30 @@ class MLPParameters(nl.NKIObject):
     up_proj_weights_tensor: nl.NkiTensor
     down_proj_weights_tensor: nl.NkiTensor
     activation_fn: ActFnType
-    output_dtype: Optional[np.dtype]
-    fused_add_params: Optional[MLPFusedAddParameters]
-    norm_params: Optional[MLPNormalizationParameters]
-    bias_params: Optional[MLPBiasParameters]
-    quant_params: Optional[MLPQuantizationParameters]
-    expert_params: Optional[MLPExpertParameters]
+    output_dtype: nl.DType | np.dtype | None
+    fused_add_params: MLPFusedAddParameters | None
+    norm_params: MLPNormalizationParameters | None
+    bias_params: MLPBiasParameters | None
+    quant_params: MLPQuantizationParameters | None
+    expert_params: MLPExpertParameters | None
     eps: float
     batch_size: int
     sequence_len: int
     hidden_size: int
     intermediate_size: int
     input_in_sbuf: bool
-    hidden_input_scale: Optional[nl.NkiTensor]
-    input_dequant_scale: Optional[nl.NkiTensor]
+    hidden_input_scale: nl.NkiTensor | None
+    input_dequant_scale: nl.NkiTensor | None
     store_output_in_sbuf: bool
     skip_gate_proj: bool
     use_tkg_gate_up_proj_column_tiling: bool
     use_tkg_down_proj_column_tiling: bool
     use_tkg_down_proj_optimized_layout: bool
     shard_on_h_disabled: bool
-    gate_clamp_lower_limit: Optional[float]
-    gate_clamp_upper_limit: Optional[float]
-    up_clamp_lower_limit: Optional[float]
-    up_clamp_upper_limit: Optional[float]
+    gate_clamp_lower_limit: float | None
+    gate_clamp_upper_limit: float | None
+    up_clamp_lower_limit: float | None
+    up_clamp_upper_limit: float | None
     transposed_in: bool
     transposed_out: bool
     # Explicit FP8 E4M3 dtype selection for TKG STATIC/ROW weight tiles.
@@ -480,23 +478,23 @@ class MLPParameters(nl.NKIObject):
         gate_proj_weights_tensor: nl.NkiTensor,
         up_proj_weights_tensor: nl.NkiTensor,
         down_proj_weights_tensor: nl.NkiTensor,
-        normalization_weights_tensor: Optional[nl.NkiTensor] = None,
-        gate_proj_bias_tensor: Optional[nl.NkiTensor] = None,
-        up_proj_bias_tensor: Optional[nl.NkiTensor] = None,
-        down_proj_bias_tensor: Optional[nl.NkiTensor] = None,
-        normalization_bias_tensor: Optional[nl.NkiTensor] = None,
-        fused_add_tensor: Optional[nl.NkiTensor] = None,
+        normalization_weights_tensor: nl.NkiTensor | None = None,
+        gate_proj_bias_tensor: nl.NkiTensor | None = None,
+        up_proj_bias_tensor: nl.NkiTensor | None = None,
+        down_proj_bias_tensor: nl.NkiTensor | None = None,
+        normalization_bias_tensor: nl.NkiTensor | None = None,
+        fused_add_tensor: nl.NkiTensor | None = None,
         store_fused_add_result: bool = False,
         activation_fn: ActFnType = ActFnType.SiLU,
         normalization_type: NormType = NormType.NO_NORM,
         quantization_type: QuantizationType = QuantizationType.NONE,
-        gate_w_scale: Optional[nl.NkiTensor] = None,
-        up_w_scale: Optional[nl.NkiTensor] = None,
-        down_w_scale: Optional[nl.NkiTensor] = None,
-        gate_up_in_scale: Optional[nl.NkiTensor] = None,
-        down_in_scale: Optional[nl.NkiTensor] = None,
+        gate_w_scale: nl.NkiTensor | None = None,
+        up_w_scale: nl.NkiTensor | None = None,
+        down_w_scale: nl.NkiTensor | None = None,
+        gate_up_in_scale: nl.NkiTensor | None = None,
+        down_in_scale: nl.NkiTensor | None = None,
         quant_clipping_bound: float = 0.0,
-        output_dtype: Optional[np.dtype] = None,
+        output_dtype: nl.DType | np.dtype | None = None,
         store_output_in_sbuf: bool = False,
         eps: float = 1e-6,
         skip_gate_proj: bool = False,
@@ -504,15 +502,15 @@ class MLPParameters(nl.NKIObject):
         use_tkg_down_proj_column_tiling: bool = False,
         use_tkg_down_proj_optimized_layout: bool = False,
         shard_on_h_disabled: bool = False,
-        gate_clamp_lower_limit: Optional[float] = None,
-        gate_clamp_upper_limit: Optional[float] = None,
-        up_clamp_lower_limit: Optional[float] = None,
-        up_clamp_upper_limit: Optional[float] = None,
-        expert_params: Optional[MLPExpertParameters] = None,
-        hidden_input_scale: Optional[nl.NkiTensor] = None,
-        input_dequant_scale: Optional[nl.NkiTensor] = None,
+        gate_clamp_lower_limit: float | None = None,
+        gate_clamp_upper_limit: float | None = None,
+        up_clamp_lower_limit: float | None = None,
+        up_clamp_upper_limit: float | None = None,
+        expert_params: MLPExpertParameters | None = None,
+        hidden_input_scale: nl.NkiTensor | None = None,
+        input_dequant_scale: nl.NkiTensor | None = None,
         force_cte_mode: bool = False,
-        mx_dummy_scale_hbm: Optional[nl.NkiTensor] = None,
+        mx_dummy_scale_hbm: nl.NkiTensor | None = None,
         mode: ComputationMode = ComputationMode.AUTO,
         transposed_in: bool = False,
         transposed_out: bool = False,
@@ -527,14 +525,15 @@ class MLPParameters(nl.NKIObject):
         if transposed_in:
             # Transposed input shape: [H0, n_prgs, H1_shard, BxS] in HBM
             kernel_assert(
-                len(hidden_tensor.shape) == 4, "Transposed input must have 4D shape [H0, n_prgs, H1_shard, BxS]"
+                len(hidden_tensor.shape) == 4,
+                f"Transposed input must have 4D shape [H0, n_prgs, H1_shard, BxS] ({len(hidden_tensor.shape)=})",
             )
             self.batch_size = 1
             self.sequence_len = hidden_tensor.shape[3]
             self.hidden_size = down_proj_weights_tensor.shape[-1]
         elif self.input_in_sbuf:
             # SBUF input shape: [H0, T, H1] or [H0, H/512, T] for MXFP all-expert quantized input
-            kernel_assert(len(hidden_tensor.shape) == 3, "SBUF input must have 3D shape")
+            kernel_assert(len(hidden_tensor.shape) == 3, f"SBUF input must have 3D shape ({len(hidden_tensor.shape)=})")
             # Might be sharded so get hidden_size from weights tensor
             if hidden_input_scale != None:
                 # MXFP all-expert quantized input shape: [H0, H/512, T]
@@ -751,7 +750,7 @@ def _validate_mlp_arguments_shapes(params: MLPParameters):
     H = params.hidden_size
     I = params.intermediate_size
     _q_width = _Q_WIDTH
-    n_I512_tile = math.ceil(I / (128 * _q_width))
+    n_I512_tile = div_ceil(I, 128 * _q_width)
     i_p = I // 4 if I <= 512 else 128
 
     # Determine if we are in token-generation (TKG) mode
@@ -809,7 +808,7 @@ def _validate_mlp_arguments_shapes(params: MLPParameters):
     params.quant_params._validate_shapes(params)
 
 
-def _validate_mlp_arguments_dtype(params):
+def _validate_mlp_arguments_dtype(params: MLPParameters):
     kernel_assert(
         resolve_dtype_to_nki(params.hidden_tensor.dtype) in SUPPORTED_DTYPES,
         f"Unsupported hidden_tensor dtype: got {params.hidden_tensor.dtype}, expected one of {SUPPORTED_DTYPES}.",

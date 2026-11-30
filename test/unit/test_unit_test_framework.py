@@ -15,6 +15,7 @@
 """Unit tests for UnitTestFramework utilities."""
 
 import inspect
+import logging
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -24,9 +25,11 @@ from neuron_dtypes import bfloat16 as np_bfloat16
 from neuron_dtypes import float8_e4m3fn as np_float8_e4m3fn
 from neuron_dtypes import static_cast as np_static_cast
 
+from test.unit.fetched_weights_fakes import make_bound_test_manager, make_record, stand_in
 from test.utils.common_dataclasses import (
     CustomValidator,
     CustomValidatorWithOutputTensorData,
+    LazyGoldenGenerator,
     ValidationArgs,
 )
 from test.utils.unit_test_collective_framework import (
@@ -39,6 +42,7 @@ from test.utils.unit_test_framework import (
     filter_ref_input,
     torch_ref_wrapper,
     validate_input_keys,
+    validate_input_memory_layout,
     validate_torch_ref_signature,
 )
 
@@ -751,6 +755,154 @@ class TestUnitTestFramework:
             framework.run_test(test_config=None, compiler_args=MagicMock())
 
 
+class TestFetchedWeightValidation:
+    """A test whose weights come from a fetched-weight store compares no outputs.
+
+    The arrays its input generator returns for those weights only stand in for them, so a golden computed from the
+    arrays would not match what the kernel computes with the stored weights.
+    """
+
+    @staticmethod
+    def _run(manager, ran=None, **run_kwargs):
+        """Run a test of a kernel with one stored weight ``w`` on ``manager`` and return the ``KernelArgs`` it executes.
+
+        The reference function appends ``"torch_ref"`` to the list ``ran`` whenever it runs.
+        """
+
+        def kernel(a, w):
+            pass
+
+        def torch_ref(a, w):
+            if ran is not None:
+                ran.append("torch_ref")
+            return {"out": a * 2}
+
+        framework = UnitTestFramework(
+            test_manager=manager,
+            kernel_entry=kernel,
+            torch_ref=torch_ref,
+            kernel_input_generator=lambda _: {"a": np.array([1.0, 2.0]), "w": np.zeros((2, 3))},
+            output_tensor_descriptor=lambda _: {"out": np.zeros((2, 4), dtype=np.float16)},
+        )
+        framework.run_test(test_config=None, compiler_args=MagicMock(), **run_kwargs)
+
+        manager.execute.assert_called_once()
+        return manager.execute.call_args[0][0]
+
+    @pytest.mark.parametrize("with_comparator", [False, True], ids=["reference", "custom_comparator"])
+    def test_a_bound_store_gives_execute_the_output_shapes_and_no_golden(self, with_comparator):
+        ran: list[str] = []
+
+        def comparator(golden, outputs):
+            ran.append("comparator")
+            return {}
+
+        run_kwargs = {"custom_comparator": comparator} if with_comparator else {}
+        kernel_args = self._run(make_bound_test_manager(), ran, **run_kwargs)
+
+        golden_output = kernel_args.validation_args.golden_output
+        assert isinstance(golden_output, LazyGoldenGenerator)
+        assert golden_output.lazy_golden_generator is None
+        assert golden_output.golden is None
+        assert list(golden_output.output_ndarray) == ["out"]
+        np.testing.assert_array_equal(golden_output.output_ndarray["out"], np.zeros((2, 4), dtype=np.float16))
+        assert golden_output.output_ndarray["out"].dtype == np.float16
+        assert ran == []
+
+    def test_a_bound_store_does_not_use_the_golden_of_custom_validation_args(self):
+        custom = ValidationArgs(
+            golden_output=LazyGoldenGenerator(
+                output_ndarray={"out": np.zeros((2, 4), dtype=np.float16)},
+                lazy_golden_generator=lambda: {"out": np.ones((2, 4), dtype=np.float16)},
+            )
+        )
+
+        kernel_args = self._run(make_bound_test_manager(), custom_validation_args=custom)
+
+        assert kernel_args.validation_args is not custom
+        assert kernel_args.validation_args.golden_output.golden is None
+
+    @pytest.mark.parametrize("form", ["golden_generator", "validators"])
+    def test_a_bound_store_compiles_the_outputs_that_custom_validation_args_declares(self, form):
+        # The outputs differ from the descriptor's in name, shape and dtype, as they do when a test compares against a
+        # golden of its own.
+        declared = {"y": np.zeros((5, 6), dtype=np.float32), "z": np.zeros(7, dtype=np.float16)}
+        if form == "golden_generator":
+
+            def golden():
+                raise AssertionError("a test bound to a store computes no golden")
+
+            golden_output = LazyGoldenGenerator(output_ndarray=declared, lazy_golden_generator=golden)
+        else:
+            validator = type("V", (CustomValidator,), {"validate": lambda self, x: True})
+            golden_output = {
+                name: CustomValidatorWithOutputTensorData(validator=validator, output_ndarray=array)
+                for name, array in declared.items()
+            }
+
+        kernel_args = self._run(
+            make_bound_test_manager(), custom_validation_args=ValidationArgs(golden_output=golden_output)
+        )
+
+        compiled = kernel_args.validation_args.golden_output
+        assert isinstance(compiled, LazyGoldenGenerator)
+        assert {name: (array.shape, array.dtype) for name, array in compiled.output_ndarray.items()} == {
+            "y": ((5, 6), np.dtype(np.float32)),
+            "z": ((7,), np.dtype(np.float16)),
+        }
+
+    def test_a_bound_store_warns_that_validation_is_skipped(self, caplog):
+        record = make_record()
+
+        with caplog.at_level(logging.INFO):
+            self._run(make_bound_test_manager(record))
+
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(record.label in line and "skip" in line.lower() for line in warnings), caplog.messages
+        assert not any("custom_" in line for line in warnings), "nothing was dropped"
+
+    @pytest.mark.parametrize(
+        "dropped, kept",
+        [("custom_validation_args", "custom_comparator"), ("custom_comparator", "custom_validation_args")],
+    )
+    def test_a_bound_store_warns_which_custom_validation_it_drops(self, caplog, dropped, kept):
+        given = {
+            "custom_validation_args": ValidationArgs(
+                golden_output=LazyGoldenGenerator(output_ndarray={}, lazy_golden_generator=None)
+            ),
+            "custom_comparator": lambda golden, outputs: {},
+        }
+
+        with caplog.at_level(logging.INFO):
+            self._run(make_bound_test_manager(), **{dropped: given[dropped]})
+
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(dropped in line for line in warnings), caplog.messages
+        assert not any(kept in line for line in warnings), caplog.messages
+
+    def test_trace_only_is_unchanged_by_a_bound_store(self):
+        def kernel(a, w, out):
+            pass
+
+        manager = make_bound_test_manager()
+        framework = UnitTestFramework(
+            test_manager=manager,
+            kernel_entry=kernel,
+            kernel_input_generator=lambda _: {
+                "a": np.zeros(2),
+                "w": np.zeros((2, 3)),
+                "out.must_alias_input": np.zeros((2, 4)),
+            },
+            trace_only=True,
+        )
+
+        framework.run_test(test_config=None, compiler_args=MagicMock())
+
+        golden_output = manager.execute.call_args[0][0].validation_args.golden_output
+        assert golden_output.lazy_golden_generator is None
+        assert list(golden_output.output_ndarray) == ["out"]
+
+
 class TestTorchRefWrapperPreserveLowerPrecision:
     """Tests for torch_ref_wrapper with preserve_lower_precision=True."""
 
@@ -1118,6 +1270,84 @@ class TestValidateInputKeys:
 
         with pytest.raises(ValueError, match="unknown.must_alias_input.*don't match"):
             validate_input_keys({"a": 1, "unknown.must_alias_input": 2}, kernel)
+
+
+class TestValidateInputMemoryLayout:
+    """Tests for validate_input_memory_layout shared helper."""
+
+    def test_c_ordered_and_non_array_inputs_pass(self):
+        validate_input_memory_layout({"a": np.zeros((4, 8)), "flag": True, "n": 3, "none": None})
+
+    def test_strided_view_passes(self):
+        # Neither C- nor F-contiguous; np.save writes these in C order.
+        strided = np.zeros((2, 3, 4)).transpose(0, 2, 1)
+        assert not strided.flags.c_contiguous and not strided.flags.f_contiguous
+        validate_input_memory_layout({"a": strided})
+
+    def test_single_element_and_1d_arrays_pass(self):
+        # Both flags are set for these, so they are not Fortran-only.
+        validate_input_memory_layout({"a": np.zeros((1, 1)), "b": np.zeros(5)})
+
+    @pytest.mark.parametrize("shape", [(1, 512), (512, 1), (512,), (2, 3)])
+    def test_zero_stride_stand_ins_pass_whatever_their_shape(self, shape):
+        # A stand-in for a stored weight has no memory behind it: all its strides are zero, so it is neither C- nor
+        # F-contiguous, whatever its shape, and the check lets it pass.
+        validate_input_memory_layout({"w": stand_in(np_bfloat16, shape)})
+
+    @pytest.mark.parametrize(
+        "make_array",
+        [
+            pytest.param(lambda: np.zeros((8, 4)).T, id="2d_transpose"),
+            pytest.param(
+                lambda: np.broadcast_to(np.ones((1, 16)), (128, 16)).astype(np.float32), id="broadcast_astype"
+            ),
+            pytest.param(lambda: np.zeros((1, 1, 8, 128)).transpose(0, 1, 3, 2), id="permute_unit_leading_dims"),
+            pytest.param(lambda: torch.zeros(1, 1, 8, 128).permute(0, 1, 3, 2).numpy(), id="torch_permute_numpy"),
+        ],
+    )
+    def test_fortran_ordered_input_raises(self, make_array):
+        array = make_array()
+        with pytest.raises(ValueError, match=r"Fortran-ordered.*'bad \(shape=.*np\.ascontiguousarray"):
+            validate_input_memory_layout({"ok": np.zeros(3), "bad": array})
+
+    def test_fix_suggested_in_error_resolves_it(self):
+        validate_input_memory_layout({"a": np.ascontiguousarray(np.zeros((8, 4)).T)})
+
+    def test_run_test_rejects_fortran_ordered_input(self):
+        def kernel(a):
+            pass
+
+        def torch_ref(a):
+            return {"out": a}
+
+        mock_manager = MagicMock()
+        framework = UnitTestFramework(
+            test_manager=mock_manager,
+            kernel_entry=kernel,
+            torch_ref=torch_ref,
+            kernel_input_generator=lambda x: {"a": np.zeros((8, 4)).T},
+            output_tensor_descriptor=lambda x: {"out": np.zeros((4, 8))},
+        )
+
+        with pytest.raises(ValueError, match="Fortran-ordered"):
+            framework.run_test(test_config=None, compiler_args=MagicMock())
+        mock_manager.execute.assert_not_called()
+
+    def test_trace_only_run_test_rejects_fortran_ordered_input(self):
+        def kernel(a):
+            pass
+
+        mock_manager = MagicMock()
+        framework = UnitTestFramework(
+            test_manager=mock_manager,
+            kernel_entry=kernel,
+            kernel_input_generator=lambda x: {"a": np.zeros((8, 4)).T},
+            trace_only=True,
+        )
+
+        with pytest.raises(ValueError, match="Fortran-ordered"):
+            framework.run_test(test_config=None, compiler_args=MagicMock())
+        mock_manager.execute.assert_not_called()
 
 
 class TestFilterKernelInput:

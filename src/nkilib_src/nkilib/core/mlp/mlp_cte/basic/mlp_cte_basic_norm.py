@@ -14,7 +14,7 @@
 
 """MLP CTE normalization functions implementing RMS and Layer normalization with tile-based processing."""
 
-from typing import Callable, Optional
+from typing import Callable
 
 import nki.isa as nisa
 import nki.language as nl
@@ -148,7 +148,7 @@ def apply_rms_norm_to_source_tensor_tile(
                 op=nl.rsqrt,
                 data=square_accum_result[0:p_sqa_size, 0:f_sqa_size],
                 bias=eps_vector[0:p_eps_size, 0:f_eps_size],
-                scale=float(1.0 / mlp_params.hidden_size),
+                scale=1.0 / mlp_params.hidden_size,
             )
 
             nisa.activation(
@@ -329,14 +329,16 @@ def apply_normalization_if_necessary(
 def cleanup_heap_for_normalization(
     mlp_params: MLPParameters,
     tile_info: MLPCTEBasicTileInfo,
-    sbm: Optional[SbufManager],
+    sbm: SbufManager | None,
 ):
-    if sbm != None:
+    if sbm != None:  # pragma: no branch - sbm always non-None from caller, sbm-None arc dead
         if mlpp_has_rms_normalization(mlp_params):
             sbm.pop_heap()  # square_result_sbuf
             for _ in range(tile_info.bxs_dim_tile.subtile_dim_info.tile_count):
                 sbm.pop_heap()  # square_accum_result_sbuf_list
-        elif mlpp_has_layer_normalization(mlp_params):
+        elif mlpp_has_layer_normalization(
+            mlp_params
+        ):  # pragma: no branch - normalization is RMS or LAYER under has_normalization, exhaustive elif false arc dead
             sbm.pop_heap()  # bn_stats_result_sbuf
             for _ in range(tile_info.bxs_dim_tile.subtile_dim_info.tile_count):
                 sbm.pop_heap()  # bn_aggr_result_sbuf_list

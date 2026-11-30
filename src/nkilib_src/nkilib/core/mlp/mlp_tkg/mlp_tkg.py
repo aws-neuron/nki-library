@@ -14,12 +14,11 @@
 
 """MLP TKG kernel implementation for token generation scenarios with optional normalization and fused add."""
 
-from typing import Optional
-
 import nki  # noqa: F401
 import nki.isa as nisa
 import nki.language as nl
 
+from ...lora.lora_parameters import LoRAParameters
 from ...utils.allocator import BufferManager, SbufManager
 from ...utils.common_types import ActFnType, NormType, QuantizationType
 from ...utils.kernel_assert import kernel_assert
@@ -29,6 +28,7 @@ from ...utils.tiled_range import TiledRange
 from ..mlp_parameters import (
     BS_TILE_SIZE,
     MLPParameters,
+    _mlpp_has_lora,
     mlpp_has_fused_add,
     mlpp_has_normalization,
     mlpp_has_normalization_bias,
@@ -39,6 +39,7 @@ from .llama3_70b_high_batch import mlp_tkg_llama3_70b_high_batch
 from .mlp_tkg_constants import MLPTKGConstants
 from .mlp_tkg_down_projection import process_down_projection
 from .mlp_tkg_gate_up_projection import process_gate_up_projection
+from .mlp_tkg_multi_lora import _compute_tkg_gate_up_lora_bias
 from .mlp_tkg_utils import (
     input_fused_add,
     input_norm_load,
@@ -50,7 +51,8 @@ def _mlp_tkg_impl(
     params: MLPParameters,
     output_tensor_hbm: nl.NkiTensor,
     output_stored_add_tensor_hbm: nl.NkiTensor,
-    sbm: Optional[BufferManager] = None,
+    sbm: BufferManager | None = None,
+    lora: LoRAParameters | None = None,
 ) -> list[nl.NkiTensor]:
     """
     Allocated kernel that computes Norm(hidden) @ wMLP for token generation.
@@ -93,6 +95,10 @@ def _mlp_tkg_impl(
         output_tensor_hbm (nl.NkiTensor): [B, S, H], Output tensor in HBM
         output_stored_add_tensor_hbm (nl.NkiTensor): [B, S, H], Optional fused add result storage
         sbm (BufferManager): Optional BufferManager for SBUF allocation with consistent naming.
+        lora (LoRAParameters, optional): LoRA weights with this BxS tile's [T, 1] adapter ids. When
+            gate/up LoRA is present, the per-token gate/up bias is computed from the normalized hidden
+            (which must come from HBM or a fused norm) and added before the activation; down LoRA is
+            added in the down projection. Non-quantized only. Default: None.
 
     Returns:
         list[nl.NkiTensor]: List containing:
@@ -179,7 +185,13 @@ def _mlp_tkg_impl(
         input_sb = input_norm_load(hidden, params, dims, sbm)
     else:
         # Hidden already in SBUF — use dims.hidden_layout (defaults to H0_T_H1 if caller didn't set it)
+        kernel_assert(not _mlpp_has_lora(params), "MLP LoRA requires the hidden input in HBM or a fused norm")
         input_sb = hidden
+
+    # LoRA gate/up bias from the normalized hidden (the gate/up projection input).
+    lora_gate_bias_hbm, lora_up_bias_hbm = None, None
+    if _mlpp_has_lora(params):
+        lora_gate_bias_hbm, lora_up_bias_hbm = _compute_tkg_gate_up_lora_bias(input_sb, params, dims, sbm, lora)
 
     # ---------- Process gate/up projection, silu, gate/up multiplication ----------
     # Allocate SBUF tile for gate/up projection output
@@ -196,13 +208,15 @@ def _mlp_tkg_impl(
         params=params,
         dims=dims,
         sbm=sbm,
+        lora_gate_bias_hbm=lora_gate_bias_hbm,
+        lora_up_bias_hbm=lora_up_bias_hbm,
     )
     sbm.close_scope()
 
     # dealloc input_sb
     sbm.pop_heap()
 
-    # ---------- Process down projection ----------
+    # ---------- Process down projection (includes LoRA down if args provided) ----------
     # Allocate SBUF tile for down projection output
     if params.use_tkg_down_proj_column_tiling:
         down_sb = sbm.alloc_stack(
@@ -226,6 +240,7 @@ def _mlp_tkg_impl(
         dims=dims,
         gate_tile_info=gate_tile_info,
         sbm=sbm,
+        lora=lora,
     )
     sbm.close_scope()
 
@@ -285,12 +300,20 @@ def mlp_tkg(
     params: MLPParameters,
     output_tensor_hbm: nl.NkiTensor,
     output_stored_add_tensor_hbm: nl.NkiTensor,
-    sbm: Optional[BufferManager] = None,
+    sbm: BufferManager | None = None,
 ) -> list[nl.NkiTensor]:
-    """Wrapper that converts to NkiTensor, tiles along BxS, and calls _mlp_tkg_impl per tile."""
+    """Wrapper that converts to NkiTensor, tiles along BxS, and calls _mlp_tkg_impl per tile.
+
+    LoRA tensors are read from ``params.lora_params``.
+    """
+    lora_params = params.lora_params
 
     # Dispatch to specialized Llama3-70B high-batch kernel for matching configs
     if _is_llama3_70b_specialized_config(params):
+        # The specialized kernel forwards no LoRA args; fail loud rather than silently
+        # dropping the adapter delta on a LoRA-configured Llama3-70B serving path.
+        if lora_params.enabled:
+            raise NotImplementedError("LoRA is not supported with the Llama3-70B specialized config")
         return mlp_tkg_llama3_70b_high_batch(params, output_tensor_hbm, output_stored_add_tensor_hbm, sbm=sbm)
 
     # SBM setup
@@ -394,7 +417,19 @@ def mlp_tkg(
 
         prev_prefix = sbm.get_name_prefix()
         sbm.set_name_prefix(f"{prev_prefix}bxs_{bxs_tile.index}_")
-        tile_result = _mlp_tkg_impl(params, output_tile_hbm, output_stored_add_tensor_hbm, sbm=sbm)
+        # adapter_ids (one per token) are sliced per BxS tile; LoRA A/B are per-slot weights.
+        tile_lora = None
+        if lora_params.enabled:
+            tile_lora = lora_params.with_adapter_ids(
+                lora_params.adapter_ids[bxs_tile.start_offset : bxs_tile.end_offset, :]
+            )
+        tile_result = _mlp_tkg_impl(
+            params,
+            output_tile_hbm,
+            output_stored_add_tensor_hbm,
+            sbm=sbm,
+            lora=tile_lora,
+        )
         sbm.set_name_prefix(prev_prefix)
 
     if params.store_output_in_sbuf:

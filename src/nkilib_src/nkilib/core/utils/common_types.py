@@ -16,7 +16,6 @@
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
 
 import nki.language as nl
 
@@ -286,13 +285,13 @@ class QKNormConfig(nl.NKIObject):
             with sin_lo_fused in [:,:,0:d_half] and sin_hi_fused in [:,:,d_half:d_head].
     """
 
-    q_norm: Optional[NormType] = NormType.RMS_NORM
-    k_norm: Optional[NormType] = NormType.RMS_NORM
+    q_norm: NormType | None = NormType.RMS_NORM
+    k_norm: NormType | None = NormType.RMS_NORM
     eps: float = 1e-6
-    q_gamma_norm_weights: Optional[nl.NkiTensor] = None
-    k_gamma_norm_weights: Optional[nl.NkiTensor] = None
-    q_beta_norm_weights: Optional[nl.NkiTensor] = None
-    k_beta_norm_weights: Optional[nl.NkiTensor] = None
+    q_gamma_norm_weights: nl.NkiTensor | None = None
+    k_gamma_norm_weights: nl.NkiTensor | None = None
+    q_beta_norm_weights: nl.NkiTensor | None = None
+    k_beta_norm_weights: nl.NkiTensor | None = None
     gamma_fused_in_rope_caches: bool = False
 
 

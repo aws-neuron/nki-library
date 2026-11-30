@@ -229,6 +229,15 @@ def make_golden_ref(tp_group, ep_group, tp_size, ep_size):
         gate_clamp_upper_limit,
         up_clamp_upper_limit,
         up_clamp_lower_limit,
+        # validate_torch_ref_signature compares kernel and ref parameter names as
+        # sets, so the kernel's optional packed metadata must appear here. This ref
+        # is the dense oracle; packing changes the schedule, not the math.
+        seq_packed_attention_mask=None,
+        seq_packed_active_blocks_table=None,
+        seq_packed_q_index_table=None,
+        seq_packed_seq_id_table=None,
+        seq_packed_accumulator_partial_route_table=None,
+        seq_packed_accumulator_group_state_route_table=None,
     ):
         tp_pg = get_pg(tp_replica_group)
         ep_pg = get_pg(ep_replica_group)

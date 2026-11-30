@@ -56,15 +56,8 @@ default); ``NKILIB_LOG_LEVEL_kernel_entry=OFF`` opts out of just these dumps.
 Only reads ``.shape`` / ``.dtype`` and prints, so instrumenting a kernel does
 not change what it computes.
 
-TRACER FRONTEND ONLY -- AND THAT IS THE KERNEL WRITER'S RESPONSIBILITY. Adding a
-trace call is opting that kernel out of parser compilation: ParserFrontend
-statically rejects both this module's body and ``locals()`` at the call site,
-and nothing here checks or enforces it. Instrument a kernel only if you know
-nobody compiles it with ``--nki-compilation-mode parser``, and note that the
-whole @nki.jit closure inherits the restriction -- a megakernel that inlines an
-instrumented sub-kernel is tracer-only too. No runtime guard can help, since the
-rejection is by AST reachability rather than execution. This is why the shared
-``attention_block_tkg`` / ``transformer_tkg`` kernels are not instrumented.
+Logging runs during tracing, including when an instrumented sub-kernel is
+inlined into a megakernel.
 """
 
 import dataclasses as _dataclasses
@@ -73,7 +66,7 @@ from enum import Enum as _Enum
 
 from .logging import LogLevel, get_logger
 
-# Resolved at import: the parser rejects an os.environ read inside a kernel body.
+# Logging configuration is resolved at import time.
 _DEDICATED_ENV_VAR = "NKILIB_TRACE_KERNEL_ENTRY"
 _LOGGER_NAME = "kernel_entry"
 
@@ -181,9 +174,6 @@ def trace_kernel_entry(kernel_name: str, args: dict) -> None:
 
     Call as the first statement of a kernel body, passing ``locals()`` -- at entry
     that is exactly the bound parameters, so no argument list is kept by hand.
-
-    Calling this makes the kernel TRACER-ONLY, and the caller owns that: it is
-    never checked, so a parser-compiled caller fails to compile.
 
     Args:
         kernel_name: name to tag the entry with (the kernel's own name).

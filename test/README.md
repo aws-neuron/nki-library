@@ -3,26 +3,37 @@
 Documentation and tools for testing NKI Library kernels.
 ## Set up
 
+Run the following commands from the root of your Git checkout. No separate package build is needed before local tests.
+The development Make targets require [uv](https://docs.astral.sh/uv/getting-started/installation/).
+They use the project environment (`.venv`, or an exported `UV_PROJECT_ENVIRONMENT`), not an unrelated activated environment.
+
 ```bash
-# 1. Initialize Python virtual environment
-python3 -m venv .venv
+# Create the environment and install locked dependencies.
+# Python defaults to the development pin in .python-version.
+make install                     # uv sync --frozen --extra test
 
-# 2. Activate the virtual environment
-source .venv/bin/activate
+# Run against the prepared environment without synchronization.
+make unit_test                   # test/unit
+make compile_test                # fast compile-only gate (trn2,trn3_a0)
+make check                       # ty + unit_test + compile_test
+make test ARGS="test/integration/nkilib/core/cumsum --test-mode simulation"
 
-# 3. Install nki-library + all dependencies
-make install
-
-# 4. run below to install latest supported versions
-make install_neuron
-# OR
-# 4. Download the Neuron compiler, Neuron Kernel Interface (NKI) wheels into `wheelhouse` directory
-# 4.a Install the compiler and NKI wheels
-make install_wheelhouse
-
-# 5. Now you can run regular make targets
-make test
+# Or call pytest directly.
+uv run --no-sync python -m pytest -c test/pytest.ini test/unit
 ```
+
+Execution targets do not create an environment or install/synchronize dependencies. Use an SDK-compatible source revision as described in the [main README](../README.md).
+
+`wheel`, `install_wheelhouse`, and `clean` use uv and the same project environment. `clean` removes build caches and uninstalls non-editable packages from that environment. `venv` creates an empty environment with `uv venv`; `install` also installs dependencies. `install_neuron` installs the project using the Neuron index without frozen synchronization; it does not imply `--upgrade`.
+
+Conventions:
+- `UV=/path/to/uv` selects the uv executable; `UV_PROJECT_ENVIRONMENT` selects the environment. Local uv setup and CodeBuild use the major/minor development pin in `.python-version`; `pyproject.toml` declares the supported Python range. `UV_PYTHON` can override the local setup interpreter within that range. There is no plain-Python Make mode.
+- Pytest nodeids remain relative to the `test/` configuration directory, matching the simulator xfail list.
+- Type checking targets the project interpreter; set `TY_PYTHON` to check a different environment.
+- `unit_test` and `compile_test` retain their standard suite defaults. Use `make test ARGS="path/to/test.py ..."` for selected tests or a different test mode.
+- `ARGS="..."` passes ordinary pytest arguments; `MAXPROCS` sets the compile gate worker limit.
+- With more than one xdist worker, each worker's OpenMP, OpenBLAS, MKL and numexpr thread pools default to one thread. Set `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` or `NUMEXPR_NUM_THREADS` to choose another size.
+- Standard `PYTEST_ADDOPTS` is honored.
 
 ## Directory Structure
 
@@ -108,6 +119,7 @@ For running tests on remote Trainium/Inferentia hosts:
 | `--target-host-file <path>` | JSON file with host definitions |
 | `--ssh-config-path <path>` | SSH config file path (default: `~/.ssh/config`) |
 | `--skip-remote-cleanup` | Skip cleanup of remote directories after test execution (useful for debugging) |
+| `--ssh-host-rotation-patience-seconds <n>` | Longest worst-case queue wait (seconds) a test accepts on a host before trying another; 180 by default, negative disables the rotation. Raise it for a session whose tests declare long hold budgets on few hosts |
 
 ### S3 Artifact Options
 
@@ -133,12 +145,32 @@ For large file transfers via S3:
 | `@pytest.mark.coverage_parametrize` | Intelligent test case generation with coverage strategies |
 | `KernelArgs` | Main test config: `kernel_func`, `compiler_input`, `kernel_input`, `validation_args`, `inference_args` |
 | `CompilerArgs` | Compiler config: `logical_nc_config`, `platform_target`, `additional_cmd_args` |
-| `InferenceArgs` | Inference config: `collective_ranks`, `enable_determinism_check`, `num_runs`, `profile_all_runs` |
+| `InferenceArgs` | Inference config: `collective_ranks`, `enable_determinism_check`, `num_runs`, `profile_all_runs`, `hold_budget_seconds` (seconds the cores stay locked for the capture: 60 by default, at most 3600) |
 | `ValidationArgs` | Golden validation: `golden_output`, `relative_accuracy`, `absolute_accuracy` |
 | `LazyGoldenGenerator` | Defers golden computation: `output_ndarray` (shape/dtype), `lazy_golden_generator` (callable) |
 | `PerRankLazyInputGenerator` | Per-rank input generation for collectives: `generator_func(rank_id) -> dict` |
 | `PerRankLazyGoldenGenerator` | Per-rank golden generation for collectives: `generator_func(rank_id) -> dict` |
 | `Orchestrator` | Test executor, provided via `test_manager` fixture |
+
+### Hardware Hold Budget and Multi-Node Requests
+
+On hardware a test's cores are locked for a bounded **hold budget** that covers the capture's launch, execution and
+cleanup (compilation, upload and validation are outside it). `InferenceArgs(hold_budget_seconds=N)` declares it per
+test: 60 s when undeclared, otherwise any value from the request's minimum (12 s on one host) up to 3600 s. A value
+outside that range fails the test before compilation, naming the limit; nothing is clamped and the lock is never
+renewed, so a capture that outlives its budget is stopped at its remote deadline with a message that names the budget
+and the test that declared it. No environment variable sets the budget; a hardware run that still exports
+`MEGA_LOCK_TIMEOUT` is refused before compilation.
+
+A request for more physical cores than one host provides (above 128, e.g. `collective_ranks=256` at `lnc_config=2`)
+runs as **one kernel across every host of a multi-node deployment**: the same NEFF launches on each host with the
+global ranks laid out per host, and the outputs of every rank are collected and validated. Such a request has a
+larger minimum budget (33 s for four hosts: the single-host minimum plus the rendezvous checks and one commit round)
+and must use `PerRankLazyGoldenGenerator` for its golden (a golden every rank shares is rejected before compilation).
+Not supported for a multi-node request, each rejected before compilation with the option named: a logical NC
+configuration other than 2, `profile_all_ranks`, the separation trace mode or a separation pass, the debugger mode,
+device dumps, performance analysis, an accuracy run without validation arguments, and setting the runtime's placement
+variables in `env_vars`.
 
 ### Coverage Parametrize
 
@@ -193,6 +225,8 @@ def filter_invalid_combinations(batch_size, seq_len, dtype=None):
 ### Input Generation
 
 Use tensor generators from `test.integration.nkilib.utils.tensor_generators` for consistent input creation. **Always set random seed** (`np.random.seed(42)`) for deterministic tests when using random generation.
+
+Kernel input arrays must not be Fortran-ordered (column-major); `UnitTestFramework.run_test` rejects them. Such arrays are usually created by accident, e.g. by `.T` on a 2D array, `np.broadcast_to(...).astype(...)`, or `.numpy()` on a permuted torch tensor. Wrap the array in `np.ascontiguousarray(...)`; the values do not change.
 
 ### Minimal Test Example
 
@@ -336,3 +370,7 @@ The CSV contains: `TestName`, `TpbSgCyclesSum` (a duration in **picoseconds**, d
 
 - **Always rebuild before testing** - Tests run against built artifacts
 - **Use parallelism** (`-n auto --maxprocesses 64 --dist worksteal`) - Always use unless <20 test configs
+
+## Reference-vs-NKI accuracy comparison
+
+Use [`test.utils.kernel_comparison`](docs/kernel_comparison.md) to compare named final outputs and intermediates from an FP32 reference, a reduced-precision reference, and an NKI implementation. `ComparisonType` makes dtype-aware, Frobenius-ratio, and exact policies explicit; the default applies a precision-normalized Frobenius error gate (`ratio < 1.1`) to floating/complex outputs and exact comparison to discrete outputs. The module returns a structured JSON-safe report and supports both direct callable execution and independently dumped artifacts.

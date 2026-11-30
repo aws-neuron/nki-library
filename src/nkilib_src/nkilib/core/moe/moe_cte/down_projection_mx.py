@@ -22,11 +22,10 @@ LNC Sharding Strategy: H dimension
 These sub-kernels can be used by any algorithm that requires H-sharded down projection.
 """
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
+from ...utils.allocator import SbufManager
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import NUM_HW_PSUM_BANKS, PSUM_BANK_SIZE, _psum_alloc, _sbm_alloc, div_ceil
 from ...utils.stream_shuffle_broadcast import stream_shuffle_broadcast
@@ -51,10 +50,10 @@ def _down_proj_prep_inter_and_weights(
     weight: nl.NkiTensor,
     weight_scale: nl.NkiTensor,
     cfg: ProjConfig,
-    sbm=None,
+    sbm: SbufManager | None = None,
     name_prefix: str = None,
-    inter_quant_recip: Optional[nl.NkiTensor] = None,
-    dummy_inter_scale: Optional[nl.NkiTensor] = None,
+    inter_quant_recip: nl.NkiTensor | None = None,
+    dummy_inter_scale: nl.NkiTensor | None = None,
 ) -> tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]:
     """
     Prep intermediate and weights for down projection.
@@ -154,7 +153,10 @@ def _down_proj_prep_inter_and_weights(
         if p_I != _pmax:
             nisa.memset(dst=weight_qtz[:, cfg.n_total_I512_tile - 1, :], value=0.0)
 
-        kernel_assert(weight.shape == (p_I, cfg.n_total_I512_tile, H), "Incorrect weight shape")
+        kernel_assert(
+            weight.shape == (p_I, cfg.n_total_I512_tile, H),
+            f"Incorrect weight shape ({weight.shape=}, {p_I=}, {cfg.n_total_I512_tile=}, {H=})",
+        )
         nisa.dma_copy(
             src=weight[:, :, prg_id * H_sharded : (prg_id + 1) * H_sharded],
             dst=weight_qtz[:p_I, :, :],
@@ -188,7 +190,10 @@ def _down_proj_prep_inter_and_weights(
 
         # Load SCALE_P_ELEM_PER_QUADRANT partitions of scales for every quadrant
         n_quadrants_needed = _pmax // SBUF_QUADRANT_SIZE
-        kernel_assert(weight_scale.shape == (p_I // _q_height, cfg.n_total_I512_tile, H), "Incorrect weight shape")
+        kernel_assert(
+            weight_scale.shape == (p_I // _q_height, cfg.n_total_I512_tile, H),
+            f"Incorrect weight shape ({weight_scale.shape=}, {p_I=}, {cfg.n_total_I512_tile=}, {H=})",
+        )
         for i_quad in range(n_quadrants_needed):
             # Scalar DGE needs AP to access either exactly 1 partitions or multiple of 16 partitions
             for i_scale_part in range(SCALE_P_ELEM_PER_QUADRANT):
@@ -213,14 +218,14 @@ def down_projection_mx(
     weight_scale: nl.NkiTensor,
     bias_sb: nl.NkiTensor,
     cfg: ProjConfig,
-    sbm=None,
+    sbm: SbufManager | None = None,
     psum_bank_offset: int = 0,
-    name_prefix: Optional[str] = None,
-    out_sb: Optional[nl.NkiTensor] = None,
+    name_prefix: str | None = None,
+    out_sb: nl.NkiTensor | None = None,
     is_packed_scale: bool = False,
-    w_dequant_scale: Optional[nl.NkiTensor] = None,
-    inter_quant_recip: Optional[nl.NkiTensor] = None,
-    dummy_inter_scale: Optional[nl.NkiTensor] = None,
+    w_dequant_scale: nl.NkiTensor | None = None,
+    inter_quant_recip: nl.NkiTensor | None = None,
+    dummy_inter_scale: nl.NkiTensor | None = None,
 ) -> nl.NkiTensor:
     """
     Perform down projection with MXFP quantization.
@@ -326,8 +331,9 @@ def down_projection_mx(
                     moving=bias_sb[:, bias_h_slice],
                     is_stationary_onezero=True,
                 )
-                engine = nisa.vector_engine if i_bias_tile % 2 == 0 else nisa.scalar_engine
-                nisa.tensor_copy(dst=bias_broadcasted[:, bias_h_slice], src=bias_psum, engine=engine)
+                # All tiles on the scalar engine: no performance mode applies to this fp32->bf16
+                # copy, so the vector engine is no faster here, and it is the busier of the two.
+                nisa.tensor_copy(dst=bias_broadcasted[:, bias_h_slice], src=bias_psum, engine=nisa.scalar_engine)
     else:
         # Path 2: Bias already broadcasted to (128, H)
         kernel_assert(
@@ -391,8 +397,8 @@ def down_projection_mx(
                     moving_scale_view = moving_scale_static
                     stationary_scale_arg = stationary_scale_static
                 elif is_packed_scale:
-                    _packed_buf_idx = i_I512_tile // _PACKED_TILES_PER_BUFFER
-                    _slot_part_off = (i_I512_tile % _PACKED_TILES_PER_BUFFER) * _q_width
+                    _packed_buf_idx, _slot_idx = divmod(i_I512_tile, _PACKED_TILES_PER_BUFFER)
+                    _slot_part_off = _slot_idx * _q_width
                     moving_scale_view = weight_qtz_scale[_slot_part_off:, _packed_buf_idx, curr_H_slice]
                     stationary_scale_arg = inter_qtz_scale[:, i_I512_tile, curr_BxS_slice]
                 else:

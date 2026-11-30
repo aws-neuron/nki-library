@@ -15,14 +15,22 @@
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
 import logging
 import os
 import tempfile
+import threading
+import time
 from unittest.mock import MagicMock
 
+import pytest
+
+from test.unit.test_remote_executor import FakeChannel
 from test.utils import core_lock_client
 from test.utils.core_lock_client import dequeue, poll, probe
+from test.utils.remote_executor import RemoteExecutor, RemoteExecutorError
 from test.utils.scripts import remote_lock_scripts
 from test.utils.scripts.remote_lock_scripts import LockStatus
 
@@ -32,6 +40,31 @@ NUM_PHYSICAL = 4
 TIMEOUT = 60
 VERSION = 3
 LNC_CONFIG = 2
+
+
+class TestClientIsCopiedWithTheHelperAlone:
+    """The client file is copied into another package together with the helper's file and nothing else of this
+    package, so at module level it may import from this package only through ``scripts/``, and the errors it raises
+    are the helper's."""
+
+    def test_module_level_imports_from_this_package_come_only_from_the_helper(self) -> None:
+        module = ast.parse(inspect.getsource(core_lock_client))
+
+        relative_imports = sorted(
+            {
+                node.module or ""
+                for node in module.body
+                if isinstance(node, ast.ImportFrom) and node.level  # a module-level `from .x import y`
+            }
+        )
+
+        assert relative_imports == ["scripts.remote_lock_scripts"]
+
+    def test_the_outdated_helper_error_is_the_helpers_own(self) -> None:
+        from test.utils import exceptions  # noqa: PLC0415
+
+        assert core_lock_client.LockHelperOutdatedError is remote_lock_scripts.LockHelperOutdatedError
+        assert exceptions.LockHelperOutdatedError is remote_lock_scripts.LockHelperOutdatedError
 
 
 # =============================================================================
@@ -140,6 +173,88 @@ class TestPollWrapperUnit:
         ]
         assert kwargs["kwargs"] == {"caller_id": "gw1:test"}
 
+    def test_poll_hold_false_sends_no_hold_kwarg(self) -> None:
+        """hold=False leaves the wire call unchanged so older deployed helpers still accept it."""
+        executor = MagicMock()
+        executor.call_function.return_value = {"status": "IN_QUEUE", "position": 0, "worst_case_eta": 1}
+        poll(executor, TOTAL_CORES, NUM_PHYSICAL, TIMEOUT, VERSION, "entry-9", False, LNC_CONFIG, hold=False)
+        _, kwargs = executor.call_function.call_args
+        assert kwargs["kwargs"] == {"caller_id": None}
+
+    def test_poll_hold_with_cap_sends_hold_cap_kwarg(self) -> None:
+        executor = MagicMock()
+        executor.call_function.return_value = {"status": "IN_QUEUE", "position": 0, "worst_case_eta": 1}
+        poll(
+            executor, TOTAL_CORES, NUM_PHYSICAL, TIMEOUT, VERSION, "entry-9", False, LNC_CONFIG, "gw1",
+            hold=True, hold_cap_seconds=300,
+        )  # fmt: skip
+        _, kwargs = executor.call_function.call_args
+        assert kwargs["kwargs"] == {"caller_id": "gw1", "hold": True, "hold_cap_seconds": 300}
+
+    def test_poll_cap_without_hold_is_not_sent(self) -> None:
+        """A cap is meaningless without hold, so a non-held call stays unchanged on the wire."""
+        executor = MagicMock()
+        executor.call_function.return_value = {"status": "IN_QUEUE", "position": 0, "worst_case_eta": 1}
+        poll(executor, TOTAL_CORES, NUM_PHYSICAL, TIMEOUT, VERSION, "entry-9", False, LNC_CONFIG, hold_cap_seconds=300)
+        _, kwargs = executor.call_function.call_args
+        assert kwargs["kwargs"] == {"caller_id": None}
+
+    def test_poll_hold_without_cap_sends_no_cap(self) -> None:
+        executor = MagicMock()
+        executor.call_function.return_value = {"status": "IN_QUEUE", "position": 0, "worst_case_eta": 1}
+        poll(executor, TOTAL_CORES, NUM_PHYSICAL, TIMEOUT, VERSION, "entry-9", False, LNC_CONFIG, hold=True)
+        _, kwargs = executor.call_function.call_args
+        assert "hold_cap_seconds" not in kwargs["kwargs"]
+
+    def test_poll_maps_assembled_flag(self) -> None:
+        executor = MagicMock()
+        executor.call_function.return_value = {"status": "IN_QUEUE", "position": 0, "assembled": True}
+        result = poll(executor, TOTAL_CORES, NUM_PHYSICAL, TIMEOUT, VERSION, "entry-1", False, LNC_CONFIG)
+        assert result.assembled is True
+
+    def test_poll_assembled_defaults_false_when_absent(self) -> None:
+        executor = MagicMock()
+        executor.call_function.return_value = {"status": "IN_QUEUE", "position": 0}
+        result = poll(executor, TOTAL_CORES, NUM_PHYSICAL, TIMEOUT, VERSION, "entry-1", False, LNC_CONFIG)
+        assert result.assembled is False
+
+
+class TestRemoteLockOperationResult:
+    """The result dict built on the host from the deployed helper's LockResult."""
+
+    def _run(self, tmp_path, helper_source: str) -> dict:
+        helpers_file = tmp_path / "lock_helpers.py"
+        helpers_file.write_text(helper_source)
+        return core_lock_client._remote_lock_operation(
+            str(tmp_path / "atomic_lock"), str(helpers_file), "poll", [], None, flock_timeout=1
+        )
+
+    def test_reports_assembled_from_helper(self, tmp_path) -> None:
+        source = (
+            "from test.utils.scripts.remote_lock_scripts import LockResult, LockStatus\n"
+            "def poll():\n"
+            "    return LockResult(status=LockStatus.IN_QUEUE, assembled=True)\n"
+        )
+        assert self._run(tmp_path, source)["assembled"] is True
+
+    def test_tolerates_helper_result_without_assembled(self, tmp_path) -> None:
+        """An older deployed helper's LockResult has no ``assembled`` field."""
+        source = (
+            "import enum\n"
+            "class _Status(enum.Enum):\n"
+            "    IN_QUEUE = 'IN_QUEUE'\n"
+            "class _OldResult:\n"
+            "    status = _Status.IN_QUEUE\n"
+            "    cores = message = expiry = max_lock_expiry = position = worst_case_eta = None\n"
+            "    bumped = re_enqueued = False\n"
+            "    should_reset_cores = True\n"
+            "def poll():\n"
+            "    return _OldResult()\n"
+        )
+        result = self._run(tmp_path, source)
+        assert result["status"] == "IN_QUEUE"
+        assert result["assembled"] is False
+
 
 class TestDequeueWrapperUnit:
     """Unit tests for dequeue() response -> LockResult mapping."""
@@ -158,6 +273,29 @@ class TestDequeueWrapperUnit:
         assert kwargs["command"] == "dequeue"
         assert kwargs["args"] == [core_lock_client.REMOTE_LOCKS_JSON, TOTAL_CORES, VERSION, "entry-2"]
         assert kwargs["kwargs"] == {"caller_id": "gw2:test"}
+
+
+class TestReleaseWrapperUnit:
+    """Unit tests for the release() request and its response -> LockResult mapping."""
+
+    def test_release_sends_its_entry_id_only_when_given(self) -> None:
+        """A release without an entry id leaves it off the wire, so a helper that does not accept one still takes
+        the release; the cores the helper reports it unlocked come back in the result."""
+        executor = MagicMock()
+        executor.call_function.return_value = {"status": "RELEASED", "cores": [0, 1]}
+
+        result = core_lock_client.release(
+            executor, [0, 1, 2, 3], VERSION, caller_id="gw1", expected_expiry=1050, entry_id="entry-a"
+        )
+        _, with_entry = executor.call_function.call_args
+        core_lock_client.release(executor, [0, 1, 2, 3], VERSION, caller_id="gw1", expected_expiry=1050)
+        _, without_entry = executor.call_function.call_args
+
+        assert with_entry["command"] == "release"
+        assert with_entry["args"] == [core_lock_client.REMOTE_LOCKS_JSON, [0, 1, 2, 3], VERSION]
+        assert with_entry["kwargs"] == {"caller_id": "gw1", "expected_expiry": 1050, "entry_id": "entry-a"}
+        assert without_entry["kwargs"] == {"caller_id": "gw1", "expected_expiry": 1050}
+        assert (result.status, result.cores) == (LockStatus.RELEASED, [0, 1])
 
 
 class TestProbeWrapperUnit:
@@ -222,7 +360,7 @@ class _FakeExecutor:
         self._lock_file = lock_file
         self._locks_json = locks_json
 
-    def call_function(self, func, **kwargs):
+    def call_function(self, func, *, timeout: float | None = None, **kwargs):
         kwargs = dict(kwargs)
         kwargs["helpers_file"] = self._helpers_file
         kwargs["lock_file"] = self._lock_file
@@ -255,6 +393,52 @@ def test_poll_round_trip_enqueue_then_allocate(tmp_path) -> None:
     assert r2.status == LockStatus.ALLOCATED
     assert r2.cores is not None
     assert len(r2.cores) == NUM_PHYSICAL
+
+
+class _UnansweredLockHelperCalls(FakeChannel):
+    """A remote executor's channel whose server answers its ping but never a lock helper call. Like a paramiko
+    channel, a receive waits for an answer no longer than the channel's timeout, then raises ``TimeoutError``."""
+
+    def _serve(self, req):
+        if req["method"] != "exec_python":
+            super()._serve(req)
+
+    def recv(self, bufsize):
+        if not self._outbox:
+            threading.Event().wait(10 if self.timeout is None else self.timeout)
+            raise TimeoutError("timed out")
+        return super().recv(bufsize)
+
+
+class TestLockHelperCallDeadline:
+    """A lock helper call the host never answers fails once ``LOCK_RPC_TIMEOUT_SECONDS`` have passed, and the
+    executor drops the channel it was sent on."""
+
+    @pytest.mark.parametrize(
+        "lock_call",
+        [
+            pytest.param(
+                lambda executor: poll(
+                    executor, TOTAL_CORES, NUM_PHYSICAL, TIMEOUT, VERSION, "entry-1", True, LNC_CONFIG
+                ),
+                id="a_lock_verb",
+            ),
+            pytest.param(core_lock_client.initialize_and_deploy, id="the_helper_deploy"),
+        ],
+    )
+    def test_fails_at_the_deadline(self, monkeypatch, lock_call) -> None:
+        monkeypatch.setattr(core_lock_client, "LOCK_RPC_TIMEOUT_SECONDS", 0.2)
+        client = MagicMock()
+        client.is_active.return_value = True
+        client.open_channel.return_value = _UnansweredLockHelperCalls()
+        executor = RemoteExecutor(client)
+
+        started = time.monotonic()
+        with pytest.raises(RemoteExecutorError, match=r"within its 0\.2s deadline"):
+            lock_call(executor)
+
+        assert time.monotonic() - started < 5
+        assert executor.has_channel is False
 
 
 # =============================================================================
@@ -424,11 +608,17 @@ class TestScriptVersionBumpGuard:
     def test_script_version_was_bumped_past_one(self) -> None:
         assert remote_lock_scripts.SCRIPT_VERSION > 1
 
-    def test_script_version_bumped_for_lnc_reset_tracking(self) -> None:
-        # The LNC reset-tracking change (poll gains lnc_config, LockResult gains
-        # should_reset_cores) redeploys the helper; the bump is the deploy gate.
-        assert remote_lock_scripts.SCRIPT_VERSION == 5
-        assert core_lock_client.DEFAULT_LOCKING_PROTOCOL_VERSION == 5
+    def test_script_version_bumped_for_lock_owners(self) -> None:
+        # Each locked core records the queue entry whose commit locked it, which a release names, so the helper must
+        # be redeployed. Version 7 carried the per-entry hold window and the per-SEngine reset rule with
+        # release-staged lnc history; this helper carries all three.
+        assert remote_lock_scripts.SCRIPT_VERSION == 8
+
+    def test_the_locking_protocol_requires_the_helper_that_releases_by_entry_id(self) -> None:
+        # The protocol version is the version of the deployed helper it needs: one that records each lock's queue
+        # entry, which the lock client's releases name, and has the rendezvous check verbs the lock client calls.
+        assert core_lock_client.DEFAULT_LOCKING_PROTOCOL_VERSION == 8
+        assert core_lock_client.DEFAULT_LOCKING_PROTOCOL_VERSION == remote_lock_scripts.SCRIPT_VERSION
 
 
 class TestRemoteInitializeStaleRedeployIntegration:

@@ -24,17 +24,22 @@ import multiprocessing as mp
 import os
 import pickle
 import shutil
+import sys
 import tempfile
+import threading
 import time
 import tracemalloc
+from multiprocessing.context import BaseContext
+from multiprocessing.managers import SyncManager
+from multiprocessing.process import BaseProcess
 from typing import Callable, Optional
 
+import nkilib_src.nkilib.experimental.collectives.distributed_adapter as _canonical_dist_adapter
 import torch
 from nki.collectives import ReplicaGroup
 from nkilib_src.nkilib.experimental.collectives.distributed_adapter import (
     SimDistAdapter,
     replica_group_key,
-    set_adapter,
 )
 from torch.distributed import ProcessGroup, Work
 
@@ -48,6 +53,7 @@ from .common_dataclasses import (
     PerRankLazyInputGenerator,
     ValidationArgs,
 )
+from .fetched_weights import bound_store_record
 from .metadata_loader import load_model_configs
 from .metrics_collector import IMetricsCollector, MetricName
 from .test_orchestrator import Orchestrator
@@ -214,6 +220,54 @@ def _log_vm_size(rank, label):
         pass
 
 
+# Every loaded copy of the distributed adapter: the canonical module plus the vendored
+# copies under models/gpt_oss/*_giga_kernel/experimental/collectives/. Each copy has its
+# own module-level sim-adapter slot, and the vendored torch refs import get_pg/get_rank
+# from their own copy, so the sim backend has to be installed on all of them.
+_DIST_ADAPTER_MODULE_SUFFIX = ".collectives.distributed_adapter"
+
+
+def _dist_adapter_modules() -> list:
+    """Return the canonical distributed_adapter module and every loaded vendored copy."""
+    mods = [_canonical_dist_adapter]
+    for name, mod in list(sys.modules.items()):
+        if mod is None or mod is _canonical_dist_adapter:
+            continue
+        if name.endswith(_DIST_ADAPTER_MODULE_SUFFIX) and callable(getattr(mod, "set_adapter", None)):
+            mods.append(mod)
+    return mods
+
+
+def _set_adapter_everywhere(adapter: Optional[SimDistAdapter]) -> None:
+    """Install (or clear, with None) the sim adapter on every loaded distributed_adapter module."""
+    for mod in _dist_adapter_modules():
+        mod.set_adapter(adapter)
+
+
+# filelock's fork-safety audit hook makes os.fork() raise while another thread is
+# forking, so runners on different threads start their processes one at a time.
+_process_start_lock = threading.Lock()
+
+
+def _reset_process_start_lock() -> None:
+    # A forked child inherits the lock as held by the thread that forked it.
+    global _process_start_lock
+    _process_start_lock = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_reset_process_start_lock)
+
+
+def _start_process(process: BaseProcess) -> None:
+    with _process_start_lock:
+        process.start()
+
+
+def _start_manager(ctx: BaseContext) -> SyncManager:
+    with _process_start_lock:
+        return ctx.Manager()
+
+
 class SimDistRunner:
     """Memory-efficient multi-pass collective torch ref runner.
 
@@ -265,14 +319,14 @@ class SimDistRunner:
         torch.set_num_threads(1)
 
         pg_map = self._make_pg_map(rank, coll_dir, stop_after_call)
-        set_adapter(SimDistAdapter(rank, pg_map))
+        _set_adapter_everywhere(SimDistAdapter(rank, pg_map))
         try:
             result = torch_ref(**per_rank_inputs[rank])
             return result
         except _StopAfterCollective:
             return None  # expected — rank recorded its send and stopped
         finally:
-            set_adapter(None)
+            _set_adapter_everywhere(None)
 
     def run(self, torch_ref: Callable, per_rank_inputs: dict) -> dict:
         """Run torch_ref across all ranks with multi-pass memory optimization."""
@@ -317,12 +371,12 @@ class SimDistRunner:
         # Discover number of collectives by doing a dry run of rank 0
         # Pass 0: run all ranks in parallel, stop after collective 0
         for pass_idx in range(self.MAX_COLLECTIVE_PASSES):
-            error_dict = ctx.Manager().dict()
+            error_dict = _start_manager(ctx).dict()
 
             # Probe with a single rank first to check if this collective exists
-            probe_error = ctx.Manager().dict()
+            probe_error = _start_manager(ctx).dict()
             probe_p = ctx.Process(target=_worker_record, args=(0, pass_idx, probe_error))
-            probe_p.start()
+            _start_process(probe_p)
             probe_p.join()
 
             if probe_p.exitcode and probe_p.exitcode < 0:
@@ -360,7 +414,7 @@ class SimDistRunner:
                 for rank in batch:
                     p = ctx.Process(target=_worker_record, args=(rank, pass_idx, error_dict))
                     processes.append((rank, p))
-                    p.start()
+                    _start_process(p)
                 for _rank, p in processes:
                     p.join()
                 if p.exitcode and p.exitcode < 0:
@@ -398,10 +452,10 @@ class SimDistRunner:
                     )
 
         # Final pass: run each rank sequentially to completion (replay all collectives)
-        error_dict = ctx.Manager().dict()
+        error_dict = _start_manager(ctx).dict()
         for rank in range(self._num_ranks):
             p = ctx.Process(target=_worker_final, args=(rank, error_dict))
-            p.start()
+            _start_process(p)
             p.join()  # sequential — wait for each rank to finish before starting next
 
             if error_dict:
@@ -536,6 +590,24 @@ class CollectiveUnitTestFramework:
         # Validate rank-0 inputs
         rank0_input = self.per_rank_input_generator(rank_id=0)
         validate_input_keys(rank0_input, self.kernel_entry)
+
+        # When the weights of the test come from a fetched-weight store, no outputs are compared: the arrays the
+        # generator returns for those weights only stand in for them, so a golden computed from them would be wrong.
+        # The test takes the path of a profiling-only run, which computes no golden and does not scan the inputs of
+        # the other ranks.
+        store = bound_store_record(self.test_manager)
+        if store is not None:
+            if golden_only:
+                raise ValueError(
+                    f"golden_only cannot run with fetched-weight store {store.label}: the golden would be computed "
+                    "from the generator's arrays, which only stand in for the stored weights"
+                )
+            logging.warning(
+                "Skipping output validation: the weights of this test come from fetched-weight store %s%s",
+                store.label,
+                "; ignoring custom_comparator" if custom_comparator is not None else "",
+            )
+            profile_only = True
 
         # Cross-rank shape/dtype consistency check
         if self.collective_ranks >= 2 and not profile_only:

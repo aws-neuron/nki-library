@@ -49,6 +49,8 @@ partial sub-tiles down to MIN_F_FOR_QUANTIZATION, so the QKV dW transpose of N=2
     - test_bwd_tp4_pe_swizzle_1x32 / _prequant_weight_1x32          -> G/H (dY via DMA transpose)
     - test_bwd_tp4_pe_swizzle_1x32_no_dma_transpose / _..._no_dma_transpose -> I/J
       (disable_dma_transpose=True: dY via dma_copy + nc_transpose, no DMA transpose)
+  Run one arm with: make integration-test ARGS="<platform flags> -k <method name>"
+  test/integration/nkilib/experimental/matmul_mxfp8/test_qwen235b_backward_perf.py
 
 Retuning the cache for these arms (both routes are cached separately):
   The autotune key appends "_nodma" for the no-DMA route, so DMA and no-DMA each keep
@@ -86,13 +88,9 @@ from test.integration.nkilib.experimental.matmul_mxfp8.test_qwen235b_perf import
     _make_bf16_inputs_fast_dgt,
     _make_bf16_inputs_pe_wrapx,
 )
-from test.integration.nkilib.experimental.quantize_mxfp8.test_quantize_mxfp8_utils import (
-    Q_TILE_K,
-    generate_golden_packed_scales,
-)
 from test.utils import common_dataclasses
 from test.utils.mx_utils import quantize_mx_golden
-from test.utils.pytest_test_metadata import pytest_marks
+from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
 from test.utils.unit_test_framework import UnitTestFramework
 
 # B1-only: every reachable arm loads dY via fast_dma_transpose, a B1-only instruction
@@ -413,25 +411,20 @@ GRID_TP4_BF16_INPUTS_PE_WRAPX = _grid(4, _make_bf16_inputs_pe_wrapx, "bf16-input
 # ============================================================================
 
 
-def _swizzle_and_quantize(tensor_k_by_f, conf, K, F):
+def _swizzle_and_quantize(tensor_k_by_f, conf):
     """Swizzle a K-by-F BF16 tensor into wrapX layout, then quantize to MXFP8.
 
     Swizzle FIRST, then quantize on the swizzled buffer (mirrors build_matmul_inputs):
     the interleave decides which K values share a scale group, so quantizing the
     unswizzled tensor would group wrong and surface as an accuracy failure. Quantizes
     to the _x4 dtype and views back to non-x4, as the MXFP8 operand dtype expects.
-    K, F are the logical contraction/free dims for the packed-scale layout.
     """
     x4_name = conf.float8_dtype if conf.float8_dtype.endswith("_x4") else conf.float8_dtype + "_x4"
     non_x4_name = x4_name.replace("_x4", "")
 
     swizzled = matmul_utils.swizzle_tensor(tensor_k_by_f)
     data, scales_compact = quantize_mx_golden(swizzled, getattr(nl, x4_name))
-    if conf.enable_scale_packing:
-        scales = generate_golden_packed_scales(scales_compact, K, F, Q_TILE_K)
-    else:
-        scales = matmul_utils.resize_scales_compact_to_oversized_2d(scales_compact)
-    return data.view(getattr(dtype, non_x4_name)), scales
+    return data.view(getattr(dtype, non_x4_name)), matmul_utils.to_hbm_scales(scales_compact)
 
 
 def build_backward_inputs(bwd_conf):
@@ -482,7 +475,7 @@ def build_backward_inputs(bwd_conf):
     # K axis, so it can be swizzled only one way); matches the kernel's default F-by-K LHS.
     if dy_prequant:
         # dY is [M, N]; phase 1 contracts over N, so transpose to put N on axis 0.
-        data, scales = _swizzle_and_quantize(dy_f32.astype(nl.bfloat16).T, dx_conf, N, M)
+        data, scales = _swizzle_and_quantize(dy_f32.astype(nl.bfloat16).T, dx_conf)
         kernel_input["output_grad"] = data
         kernel_input["output_grad_scales"] = scales
         kernel_input["output_grad_is_swizzled"] = True
@@ -492,13 +485,13 @@ def build_backward_inputs(bwd_conf):
 
     # W: [N, K], contracted over N -> K axis is N, so swizzle the [N, K] buffer as-is.
     if w_prequant:
-        data, scales = _swizzle_and_quantize(w_f32.astype(nl.bfloat16), dx_conf, N, K)
+        data, scales = _swizzle_and_quantize(w_f32.astype(nl.bfloat16), dx_conf)
         kernel_input["weights"] = data
         kernel_input["weight_scales"] = scales
         kernel_input["weights_is_swizzled"] = True
     elif use_f_by_k:
         # F-by-K: pass Wᵀ = [K, N] so the loader takes the no-transpose dma_copy path.
-        kernel_input["weights"] = w_f32.astype(nl.bfloat16).T
+        kernel_input["weights"] = np.ascontiguousarray(w_f32.astype(nl.bfloat16).T)
         kernel_input["weights_is_swizzled"] = False
         kernel_input["weights_is_f_by_k"] = True
     else:
@@ -507,13 +500,13 @@ def build_backward_inputs(bwd_conf):
 
     # X: [M, K], contracted over M -> K axis is M, so swizzle the [M, K] buffer as-is.
     if x_prequant:
-        data, scales = _swizzle_and_quantize(x_f32.astype(nl.bfloat16), dw_conf, M, K)
+        data, scales = _swizzle_and_quantize(x_f32.astype(nl.bfloat16), dw_conf)
         kernel_input["input_activation"] = data
         kernel_input["input_scales"] = scales
         kernel_input["input_is_swizzled"] = True
     elif use_f_by_k:
         # F-by-K: pass Xᵀ = [K, M] so the loader takes the no-transpose dma_copy path.
-        kernel_input["input_activation"] = x_f32.astype(nl.bfloat16).T
+        kernel_input["input_activation"] = np.ascontiguousarray(x_f32.astype(nl.bfloat16).T)
         kernel_input["input_is_swizzled"] = False
         kernel_input["input_is_f_by_k"] = True
     else:
@@ -528,12 +521,12 @@ def build_backward_inputs(bwd_conf):
 # ============================================================================
 
 
-# LOCAL-ONLY: no @pytest_test_metadata, so the pipeline does not discover it (see
-# test/README.internal.md, "Pipeline Test Discovery"). Every reachable arm loads dY via
-# fast_dma_transpose, not yet supported in the pipeline; run by hand with -k.
-# TODO: when fast_dma_transpose is pipeline-supported, add @pytest_test_metadata(
-# name="Qwen3-235B Matmul Backward Perf Benchmarks", tags=["model"]) + model/optimal marks.
-@pytest_marks(["generic_matmul_mxfp8_perf", "mx", "mxfp8"])
+# Pipeline suite (tagged "model"/"optimal"): every arm loads dY via fast_dma_transpose,
+# a B1-only instruction. The TRN3 model-regression stage runs on B1, and the platform
+# mark below deselects A0, so these run in-pipeline on B1. The _run_test skip is a
+# runtime backstop for any non-B1 target.
+@pytest_test_metadata(name="Qwen3-235B Matmul Backward Perf Benchmarks", tags=[])
+@pytest_marks(["generic_matmul_mxfp8_perf", "mx", "mxfp8", "model", "optimal"])
 @pytest.mark.platforms(
     exclude=[
         common_dataclasses.Platforms.TRN1,

@@ -19,7 +19,7 @@ from the kernel test framework or downstream E2E model debugging.
 """
 
 import functools
-from typing import Callable, Optional
+from typing import Callable
 
 import neuron_dtypes as ndt
 import numpy as np
@@ -29,8 +29,8 @@ import torch
 def torch_ref_wrapper(
     torch_ref_func: Callable,
     preserve_lower_precision: bool = False,
-    input_dtype_converter: Optional[Callable[[np.ndarray], torch.Tensor]] = None,
-    output_dtype_converter: Optional[Callable[[torch.Tensor], np.ndarray]] = None,
+    input_dtype_converter: Callable[[np.ndarray], torch.Tensor] | None = None,
+    output_dtype_converter: Callable[[torch.Tensor], np.ndarray] | None = None,
 ) -> Callable:
     """Wrap a torch reference function to handle numpy<->torch conversion.
 

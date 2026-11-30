@@ -21,6 +21,7 @@ import nki.language as nl
 
 from ...utils.allocator import SbufManager
 from ...utils.common_types import HiddenLayout
+from ...utils.dma_names import dma_name, inst_name
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import get_verified_program_sharding_info
 from ...utils.logging import get_logger
@@ -257,22 +258,26 @@ def _layernorm_tkg_th(
     if hidden_dim_tp:
         gamma_hbm_view = gamma.flatten_dims(start_dim=0, end_dim=1).reshape_dim(dim=0, shape=[lnc, H2, H0])
         gamma_hbm_view = gamma_hbm_view.select(dim=0, index=shard_id)
-        nisa.dma_transpose(dst=gamma_sb, src=gamma_hbm_view, dge_mode=_DGE_MODE_NONE)
+        nisa.dma_transpose(
+            dst=gamma_sb, src=gamma_hbm_view, dge_mode=_DGE_MODE_NONE, name=dma_name("layernorm_th_gamma")
+        )
     else:
         gamma_hbm_view = gamma.flatten_dims(start_dim=0, end_dim=1).reshape_dim(dim=0, shape=[lnc, H0, H2])
         gamma_hbm_view = gamma_hbm_view.select(dim=0, index=shard_id)
-        nisa.dma_copy(dst=gamma_sb, src=gamma_hbm_view, dge_mode=_DGE_MODE_NONE)
+        nisa.dma_copy(dst=gamma_sb, src=gamma_hbm_view, dge_mode=_DGE_MODE_NONE, name=dma_name("layernorm_th_gamma"))
 
     # Load beta (if present)
     if beta is not None:
         if hidden_dim_tp:
             beta_hbm_view = beta.flatten_dims(start_dim=0, end_dim=1).reshape_dim(dim=0, shape=[lnc, H2, H0])
             beta_hbm_view = beta_hbm_view.select(dim=0, index=shard_id)
-            nisa.dma_transpose(dst=beta_sb, src=beta_hbm_view, dge_mode=_DGE_MODE_NONE)
+            nisa.dma_transpose(
+                dst=beta_sb, src=beta_hbm_view, dge_mode=_DGE_MODE_NONE, name=dma_name("layernorm_th_beta")
+            )
         else:
             beta_hbm_view = beta.flatten_dims(start_dim=0, end_dim=1).reshape_dim(dim=0, shape=[lnc, H0, H2])
             beta_hbm_view = beta_hbm_view.select(dim=0, index=shard_id)
-            nisa.dma_copy(dst=beta_sb, src=beta_hbm_view, dge_mode=_DGE_MODE_NONE)
+            nisa.dma_copy(dst=beta_sb, src=beta_hbm_view, dge_mode=_DGE_MODE_NONE, name=dma_name("layernorm_th_beta"))
 
     # Slice input to this NC's H-shard
     if shard_on_h:
@@ -290,7 +295,9 @@ def _layernorm_tkg_th(
 
         # --- Step 1: Load input tile from HBM → SBUF [tile_T, H_load] ---
         input_tile = input_shard.slice(dim=0, start=t_tile.start_offset, end=t_tile.end_offset)
-        nisa.dma_copy(dst=tile_input, src=input_tile, dge_mode=_DGE_MODE_NONE)
+        nisa.dma_copy(
+            dst=tile_input, src=input_tile, dge_mode=_DGE_MODE_NONE, name=dma_name(f"layernorm_th_input_{t_tile.index}")
+        )
 
         # --- Step 2: Compute sum(x) and sum(x^2) along H ---
         # sum(x): [tile_T, H_load] → [tile_T, 1]
@@ -300,9 +307,12 @@ def _layernorm_tkg_th(
             data=tile_input,
             reduce_op=nl.add,
             reduce_res=tile_var,
+            name=inst_name(f"layernorm_th_sq_reduce_{t_tile.index}"),
         )
         # For mean, we need sum(x) separately
-        nisa.tensor_reduce(tile_sum, nl.add, tile_input, axis=1)
+        nisa.tensor_reduce(
+            tile_sum, nl.add, tile_input, axis=1, name=inst_name(f"layernorm_th_sum_reduce_{t_tile.index}")
+        )
 
         # --- Step 3: Cross-core exchange (shard_on_h only) ---
         if shard_on_h:
@@ -315,6 +325,7 @@ def _layernorm_tkg_th(
                 recv_from_rank=1 - shard_id,
                 pipe_id=0,
                 dma_engine=nisa.dma_engine.gpsimd_dma,
+                name=inst_name(f"layernorm_th_sr_sum_{t_tile.index}"),
             )
             nisa.sendrecv(
                 dst=tile_remote_var,
@@ -323,16 +334,34 @@ def _layernorm_tkg_th(
                 recv_from_rank=1 - shard_id,
                 pipe_id=1,
                 dma_engine=nisa.dma_engine.gpsimd_dma,
+                name=inst_name(f"layernorm_th_sr_var_{t_tile.index}"),
             )
-            nisa.tensor_tensor(tile_sum, tile_sum, tile_remote_sum, nl.add)
-            nisa.tensor_tensor(tile_var, tile_var, tile_remote_var, nl.add)
+            nisa.tensor_tensor(
+                tile_sum, tile_sum, tile_remote_sum, nl.add, name=inst_name(f"layernorm_th_sum_acc_{t_tile.index}")
+            )
+            nisa.tensor_tensor(
+                tile_var, tile_var, tile_remote_var, nl.add, name=inst_name(f"layernorm_th_var_acc_{t_tile.index}")
+            )
 
         # --- Step 4: Compute mean and variance ---
         # mean = sum(x) * hidden_scale
-        nisa.tensor_scalar(tile_sum, tile_sum, op0=nl.multiply, operand0=hidden_scale)
+        nisa.tensor_scalar(
+            tile_sum,
+            tile_sum,
+            op0=nl.multiply,
+            operand0=hidden_scale,
+            name=inst_name(f"layernorm_th_mean_{t_tile.index}"),
+        )
         # var = sum(x^2) * hidden_scale - mean^2
         # rsqrt(var + eps)
-        nisa.activation(tile_var, op=nl.rsqrt, data=tile_var, scale=hidden_scale, bias=eps)
+        nisa.activation(
+            tile_var,
+            op=nl.rsqrt,
+            data=tile_var,
+            scale=hidden_scale,
+            bias=eps,
+            name=inst_name(f"layernorm_th_rsqrt_{t_tile.index}"),
+        )
 
         # --- Step 5: Normalize: (input - mean) * rsqrt(var + eps) ---
         if shard_on_h:
@@ -345,6 +374,7 @@ def _layernorm_tkg_th(
             (tile_input if shard_on_h else norm_result_shard),
             op0=nl.subtract,
             operand0=tile_sum,
+            name=inst_name(f"layernorm_th_sub_{t_tile.index}"),
         )
         # * rsqrt(var + eps)
         nisa.tensor_scalar(
@@ -352,6 +382,7 @@ def _layernorm_tkg_th(
             norm_result_shard,
             op0=nl.multiply,
             operand0=tile_var,
+            name=inst_name(f"layernorm_th_mul_{t_tile.index}"),
         )
 
         # --- Step 6: Transpose [tile_T, H_per_shard] → [H0, H2, tile_T] ---
@@ -363,20 +394,24 @@ def _layernorm_tkg_th(
         dst = output.slice(dim=2, start=t_tile.start_offset, end=t_tile.end_offset)
         if hidden_dim_tp:
             src = norm_result_shard.reshape_dim(dim=1, shape=[H2, H0])
-            nisa.dma_transpose(src=src, dst=dst)
+            nisa.dma_transpose(src=src, dst=dst, name=dma_name(f"layernorm_th_out_{t_tile.index}"))
         else:
             # Copy [tile_T, H0, H2] → perm_buf [tile_T, H2, H0], then dma_transpose → [H0, H2, tile_T]
             src = norm_result_shard.reshape_dim(dim=1, shape=[H0, H2])
             perm_tile = perm_buf.slice(dim=0, start=0, end=tile_T).reshape_dim(dim=1, shape=[H2, H0])
-            nisa.tensor_copy(src=src, dst=perm_tile)
-            nisa.dma_transpose(src=perm_tile, dst=dst)
+            nisa.tensor_copy(src=src, dst=perm_tile, name=inst_name(f"layernorm_th_perm_copy_{t_tile.index}"))
+            nisa.dma_transpose(src=perm_tile, dst=dst, name=dma_name(f"layernorm_th_out_{t_tile.index}"))
 
         # --- Step 7: Gamma (and beta) multiplication ---
         gamma_broadcast = gamma_sb.expand_dim(dim=2).broadcast(dim=2, size=tile_T)
-        nisa.tensor_tensor(dst, dst, gamma_broadcast, nl.multiply)
+        nisa.tensor_tensor(
+            dst, dst, gamma_broadcast, nl.multiply, name=inst_name(f"layernorm_th_gamma_mul_{t_tile.index}")
+        )
         if beta_sb is not None:
             beta_broadcast = beta_sb.expand_dim(dim=2).broadcast(dim=2, size=tile_T)
-            nisa.tensor_tensor(dst, dst, beta_broadcast, nl.add)
+            nisa.tensor_tensor(
+                dst, dst, beta_broadcast, nl.add, name=inst_name(f"layernorm_th_beta_add_{t_tile.index}")
+            )
 
     for _ in range(num_allocs):
         sbm.pop_heap()
@@ -466,14 +501,18 @@ def _layernorm_tkg_ht(
         input_flat = input.flatten_dims(start_dim=0, end_dim=1) if len(input.shape) == 3 else input
         if hidden_dim_tp:
             input_reshaped = input_flat.reshape_dim(dim=1, shape=[H1, H0])
-            nisa.dma_transpose(dst=input_sb, src=input_reshaped, dge_mode=_DGE_MODE_NONE)
+            nisa.dma_transpose(
+                dst=input_sb, src=input_reshaped, dge_mode=_DGE_MODE_NONE, name=dma_name("layernorm_ht_input")
+            )
         else:
             # HBM layout [T, H] = [T, num_shards, H0, H2] when hidden_dim_tp=False
             num_shards = H1 // shard_H1_dim
             H2 = shard_H1_dim
             input_hbm_view = input_flat.reshape_dim(dim=1, shape=[num_shards, H0, H2]).permute(dims=[2, 0, 1, 3])
             input_sb_reshaped = input_sb.reshape_dim(dim=2, shape=[num_shards, H2])
-            nisa.dma_copy(dst=input_sb_reshaped, src=input_hbm_view, dge_mode=_DGE_MODE_NONE)
+            nisa.dma_copy(
+                dst=input_sb_reshaped, src=input_hbm_view, dge_mode=_DGE_MODE_NONE, name=dma_name("layernorm_ht_input")
+            )
 
     # Load gamma
     gamma_align = 32 if hidden_dim_tp else None
@@ -483,10 +522,12 @@ def _layernorm_tkg_ht(
     num_allocs += 1
     if hidden_dim_tp:
         gamma_reshaped = gamma.reshape_dim(dim=1, shape=[shard_H1_dim, H0]).select(dim=0, index=0)
-        nisa.dma_transpose(dst=gamma_sb, src=gamma_reshaped, dge_mode=_DGE_MODE_NONE)
+        nisa.dma_transpose(
+            dst=gamma_sb, src=gamma_reshaped, dge_mode=_DGE_MODE_NONE, name=dma_name("layernorm_ht_gamma")
+        )
     else:
         gamma_reshaped = gamma.reshape_dim(dim=1, shape=[H0, shard_H1_dim]).select(dim=0, index=0)
-        nisa.dma_copy(dst=gamma_sb, src=gamma_reshaped, dge_mode=_DGE_MODE_NONE)
+        nisa.dma_copy(dst=gamma_sb, src=gamma_reshaped, dge_mode=_DGE_MODE_NONE, name=dma_name("layernorm_ht_gamma"))
 
     # Load beta (if present)
     beta_sb = None
@@ -497,19 +538,21 @@ def _layernorm_tkg_ht(
         num_allocs += 1
         if hidden_dim_tp:
             beta_reshaped = beta.reshape_dim(dim=1, shape=[shard_H1_dim, H0]).select(dim=0, index=0)
-            nisa.dma_transpose(dst=beta_sb, src=beta_reshaped, dge_mode=_DGE_MODE_NONE)
+            nisa.dma_transpose(
+                dst=beta_sb, src=beta_reshaped, dge_mode=_DGE_MODE_NONE, name=dma_name("layernorm_ht_beta")
+            )
         else:
             beta_reshaped = beta.reshape_dim(dim=1, shape=[H0, shard_H1_dim]).select(dim=0, index=0)
-            nisa.dma_copy(dst=beta_sb, src=beta_reshaped, dge_mode=_DGE_MODE_NONE)
+            nisa.dma_copy(dst=beta_sb, src=beta_reshaped, dge_mode=_DGE_MODE_NONE, name=dma_name("layernorm_ht_beta"))
 
     # Allocate eps and matmul reduction constant
     eps_sb = alloc_tensor(shape=(H0, 1), dtype=inter_dtype, buffer=nl.sbuf, name="layernorm_eps")
     num_allocs += 1
-    nisa.memset(eps_sb, value=eps)
+    nisa.memset(eps_sb, value=eps, name=inst_name("layernorm_ht_eps_memset"))
 
     matmul_reduction_const = alloc_tensor(shape=(H0, H0), dtype=inter_dtype, buffer=nl.sbuf, name="layernorm_mm_const")
     num_allocs += 1
-    nisa.memset(matmul_reduction_const, value=1.0)
+    nisa.memset(matmul_reduction_const, value=1.0, name=inst_name("layernorm_ht_mm_const_memset"))
 
     # Pre-allocate per-tile buffers
     square_buf = alloc_tensor(shape=(H0, T0, H1), dtype=inter_dtype, buffer=nl.sbuf, name="layernorm_ht_square_buf")
@@ -554,11 +597,15 @@ def _layernorm_tkg_ht(
         H0, tile_T, H1_input = input_sb_view_tile.shape
 
         # --- Step 1: Compute x^2 and reduce sum(x^2) along H1 ---
-        nisa.activation(tile_sq, op=nl.square, data=input_sb_view_tile)
-        nisa.tensor_reduce(tile_var, nl.add, tile_sq, axis=2)
+        nisa.activation(
+            tile_sq, op=nl.square, data=input_sb_view_tile, name=inst_name(f"layernorm_ht_square_{t_tile.index}")
+        )
+        nisa.tensor_reduce(tile_var, nl.add, tile_sq, axis=2, name=inst_name(f"layernorm_ht_var_reduce_{t_tile.index}"))
 
         # --- Step 2: Reduce sum(x) along H1 ---
-        nisa.tensor_reduce(tile_sum, nl.add, input_sb_view_tile, axis=2)
+        nisa.tensor_reduce(
+            tile_sum, nl.add, input_sb_view_tile, axis=2, name=inst_name(f"layernorm_ht_sum_reduce_{t_tile.index}")
+        )
 
         # --- Step 3: Gamma multiply (early, overlaps with norm factor computation) ---
         if shard_on_h:
@@ -573,6 +620,7 @@ def _layernorm_tkg_ht(
             input_shard_tile,
             gamma_sb_view_tile,
             nl.multiply,
+            name=inst_name(f"layernorm_ht_gamma_mul_{t_tile.index}"),
         )
 
         # --- Step 4: Cross-core exchange (shard_on_h only) ---
@@ -586,6 +634,7 @@ def _layernorm_tkg_ht(
                 recv_from_rank=1 - shard_id,
                 pipe_id=0,
                 dma_engine=nisa.dma_engine.gpsimd_dma,
+                name=inst_name(f"layernorm_ht_sr_sum_{t_tile.index}"),
             )
             nisa.sendrecv(
                 dst=tile_remote_var,
@@ -594,29 +643,62 @@ def _layernorm_tkg_ht(
                 recv_from_rank=1 - shard_id,
                 pipe_id=1,
                 dma_engine=nisa.dma_engine.gpsimd_dma,
+                name=inst_name(f"layernorm_ht_sr_var_{t_tile.index}"),
             )
-            nisa.tensor_tensor(tile_sum, tile_sum, tile_remote_sum, nl.add)
-            nisa.tensor_tensor(tile_var, tile_var, tile_remote_var, nl.add)
+            nisa.tensor_tensor(
+                tile_sum, tile_sum, tile_remote_sum, nl.add, name=inst_name(f"layernorm_ht_sum_acc_{t_tile.index}")
+            )
+            nisa.tensor_tensor(
+                tile_var, tile_var, tile_remote_var, nl.add, name=inst_name(f"layernorm_ht_var_acc_{t_tile.index}")
+            )
 
         # --- Step 5: Reduce across H0 via matmul ---
         final_sum = nl.ndarray((H0, tile_T), dtype=nl.float32, buffer=nl.psum)
         final_var = nl.ndarray((H0, tile_T), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(stationary=matmul_reduction_const, moving=tile_sum, dst=final_sum)
-        nisa.nc_matmul(stationary=matmul_reduction_const, moving=tile_var, dst=final_var)
+        nisa.nc_matmul(
+            stationary=matmul_reduction_const,
+            moving=tile_sum,
+            dst=final_sum,
+            name=inst_name(f"layernorm_ht_mm_sum_{t_tile.index}"),
+        )
+        nisa.nc_matmul(
+            stationary=matmul_reduction_const,
+            moving=tile_var,
+            dst=final_var,
+            name=inst_name(f"layernorm_ht_mm_var_{t_tile.index}"),
+        )
 
         # --- Step 6: Compute mean and rsqrt(var + eps) ---
         # mean = sum(x) / H → tile_sum [H0, tile_T]
-        nisa.activation(tile_sum, op=nl.copy, data=final_sum[...], scale=hidden_scale)
+        nisa.activation(
+            tile_sum,
+            op=nl.copy,
+            data=final_sum[...],
+            scale=hidden_scale,
+            name=inst_name(f"layernorm_ht_mean_{t_tile.index}"),
+        )
         # E[x²] = sum(x²) / H → tile_var [H0, tile_T]
-        nisa.activation(tile_var, op=nl.copy, data=final_var[...], scale=hidden_scale)
+        nisa.activation(
+            tile_var,
+            op=nl.copy,
+            data=final_var[...],
+            scale=hidden_scale,
+            name=inst_name(f"layernorm_ht_ex2_{t_tile.index}"),
+        )
         # mean² → tile_mean_sq [H0, tile_T]
-        nisa.tensor_tensor(tile_mean_sq, tile_sum, tile_sum, nl.multiply)
+        nisa.tensor_tensor(
+            tile_mean_sq, tile_sum, tile_sum, nl.multiply, name=inst_name(f"layernorm_ht_mean_sq_{t_tile.index}")
+        )
         # var = E[x²] - mean² → tile_var
-        nisa.tensor_tensor(tile_var, tile_var, tile_mean_sq, nl.subtract)
+        nisa.tensor_tensor(
+            tile_var, tile_var, tile_mean_sq, nl.subtract, name=inst_name(f"layernorm_ht_var_sub_{t_tile.index}")
+        )
         # var + eps → tile_var
-        nisa.tensor_scalar(tile_var, tile_var, op0=nl.add, operand0=eps)
+        nisa.tensor_scalar(
+            tile_var, tile_var, op0=nl.add, operand0=eps, name=inst_name(f"layernorm_ht_var_eps_{t_tile.index}")
+        )
         # rsqrt(var + eps) → tile_var
-        nisa.activation(tile_var, op=nl.rsqrt, data=tile_var)
+        nisa.activation(tile_var, op=nl.rsqrt, data=tile_var, name=inst_name(f"layernorm_ht_rsqrt_{t_tile.index}"))
 
         # --- Step 7: output = gamma * (input - mean) * rsqrt_var + beta ---
         # gamma_mult = gamma * input (from step 3)
@@ -625,23 +707,51 @@ def _layernorm_tkg_ht(
         #
         # Step 7a: gamma_mult *= rsqrt_var
         var_broadcast = tile_var.expand_dim(dim=2).broadcast(dim=2, size=shard_H1_dim)
-        nisa.tensor_tensor(tile_gamma_mult, tile_gamma_mult, var_broadcast, nl.multiply)
+        nisa.tensor_tensor(
+            tile_gamma_mult,
+            tile_gamma_mult,
+            var_broadcast,
+            nl.multiply,
+            name=inst_name(f"layernorm_ht_gm_rsqrt_{t_tile.index}"),
+        )
 
         # Step 7b: Compute mean * rsqrt_var → tile_sum (reuse, mean no longer needed separately)
-        nisa.tensor_tensor(tile_sum, tile_sum, tile_var, nl.multiply)
+        nisa.tensor_tensor(
+            tile_sum, tile_sum, tile_var, nl.multiply, name=inst_name(f"layernorm_ht_mean_rsqrt_{t_tile.index}")
+        )
         # Broadcast mean*rsqrt_var [H0, tile_T] → [H0, tile_T, shard_H1]
         mean_rsqrt_broadcast = tile_sum.expand_dim(dim=2).broadcast(dim=2, size=shard_H1_dim)
         # gamma * mean * rsqrt_var = gamma_broadcast * mean_rsqrt_broadcast → use output as temp
-        nisa.tensor_tensor(output_sb_view_tile, mean_rsqrt_broadcast, gamma_sb_view_tile, nl.multiply)
+        nisa.tensor_tensor(
+            output_sb_view_tile,
+            mean_rsqrt_broadcast,
+            gamma_sb_view_tile,
+            nl.multiply,
+            name=inst_name(f"layernorm_ht_gm_mean_{t_tile.index}"),
+        )
         # gamma_mult -= gamma * mean * rsqrt_var
-        nisa.tensor_tensor(tile_gamma_mult, tile_gamma_mult, output_sb_view_tile, nl.subtract)
+        nisa.tensor_tensor(
+            tile_gamma_mult,
+            tile_gamma_mult,
+            output_sb_view_tile,
+            nl.subtract,
+            name=inst_name(f"layernorm_ht_gm_sub_{t_tile.index}"),
+        )
 
         # Step 7c: Add beta and write to output
         if beta_sb is None:
-            nisa.tensor_copy(src=tile_gamma_mult, dst=output_sb_view_tile)
+            nisa.tensor_copy(
+                src=tile_gamma_mult, dst=output_sb_view_tile, name=inst_name(f"layernorm_ht_out_copy_{t_tile.index}")
+            )
         else:
             beta_sb_view_tile = beta_sb.expand_dim(dim=1).broadcast(dim=1, size=tile_T)
-            nisa.tensor_tensor(output_sb_view_tile, tile_gamma_mult, beta_sb_view_tile, nl.add)
+            nisa.tensor_tensor(
+                output_sb_view_tile,
+                tile_gamma_mult,
+                beta_sb_view_tile,
+                nl.add,
+                name=inst_name(f"layernorm_ht_beta_add_{t_tile.index}"),
+            )
 
     for _ in range(num_allocs):
         sbm.pop_heap()

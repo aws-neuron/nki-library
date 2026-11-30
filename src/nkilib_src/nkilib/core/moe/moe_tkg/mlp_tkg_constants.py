@@ -15,7 +15,6 @@
 """Constants and configuration dataclasses for MLP TKG kernel tiling and memory allocation."""
 
 from dataclasses import dataclass
-from typing import Optional
 
 import nki.isa as nisa
 import nki.language as nl
@@ -66,8 +65,8 @@ class MLPTKGConstantsDimensionSizes(nl.NKIObject):
     max_I_shard_size: int
     do_norm_batch_sharding: int
     hidden_layout: HiddenLayout
-    K: Optional[int] = None
-    E: Optional[int] = None
+    K: int | None = None
+    E: int | None = None
 
 
 @dataclass
@@ -161,8 +160,7 @@ class MLPTKGConstants(nl.NKIObject):
         if params.expert_params and params.expert_params.expert_index:
             K = params.expert_params.expert_index.shape[-1]
 
-        H1_per_shard_base = H1 // num_shards
-        H1_remainder = H1 % num_shards
+        H1_per_shard_base, H1_remainder = divmod(H1, num_shards)
 
         # Unbalanced sharding is only supported for MoE all-expert BF16 path.
         # For all other paths, H1 must be evenly divisible by num_shards.
@@ -334,7 +332,7 @@ class MLPTKGConstants(nl.NKIObject):
 
         kernel_assert(
             num_allocated_w_tile > 0,
-            "Not enough memory for Gate/Up projection weights",
+            f"Not enough memory for Gate/Up projection weights ({num_allocated_w_tile=})",
         )
 
         # --- PSUM management for Gate + Up projection ---
@@ -418,7 +416,7 @@ class MLPTKGConstants(nl.NKIObject):
 
         kernel_assert(
             down_num_allocated_w_tile > 0,
-            "Not enough memory for Down projection weights",
+            f"Not enough memory for Down projection weights ({down_num_allocated_w_tile=})",
         )
 
         # --- Compute starting weight index to avoid anti-dependencies with Gate/Up ---

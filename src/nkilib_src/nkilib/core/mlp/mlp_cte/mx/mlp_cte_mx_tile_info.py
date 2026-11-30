@@ -14,12 +14,12 @@
 
 """MLP CTE MX tiling information for MX, STATIC_MX, and ROW_MX quantization types."""
 
-import math
 from dataclasses import dataclass
 
 import nki.language as nl
 
 from ....utils.allocator import sizeinbytes
+from ....utils.kernel_helpers import div_ceil
 from ....utils.tile_info import TiledDimInfo
 from ...mlp_parameters import MLPParameters
 from ..mlp_cte_constants import MLPCTEConstants
@@ -61,11 +61,11 @@ def get_gate_up_scales_tensor_info(
             intermediate_dim_tile.tile_count,
             intermediate_dim_tile.subtile_dim_info.tile_size,
         ), nl.float32
-    elif mlp_params.quant_params.is_quant_mx():
+    elif mlp_params.quant_params.is_quant_mx():  # pragma: no branch - exhaustive past preload guard, false arc dead
         NUM_SLOTS = 4
         return (
             src_proj_hidden_dim_tile.subtile_dim_info.tile_count,
-            math.ceil(src_proj_hidden_dim_tile.tile_count / NUM_SLOTS),
+            div_ceil(src_proj_hidden_dim_tile.tile_count, NUM_SLOTS),
             mlp_params.intermediate_size,
         ), nl.uint8
 
@@ -151,7 +151,7 @@ def get_output_tile_tensor_info(
 ##########################################
 
 
-def footprint_B(shape, dtype):
+def footprint_B(shape: tuple[int, ...], dtype: nl.DType):
     """Calculate the size of a tensor along the free dimension in bytes.
 
     Args:

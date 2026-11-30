@@ -114,6 +114,26 @@ _COLLECTIVE_PRIVATE_SRC = _os.environ.get("VLLM_NEURON_MEGA_COLLECTIVE_PRIVATE_S
 _COLLECTIVE_HBM = nl.private_hbm if _COLLECTIVE_PRIVATE_SRC else nl.shared_hbm
 
 
+def _resolve_fa_s_prior_tiling(seq_packed_attention_mask) -> bool:
+    """Resolve FA s_prior tiling: the env default, forced on by packed metadata.
+
+    Banded single-10K softmax: shortening s_prior beats FA s_prior tiling on that
+    shape, so DISABLE_FA is part of the measured-optimal bundle and is ON by default.
+    Packing structurally requires the tiling -- attention_block_tkg asserts it, because
+    the packed kernel has no untiled formulation -- and packing targets 128K, where
+    there is no band to shorten. So packed metadata forces it on and the dense
+    resolution is untouched: with no packed mask the first disjunct is False and this
+    reduces to today's expression exactly.
+
+    One function rather than two copies because both call sites must agree. The mega
+    entry builds the hoisted mask from this value while the layer body passes it to
+    attention, and a mismatch hands attention a mask of the wrong layout.
+    """
+    if seq_packed_attention_mask is not None:
+        return True
+    return not _mega_flag_default_on("VLLM_NEURON_MEGA_DISABLE_FA")
+
+
 @nki.jit
 def gpt_oss_decode_layer_dp_tp_ep_kernel(
     # ── input (SP token shard) ──
@@ -159,8 +179,20 @@ def gpt_oss_decode_layer_dp_tp_ep_kernel(
     gate_clamp_upper_limit: float,
     up_clamp_upper_limit: float,
     up_clamp_lower_limit: float,
+    seq_packed_attention_mask: nl.NkiTensor = None,
+    seq_packed_active_blocks_table: nl.NkiTensor = None,
+    seq_packed_q_index_table: nl.NkiTensor = None,
+    seq_packed_seq_id_table: nl.NkiTensor = None,
+    seq_packed_accumulator_partial_route_table: nl.NkiTensor = None,
+    seq_packed_accumulator_group_state_route_table: nl.NkiTensor = None,
 ):
-    """One rank's full decoder layer (see module docstring). Returns [B/(DP*TP), H]."""
+    """One rank's full decoder layer (see module docstring). Returns [B/(DP*TP), H].
+
+    The four schedule ``seq_packed_*`` tensors are optional and required as a group;
+    supplying them dispatches attention to the sequence-packed kernel. The two
+    accumulator route tables are a further all-or-none pair that selects the grouped
+    associative accumulator merge over the ordered one.
+    """
     reset_trace_state()
     # Positional call (NKI tracer rejects keyword args to nested functions).
     _layer_out = _decode_layer_body(
@@ -203,6 +235,12 @@ def gpt_oss_decode_layer_dp_tp_ep_kernel(
         gate_clamp_upper_limit,
         up_clamp_upper_limit,
         up_clamp_lower_limit,
+        seq_packed_attention_mask,
+        seq_packed_active_blocks_table,
+        seq_packed_q_index_table,
+        seq_packed_seq_id_table,
+        seq_packed_accumulator_partial_route_table,
+        seq_packed_accumulator_group_state_route_table,
     )
     # _decode_layer_body sets a per-layer DMA-name scope and deliberately does not clear it (the
     # mega kernel re-scopes on every layer). Clear it at this trace boundary so the scope cannot
@@ -360,6 +398,12 @@ def _decode_layer_body(
     gate_clamp_upper_limit,
     up_clamp_upper_limit,
     up_clamp_lower_limit,
+    seq_packed_attention_mask=None,
+    seq_packed_active_blocks_table=None,
+    seq_packed_q_index_table=None,
+    seq_packed_seq_id_table=None,
+    seq_packed_accumulator_partial_route_table=None,
+    seq_packed_accumulator_group_state_route_table=None,
     layer_tag="",
     is_last_layer=True,
     pregen_mask=None,
@@ -385,6 +429,14 @@ def _decode_layer_body(
     layer. All collectives/tensors are per-call (the two ReplicaGroups and the
     shared cos/sin/pos_ids/block table are reused across layers; the weights and
     KV cache are per-layer).
+
+    ``seq_packed_*``: OPTIONAL sequence-packing metadata, required as a group and
+    forwarded verbatim so ``attention_block_tkg`` owns the contract. A packed layer
+    also needs a hoisted mask, because packed asserts ``swa_start_pos_ids == None``
+    and only the hoist path nulls it; the packed mask carries the window instead.
+    The two ``seq_packed_accumulator_*_route_table`` tensors are a separate all-or-none
+    pair that selects the grouped associative accumulator merge; both windows share
+    them because slot-to-sequence routing does not depend on the window.
 
     ``layer_tag``: a unique per-layer suffix appended to every named HBM buffer,
     so that when the body is inlined once per layer in the mega kernel the op/
@@ -474,9 +526,7 @@ def _decode_layer_body(
     # (and any KV-update-vs-baseline DMA delta is dominated by that layer_input_count 1<->36
     # difference, not the KV write). Profile KV-update AND its baseline with sharing off.
     _kv_update = _mega_flag_default_on("VLLM_NEURON_MEGA_KV_UPDATE")
-    # Banded single-10K softmax: shortening s_prior beats FA s_prior tiling on this shape, so
-    # DISABLE_FA is part of the measured-optimal bundle and is ON by default.
-    _enable_fa_s_prior_tiling = not _mega_flag_default_on("VLLM_NEURON_MEGA_DISABLE_FA")
+    _enable_fa_s_prior_tiling = _resolve_fa_s_prior_tiling(seq_packed_attention_mask)
     _x_in_sbuf = _sbuf_interlayer and (getattr(x_shard, "buffer", None) == nl.sbuf)
 
     # Per-layer SBUF manager with a unique name prefix so attention_block_tkg's
@@ -616,6 +666,16 @@ def _decode_layer_body(
         pos_ids=None if pregen_mask is not None else pos_ids,
         swa_start_pos_ids=None if pregen_mask is not None else swa_start_pos_ids,
         S_tkg=S_tkg,
+        # SEQUENCE PACKING: forwarded verbatim, so attention_block_tkg's own validation
+        # owns the contract. Packed carries its window in seq_packed_attention_mask and
+        # asserts swa_start_pos_ids == None, so a packed layer needs the hoisted mask
+        # (which nulls it) -- deliberately an assert rather than a silent override here.
+        seq_packed_attention_mask=seq_packed_attention_mask,
+        seq_packed_active_blocks_table=seq_packed_active_blocks_table,
+        seq_packed_q_index_table=seq_packed_q_index_table,
+        seq_packed_seq_id_table=seq_packed_seq_id_table,
+        seq_packed_accumulator_partial_route_table=seq_packed_accumulator_partial_route_table,
+        seq_packed_accumulator_group_state_route_table=seq_packed_accumulator_group_state_route_table,
         # FP8 KV cache: raw fp8 K/V + scales; softmax_scale is pre-fused with k_scale
         # and W_out pre-fused with v_scale by the caller. None (unset) => bf16/fp16 KV.
         k_scale=k_scale,
@@ -1100,6 +1160,20 @@ def gpt_oss_decode_mega_kernel(
     V_cache_15: nl.NkiTensor = None,
     V_cache_16: nl.NkiTensor = None,
     V_cache_17: nl.NkiTensor = None,
+    # ── optional sequence packing (all None => dense attention on every layer) ──
+    # Split swa/full like active_blocks_table: a packed mask and its block routes
+    # are window-specific, the q-index and seq-id routes are not. Both _swa
+    # variants are REQUIRED when packed is on -- this stack always alternates.
+    seq_packed_attention_mask: nl.NkiTensor = None,
+    seq_packed_attention_mask_swa: nl.NkiTensor = None,
+    seq_packed_active_blocks_table: nl.NkiTensor = None,
+    seq_packed_active_blocks_table_swa: nl.NkiTensor = None,
+    seq_packed_q_index_table: nl.NkiTensor = None,
+    seq_packed_seq_id_table: nl.NkiTensor = None,
+    # Accumulator routes are an all-or-none pair and, like the q-index and seq-id
+    # routes, are window-invariant: they encode slot-to-sequence grouping only.
+    seq_packed_accumulator_partial_route_table: nl.NkiTensor = None,
+    seq_packed_accumulator_group_state_route_table: nl.NkiTensor = None,
 ):
     """Multi-layer GPT-OSS decode "mega kernel": stack ``num_layers`` fused
     DP x TP attention + EP MoE decoder layers in one NEFF.
@@ -1204,6 +1278,16 @@ def gpt_oss_decode_mega_kernel(
     _use_indiv_kv = K_cache is None
     _n_kv = sum(1 for t in _k_indiv if t is not None)  # provided-buffer count (trace-time)
 
+    # This stack alternates sliding/full unconditionally (``_sliding = i % 2 == 0``), so
+    # there is no uniform-window case: a packed sliding layer whose _swa metadata is
+    # missing would attend over the full context instead of its window, silently.
+    if seq_packed_attention_mask is not None:
+        kernel_assert(
+            seq_packed_attention_mask_swa is not None and seq_packed_active_blocks_table_swa is not None,
+            "sequence-packed decode requires both seq_packed_attention_mask_swa and "
+            "seq_packed_active_blocks_table_swa: sliding layers carry their window inside the packed mask",
+        )
+
     # ── MASK HOIST (tracer only, env-gated) ──────────────────────────────────
     # The prior causal/SWA attention mask is layer-invariant (depends only on
     # pos_ids/swa_start/block_len, not the block table). Instead of regenerating it
@@ -1218,9 +1302,10 @@ def gpt_oss_decode_mega_kernel(
     # the on-chip gen_mask_tkg. Otherwise fall back to the env-gated on-chip hoist.
     _host_mask = pregen_mask_full is not None
     _hoist_mask = _host_mask or _mega_flag_default_on("VLLM_NEURON_MEGA_HOIST_MASK")
-    # Must match the value the layer body passes to attention, or the hoisted mask layout
-    # will not match the shape attention expects.
-    _enable_fa_s_prior_tiling = not _mega_flag_default_on("VLLM_NEURON_MEGA_DISABLE_FA")
+    # Same resolution the layer body uses, or the hoisted mask layout will not match the
+    # shape attention expects: a packed layer consumes this mask (it is what nulls
+    # swa_start_pos_ids for it).
+    _enable_fa_s_prior_tiling = _resolve_fa_s_prior_tiling(seq_packed_attention_mask)
     # Packed fp8 KV: a per-buffer K is 5D [nb, kv, block_len//2, d, 2] (packed) vs 4D
     # [nb, kv, block_len, d]; the stacked form carries an extra leading layer axis
     # (6D/5D). Derive the TRUE block_len (2x the stored dim when packed). Individual
@@ -1477,6 +1562,11 @@ def gpt_oss_decode_mega_kernel(
         _sliding = i % 2 == 0
         _abt = active_blocks_table_swa if _sliding else active_blocks_table
         _pos = pos_ids_swa if _sliding else pos_ids
+        # Packed metadata follows the same swa/full split, with no fallback: a packed
+        # sliding layer carries its window inside the mask, so substituting the full
+        # variant would silently give it full-context attention.
+        _spm = seq_packed_attention_mask_swa if _sliding else seq_packed_attention_mask
+        _sabt = seq_packed_active_blocks_table_swa if _sliding else seq_packed_active_blocks_table
         # Sliding layers write with the SWA-group index when provided, else the
         # shared kv_cache_update_idx (see the param docstring).
         _upd = kv_cache_update_idx_swa if (_sliding and kv_cache_update_idx_swa is not None) else kv_cache_update_idx
@@ -1575,6 +1665,12 @@ def gpt_oss_decode_mega_kernel(
             gate_clamp_upper_limit,
             up_clamp_upper_limit,
             up_clamp_lower_limit,
+            _spm,  # packed mask for this layer's window (None => dense attention)
+            _sabt,  # packed block routes for this layer's window
+            seq_packed_q_index_table,  # window-invariant
+            seq_packed_seq_id_table,  # window-invariant
+            seq_packed_accumulator_partial_route_table,  # window-invariant
+            seq_packed_accumulator_group_state_route_table,  # window-invariant
             f"_L{i}",  # unique per-layer buffer-name suffix
             (i == num_layers - 1),  # is_last_layer: only the final layer spills to HBM
             _pregen_mask,  # hoisted mask (None unless VLLM_NEURON_MEGA_HOIST_MASK)

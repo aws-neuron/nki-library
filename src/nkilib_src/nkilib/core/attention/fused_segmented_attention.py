@@ -24,12 +24,15 @@ precision.
 """
 
 import math
+from typing import Callable
 
 import nki.isa as nisa
 import nki.language as nl
 
 from ..utils.attention_reduce import _MAX_FREE_TILES, reduce_one_batch
 from ..utils.kernel_assert import kernel_assert
+from ..utils.kernel_helpers import div_ceil
+from ..utils.modular_allocator import ModularAllocator
 from ..utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 from .attention_cte import (
     _D_TILE_SZ,
@@ -38,6 +41,7 @@ from .attention_cte import (
     _V_TILE_SZ,
     AttnConfig,
     AttnInternalBuffers,
+    AttnTileParams,
     SectionParams,
     _allocate_attention_buffers,
     _compute_tile_parameters,
@@ -52,7 +56,19 @@ from .attention_cte import (
 )
 
 
-def _run_groups(grp_start, grp_end, ac, atp, sp, bufs, q, batch_id, o, sbuf_addr, sink=None):
+def _run_groups(
+    grp_start: int,
+    grp_end: int,
+    ac: AttnConfig,
+    atp: AttnTileParams,
+    sp: SectionParams,
+    bufs: AttnInternalBuffers,
+    q: nl.NkiTensor,
+    batch_id: int,
+    o: nl.NkiTensor,
+    sbuf_addr: int,
+    sink: nl.NkiTensor | None = None,
+):
     """Run Q-group loop with software pipelining."""
     n = grp_end - grp_start
     if n <= 1:
@@ -97,23 +113,23 @@ _NORM_TP_CHUNK_STAGES = 4
 
 
 def _normalize_and_write_head(
-    result,
-    o_src_hbm,
-    sum_recip_sb,
-    v_scale_sb,
-    o_batch,
-    o_tp_sb,
-    batch_id,
-    tp_out,
-    head_dim,
-    sb_p,
-    num_grps,
-    seqlen_q,
-    num_d_tiles,
-    d_tile_size_par_dim,
-    num_free,
-    dge_mode=nisa.dge_mode.unknown,
-    dge_engine=nisa.engine.unknown,
+    result: nl.NkiTensor,
+    o_src_hbm: nl.NkiTensor,
+    sum_recip_sb: nl.NkiTensor,
+    v_scale_sb: nl.NkiTensor | None,
+    o_batch: nl.NkiTensor,
+    o_tp_sb: nl.NkiTensor | None,
+    batch_id: int,
+    tp_out: bool,
+    head_dim: int,
+    sb_p: int,
+    num_grps: int,
+    seqlen_q: int,
+    num_d_tiles: int,
+    d_tile_size_par_dim: int,
+    num_free: int,
+    dge_mode: nisa.dge_mode = nisa.dge_mode.unknown,
+    dge_engine: nisa.engine = nisa.engine.unknown,
 ):
     """Normalize one head's UNnormalized output and write it to ``result``.
 
@@ -123,9 +139,7 @@ def _normalize_and_write_head(
     if present, and writes to ``result`` (tp_out=False: direct; tp_out=True:
     transpose then write). Byte-identical to the original inline post-pass loop.
 
-    Module-level (NOT a nested closure): the NKI ParserFrontend rejects direct
-    calls to inner functions, so this must live at module scope to be callable
-    directly from both sites.
+    Shared at module scope so both call sites use the same post-pass.
 
     ``dge_mode`` and ``dge_engine`` steer the result-write DMAs (the o-load takes
     neither -- see the comment at its call site). ``nisa.dge_mode.unknown``
@@ -231,7 +245,17 @@ def _normalize_and_write_head(
 
 
 def _make_ac_atp(
-    seqlen_q, seqlen_k, head_dim, dtype, causal, scale, tp_q, tp_out, num_sections, use_cp=False, global_cp_deg=None
+    seqlen_q: int,
+    seqlen_k: int,
+    head_dim: int,
+    dtype: nl.DType,
+    causal: bool,
+    scale: float,
+    tp_q: bool,
+    tp_out: bool,
+    num_sections: int,
+    use_cp: bool = False,
+    global_cp_deg: int | None = None,
 ):
     """Create AttnConfig + AttnTileParams."""
     # Move a power-of-two softmax scale onto Q so the evict runs at scale == 1.0, which lets
@@ -278,42 +302,42 @@ def _make_ac_atp(
 
 
 def _kvp_partial_prior_attention(
-    q_hbm,
-    k_cache_sbuf,
-    v_cache_sbuf,
-    k_prior_sbuf,
-    v_prior_sbuf,
-    o_prev_hbm,
-    neg_max_prev_hbm,
-    sum_prev_hbm,
-    o_curr_hbm,
-    neg_max_curr_hbm,
-    sum_curr_hbm,
-    kvp_offset_active_hbm,
-    kvp_q_offset,
-    prior_block_offset,
-    partial_prior_tokens,
-    num_k_tiles_active,
-    num_v_tiles_active,
-    num_k_tiles_per_seg,
-    num_v_tiles_per_seg,
-    n_grps,
-    head_dim,
-    block_size,
-    sb_p,
-    scale,
-    tp_q,
-    allocator,
-    attention_cte_fn,
-    sink=None,
-    k_scale_sb=None,
-    active_block_offset=None,
-    kvp_rank_id=None,
-    kvp_group_size=0,
-    sliding_window=0,
-    kvp_prior_load_blocks=0,
-    kvp_prior_fully_visible=False,
-    allow_vector_exp=True,
+    q_hbm: nl.NkiTensor,
+    k_cache_sbuf: list[list[nl.NkiTensor]],
+    v_cache_sbuf: list[list[nl.NkiTensor]],
+    k_prior_sbuf: list[list[nl.NkiTensor]],
+    v_prior_sbuf: list[list[nl.NkiTensor]],
+    o_prev_hbm: nl.NkiTensor,
+    neg_max_prev_hbm: nl.NkiTensor,
+    sum_prev_hbm: nl.NkiTensor,
+    o_curr_hbm: nl.NkiTensor,
+    neg_max_curr_hbm: nl.NkiTensor,
+    sum_curr_hbm: nl.NkiTensor,
+    kvp_offset_active_hbm: nl.NkiTensor,
+    kvp_q_offset: nl.NkiTensor,
+    prior_block_offset: nl.NkiTensor,
+    partial_prior_tokens: nl.NkiTensor,
+    num_k_tiles_active: int,
+    num_v_tiles_active: int,
+    num_k_tiles_per_seg: int,
+    num_v_tiles_per_seg: int,
+    n_grps: int,
+    head_dim: int,
+    block_size: int,
+    sb_p: int,
+    scale: float,
+    tp_q: bool,
+    allocator: ModularAllocator,
+    attention_cte_fn: Callable,
+    sink: nl.NkiTensor | None = None,
+    k_scale_sb: nl.NkiTensor | None = None,
+    active_block_offset: nl.NkiTensor | None = None,
+    kvp_rank_id: nl.NkiTensor | None = None,
+    kvp_group_size: int = 0,
+    sliding_window: int = 0,
+    kvp_prior_load_blocks: int = 0,
+    kvp_prior_fully_visible: bool = False,
+    allow_vector_exp: bool = True,
 ):
     """KVP partial prior: handles the boundary segment that straddles active and prior KV.
 
@@ -388,7 +412,7 @@ def _kvp_partial_prior_attention(
         # Interleaved with fully-visible prior: copy prior into k_cache_sbuf (already zeroed)
         # and pass only the loaded tiles with causal_mask=False.
         num_partial_k_tiles = (
-            math.ceil(kvp_prior_load_blocks * block_size / _K_TILE_SZ)
+            div_ceil(kvp_prior_load_blocks * block_size, _K_TILE_SZ)
             if kvp_prior_load_blocks > 0
             else num_k_tiles_per_seg
         )
@@ -539,40 +563,40 @@ def _kvp_partial_prior_attention(
 
 
 def _nonkvp_partial_prior_attention(
-    q_hbm,
-    k_cache,
-    v_cache,
-    block_tables,
-    k_cache_sbuf,
-    v_cache_sbuf,
-    o_prev_hbm,
-    neg_max_prev_hbm,
-    sum_prev_hbm,
-    o_curr_hbm,
-    neg_max_curr_hbm,
-    sum_curr_hbm,
-    prior_block_offset,
-    partial_prior_tokens,
-    num_k_tiles_active,
-    num_v_tiles_active,
-    num_k_tiles_per_seg,
-    num_v_tiles_per_seg,
-    num_blocks_per_seg,
-    num_v_tiles_for_prior,
-    b_i,
-    h_i,
-    n_grps,
-    head_dim,
-    sb_p,
-    scale,
-    tp_q,
-    allocator,
-    attention_cte_fn,
-    load_kv_cache_fn,
-    sink=None,
-    k_pre_transposed=False,
-    fp8_packed=False,
-    allow_vector_exp=True,
+    q_hbm: nl.NkiTensor,
+    k_cache: nl.NkiTensor,
+    v_cache: nl.NkiTensor,
+    block_tables: nl.NkiTensor,
+    k_cache_sbuf: list[list[nl.NkiTensor]],
+    v_cache_sbuf: list[list[nl.NkiTensor]],
+    o_prev_hbm: nl.NkiTensor,
+    neg_max_prev_hbm: nl.NkiTensor,
+    sum_prev_hbm: nl.NkiTensor,
+    o_curr_hbm: nl.NkiTensor,
+    neg_max_curr_hbm: nl.NkiTensor,
+    sum_curr_hbm: nl.NkiTensor,
+    prior_block_offset: nl.NkiTensor,
+    partial_prior_tokens: nl.NkiTensor,
+    num_k_tiles_active: int,
+    num_v_tiles_active: int,
+    num_k_tiles_per_seg: int,
+    num_v_tiles_per_seg: int,
+    num_blocks_per_seg: int,
+    num_v_tiles_for_prior: int,
+    b_i: int,
+    h_i: int,
+    n_grps: int,
+    head_dim: int,
+    sb_p: int,
+    scale: float,
+    tp_q: bool,
+    allocator: ModularAllocator,
+    attention_cte_fn: Callable,
+    load_kv_cache_fn: Callable,
+    sink: nl.NkiTensor | None = None,
+    k_pre_transposed: bool = False,
+    fp8_packed: bool = False,
+    allow_vector_exp: bool = True,
 ):
     """Non-KVP partial prior: two sequential attention_cte calls then reduce.
 
@@ -625,11 +649,11 @@ def _nonkvp_partial_prior_attention(
     # is always in range.
     kernel_assert(
         num_k_tiles_per_seg <= len(k_cache_sbuf),
-        "k_cache_sbuf must be sized >= num_k_tiles_per_seg for aliased reuse",
+        f"k_cache_sbuf must be sized >= num_k_tiles_per_seg for aliased reuse ({num_k_tiles_per_seg=}, {len(k_cache_sbuf)=})",
     )
     kernel_assert(
         num_v_tiles_for_prior <= len(v_cache_sbuf),
-        "v_cache_sbuf must be sized >= num_v_tiles_for_prior for aliased reuse",
+        f"v_cache_sbuf must be sized >= num_v_tiles_for_prior for aliased reuse ({num_v_tiles_for_prior=}, {len(v_cache_sbuf)=})",
     )
     k_prior_sbuf = k_cache_sbuf[:num_k_tiles_per_seg]
     v_prior_sbuf = v_cache_sbuf[:num_v_tiles_for_prior]
@@ -730,76 +754,74 @@ def _nonkvp_partial_prior_attention(
 
 
 def _run_prior_segment(
-    h,
-    do_normalize,
-    do_kv_load,
-    bufs_list,
-    prior_block_offset_list,
-    num_blocks_per_seg,
-    allocator,
-    sbuf_outer,
-    load_kv_cache_fn,
-    k_cache,
-    v_cache,
-    block_tables,
-    k_cache_sbuf,
-    v_cache_sbuf,
-    b_i_list,
-    h_i_list,
-    k_pre_transposed,
-    fp8_packed,
-    ac_p,
-    atp_p,
-    sink_list,
-    is_kvp,
-    kvp_group_size,
-    kvp_offset_prior_sbuf,
-    kvp_offset_prior_hbm,
-    kvp_seg_offset_sbuf,
-    kvp_seg_offset_hbm,
-    kvp_q_offset,
-    kvp_rank_id,
-    kvp_prior_fully_visible,
-    block_size,
-    scale,
-    tp_q,
-    sliding_window,
-    attention_cte_fn,
-    num_k_tiles_per_seg,
-    num_v_tiles_per_seg,
-    o_prev_hbm,
-    neg_max_prev_hbm,
-    sum_prev_hbm,
-    o_curr_hbm,
-    neg_max_curr_hbm,
-    sum_curr_hbm,
-    k_scale_sb,
-    sp_prior,
-    n_grps,
-    q_hbm,
-    result,
-    v_scale_sb,
-    tp_out,
-    norm_o_batch,
-    norm_sum_recip,
-    norm_o_tp,
-    bs_offset,
-    head_dim,
-    sb_p,
-    num_grps,
-    seqlen_q,
-    num_d_tiles,
-    d_tile_size_par_dim,
-    do_interleaved_normalize,
-    allow_vector_exp=True,
+    h: int,
+    do_normalize: bool,
+    do_kv_load: bool,
+    bufs_list: list[AttnInternalBuffers],
+    prior_block_offset_list: list[nl.NkiTensor],
+    num_blocks_per_seg: int,
+    allocator: ModularAllocator,
+    sbuf_outer: int,
+    load_kv_cache_fn: Callable,
+    k_cache: nl.NkiTensor,
+    v_cache: nl.NkiTensor,
+    block_tables: nl.NkiTensor,
+    k_cache_sbuf: list[list[nl.NkiTensor]],
+    v_cache_sbuf: list[list[nl.NkiTensor]],
+    b_i_list: list[int],
+    h_i_list: list[int],
+    k_pre_transposed: bool,
+    fp8_packed: bool,
+    ac_p: AttnConfig,
+    atp_p: AttnTileParams,
+    sink_list: list[nl.NkiTensor] | None,
+    is_kvp: bool,
+    kvp_group_size: int,
+    kvp_offset_prior_sbuf: nl.NkiTensor | None,
+    kvp_offset_prior_hbm: nl.NkiTensor | None,
+    kvp_seg_offset_sbuf: nl.NkiTensor | None,
+    kvp_seg_offset_hbm: nl.NkiTensor | None,
+    kvp_q_offset: nl.NkiTensor | None,
+    kvp_rank_id: nl.NkiTensor | None,
+    kvp_prior_fully_visible: bool,
+    block_size: int,
+    scale: float,
+    tp_q: bool,
+    sliding_window: int,
+    attention_cte_fn: Callable,
+    num_k_tiles_per_seg: int,
+    num_v_tiles_per_seg: int,
+    o_prev_hbm: nl.NkiTensor,
+    neg_max_prev_hbm: nl.NkiTensor,
+    sum_prev_hbm: nl.NkiTensor,
+    o_curr_hbm: nl.NkiTensor,
+    neg_max_curr_hbm: nl.NkiTensor,
+    sum_curr_hbm: nl.NkiTensor,
+    k_scale_sb: nl.NkiTensor | None,
+    sp_prior: SectionParams,
+    n_grps: int,
+    q_hbm: nl.NkiTensor,
+    result: nl.NkiTensor,
+    v_scale_sb: nl.NkiTensor | None,
+    tp_out: bool,
+    norm_o_batch: nl.NkiTensor | None,
+    norm_sum_recip: nl.NkiTensor | None,
+    norm_o_tp: nl.NkiTensor | None,
+    bs_offset: int,
+    head_dim: int,
+    sb_p: int,
+    num_grps: int,
+    seqlen_q: int,
+    num_d_tiles: int,
+    d_tile_size_par_dim: int,
+    do_interleaved_normalize: bool,
+    allow_vector_exp: bool = True,
 ):
     """Run one full-prior segment (region C) for head ``h``.
 
     Shared body for the peeled region-C loops: the (num_full-1) accumulate-only
     iterations and the single final accumulate+normalize iteration both call this,
-    differing ONLY in ``do_normalize``. Module-level (NOT a nested closure) because
-    the NKI ParserFrontend rejects direct calls to inner functions — same rule as
-    ``_run_groups`` / ``_normalize_and_write_head``.
+    differing ONLY in ``do_normalize``.
 
     The prior_block_offset decrement runs on EVERY call (both loops) so the offset
     stays correct across the peel. The accumulate math (_run_groups / KVP reduce)
@@ -992,60 +1014,60 @@ def _run_prior_segment(
 
 
 def fused_segmented_attention_impl_multihead(
-    q_hbm,
-    num_heads,
-    k_cache,
-    v_cache,
-    block_tables,
-    k_cache_sbuf,
-    v_cache_sbuf,
-    o_prev_hbm,
-    neg_max_prev_hbm,
-    sum_prev_hbm,
-    o_curr_hbm,
-    neg_max_curr_hbm,
-    sum_curr_hbm,
-    prior_tokens_sbuf,
-    num_full_prior_segments_i32,
-    num_full_minus1_i32,
-    has_full_prior_i32,
-    partial_prior_tokens,
-    is_partial_prior_segment,
-    is_not_partial_prior_segment,
-    active_block_offset,
-    prior_block_offset_list,
-    b_i_list,
-    h_i_list,
-    allocator,
-    prior_seg_size,
-    block_size,
-    scale,
-    head_dim,
-    num_grps,
-    num_active_blocks,
-    num_k_tiles_active,
-    num_v_tiles_active,
-    num_blocks_per_seg,
-    num_k_tiles_per_seg,
-    num_v_tiles_per_seg,
-    tp_q=True,
-    load_kv_cache_fn=None,
-    attention_cte_fn=None,
-    sink_list=None,
-    k_pre_transposed=False,
-    fp8_packed=False,
-    k_scale_sb=None,
-    kvp_q_offset=None,
-    kvp_rank_id=None,
-    kvp_group_size=0,
-    sliding_window=0,
+    q_hbm: nl.NkiTensor,
+    num_heads: int,
+    k_cache: nl.NkiTensor,
+    v_cache: nl.NkiTensor,
+    block_tables: nl.NkiTensor,
+    k_cache_sbuf: list[list[nl.NkiTensor]],
+    v_cache_sbuf: list[list[nl.NkiTensor]],
+    o_prev_hbm: nl.NkiTensor,
+    neg_max_prev_hbm: nl.NkiTensor,
+    sum_prev_hbm: nl.NkiTensor,
+    o_curr_hbm: nl.NkiTensor,
+    neg_max_curr_hbm: nl.NkiTensor,
+    sum_curr_hbm: nl.NkiTensor,
+    prior_tokens_sbuf: nl.NkiTensor,
+    num_full_prior_segments_i32: nl.NkiTensor,
+    num_full_minus1_i32: nl.NkiTensor,
+    has_full_prior_i32: nl.NkiTensor,
+    partial_prior_tokens: nl.NkiTensor,
+    is_partial_prior_segment: nl.NkiTensor,
+    is_not_partial_prior_segment: nl.NkiTensor,
+    active_block_offset: nl.NkiTensor,
+    prior_block_offset_list: list[nl.NkiTensor],
+    b_i_list: list[int],
+    h_i_list: list[int],
+    allocator: ModularAllocator,
+    prior_seg_size: int,
+    block_size: int,
+    scale: float,
+    head_dim: int,
+    num_grps: int,
+    num_active_blocks: int,
+    num_k_tiles_active: int,
+    num_v_tiles_active: int,
+    num_blocks_per_seg: int,
+    num_k_tiles_per_seg: int,
+    num_v_tiles_per_seg: int,
+    tp_q: bool = True,
+    load_kv_cache_fn: Callable | None = None,
+    attention_cte_fn: Callable | None = None,
+    sink_list: list[nl.NkiTensor] | None = None,
+    k_pre_transposed: bool = False,
+    fp8_packed: bool = False,
+    k_scale_sb: nl.NkiTensor | None = None,
+    kvp_q_offset: nl.NkiTensor | None = None,
+    kvp_rank_id: nl.NkiTensor | None = None,
+    kvp_group_size: int = 0,
+    sliding_window: int = 0,
     kvp_cp_offset_int: int = 0,
     kvp_seg_block_offset_int: int = 0,
     kvp_prior_load_blocks: int = 0,
     kvp_prior_fully_visible: bool = False,
     do_interleaved_normalize: bool = False,
-    result=None,
-    v_scale_sb=None,
+    result: nl.NkiTensor | None = None,
+    v_scale_sb: nl.NkiTensor | None = None,
     tp_out: bool = False,
     bs_offset: int = 0,
     allow_vector_exp: bool = True,
@@ -1069,9 +1091,9 @@ def fused_segmented_attention_impl_multihead(
     """
     orig_addr = allocator.get_current_address()
 
-    num_d_tiles = math.ceil(head_dim / _D_TILE_SZ)
+    num_d_tiles = div_ceil(head_dim, _D_TILE_SZ)
     d_tile_size_par_dim = min(head_dim, _D_TILE_SZ)
-    num_d_tiles_free_dim = math.ceil(head_dim / (_V_D_TILE_SZ))
+    num_d_tiles_free_dim = div_ceil(head_dim, _V_D_TILE_SZ)
     d_tile_size_free_dim = min(head_dim, _V_D_TILE_SZ)
 
     is_kvp = kvp_q_offset is not None
@@ -1081,7 +1103,7 @@ def fused_segmented_attention_impl_multihead(
     seqlen_k_prior = prior_seg_size
 
     max_blocks_per_seq = block_tables.shape[1]
-    max_prior_segments = math.ceil(max_blocks_per_seq * block_size / prior_seg_size)
+    max_prior_segments = div_ceil(max_blocks_per_seq * block_size, prior_seg_size)
     total_sections = max(max_prior_segments + 1, 2)
 
     # Prior config: KVP uses causal=True + cp to handle shifted causal mask;
@@ -1186,7 +1208,7 @@ def fused_segmented_attention_impl_multihead(
         norm_sum_recip = allocator.alloc_sbuf_tensor(shape=(sb_p, num_grps), dtype=nl.float32)
         if tp_out:
             # num_d_tiles is not in scope here; recompute it the same way the callee tiles d.
-            norm_num_d_tiles = (head_dim + d_tile_size_par_dim - 1) // d_tile_size_par_dim
+            norm_num_d_tiles = div_ceil(head_dim, d_tile_size_par_dim)
             norm_o_tp = allocator.alloc_sbuf_tensor(
                 shape=(
                     d_tile_size_par_dim,
@@ -1217,7 +1239,7 @@ def fused_segmented_attention_impl_multihead(
     is_partial_reg = nisa.register_alloc()
     nisa.register_load(dst=is_partial_reg, src=is_partial_prior_segment)
 
-    def _mh_active_partial_prior(_):
+    def _mh_active_partial_prior(_: nisa.VirtualRegister):
         for h in range(num_heads):
             allocator.set_current_address(sbuf_outer)
             bufs = bufs_list[h]
@@ -1376,7 +1398,7 @@ def fused_segmented_attention_impl_multihead(
                 # The persistent norm buffers live below sbuf_outer, so the helper's
                 # internal set_current_address(init_sbuf_addr) reset does not touch
                 # them. KVP never enters this branch.
-                if do_interleaved_normalize:
+                if do_interleaved_normalize:  # pragma: no branch - always True in non-KVP else (== not is_kvp)
                     nisa.dma_copy(dst=norm_sum_recip, src=sum_prev_hbm[h : h + 1].ap(pattern=sm_pat, offset=0))
                     nisa.reciprocal(norm_sum_recip, norm_sum_recip)
                     _normalize_and_write_head(
@@ -1416,8 +1438,8 @@ def fused_segmented_attention_impl_multihead(
     is_not_partial_reg = nisa.register_alloc()
     nisa.register_load(dst=is_not_partial_reg, src=is_not_partial_prior_segment)
 
-    def _mh_active_no_partial(_):
-        def _load_active_kv(h):
+    def _mh_active_no_partial(_: nisa.VirtualRegister):
+        def _load_active_kv(h: int):
             load_kv_cache_fn(
                 k_cache,
                 v_cache,
@@ -1513,7 +1535,7 @@ def fused_segmented_attention_impl_multihead(
                 # the FINAL value only when prior_tokens==0; when a full prior exists
                 # the caller's post-pass overwrites result with the accumulated
                 # value (see caller has_prior gating). KVP never enters this branch.
-                if do_interleaved_normalize:
+                if do_interleaved_normalize:  # pragma: no branch - always True in non-KVP else (== not is_kvp)
                     nisa.reciprocal(norm_sum_recip, bufs.exp_running_sum)
                     _normalize_and_write_head(
                         result=result,
@@ -1550,7 +1572,7 @@ def fused_segmented_attention_impl_multihead(
         is_partial_reg2 = nisa.register_alloc()
         nisa.register_load(dst=is_partial_reg2, src=is_partial_prior_segment)
 
-        def _mh_reload_partial_stats(_):
+        def _mh_reload_partial_stats(_: nisa.VirtualRegister):
             for h in range(num_heads):
                 nisa.dma_copy(
                     dst=bufs_list[h].mm1_running_max, src=neg_max_prev_hbm[h : h + 1].ap(pattern=sm_pat, offset=0)
@@ -1601,7 +1623,7 @@ def fused_segmented_attention_impl_multihead(
     num_prior_m1_reg = nisa.register_alloc()
     nisa.register_load(dst=num_prior_m1_reg, src=num_full_minus1_i32)
 
-    def _mh_accumulate_prior_segment(_):
+    def _mh_accumulate_prior_segment(_: nisa.VirtualRegister):
         for h in range(num_heads):
             _run_prior_segment(
                 h,
@@ -1674,7 +1696,7 @@ def fused_segmented_attention_impl_multihead(
     has_full_reg = nisa.register_alloc()
     nisa.register_load(dst=has_full_reg, src=has_full_prior_i32)
 
-    def _mh_final_prior_segment(_):
+    def _mh_final_prior_segment(_: nisa.VirtualRegister):
         for h in range(num_heads):
             _run_prior_segment(
                 h,
@@ -1752,52 +1774,52 @@ def fused_segmented_attention_impl_multihead(
 
 
 def fused_segmented_attention_impl(
-    q_hbm,
-    num_batches,
-    k_cache,
-    v_cache,
-    block_tables,
-    k_cache_sbuf,
-    v_cache_sbuf,
-    o_prev_hbm,
-    neg_max_prev_hbm,
-    sum_prev_hbm,
-    o_curr_hbm,
-    neg_max_curr_hbm,
-    sum_curr_hbm,
-    prior_tokens_sbuf,
-    num_full_prior_segments_i32,
-    partial_prior_tokens,
-    is_partial_prior_segment,
-    is_not_partial_prior_segment,
-    active_block_offset,
-    prior_block_offset,
-    allocator,
-    prior_seg_size,
-    block_size,
-    scale,
-    head_dim,
-    num_grps,
-    num_active_blocks,
-    num_k_tiles_active,
-    num_v_tiles_active,
-    num_blocks_per_seg,
-    num_k_tiles_per_seg,
-    num_v_tiles_per_seg,
-    b_i=0,
-    h_i=0,
-    tp_q=True,
-    tp_out=False,
-    load_kv_cache_fn=None,
-    attention_cte_fn=None,
-    sink=None,
-    k_pre_transposed=False,
-    fp8_packed=False,
-    k_scale_sb=None,
-    kvp_q_offset=None,
-    kvp_rank_id=None,
-    kvp_group_size=0,
-    sliding_window=0,
+    q_hbm: nl.NkiTensor,
+    num_batches: int,
+    k_cache: nl.NkiTensor,
+    v_cache: nl.NkiTensor,
+    block_tables: nl.NkiTensor,
+    k_cache_sbuf: list[list[nl.NkiTensor]],
+    v_cache_sbuf: list[list[nl.NkiTensor]],
+    o_prev_hbm: nl.NkiTensor,
+    neg_max_prev_hbm: nl.NkiTensor,
+    sum_prev_hbm: nl.NkiTensor,
+    o_curr_hbm: nl.NkiTensor,
+    neg_max_curr_hbm: nl.NkiTensor,
+    sum_curr_hbm: nl.NkiTensor,
+    prior_tokens_sbuf: nl.NkiTensor,
+    num_full_prior_segments_i32: nl.NkiTensor,
+    partial_prior_tokens: nl.NkiTensor,
+    is_partial_prior_segment: nl.NkiTensor,
+    is_not_partial_prior_segment: nl.NkiTensor,
+    active_block_offset: nl.NkiTensor,
+    prior_block_offset: nl.NkiTensor,
+    allocator: ModularAllocator,
+    prior_seg_size: int,
+    block_size: int,
+    scale: float,
+    head_dim: int,
+    num_grps: int,
+    num_active_blocks: int,
+    num_k_tiles_active: int,
+    num_v_tiles_active: int,
+    num_blocks_per_seg: int,
+    num_k_tiles_per_seg: int,
+    num_v_tiles_per_seg: int,
+    b_i: int = 0,
+    h_i: int = 0,
+    tp_q: bool = True,
+    tp_out: bool = False,
+    load_kv_cache_fn: Callable | None = None,
+    attention_cte_fn: Callable | None = None,
+    sink: nl.NkiTensor | None = None,
+    k_pre_transposed: bool = False,
+    fp8_packed: bool = False,
+    k_scale_sb: nl.NkiTensor | None = None,
+    kvp_q_offset: nl.NkiTensor | None = None,
+    kvp_rank_id: nl.NkiTensor | None = None,
+    kvp_group_size: int = 0,
+    sliding_window: int = 0,
     kvp_cp_offset_int: int = 0,
     kvp_seg_block_offset_int: int = 0,
     kvp_prior_load_blocks: int = 0,
@@ -1817,15 +1839,15 @@ def fused_segmented_attention_impl(
     orig_addr = allocator.get_current_address()
 
     # D-tile parameters for 2D K/V SBUF layout
-    num_d_tiles = math.ceil(head_dim / _D_TILE_SZ)
+    num_d_tiles = div_ceil(head_dim, _D_TILE_SZ)
     d_tile_size_par_dim = min(head_dim, _D_TILE_SZ)
-    num_d_tiles_free_dim = math.ceil(head_dim / (_V_D_TILE_SZ))
+    num_d_tiles_free_dim = div_ceil(head_dim, _V_D_TILE_SZ)
     d_tile_size_free_dim = min(head_dim, _V_D_TILE_SZ)
 
     # D-tile parameters for 2D K/V SBUF layout
-    num_d_tiles = math.ceil(head_dim / _D_TILE_SZ)
+    num_d_tiles = div_ceil(head_dim, _D_TILE_SZ)
     d_tile_size_par_dim = min(head_dim, _D_TILE_SZ)
-    num_d_tiles_free_dim = math.ceil(head_dim / (_V_D_TILE_SZ))
+    num_d_tiles_free_dim = div_ceil(head_dim, _V_D_TILE_SZ)
     d_tile_size_free_dim = min(head_dim, _V_D_TILE_SZ)
 
     is_kvp = kvp_q_offset != None
@@ -1860,7 +1882,7 @@ def fused_segmented_attention_impl(
 
     # num_sections must be > 1 to enable flash attention accumulation path
     max_blocks_per_seq = block_tables.shape[1]
-    max_prior_segments = math.ceil(max_blocks_per_seq * block_size / prior_seg_size)
+    max_prior_segments = div_ceil(max_blocks_per_seq * block_size, prior_seg_size)
     total_sections = max(max_prior_segments + 1, 2)
 
     # Prior config: KVP uses causal=True + cp to handle shifted causal mask; non-KVP uses causal=False
@@ -1942,7 +1964,7 @@ def fused_segmented_attention_impl(
     is_partial_reg = nisa.register_alloc()
     nisa.register_load(dst=is_partial_reg, src=is_partial_prior_segment)
 
-    def _attend_partial_prior(_):
+    def _attend_partial_prior(_: nisa.VirtualRegister):
         if is_kvp:
             # KVP path pre-allocates separate k_prior_sbuf / v_prior_sbuf buffers
             # because its helper expects prior K/V already loaded before the call.
@@ -2077,7 +2099,7 @@ def fused_segmented_attention_impl(
     is_not_partial_reg = nisa.register_alloc()
     nisa.register_load(dst=is_not_partial_reg, src=is_not_partial_prior_segment)
 
-    def _attend_full_prior(_):
+    def _attend_full_prior(_: nisa.VirtualRegister):
         if is_kvp:
             # KVP: use attention_cte_fn with cp_offset for correct shifted causal masking.
             # _run_groups with use_cp=True is not used here to avoid potential issues
@@ -2155,7 +2177,7 @@ def fused_segmented_attention_impl(
         is_partial_reg2 = nisa.register_alloc()
         nisa.register_load(dst=is_partial_reg2, src=is_partial_prior_segment)
 
-        def _load_partial_stats(_):
+        def _load_partial_stats(_: nisa.VirtualRegister):
             nisa.dma_copy(dst=bufs.mm1_running_max, src=neg_max_prev_hbm.ap(pattern=sm_pat, offset=0))
             nisa.dma_copy(dst=bufs.exp_running_sum, src=sum_prev_hbm.ap(pattern=sm_pat, offset=0))
 
@@ -2190,7 +2212,7 @@ def fused_segmented_attention_impl(
 
     loop_addr = allocator.get_current_address()
 
-    def _process_prior_segment(_):
+    def _process_prior_segment(_: nisa.VirtualRegister):
         nisa.tensor_scalar(
             dst=prior_block_offset, data=prior_block_offset, op0=nl.subtract, operand0=num_blocks_per_seg
         )
@@ -2284,7 +2306,7 @@ def fused_segmented_attention_impl(
                 else:
                     kvp_prior_compute_reg = None
 
-                def _kvp_prior_body(_):
+                def _kvp_prior_body(_: nisa.VirtualRegister | nisa.NkiScalar):
                     attention_cte_fn(
                         q_hbm,
                         None,

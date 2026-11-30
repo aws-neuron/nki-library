@@ -23,7 +23,7 @@ Usage:
     gen_mask_tkg_torch_ref[lnc](pos_ids=..., mask_out=..., ...)
 """
 
-from typing import Optional, Protocol
+from typing import Protocol
 
 import torch
 
@@ -84,11 +84,11 @@ def _gen_mask_tkg_torch_ref_impl(
     s_active: int,
     is_s_prior_sharded: bool,
     s_prior_per_shard: int,
-    start_pos: Optional[torch.Tensor] = None,
+    start_pos: torch.Tensor | None = None,
     s_prior_offset: int = 0,
     block_len: int = 0,
     strided_mm1: bool = True,
-    active_mask: Optional[torch.Tensor] = None,
+    active_mask: torch.Tensor | None = None,
     is_batch_sharded: bool = False,
     batch_offset: int = 0,
     transposed_out: bool = False,
@@ -171,7 +171,7 @@ def build_attention_mask(
     num_heads: int,
     s_active: int,
     s_ctx: int,
-    active_mask: Optional[torch.Tensor] = None,
+    active_mask: torch.Tensor | None = None,
     s_prior_start_offset: int = 0,
 ) -> torch.Tensor:
     """Core attention mask: prior mask + optional active mask placement.
@@ -212,7 +212,7 @@ def build_swa_attention_mask(
     num_heads: int,
     s_active: int,
     s_ctx: int,
-    active_mask: Optional[torch.Tensor] = None,
+    active_mask: torch.Tensor | None = None,
     s_prior_start_offset: int = 0,
 ) -> torch.Tensor:
     """Per-query SWA mask: each query has its own [start, end) window.
@@ -401,11 +401,11 @@ class _GenMaskTkgTorchRefFn(Protocol):
         s_active: int,
         is_s_prior_sharded: bool,
         s_prior_per_shard: int,
-        start_pos: Optional[torch.Tensor] = None,
+        start_pos: torch.Tensor | None = None,
         s_prior_offset: int = 0,
         block_len: int = 0,
         strided_mm1: bool = True,
-        active_mask: Optional[torch.Tensor] = None,
+        active_mask: torch.Tensor | None = None,
         is_batch_sharded: bool = False,
         batch_offset: int = 0,
         transposed_out: bool = False,
@@ -484,9 +484,9 @@ def _gen_mask_tkg_hbm_torch_ref_impl(
     q_head: int,
     s_active: int,
     s_prior: int,
-    start_pos_hbm: Optional[torch.Tensor] = None,
+    start_pos_hbm: torch.Tensor | None = None,
     block_len: int = 0,
-    active_mask: Optional[torch.Tensor] = None,
+    active_mask: torch.Tensor | None = None,
     enable_fa_s_prior_tiling: bool = True,
     fuse_rope: bool = False,
     transposed_out: bool = False,
@@ -618,9 +618,9 @@ class _GenMaskTkgHbmTorchRefFn(Protocol):
         q_head: int,
         s_active: int,
         s_prior: int,
-        start_pos_hbm: Optional[torch.Tensor] = None,
+        start_pos_hbm: torch.Tensor | None = None,
         block_len: int = 0,
-        active_mask: Optional[torch.Tensor] = None,
+        active_mask: torch.Tensor | None = None,
         enable_fa_s_prior_tiling: bool = True,
         fuse_rope: bool = False,
         transposed_out: bool = False,

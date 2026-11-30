@@ -14,8 +14,6 @@
 
 """PyTorch reference implementation for output projection TKG kernel."""
 
-from typing import Optional
-
 import nki.language as nl
 import numpy as np
 import torch
@@ -33,14 +31,17 @@ _Q_WIDTH = 4
 def output_projection_tkg_torch_ref(
     attention: torch.Tensor,
     weight: torch.Tensor,
-    bias: Optional[torch.Tensor] = None,
+    bias: torch.Tensor | None = None,
     quantization_type: QuantizationType = QuantizationType.NONE,
-    weight_scale: Optional[torch.Tensor] = None,
-    input_scale: Optional[torch.Tensor] = None,
+    weight_scale: torch.Tensor | None = None,
+    input_scale: torch.Tensor | None = None,
     TRANSPOSE_OUT: bool = False,
     OUT_IN_SB: bool = False,
     sbm=None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
+    lora_o_A: torch.Tensor | None = None,
+    lora_o_B: torch.Tensor | None = None,
+    adapter_ids: torch.Tensor | None = None,
 ) -> dict:
     """PyTorch reference implementation of output projection for TKG (token generation).
 
@@ -63,6 +64,10 @@ def output_projection_tkg_torch_ref(
         input_scale: [128, 1] input quantization scale (for STATIC).
         TRANSPOSE_OUT: Whether to produce transposed output layout.
         OUT_IN_SB: Whether output is in SBUF (does not affect math).
+        lora_o_A: [num_slots, >= N*D, rank] optional LoRA A (rows past N*D are padding).
+        lora_o_B: [num_slots, rank, H] LoRA B.
+        adapter_ids: [B*S, 1] adapter slot per token. Each token t adds
+            attn[t] @ lora_o_A[a_t] @ lora_o_B[a_t], with attn[t] the unquantized [N*D] input row.
 
     Returns:
         dict with "out" tensor. Shape depends on TRANSPOSE_OUT:
@@ -74,6 +79,9 @@ def output_projection_tkg_torch_ref(
     assert dtype_mode != DtypeMode.AUTO, (  # noqa: S101
         "output_projection_tkg_torch_ref requires DtypeMode.AUTO to be pre-resolved by the caller."
     )
+
+    if lora_o_A is not None and (quantization_type.is_mx() or TRANSPOSE_OUT):
+        raise ValueError("LoRA o-proj is only supported with TRANSPOSE_OUT=False and non-MX quantization")
 
     if quantization_type == QuantizationType.MX:
         return output_projection_tkg_mx_torch_ref(
@@ -96,6 +104,8 @@ def output_projection_tkg_torch_ref(
     attention = attention.float()
     # Reshape from [D, B, N, S] to [B*S, N*D]
     attn = attention.permute(1, 3, 2, 0).reshape(B * S, N * D)
+    # Keep the unquantized input: the LoRA delta uses it even when the base path quantizes attn.
+    lora_src = attn
 
     # STATIC_MX: weights are unpacked fp8 [N*D//4, H, 4] -> float32 [N*D, H]
     if is_static_mx:
@@ -140,6 +150,14 @@ def output_projection_tkg_torch_ref(
     if bias is not None:
         out = out + bias.float()
 
+    if lora_o_A is not None:
+        ids = adapter_ids.reshape(-1).long()
+        A_all = lora_o_A.float()[:, : N * D, :]
+        B_all = lora_o_B.float()
+        for t in range(B * S):
+            a = int(ids[t])
+            out[t] = out[t] + (lora_src[t] @ A_all[a]) @ B_all[a]
+
     if TRANSPOSE_OUT:
         # Infer lnc from H: try lnc=2 first, fall back to lnc=1
         H0 = 128
@@ -152,10 +170,10 @@ def output_projection_tkg_torch_ref(
 def output_projection_tkg_mx_torch_ref(
     attention: torch.Tensor,
     weight: np.ndarray,
-    bias: Optional[torch.Tensor] = None,
+    bias: torch.Tensor | None = None,
     quantization_type: QuantizationType = QuantizationType.MX,
-    weight_scale: Optional[torch.Tensor] = None,
-    input_scale: Optional[torch.Tensor] = None,
+    weight_scale: torch.Tensor | None = None,
+    input_scale: torch.Tensor | None = None,
     TRANSPOSE_OUT: bool = False,
     OUT_IN_SB: bool = False,
     sbm=None,

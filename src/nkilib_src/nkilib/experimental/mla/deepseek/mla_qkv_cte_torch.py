@@ -85,6 +85,9 @@ def _mla_qkv_cte_torch_ref_bf16(
     kv_lora_rank: int,
     qk_lora_rank: int,
     norm_eps: float = 1e-6,
+    kv_cache_hbm=None,
+    slot_mapping_hbm=None,
+    kv_cache_fp8_dtype=None,
 ) -> Dict[str, torch.Tensor]:
     """PyTorch reference for the BF16 (``MlaPrecision.BF16``) MLA QKV CTE path.
 
@@ -133,13 +136,21 @@ def _mla_qkv_cte_torch_ref_bf16(
     c_kv = rms_norm_torch_ref(kv, kv_norm_gamma, eps=norm_eps)
     k_pe_rope = _rope_interleaved(k_pe.unsqueeze(2), cos, sin).squeeze(2)
 
-    return {
+    out = {
         "q_lift": q_lift.to(torch.bfloat16),
         "q_pe": q_pe_rope.to(torch.bfloat16),
         "c_kv": c_kv.to(torch.bfloat16),
         "k_pe": k_pe_rope.to(torch.bfloat16),
         "qr": qr.to(torch.bfloat16),
     }
+    if slot_mapping_hbm is not None:
+        # Placeholders: the cache golden is built by the test's comparator, which stashes the
+        # KERNEL's own c_kv / k_pe (validated against this ref separately) and quantizes those.
+        # Comparing the cache to the kernel's own latents keeps the check tight -- reference drift
+        # cannot mask a wrong slot -- and needs no knowledge of the cache dtype here, which the
+        # harness erases by upcasting input arrays to fp32.
+        out["kv_cache"] = np.zeros((1,), dtype=np.uint8)
+    return out
 
 
 def _broadcast_compact_scales(compact_scale, in_dim, out_dim, compact_scales=True):
@@ -192,6 +203,14 @@ def mla_qkv_cte_torch_ref(
     norm_eps: float = 1e-6,
     compact_scales: bool = True,
     precision: MlaPrecision = MlaPrecision.MX,
+    # Paged KV cache store. Present for kernel/ref signature parity only: the store scatters
+    # into a MUTATED INPUT, which the harness compares through neither the output descriptor nor
+    # input_output_aliases, so it is validated separately. The VALUES it writes are the same c_kv
+    # / k_pe this ref already returns, modulo the per-token fp8 quantization the store does
+    # itself (no scale input: it is computed on the fly from each token's own latent).
+    kv_cache_hbm=None,
+    slot_mapping_hbm=None,
+    kv_cache_fp8_dtype=None,
 ) -> Dict[str, torch.Tensor]:
     """Returns dict with keys ``q_lift``, ``q_pe``, ``c_kv``, ``k_pe`` (bf16).
 
@@ -228,6 +247,9 @@ def mla_qkv_cte_torch_ref(
             kv_lora_rank=kv_lora_rank,
             qk_lora_rank=qk_lora_rank,
             norm_eps=norm_eps,
+            kv_cache_hbm=kv_cache_hbm,
+            slot_mapping_hbm=slot_mapping_hbm,
+            kv_cache_fp8_dtype=kv_cache_fp8_dtype,
         )
 
     x_mx_np = x_hbm_mx.cpu().numpy() if isinstance(x_hbm_mx, torch.Tensor) else np.asarray(x_hbm_mx)

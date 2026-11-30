@@ -391,7 +391,7 @@ def generate_inputs(
         inputs["expert_down_weights_scale"] = rng.uniform(0.001, 0.01, size=(num_local_experts, 1)).astype(np.float32)
         inputs["expert_gate_up_input_scale"] = rng.uniform(0.001, 0.01, size=(num_local_experts, 1)).astype(np.float32)
         inputs["expert_down_input_scale"] = rng.uniform(0.01, 0.1, size=(num_local_experts, 1)).astype(np.float32)
-    elif is_row_quant:
+    elif is_row_quant and is_mx_weight:
         # Per-row weight dequant scales (pre-shuffled to match MX output layout)
         # gate/up: [E_L, 2, n_I512*4], down: [E_L, H//128]
         n_I512 = math.ceil(intermediate / (_pmax * _q_width))
@@ -404,6 +404,18 @@ def generate_inputs(
             0.001, 0.01, size=(num_local_experts, down_scale_cols)
         ).astype(np.float32)
         # No input scales for ROW_MX (computed dynamically at runtime)
+        inputs["expert_gate_up_input_scale"] = None
+        inputs["expert_down_input_scale"] = None
+    elif is_row_quant:
+        # Per-channel FP8 scales, gate/up [E_L, 2, I] and down [E_L, H], from a separate stream so other inputs keep
+        # their unquantized draws; 0.03 to 0.3 keeps outputs well above atol
+        scale_rng = np.random.default_rng(13)
+        inputs["expert_gate_up_weights_scale"] = scale_rng.uniform(
+            0.03, 0.3, size=(num_local_experts, 2, intermediate)
+        ).astype(np.float32)
+        inputs["expert_down_weights_scale"] = scale_rng.uniform(0.03, 0.3, size=(num_local_experts, hidden)).astype(
+            np.float32
+        )
         inputs["expert_gate_up_input_scale"] = None
         inputs["expert_down_input_scale"] = None
     else:
@@ -675,6 +687,24 @@ ROW_MX_PARAMS = [
 ]
 # fmt: on
 ROW_MX_PARAM_IDS = [f"row_mx_{i}" for i in range(len(ROW_MX_PARAMS))]
+
+# Selective decode rows: I 512 (widest fused load) and GLM-5.3 per-core decode (H 6144, 256 experts, top-8)
+# fmt: off
+DECODE_LOAD_PARAM_NAMES = "batch, hidden, intermediate, num_global_experts, num_local_experts, top_k, moe_weight_dtype, quant_type"
+DECODE_LOAD_PARAMS = [
+    [8,  3072, 512, 128, 128, 4, nl.bfloat16,    QuantizationType.NONE],
+    # GLM-5.3 per-core decode, TP64 (I 32) and TP16 (I 128)
+    pytest.param(1, 6144, 32, 256, 256, 8, nl.bfloat16, QuantizationType.NONE, marks=pytest.mark.fast),
+    [8,  6144, 32,  256, 256, 8, nl.bfloat16,    QuantizationType.NONE],
+    [1,  6144, 32,  256, 256, 8, nl.float8_e4m3, QuantizationType.ROW],
+    [8,  6144, 32,  256, 256, 8, nl.float8_e4m3, QuantizationType.ROW],
+    [1,  6144, 128, 256, 256, 8, nl.float8_e4m3, QuantizationType.ROW],
+    [1,  6144, 32,  256, 256, 8, nl.float8_e4m3, QuantizationType.STATIC],
+]
+# fmt: on
+
+
+DECODE_LOAD_PARAM_IDS = [f"selective_decode_{i}" for i in range(len(DECODE_LOAD_PARAMS))]
 
 
 def _format_val(v):
@@ -1062,6 +1092,55 @@ class TestMoEBlockTkgKernel:
             router_mm_dtype=router_mm_dtype,
             platform_target=platform_target,
             is_row_quant=True,
+        )
+
+    @pytest.mark.parametrize(DECODE_LOAD_PARAM_NAMES, DECODE_LOAD_PARAMS, ids=DECODE_LOAD_PARAM_IDS)
+    @pytest.mark.platforms(exclude=[Platforms.TRN1])
+    def test_moe_block_selective_decode(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        batch,
+        hidden,
+        intermediate,
+        num_global_experts,
+        num_local_experts,
+        top_k,
+        moe_weight_dtype,
+        quant_type,
+        platform_target: Platforms,
+    ):
+        """Selective decode at the widest fused gate/up load (I 512) and at GLM-5.3 per-core shapes."""
+        if platform_target.is_trn3():
+            pytest.skip("These rows cover the TRN2 weight-load path; TRN3 runs the existing loads.")
+        self._run_moe_block_test(
+            test_manager=test_manager,
+            collector=collector,
+            lnc=2,
+            is_all_expert=False,
+            batch=batch,
+            seqlen=1,
+            hidden=hidden,
+            hidden_actual=None,
+            intermediate=intermediate,
+            num_global_experts=num_global_experts,
+            num_local_experts=num_local_experts,
+            top_k=top_k,
+            router_fn=RouterActFnType.SIGMOID,
+            hidden_act_fn=ActFnType.SiLU,
+            expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+            moe_weight_dtype=moe_weight_dtype,
+            input_dtype=nl.bfloat16,
+            has_shared_expert=False,
+            has_bias=False,
+            has_clamp=False,
+            router_act_first=True,
+            norm_topk_prob=True,
+            skip_router_logits=True,
+            router_mm_dtype=nl.bfloat16,
+            platform_target=platform_target,
+            is_static=quant_type == QuantizationType.STATIC,
+            is_row_quant=quant_type == QuantizationType.ROW,
         )
 
     @pytest.mark.fast

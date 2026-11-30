@@ -26,6 +26,7 @@ weights, affinities) and the routing tables.
 """
 
 import hashlib
+from typing import Any
 
 # Reuse the backward's block-count formula. The forward's weight *layouts* differ
 # from the backward's (it contracts over different axes), so it needs its own
@@ -41,11 +42,10 @@ from nkilib_src.nkilib.experimental.moe.bwd.moe_bwd_parameters import (
     ShardOption,
     SkipMode,
 )
+from nkilib_src.nkilib.experimental.moe_mxfp8._config_helpers import block_field, copy_config
+from nkilib_src.nkilib.experimental.moe_mxfp8.config_helpers import ExecutionMode
 from nkilib_src.nkilib.experimental.moe_mxfp8.fwd.config import MXFP8MOEFwdConfig
-from nkilib_src.nkilib.experimental.moe_mxfp8.moe_mxfp8_checkpoint_config import (
-    CheckpointLayout,
-    MXFP8MOECheckpointConfig,
-)
+from nkilib_src.nkilib.experimental.moe_mxfp8.moe_mxfp8_checkpoint_config import MXFP8MOECheckpointConfig
 from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
     QuantScheme,
     TensorDescriptor,
@@ -53,19 +53,15 @@ from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses im
 )
 
 from test.integration.nkilib.experimental.matmul_mxfp8 import utils as matmul_utils
-from test.integration.nkilib.experimental.matmul_mxfp8.utils import resize_scales_compact_to_oversized_2d
 from test.integration.nkilib.experimental.moe.test_bwmm_bwd_common import (
     generate_token_position_to_id_and_experts,
 )
 from test.integration.nkilib.experimental.moe_mxfp8.mxfp8_moe_bwd_test_utils import _get_n_blocks
-from test.integration.nkilib.experimental.quantize_mxfp8.test_quantize_mxfp8_utils import (
-    Q_TILE_K,
-    generate_golden_packed_scales,
-)
+from test.integration.nkilib.experimental.moe_mxfp8.mxfp8_moe_validated_common import routed_live_rows
 from test.utils.mx_utils import quantize_mx_golden
 
 
-def _prequantize_2d_fwd(tensor_2d, use_scale_packing, use_1x32):
+def _prequantize_2d_fwd(tensor_2d, use_1x32):
     """Pre-quantize a single 2D [K, F] tensor to MXFP8 x4, WRAPX or 1x32 swizzle.
 
     Mirrors the backward's ``_prequantize_2d`` but selects the swizzle: WRAPX
@@ -79,14 +75,10 @@ def _prequantize_2d_fwd(tensor_2d, use_scale_packing, use_1x32):
     swizzled = matmul_utils.swizzle_tensor_1x32(tensor_2d) if use_1x32 else matmul_utils.swizzle_tensor(tensor_2d)
     fp8_x4_dtype = nl.float8_e4m3fn_x4
     data, compact_scales = quantize_mx_golden(swizzled, fp8_x4_dtype)
-    if use_scale_packing:
-        scales = generate_golden_packed_scales(compact_scales, K, F, Q_TILE_K)
-    else:
-        scales = resize_scales_compact_to_oversized_2d(compact_scales)
-    return data, scales
+    return data, matmul_utils.to_hbm_scales(compact_scales)
 
 
-def prequantize_moe_weights_fwd(gate_up_proj_weight, down_proj_weight, use_scale_packing, use_1x32=False):
+def prequantize_moe_weights_fwd(gate_up_proj_weight, down_proj_weight, use_1x32=False):
     """Pre-quantize MoE weights per-expert into the FORWARD-natural x4 layouts.
 
     The kernel takes gate_up as [E, I_TP, 2, H] ([E*I_TP, 2*H], gate/up a K-slice) and
@@ -96,13 +88,13 @@ def prequantize_moe_weights_fwd(gate_up_proj_weight, down_proj_weight, use_scale
     down:    standard [I_TP, H]    -> [K=I_TP, F=H]             -> x4 [I_TP/4, H]
 
     ``use_1x32`` selects the 1x32 (contiguous-K) swizzle so the x4 weight pairs with
-    the ``use_1x32_pe_swizzle`` activation load; otherwise the WRAPX (DGT) swizzle,
-    which pairs with the default / fast_dma_transpose activation load.
+    the ``QuantScheme._1x32`` activation load; otherwise the WRAPX (DGT) swizzle,
+    which pairs with the WRAPX / fast_dma_transpose activation load.
 
     Returns:
         (gate_up_data, gate_up_scales, down_data, down_scales)
-        gate_up_data: [E, 2*H//4, I_TP]   gate_up_scales: [E, scales_K, scales_F]
-        down_data:    [E, I_TP//4, H]      down_scales:    [E, scales_K, scales_F]
+        gate_up_data: [E, 2*H//4, I_TP]   gate_up_scales: [E, 2*H//32, I_TP]
+        down_data:    [E, I_TP//4, H]      down_scales:    [E, I_TP//32, H]
     """
     E, H, _, I_TP = gate_up_proj_weight.shape
 
@@ -119,8 +111,8 @@ def prequantize_moe_weights_fwd(gate_up_proj_weight, down_proj_weight, use_scale
         # would mix K across the 512-tile that straddles the gate/up boundary.
         gate_2d = gate_up_proj_weight[e][:, 0, :].astype(np.float32)  # [K=H, F=I_TP]
         up_2d = gate_up_proj_weight[e][:, 1, :].astype(np.float32)  # [K=H, F=I_TP]
-        g_data, g_scales = _prequantize_2d_fwd(gate_2d, use_scale_packing, use_1x32)  # x4 [H/4, I_TP]
-        u_data, u_scales = _prequantize_2d_fwd(up_2d, use_scale_packing, use_1x32)
+        g_data, g_scales = _prequantize_2d_fwd(gate_2d, use_1x32)  # x4 [H/4, I_TP]
+        u_data, u_scales = _prequantize_2d_fwd(up_2d, use_1x32)
         gu_data = np.concatenate([g_data, u_data], axis=0)  # [2*H/4, I_TP], [gate | up] on K
         gu_scales = np.concatenate([g_scales, u_scales], axis=0)
         gate_up_data_list.append(gu_data)
@@ -128,7 +120,7 @@ def prequantize_moe_weights_fwd(gate_up_proj_weight, down_proj_weight, use_scale
 
         # down: [I_TP, H] = [K=I_TP, F=H]  (no transpose)
         down_2d = down_proj_weight[e].astype(np.float32)
-        d_data, d_scales = _prequantize_2d_fwd(down_2d, use_scale_packing, use_1x32)
+        d_data, d_scales = _prequantize_2d_fwd(down_2d, use_1x32)
         down_data_list.append(d_data)
         down_scales_list.append(d_scales)
 
@@ -138,6 +130,15 @@ def prequantize_moe_weights_fwd(gate_up_proj_weight, down_proj_weight, use_scale
     down_scales = np.stack(down_scales_list, axis=0)
 
     return gate_up_data, gate_up_scales, down_data, down_scales
+
+
+def routed_valid_rows(T, top_k, E, B, num_valid_tokens):
+    """A routed num_valid_tokens, with a negative count resolved to :func:`routed_live_rows`."""
+    if num_valid_tokens >= 0:
+        return num_valid_tokens
+    N = _get_n_blocks(T, top_k, E, B)
+    token_experts, _, _ = generate_token_position_to_id_and_experts(T, top_k, E, B, SkipMode(True, False), N)
+    return routed_live_rows(token_experts, B, N)
 
 
 def build_mxfp8_moe_fwd_inputs(
@@ -153,16 +154,21 @@ def build_mxfp8_moe_fwd_inputs(
     reuse_spilled_weights=False,
     use_scale_packing=False,
     fast_dma_transpose=False,
-    use_1x32_pe_swizzle=False,
+    quant_scheme=QuantScheme._1x32,
     bias=False,
     clamp_limits=None,
     prequantize_weights=False,
     save_gate_up_proj_act=True,
-    gate_up_proj_act_layout=CheckpointLayout.DIRECT,
     single_expert_dense=False,
     weights_k_by_f=False,
+    gate_up_weight_orientation=None,
+    down_weight_orientation=None,
     num_valid_tokens=None,
     num_static_block=None,
+    token_offset=None,
+    num_window_tokens=0,
+    activation_type=ActFnType.SiLU,
+    phase_block_configs=None,
 ):
     """Build the kernel-input dict for ``blockwise_mm_fwd_mxfp8``.
 
@@ -171,11 +177,18 @@ def build_mxfp8_moe_fwd_inputs(
     those), and ``shard_option=SHARD_ON_BLOCK``. Random seeding uses the same
     parameter-hash scheme so a given shape is reproducible across runs.
 
-    ``num_valid_tokens`` (single_expert_dense only) is how many leading token rows are
-    real, enabling the kernel's hardware dynamic block loop. Counts above T exercise
+    ``num_valid_tokens`` is how many leading token rows are real (routed: rows of
+    token_position_to_id, a negative count meaning the generated table's live blocks),
+    enabling the kernel's hardware dynamic block loop. Counts above T exercise
     the kernel's capacity clamp; padding affinities after the effective count are
     zeroed so the golden's skipped region is exactly 0.
     ``num_static_block`` sets the static/dynamic split (None = auto).
+    ``quant_scheme`` (default _1x32, the kernel default) is the phase-config
+    quant_scheme for every operand, including the offline swizzle of pre-quantized weights.
+    ``token_offset`` runs a static window of ``num_static_block`` blocks from the block
+    holding that row; the caller owns ``num_window_tokens`` rows from it.
+    ``bias`` adds random ``gate_and_up_proj_bias`` [E, 2, I_TP] and ``down_proj_bias``
+    [E, H] inputs, drawn after every other tensor so the rest of the inputs are unchanged.
 
     Returns:
         dict of kernel inputs. When ``prequantize_weights`` is True, returns
@@ -183,6 +196,14 @@ def build_mxfp8_moe_fwd_inputs(
         the un-quantized weights to the golden (which is precision-agnostic).
     """
     T, H, I_TP, E, B = tokens, hidden, intermediate, expert, block_size
+    legacy_orientation = TensorOrientation.K_BY_F if weights_k_by_f else TensorOrientation.F_BY_K
+    if gate_up_weight_orientation is None:
+        gate_up_weight_orientation = legacy_orientation
+    if down_weight_orientation is None:
+        down_weight_orientation = legacy_orientation
+    if weights_k_by_f:
+        assert gate_up_weight_orientation == TensorOrientation.K_BY_F
+        assert down_weight_orientation == TensorOrientation.K_BY_F
     if single_expert_dense:
         assert E == 1, f"single_expert_dense test inputs require expert=1, got {E}"
         assert top_k == 1, f"single_expert_dense test inputs require top_k=1, got {top_k}"
@@ -214,11 +235,21 @@ def build_mxfp8_moe_fwd_inputs(
     # Padding affinities are zeroed so the reference produces exactly 0 for the region
     # the kernel never writes.
     valid_tokens = None
-    if num_valid_tokens is not None:
-        assert single_expert_dense, "num_valid_tokens is only supported on the single_expert_dense path"
+    if num_valid_tokens is not None and not single_expert_dense:
+        if num_valid_tokens < 0:
+            num_valid_tokens = routed_live_rows(token_experts, B, N)
+        valid_tokens = np.array([num_valid_tokens], dtype=np.int32)
+    elif num_valid_tokens is not None:
         assert num_valid_tokens > 0, f"num_valid_tokens must be positive, got {num_valid_tokens}"
         valid_tokens = np.array([num_valid_tokens], dtype=np.int32)
         expert_affinities_masked[min(num_valid_tokens, T) :] = 0
+    if token_offset is not None:
+        # A static window at a runtime row: the caller owns [token_offset,
+        # token_offset + num_window_tokens), so every other row carries zero affinity.
+        assert single_expert_dense and num_valid_tokens is None, "token_offset is dense-only, without num_valid_tokens"
+        assert num_static_block is not None, "token_offset requires num_static_block (the window length in blocks)"
+        expert_affinities_masked[:token_offset] = 0
+        expert_affinities_masked[token_offset + num_window_tokens :] = 0
 
     # Forward-natural (transposed) weights, consumed by the kernel:
     #   gate_up: [E, H, 2, I_TP] -> [E, I_TP, 2, H]
@@ -227,70 +258,81 @@ def build_mxfp8_moe_fwd_inputs(
     down_fwd = np.ascontiguousarray(down_proj_weights.transpose(0, 2, 1))  # [E, H, I_TP]
 
     if prequantize_weights:
-        assert not weights_k_by_f, "weights_k_by_f selects the raw BF16 layout, not the fixed x4 layout"
+        assert gate_up_weight_orientation == TensorOrientation.F_BY_K
+        assert down_weight_orientation == TensorOrientation.F_BY_K
         # prequantize_moe_weights_fwd expects the standard layouts and produces the
-        # forward-natural x4 per-expert layouts the kernel's prequant path consumes
-        # (gate_up [E, 2*H/4, I_TP], down [E, I_TP/4, H]).
+        # forward-natural x4 per-expert layouts (gate_up [E, 2*H/4, I_TP], down
+        # [E, I_TP/4, H]). The kernel is fed the same bytes as the FP8 quantize_mxfp8
+        # output layout (gate_up [E, 2*H/4, I_TP*4], down [E, I_TP/4, H*4]).
         gate_up_data, gate_up_scales, down_data, down_scales = prequantize_moe_weights_fwd(
-            gate_and_up_proj_weights, down_proj_weights, use_scale_packing, use_1x32=use_1x32_pe_swizzle
+            gate_and_up_proj_weights, down_proj_weights, use_1x32=quant_scheme == QuantScheme._1x32
         )
-    elif weights_k_by_f:
-        gate_up_data = gate_and_up_proj_weights
-        gate_up_scales = None
-        down_data = down_proj_weights
-        down_scales = None
+        gate_up_data, down_data = (w.view(str(w.dtype).removesuffix("_x4")) for w in (gate_up_data, down_data))
     else:
-        gate_up_data = gate_up_fwd
+        gate_up_data = (
+            gate_and_up_proj_weights if gate_up_weight_orientation == TensorOrientation.K_BY_F else gate_up_fwd
+        )
         gate_up_scales = None
-        down_data = down_fwd
+        down_data = down_proj_weights if down_weight_orientation == TensorOrientation.K_BY_F else down_fwd
         down_scales = None
 
-    # spill/reload and scale packing are per-phase settings, not config-level ones.
-    gate_up_config = blocking_params.gate_up if blocking_params is not None else MatmulMxfp8KernelConfig(M=0, K=0, N=0)
-    down_config = blocking_params.down if blocking_params is not None else MatmulMxfp8KernelConfig(M=0, K=0, N=0)
+    # spill/reload, scale packing and the quantization scheme (shared by every operand,
+    # including pre-quantized weights) are per-phase settings, not config-level ones.
+    # Copy so shared blocking constants keep their own settings across tests.
+    gate_up_config = (
+        copy_config(blocking_params.gate_up) if blocking_params is not None else MatmulMxfp8KernelConfig(M=0, K=0, N=0)
+    )
+    down_config = (
+        copy_config(blocking_params.down) if blocking_params is not None else MatmulMxfp8KernelConfig(M=0, K=0, N=0)
+    )
     for phase_config in (gate_up_config, down_config):
         phase_config.spill_reload = spill_reload
         phase_config.enable_scale_packing = use_scale_packing
+        phase_config.quant_scheme = quant_scheme
 
-    # Pre-quantized weights: the kernel reads the x4 swizzle scheme from the weight TD
-    # (source of truth). Its default is 1x32 on the single_expert_dense (E=1) path and
-    # WRAPX on the routed path; only set an explicit weight TD when the offline swizzle
-    # differs from that default, so the matching cells exercise the default (None) path.
-    prequant_weight_td = None
-    if prequantize_weights:
-        kernel_default_1x32 = single_expert_dense
-        if use_1x32_pe_swizzle != kernel_default_1x32:
-            scheme = QuantScheme._1x32 if use_1x32_pe_swizzle else QuantScheme.WRAPX
-            prequant_weight_td = TensorDescriptor(quant_scheme=scheme)
-    bf16_weight_td = TensorDescriptor(orientation=TensorOrientation.K_BY_F) if weights_k_by_f else None
+    # BF16 K_BY_F weights need a descriptor for their orientation; it must carry the
+    # phase scheme (K_BY_F unswizzled BF16 always loads via PE).
+    gate_up_bf16_weight_td = (
+        TensorDescriptor(orientation=TensorOrientation.K_BY_F, quant_scheme=quant_scheme)
+        if gate_up_weight_orientation == TensorOrientation.K_BY_F
+        else None
+    )
+    down_bf16_weight_td = (
+        TensorDescriptor(orientation=TensorOrientation.K_BY_F, quant_scheme=quant_scheme)
+        if down_weight_orientation == TensorOrientation.K_BY_F
+        else None
+    )
+
+    # A phase's presets live in one place: per size in its <phase>_block_configs
+    # (``phase_block_configs`` maps those field names to entries), or for every size.
+    block_fields: dict[str, Any] = phase_block_configs or {}
+    every_size_phases: dict[str, Any] = {
+        name: phase
+        for name, phase in (("gate_up_config", gate_up_config), ("down_config", down_config))
+        if not block_fields.get(block_field(name))
+    }
 
     # Collapse every non-tensor knob into the fused forward config. The kernel entry
     # takes only the tensors + block_size + this config (+ optional prequant scales).
     config = MXFP8MOEFwdConfig(
         affinity_option=AffinityOption.AFFINITY_ON_I,
         shard_option=ShardOption.SHARD_ON_BLOCK,
-        activation_type=ActFnType.SiLU,
+        activation_type=activation_type,
         is_tensor_update_accumulating=False if single_expert_dense else top_k != 1,
-        single_expert_dense=single_expert_dense,
+        execution_mode=(ExecutionMode.DENSE_MOE if single_expert_dense else ExecutionMode.ROUTED_MOE),
         num_static_block=num_static_block,
         reuse_spilled_weights=reuse_spilled_weights,
         fast_dma_transpose=fast_dma_transpose,
-        use_1x32_pe_swizzle=use_1x32_pe_swizzle,
         skip_dma=dma_skip,
         bias=bias,
         # Pass concrete objects (not None) so the type checker is satisfied; these
         # match what MXFP8MOEFwdConfig.__post_init__ would build for a None field.
         clamp_limits=clamp_limits if clamp_limits is not None else ClampLimits(),
         checkpoint_config=MXFP8MOECheckpointConfig(save_gate_up_proj_act=save_gate_up_proj_act),
-        gate_up_proj_act_td=TensorDescriptor(
-            orientation=TensorOrientation.F_BY_K
-            if gate_up_proj_act_layout == CheckpointLayout.DIRECT
-            else TensorOrientation.K_BY_F
-        ),
-        gate_up_weight_td=prequant_weight_td if prequantize_weights else bf16_weight_td,
-        down_weight_td=prequant_weight_td if prequantize_weights else bf16_weight_td,
-        gate_up_config=gate_up_config,
-        down_config=down_config,
+        gate_up_weight_td=gate_up_bf16_weight_td,
+        down_weight_td=down_bf16_weight_td,
+        **every_size_phases,
+        **block_fields,
     )
 
     inputs = {
@@ -305,11 +347,23 @@ def build_mxfp8_moe_fwd_inputs(
     }
     if valid_tokens is not None:
         inputs["num_valid_tokens"] = valid_tokens
+    if token_offset is not None:
+        inputs["token_offset"] = np.array([token_offset], dtype=np.int32)
 
     if gate_up_scales is not None:
         inputs["gate_up_weight_scales"] = gate_up_scales
     if down_scales is not None:
         inputs["down_weight_scales"] = down_scales
+    if bias:
+        # Comparable to the GEMM outputs, so a dropped bias fails the cosine check.
+        gate_and_up_proj_bias = np.random.uniform(-1.0, 1.0, size=[E, 2, I_TP])
+        if activation_type == ActFnType.Swish:
+            # SiLU and Swish agree within the MXFP8 tolerance on zero-mean gates. A
+            # negative gate bias moves the gates to where they differ, so a kernel
+            # running the wrong activation fails the check.
+            gate_and_up_proj_bias[:, 0] -= 2.0
+        inputs["gate_and_up_proj_bias"] = gate_and_up_proj_bias.astype(dtype)
+        inputs["down_proj_bias"] = np.random.uniform(-1.0, 1.0, size=[E, H]).astype(dtype)
 
     if prequantize_weights:
         return inputs, gate_and_up_proj_weights, down_proj_weights

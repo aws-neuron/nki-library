@@ -76,7 +76,7 @@ def allocate_intermediate_tensor_tile(
     constants: MLPCTEConstants,
     indices: MlpBxsIndices,
     name: str,
-    dtype,
+    dtype: nl.DType,
     intermediate_tensor_sbuf_list: list,
     alloc: Callable,
 ):

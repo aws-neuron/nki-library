@@ -22,8 +22,6 @@ LNC Sharding Strategy: H dimension
 These sub-kernels can be used by any algorithm that requires H-sharded down projection.
 """
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -48,7 +46,7 @@ def _down_proj_prep_inter_and_weights(
     weight: nl.NkiTensor,
     weight_scale: nl.NkiTensor,
     cfg: ProjConfig,
-    sbm=None,
+    sbm: SbufManager | None = None,
     name_prefix: str = None,
 ) -> tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]:
     """
@@ -119,7 +117,10 @@ def _down_proj_prep_inter_and_weights(
         if p_I != _pmax:
             nisa.memset(dst=weight_qtz[:, cfg.n_total_I512_tile - 1, :], value=0.0)
 
-        kernel_assert(weight.shape == (p_I, cfg.n_total_I512_tile, H), "Incorrect weight shape")
+        kernel_assert(
+            weight.shape == (p_I, cfg.n_total_I512_tile, H),
+            f"Incorrect weight shape ({weight.shape=}, {p_I=}, {cfg.n_total_I512_tile=}, {H=})",
+        )
         nisa.dma_copy(
             src=weight[:, :, prg_id * H_sharded : (prg_id + 1) * H_sharded],
             dst=weight_qtz[:p_I, :, :],
@@ -153,7 +154,10 @@ def _down_proj_prep_inter_and_weights(
         # Load 4 partitions of scales for every quadrant
         n_quadrants_needed = _pmax // SBUF_QUADRANT_SIZE
         for i_quad in range(n_quadrants_needed):
-            kernel_assert(weight_scale.shape == (p_I // _q_height, cfg.n_total_I512_tile, H), "Incorrect weight shape")
+            kernel_assert(
+                weight_scale.shape == (p_I // _q_height, cfg.n_total_I512_tile, H),
+                f"Incorrect weight shape ({weight_scale.shape=}, {p_I=}, {cfg.n_total_I512_tile=}, {H=})",
+            )
             # Scalar DGE needs AP to access either exactly 1 partitions or multiple of 16 partitions
             for i_4 in range(4):
                 if i_quad * 4 + i_4 < p_I // _q_height:
@@ -174,14 +178,14 @@ def down_projection_mx_tp_shard_H(
     inter_sb: nl.NkiTensor,
     weight: nl.NkiTensor,
     weight_scale: nl.NkiTensor,
-    bias_sb: Optional[nl.NkiTensor],
+    bias_sb: nl.NkiTensor | None,
     cfg: ProjConfig,
     sbm: SbufManager = None,
     partial_output: bool = False,
     pre_quantized: bool = False,
-    pre_quantized_scale: Optional[nl.NkiTensor] = None,
-    w_dequant_scale=None,
-    input_dequant_scale=None,
+    pre_quantized_scale: nl.NkiTensor | None = None,
+    w_dequant_scale: nl.NkiTensor | None = None,
+    input_dequant_scale: nl.NkiTensor | None = None,
     name_prefix: str = None,
 ) -> nl.NkiTensor:
     """
@@ -211,7 +215,10 @@ def down_projection_mx_tp_shard_H(
     :return: bf16[_pmax, H1_sharded, BxS] @ SB if partial_output=True, else bf16[_pmax, H1, BxS] @ SB.
     """
     n_prgs, prg_id = cfg.n_prgs, cfg.prg_id
-    kernel_assert(cfg.H_sharded % _pmax == 0, "down projection with [H, T] output layout requires H divisible by 128")
+    kernel_assert(
+        cfg.H_sharded % _pmax == 0,
+        f"down projection with [H, T] output layout requires H divisible by 128 ({cfg.H_sharded=})",
+    )
     kernel_assert(cfg.BxS <= 128, f"MX4 down proj with HT output layout only supports TKG but got {cfg.BxS=}")
 
     if pre_quantized:
@@ -249,7 +256,10 @@ def down_projection_mx_tp_shard_H(
             )
             if p_I != _pmax:
                 nisa.memset(dst=weight_qtz[:, cfg.n_total_I512_tile - 1, :], value=0.0)
-            kernel_assert(weight.shape == (p_I, cfg.n_total_I512_tile, cfg.H), "Incorrect weight shape")
+            kernel_assert(
+                weight.shape == (p_I, cfg.n_total_I512_tile, cfg.H),
+                f"Incorrect weight shape ({weight.shape=}, {p_I=}, {cfg.n_total_I512_tile=}, {cfg.H=})",
+            )
             nisa.dma_copy(
                 src=weight[:, :, prg_id * cfg.H_sharded : (prg_id + 1) * cfg.H_sharded],
                 dst=weight_qtz[:p_I, :, :],
@@ -376,10 +386,10 @@ def down_projection_mx_shard_H(
     weight_scale: nl.NkiTensor,
     bias_sb: nl.NkiTensor,
     cfg: ProjConfig,
-    sbm=None,
+    sbm: SbufManager | None = None,
     psum_bank_offset: int = 0,
     name_prefix: str = None,
-    out_sb=None,
+    out_sb: nl.NkiTensor | None = None,
 ) -> nl.NkiTensor:
     """
     Perform down projection with MXFP quantization.

@@ -100,7 +100,7 @@ def block_range(rank: Union[int, Any], num_shards: int, total: int) -> slice:
         + "). Use uneven_block_range for remainder distribution."
     )
     owned = total // num_shards
-    # Skip `rank * 1` -- Beta 3 parser rejects runtime_scalar * 1.
+    # A single-element shard starts at its rank.
     if owned == 1:
         start = rank
     else:

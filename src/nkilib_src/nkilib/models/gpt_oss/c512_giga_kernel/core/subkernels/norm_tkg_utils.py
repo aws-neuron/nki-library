@@ -14,6 +14,7 @@
 
 """Utility functions for normalization kernels in token generation mode."""
 
+import os as _os
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -21,6 +22,7 @@ import nki.isa as nisa
 import nki.language as nl
 
 from ..utils.allocator import SbufManager, sizeinbytes
+from ..utils.dma_names import dma_name, inst_name, record_schedule_handle
 from ..utils.interleave_copy import interleave_copy
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
@@ -28,6 +30,21 @@ from ..utils.tiled_range import TiledRange
 
 # DMA engine mode
 _DGE_MODE_NONE = 3
+
+
+def _norm_load_dma_kw():
+    """DMA mode for the norm input + gamma loads.
+
+    Default: static DGE (dge_mode=none), which is what these always used. With
+    VLLM_NEURON_MEGA_NORM_DMA_ENGINE=<engine> (e.g. "sync") they are pinned to that engine on HWDGE
+    instead. The DMA-order JSON can switch the DGE type but cannot choose an engine, so the engine
+    has to be set here. engine= requires dge_mode=hwdge (ISA assert). Read at call time.
+    """
+    eng = _os.environ.get("VLLM_NEURON_MEGA_NORM_DMA_ENGINE", "")
+    if eng:
+        return {"engine": getattr(nisa.engine, eng), "dge_mode": nisa.dge_mode.hwdge}
+    return {"dge_mode": _DGE_MODE_NONE}
+
 
 # PSUM bank count for cycling allocations
 _PSUM_BANK_COUNT = 8
@@ -62,6 +79,7 @@ def pe_transpose(
     dtype,
     sbm: SbufManager,
     psum_bank_base: int = 0,
+    name_tag: str = None,
 ):
     """
     Transpose 3D [P, tile_size, num_tiles] → 3D [tile_size, P, num_tiles] through PSUM.
@@ -113,6 +131,7 @@ def pe_transpose(
             nisa.nc_transpose(
                 dst=tp_psum[0:tile_size, col_offset : col_offset + P],
                 data=tile_src,
+                name=inst_name(f"{sbm.get_name_prefix()}{name_tag}_pe_xpose_pt{psum_tile.index}_i{i}"),
             )
 
         tp_psum_view = tp_psum.reshape_dim(dim=1, shape=[cur_tiles_per_psum, padded_tile_size]).slice(
@@ -286,7 +305,12 @@ def contiguous_load_transpose(
         input_hbm_tile = input_hbm.slice(
             dim=0, start=bxs_tile.start_offset, end=bxs_tile.end_offset
         )  # [bxs_tile.size, H]
-        nisa.dma_copy(src=input_hbm_tile, dst=input_sbuf_temp, dge_mode=_DGE_MODE_NONE)
+        nisa.dma_copy(
+            src=input_hbm_tile,
+            dst=input_sbuf_temp,
+            dge_mode=_DGE_MODE_NONE,
+            name=dma_name(f"{sbm.get_name_prefix()}norm_cont_load_b{bxs_tile.index}"),
+        )
 
         input_temp_view = input_sbuf_temp
 
@@ -315,6 +339,7 @@ def contiguous_load_transpose(
                 tile_size=H0,
                 dtype=input_hbm.dtype,
                 sbm=sbm,
+                name_tag=f"cont_s{shard_idx}_b{bxs_tile.index}",
             )
 
             src_h_offset += H0 * shard_H2
@@ -365,7 +390,11 @@ def load_input_to_sbuf(
             .expand_dim(dim=1)
         )
         input_sb_view = input_sb.flatten_dims(start_dim=1, end_dim=2).expand_dim(dim=1).expand_dim(dim=1)
-        nisa.dma_transpose(dst=input_sb_view, src=input_hbm_view)
+        nisa.dma_transpose(
+            dst=input_sb_view,
+            src=input_hbm_view,
+            name=dma_name(f"{sbm.get_name_prefix()}norm_hidden_load_tp"),
+        )
     elif shard_on_h:
         if use_contiguous_load:
             kernel_assert(sbm != None, "sbm required for contiguous load path")
@@ -377,6 +406,7 @@ def load_input_to_sbuf(
                 dst=input_sb,
                 src=input_hbm_view,
                 dge_mode=_DGE_MODE_NONE,
+                name=dma_name(f"{sbm.get_name_prefix()}norm_hidden_load_shardh"),
             )
     else:
         # (BxS, H) -> (BxS, num_H_shards, H0, H2) -> (H0, BxS, num_H_shards, H2)
@@ -388,11 +418,14 @@ def load_input_to_sbuf(
                 # Balanced sharding: single vectorized reshape
                 input_hbm_view = input_hbm.reshape_dim(dim=1, shape=[num_H_shards, H0, H2]).permute(dims=[2, 0, 1, 3])
                 input_sb_view = input_sb.reshape_dim(dim=2, shape=[num_H_shards, H2])  # (H0, BxS, num_H_shards, H2)
-                nisa.dma_copy(
+                _norm_hidden_inst = nisa.dma_copy(
                     dst=input_sb_view,
                     src=input_hbm_view,
-                    dge_mode=_DGE_MODE_NONE,
+                    **_norm_load_dma_kw(),
+                    name=dma_name(f"{sbm.get_name_prefix()}norm_hidden_load"),
                 )
+                # Published for output_projection's W_out load (VLLM_NEURON_MEGA_WOUT_DEP).
+                record_schedule_handle("norm_hidden_load", _norm_hidden_inst)
             else:
                 # Unbalanced sharding: load each shard separately
                 src_h_offset = 0
@@ -410,6 +443,7 @@ def load_input_to_sbuf(
                         dst=dst_view,
                         src=src_view,
                         dge_mode=_DGE_MODE_NONE,
+                        name=dma_name(f"{sbm.get_name_prefix()}norm_hidden_load_unbal_s{shard_idx}"),
                     )
                     src_h_offset += H0 * shard_H2
                     dst_h_offset += shard_H2
@@ -451,7 +485,7 @@ def load_gamma_to_sbuf(
         # Transpose load: (H) -> (H1, H0) -> (H0, H1)
         gamma_hbm_view = gamma_hbm.reshape_dim(dim=0, shape=[H1, H0]).expand_dim(dim=1).expand_dim(dim=1)
         gamma_sb_dst_view = gamma_sb.expand_dim(dim=1).expand_dim(dim=1)
-        nisa.dma_transpose(dst=gamma_sb_dst_view, src=gamma_hbm_view)
+        nisa.dma_transpose(dst=gamma_sb_dst_view, src=gamma_hbm_view, name=dma_name("norm_gamma_load_tp"))
     elif shard_on_h:
         # (shared_H) -> (H0, shared_H1)
         gamma_hbm_view = gamma_hbm.reshape_dim(dim=1, shape=[H0, H1]).select(dim=0, index=0)
@@ -459,6 +493,7 @@ def load_gamma_to_sbuf(
             dst=gamma_sb,
             src=gamma_hbm_view,
             dge_mode=_DGE_MODE_NONE,
+            name=dma_name("norm_gamma_load_shardh"),
         )
     else:
         # (1, H) -> (H)
@@ -470,7 +505,8 @@ def load_gamma_to_sbuf(
             nisa.dma_copy(
                 dst=gamma_sb_view_reshaped,
                 src=gamma_hbm_view,
-                dge_mode=_DGE_MODE_NONE,
+                **_norm_load_dma_kw(),
+                name=dma_name("norm_gamma_load"),
             )
         else:
             # Unbalanced sharding: load each shard separately
@@ -487,6 +523,7 @@ def load_gamma_to_sbuf(
                     dst=dst_view,
                     src=src_view,
                     dge_mode=_DGE_MODE_NONE,
+                    name=dma_name(f"norm_gamma_load_unbal_s{shard_idx}"),
                 )
                 src_h_offset += H0 * shard_H2
                 dst_h_offset += shard_H2

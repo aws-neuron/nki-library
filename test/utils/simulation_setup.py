@@ -13,33 +13,31 @@
 # limitations under the License.
 """
 nki.simulate integration - all simulator-dependent code in one place.
-
-This module is only imported when simulation mode is active.
 """
 
 import logging
 import os
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import numpy as np
 import pytest
 
-from .common_dataclasses import GoldenTensorMapping, is_xdist_worker, normalize_golden_output, normalize_kernel_input
+from .common_dataclasses import (
+    GoldenTensorMapping,
+    Platforms,
+    normalize_golden_output,
+    normalize_kernel_input,
+)
 from .simulation_constants import SIMULATION_RUN_ALL_ENV_VAR
 from .simulation_xfails import SIMULATION_XFAIL_NODEIDS, SIMULATION_XFAIL_REASON
 
 # Patterns to identify tests with large shapes that are slow on CPU simulation
 _LARGE_SHAPE_PATTERNS = ("4096", "5120", "7168", "8192", "10240", "16384", "32768", "36864")
 
-
-def setup_simulation_mode():
-    """Setup simulation mode"""
-
-    # Limit BLAS threading in xdist workers to avoid contention
-    if is_xdist_worker():
-        os.environ.setdefault("OMP_NUM_THREADS", "1")
-        os.environ.setdefault("MKL_NUM_THREADS", "1")
-        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+# nki reads the simulated hardware target from this variable; it ignores NKI_NC_VERSION.
+_PLATFORM_TARGET_OVERRIDE_ENV_VAR = "NEURON_PLATFORM_TARGET_OVERRIDE"
 
 
 def skip_slow_simulation_tests(items, skip_marker):
@@ -91,15 +89,44 @@ def _reset_kernel_global_state():
             state["sbm"] = None
 
 
-def simulate_kernel(kernel_func, kernel_input: dict, lnc_count: int) -> list:
-    """Execute kernel using nki.simulator.simulate_kernel."""
+@contextmanager
+def simulated_platform_target(platform_target: Platforms | None) -> Iterator[None]:
+    """Make nki simulate ``platform_target`` inside the block, then restore the previous setting.
+
+    Without ``NEURON_PLATFORM_TARGET_OVERRIDE``, nki simulates the host's target, or its newest
+    target (trn3) on a host without Neuron devices. The override is set to the compile target,
+    so trn3_a0 simulates trn3pre, the revision it compiles for. It is restored afterwards
+    because an xdist worker runs tests for several platforms and tests calling
+    ``nki.simulate`` directly expect nki's default. ``None`` changes nothing.
+    """
+    if platform_target is None:
+        yield
+        return
+    previous = os.environ.get(_PLATFORM_TARGET_OVERRIDE_ENV_VAR)
+    os.environ[_PLATFORM_TARGET_OVERRIDE_ENV_VAR] = platform_target.get_compile_target()
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(_PLATFORM_TARGET_OVERRIDE_ENV_VAR, None)
+        else:
+            os.environ[_PLATFORM_TARGET_OVERRIDE_ENV_VAR] = previous
+
+
+def simulate_kernel(kernel_func, kernel_input: dict, lnc_count: int, platform_target: Platforms | None) -> list:
+    """Execute kernel using nki.simulate.
+
+    ``platform_target`` selects the simulated hardware (see ``simulated_platform_target``);
+    ``None`` keeps nki's default target.
+    """
     import nki
 
     # Strip ".must_alias_input" suffix from parameter names - this suffix is added
     # for the graph compiler but simulate_kernel expects original param names
     cleaned_input = {k.removesuffix(".must_alias_input"): v for k, v in kernel_input.items()}
     try:
-        result = nki.simulate(kernel_func)[lnc_count](**cleaned_input)
+        with simulated_platform_target(platform_target):
+            result = nki.simulate(kernel_func)[lnc_count](**cleaned_input)
     finally:
         # Reset module-level kernel state that persists across simulator invocations.
         # On hardware each kernel runs in a fresh context, but in the simulator
@@ -121,11 +148,11 @@ def run_simulator_inference(kernel_under_test) -> dict[str, np.ndarray]:
     """
     logging.info("Running kernel via nki.simulate")
 
-    os.environ["NKI_NC_VERSION"] = kernel_under_test.compiler_input.platform_target.get_nc_gen()
     kernel_outputs = simulate_kernel(
         kernel_under_test.kernel_func,
         normalize_kernel_input(kernel_under_test.kernel_input),
         kernel_under_test.compiler_input.logical_nc_config,
+        platform_target=kernel_under_test.compiler_input.platform_target,
     )
 
     if kernel_under_test.validation_args is None:
@@ -134,6 +161,12 @@ def run_simulator_inference(kernel_under_test) -> dict[str, np.ndarray]:
     golden_output = kernel_under_test.validation_args.golden_output
     golden_tensors: GoldenTensorMapping = normalize_golden_output(golden_output)
     output_names: list[str] = list(golden_tensors.keys())
+
+    # Drop positional None outputs, mirroring hardware: a kernel may return None for an
+    # unused positional output (e.g. QKV KV-only projection returns q_tensor_hbm=None when
+    # q_dim==0), and neuron-explorer simply does not dump a None output. The remaining
+    # outputs then align positionally with the golden/descriptor keys.
+    kernel_outputs = [o for o in kernel_outputs if o is not None]
 
     if len(kernel_outputs) != len(output_names):
         raise RuntimeError(

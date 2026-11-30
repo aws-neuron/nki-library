@@ -34,6 +34,7 @@ from nkilib_src.nkilib.experimental.deepseek_v32.mla_decode_attention import (
 
 from test.integration.nkilib.utils.tensor_generators import gaussian_tensor_generator
 from test.utils.common_dataclasses import CompilerArgs, Platforms
+from test.utils.negative_test_helpers import assert_negative_test_case
 from test.utils.test_orchestrator import Orchestrator
 from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
 
@@ -63,6 +64,19 @@ TEST_PARAMS = [
     # Six tokens is one full softmax group plus a short one.
     pytest.param(6, 1, 256, 128, 512, 16, 32, ml_dtypes.bfloat16, id="ds32_mla_attn_t6_nh1_k256_bf16"),
     pytest.param(16, 1, 2048, 128, 7168, 32, 256, ml_dtypes.bfloat16, id="DS32_MLA_DECODE_ATTENTION_PROD_CONFIG_B16"),
+    # More than 32 heads shrink the softmax group so its columns still fit the partitions.
+    pytest.param(8, 64, 256, 128, 128, 16, 32, ml_dtypes.bfloat16, id="ds32_mla_attn_t8_nh64_k256_bf16"),
+    pytest.param(3, 48, 128, 128, 128, 16, 16, ml_dtypes.bfloat16, id="ds32_mla_attn_t3_nh48_k128_bf16"),
+    # Both tails tile v_head_dim by P_MAX: GLM-5.3's 256 is two tiles, 192 ends in a partial one, 64 is one partial.
+    pytest.param(
+        2, 2, 256, 256, 512, 16, 32, ml_dtypes.bfloat16, id="glm53_mla_attn_t2_k256_v256_bf16", marks=pytest.mark.fast
+    ),
+    pytest.param(2, 2, 128, 192, 768, 16, 16, ml_dtypes.bfloat16, id="mla_attn_t2_nh2_k128_v192_bf16"),
+    pytest.param(3, 2, 128, 64, 256, 16, 16, ml_dtypes.bfloat16, id="mla_attn_t3_nh2_k128_v64_bf16"),
+    # GLM-5.3 at TP64 (one head per rank) and TP32 over DSA's 2048 selected keys.
+    pytest.param(1, 1, 2048, 256, 6144, 64, 64, ml_dtypes.bfloat16, id="GLM53_MLA_DECODE_ATTENTION_TP64_B1"),
+    pytest.param(8, 1, 2048, 256, 6144, 64, 64, ml_dtypes.bfloat16, id="GLM53_MLA_DECODE_ATTENTION_TP64_B8"),
+    pytest.param(2, 2, 2048, 256, 6144, 64, 64, ml_dtypes.bfloat16, id="GLM53_MLA_DECODE_ATTENTION_TP32_B2"),
 ]
 
 
@@ -71,7 +85,7 @@ def mla_decode_attention_staged(
     q_absorbed: nl.NkiTensor,
     q_pe: nl.NkiTensor,
     kv_cache: nl.NkiTensor,
-    kv_row_cur: nl.NkiTensor,
+    kv_row_cur: nl.NkiTensor | None,
     gather_indices: nl.NkiTensor,
     block_table: nl.NkiTensor,
     positions: nl.NkiTensor,
@@ -120,6 +134,24 @@ def mla_decode_attention_staged(
         o_proj_w,
         gather_indices.shape[1],
         softmax_scale,
+    )
+
+
+@nki.jit
+def mla_decode_attention_staged_without_current_row(
+    q_absorbed: nl.NkiTensor,
+    q_pe: nl.NkiTensor,
+    kv_cache: nl.NkiTensor,
+    gather_indices: nl.NkiTensor,
+    block_table: nl.NkiTensor,
+    positions: nl.NkiTensor,
+    out_absorb_w: nl.NkiTensor,
+    o_proj_w: nl.NkiTensor,
+    softmax_scale: float,
+) -> nl.NkiTensor:
+    """``mla_decode_attention_staged`` with ``kv_row_cur=None``, which the kernel must reject without softmax_stats."""
+    return mla_decode_attention_staged(
+        q_absorbed, q_pe, kv_cache, None, gather_indices, block_table, positions, out_absorb_w, o_proj_w, softmax_scale
     )
 
 
@@ -238,6 +270,22 @@ class TestMlaDecodeAttention:
             atol=1e-2,
             rtol=3e-2 if is_bf16 else 1e-3,
         )
+
+    @pytest.mark.fast
+    def test_mla_decode_attention_requires_current_row(self, test_manager: Orchestrator, platform_target: Platforms):
+        """Without softmax_stats the kernel scores the current key, so a None ``kv_row_cur`` must fail validation."""
+        inputs = self._generate_inputs(2, 1, 96, 128, 256, 16, 16, ml_dtypes.bfloat16)
+        del inputs["kv_row_cur"]
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=mla_decode_attention_staged_without_current_row,
+            kernel_input_generator=lambda test_config: inputs,
+            trace_only=True,
+        )
+        with assert_negative_test_case(True, "kv_row_cur and weights must be None with softmax_stats"):
+            framework.run_test(
+                test_config=None, compiler_args=CompilerArgs(logical_nc_config=1, platform_target=platform_target)
+            )
 
     @staticmethod
     def _generate_inputs(

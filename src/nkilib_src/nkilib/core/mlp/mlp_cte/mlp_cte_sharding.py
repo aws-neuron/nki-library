@@ -178,6 +178,8 @@ def _calculate_bxs_sharding(
 def is_launch_grid_valid_for_mlp() -> bool:
     """Check if launch grid configuration is valid for MLP operations."""
     grid_ndim = nl.program_ndim()
-    if grid_ndim < 0 or grid_ndim > 1:
+    if (
+        grid_ndim < 0 or grid_ndim > 1
+    ):  # pragma: no branch - grid_ndim validated in [0,1] at kernel entry, out-of-range return-False arc dead
         return False
     return True

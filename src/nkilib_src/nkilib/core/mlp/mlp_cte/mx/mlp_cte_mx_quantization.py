@@ -14,8 +14,6 @@
 
 """MLP CTE MX quantization functions for STATIC_MX and ROW_MX quantization types."""
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -34,8 +32,8 @@ def perform_intermediate_quantization(
     bxs_tile_idx: int,
     src_proj_res_sbuf_list: list[nl.NkiTensor],
     quantized_output_sbuf_list: list[nl.NkiTensor],
-    dequant_scales_output_sbuf_list: Optional[nl.NkiTensor],
-    static_input_quant_scale_sbuf: Optional[nl.NkiTensor],
+    dequant_scales_output_sbuf_list: list[nl.NkiTensor] | None,
+    static_input_quant_scale_sbuf: nl.NkiTensor | None,
     sbm: SbufManager,
 ):
     if mlp_params.quant_params.is_logical_quant_static():
@@ -48,7 +46,9 @@ def perform_intermediate_quantization(
             quantized_output_sbuf_list,
             static_input_quant_scale_sbuf,
         )
-    elif mlp_params.quant_params.is_quant_row_mx() or mlp_params.quant_params.is_quant_mx():
+    elif (
+        mlp_params.quant_params.is_quant_row_mx() or mlp_params.quant_params.is_quant_mx()
+    ):  # pragma: no branch - exhaustive (STATIC_MX else), false arc dead
         _perform_intermediate_mx_quantization(
             mlp_params,
             tile_info,
@@ -67,7 +67,7 @@ def _perform_intermediate_static_quantization(
     bxs_tile_idx: int,
     src_proj_res_sbuf_list: list[nl.NkiTensor],
     quantized_output_sbuf_list: list[nl.NkiTensor],
-    static_input_quant_scale_sbuf: Optional[nl.NkiTensor],
+    static_input_quant_scale_sbuf: nl.NkiTensor | None,
 ):
     bxs_dim_tile = tile_info.down_proj_bxs_dim_tile
     int_dim_tile = tile_info.intermediate_dim_tile

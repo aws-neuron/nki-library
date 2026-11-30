@@ -208,7 +208,7 @@ def _output_tensors(kernel_input):
     bs = q.shape[0]
     seqlen_q = q.shape[1] if tp_q else q.shape[2]
     d = q.shape[2] if tp_q else q.shape[1]
-    dtype = q.dtype
+    dtype = np.float32 if kernel_input.get("out_dtype") == nl.float32 else q.dtype
 
     out_shape = (bs, d, seqlen_q) if tp_out else (bs, seqlen_q, d)
     outputs = {"out": np.ndarray(shape=out_shape, dtype=dtype)}
@@ -429,6 +429,8 @@ class TestRangedAttentionCTEKernels:
         mm_out_dtype=np.float32,
         n_packed_sequences=None,
         d_v=None,
+        allow_vector_exp=None,
+        out_dtype=None,
     ):
         skip_validation = False
         seqlen_kv_total = (seqlen_kv + seqlen_kv_prior) if seqlen_kv_prior else seqlen_kv
@@ -436,7 +438,7 @@ class TestRangedAttentionCTEKernels:
             skip_validation = True
 
         def input_generator(test_config):
-            return build_attention_cte_input(
+            kernel_input = build_attention_cte_input(
                 bs=bs,
                 bs_kv=bs_kv,
                 d=d,
@@ -463,6 +465,11 @@ class TestRangedAttentionCTEKernels:
                 n_packed_sequences=n_packed_sequences,
                 d_v=d_v,
             )
+            if allow_vector_exp is not None:
+                kernel_input["allow_vector_exp"] = allow_vector_exp
+            if out_dtype is not None:
+                kernel_input["out_dtype"] = out_dtype
+            return kernel_input
 
         # Build custom validation args when skipping validation for large configs
         custom_validation = None
@@ -549,6 +556,20 @@ class TestRangedAttentionCTEKernels:
         [1, 9216, 9216, 512, 1.000, nl.bfloat16, True, False, False, None],
         # 32k seqlen
         [1, 32768, 32768, 256, 1.000, nl.bfloat16, True, False, True, None],
+        # Wan VAE attention regression: d=384 selects three D tiles and flash sections.
+        pytest.param(
+            1,
+            4096,
+            128,
+            384,
+            1.000,
+            nl.bfloat16,
+            False,
+            True,
+            False,
+            None,
+            marks=pytest.mark.fast,
+        ),
 
     ]
     # fmt: on
@@ -801,6 +822,128 @@ class TestRangedAttentionCTEKernels:
             cp_rank_id=None,
             use_cp=False,
             prior_used_len=prior_used_len,
+        )
+
+    # fmt: off
+    attention_cte_allow_vector_exp_unit_params = \
+        "vnc_degree, bs, seqlen_kv, seqlen_q, prior_len, prior_used_len, d, softmax_scale, dtype, causal_mask, tp_q, tp_k, tp_out"
+    attention_cte_allow_vector_exp_unit_perms = [
+        # d=128 causal, without and with prior KV
+        [2, 1, 4096, 4096, None, None, 128, 1.0, nl.bfloat16, True, False, False, True],
+        [2, 1, 4096, 4096, 2048, 1543, 128, 1.0, nl.bfloat16, True, False, False, True],
+    ]
+    # fmt: on
+
+    @pytest.mark.parametrize("allow_vector_exp", [True, False])
+    @pytest_parametrize(
+        attention_cte_allow_vector_exp_unit_params,
+        attention_cte_allow_vector_exp_unit_perms,
+        abbrevs=_ATTN_CTE_ABBREVS,
+    )
+    def test_attention_cte_allow_vector_exp_unit(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+        vnc_degree,
+        bs,
+        seqlen_kv,
+        seqlen_q,
+        prior_len,
+        prior_used_len,
+        d,
+        softmax_scale,
+        dtype,
+        causal_mask,
+        tp_q,
+        tp_k,
+        tp_out,
+        allow_vector_exp,
+    ):
+        compiler_args = CompilerArgs(logical_nc_config=vnc_degree, platform_target=platform_target)
+        self.run_attention_cte_test(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            collector=collector,
+            bool_dims={
+                CAUSAL_MASK_DIM_NAME: causal_mask,
+                TP_Q_DIM_NAME: tp_q,
+                TP_OUT_DIM_NAME: tp_out,
+                TP_K_DIM_NAME: tp_k,
+                SINK_DIM_NAME: False,
+            },
+            bs=bs,
+            bs_kv=bs,
+            cache_softmax=False,
+            cp_degree=None,
+            d=d,
+            dtype=dtype,
+            seqlen_kv=seqlen_kv,
+            seqlen_kv_prior=prior_len,
+            seqlen_q=seqlen_q,
+            sliding_window=0,
+            softmax_scale=softmax_scale,
+            cp_rank_id=None,
+            use_cp=False,
+            prior_used_len=prior_used_len,
+            allow_vector_exp=allow_vector_exp,
+        )
+
+    # fmt: off
+    attention_cte_fp32_out_unit_params = \
+        "vnc_degree, bs, seqlen_kv, seqlen_q, prior_len, prior_used_len, d, cache_softmax, tp_out"
+    attention_cte_fp32_out_unit_perms = [
+        pytest.param(2, 1, 512, 512, None, None, 128, True, False, marks=pytest.mark.fast),
+        pytest.param(2, 1, 512, 512, 256, 200, 128, False, True, marks=pytest.mark.fast),
+    ]
+    # fmt: on
+
+    @pytest_parametrize(
+        attention_cte_fp32_out_unit_params, attention_cte_fp32_out_unit_perms, abbrevs=_ATTN_CTE_ABBREVS
+    )
+    def test_attention_cte_fp32_out_unit(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+        vnc_degree,
+        bs,
+        seqlen_kv,
+        seqlen_q,
+        prior_len,
+        prior_used_len,
+        d,
+        cache_softmax,
+        tp_out,
+    ):
+        """bf16 inputs with a float32 output, the form attention_bwd needs for training."""
+        compiler_args = CompilerArgs(logical_nc_config=vnc_degree, platform_target=platform_target)
+        self.run_attention_cte_test(
+            test_manager=test_manager,
+            compiler_args=compiler_args,
+            collector=collector,
+            bool_dims={
+                CAUSAL_MASK_DIM_NAME: True,
+                TP_Q_DIM_NAME: False,
+                TP_OUT_DIM_NAME: tp_out,
+                TP_K_DIM_NAME: False,
+                SINK_DIM_NAME: False,
+            },
+            bs=bs,
+            bs_kv=bs,
+            cache_softmax=cache_softmax,
+            cp_degree=None,
+            d=d,
+            dtype=nl.bfloat16,
+            seqlen_kv=seqlen_kv,
+            seqlen_kv_prior=prior_len,
+            seqlen_q=seqlen_q,
+            sliding_window=0,
+            softmax_scale=1.0,
+            cp_rank_id=None,
+            use_cp=False,
+            prior_used_len=prior_used_len,
+            out_dtype=nl.float32,
         )
 
     # fmt: off
@@ -1247,6 +1390,9 @@ class TestRangedAttentionCTEKernels:
         [3, 2048, 4096, 64, 1.0, nl.bfloat16, True, False, False, 0, 2, True, 0, 263e6],
         [3, 2048, 4096, 64, 1.0, nl.bfloat16, True, False, False, 0, 2, True, 256, 212e6],
         [1, 2048, 2048, 64, 1.0, nl.bfloat16, True, False, False, 0, 1, True, 512, 95e6],
+        # SWA + CP + tp_k, cp_strided_q_slicing=False variant -> dynamic-offset K load
+        # (arcs 2597/2635/2637/2692/2694/2696); sliding_window=128 leaves partial final sub-transposes.
+        [1, 512, 1024, 64, 1.0, nl.bfloat16, True, True, False, 0, 2, False, 128, None],
 
         # d > 128 support (CP without prefix caching)
         [4, 1024, 16384, 192, 1.0, nl.bfloat16, True, False, False, 0, 16, False, 0, None],
@@ -2508,15 +2654,118 @@ class TestRangedAttentionCTEKernels:
         )
 
     @pytest.mark.parametrize(
-        "bs, seqlen, d, sliding_window",
+        "bs, seqlen, d, lnc, tp_k, causal_mask, dtype, bias_scale",
         [
-            (1, 256, 64, 128),
-            (1, 512, 128, 128),
-            (1, 1024, 128, 128),
-            (1, 2048, 128, 128),
-            (1, 4096, 128, 128),
-            (1, 8192, 128, 128),
-            (1, 1536, 128, 128),
+            # Small-bias controls (the scale the other position_bias tests use).
+            (16, 128, 32, 2, True, False, np.float32, 0.01),
+            (8, 128, 32, 1, True, False, np.float32, 0.01),
+            # O(1-10) bias, batch tiled across the launch grid.
+            pytest.param(16, 128, 32, 2, True, False, np.float32, 5.0, marks=pytest.mark.fast),
+            (16, 128, 32, 1, True, False, np.float32, 5.0),
+            (8, 128, 32, 2, True, False, np.float32, 5.0),
+            pytest.param(8, 128, 32, 1, True, False, np.float32, 5.0, marks=pytest.mark.fast),
+            (16, 128, 32, 2, True, False, nl.bfloat16, 5.0),
+            # O(1-10) bias, single batch line, other head dims / K layouts / masks.
+            (1, 128, 64, 2, True, False, np.float32, 5.0),
+            (1, 128, 128, 2, False, True, np.float32, 5.0),
+            (2, 256, 32, 2, True, False, np.float32, 5.0),
+            (16, 256, 64, 2, True, True, nl.bfloat16, 5.0),
+            (1, 1024, 128, 2, False, True, nl.bfloat16, 5.0),
+        ],
+        ids=[
+            "bs16_lnc2_s128_d32_fp32_bias0.01",
+            "bs8_lnc1_s128_d32_fp32_bias0.01",
+            "bs16_lnc2_s128_d32_fp32_bias5",
+            "bs16_lnc1_s128_d32_fp32_bias5",
+            "bs8_lnc2_s128_d32_fp32_bias5",
+            "bs8_lnc1_s128_d32_fp32_bias5",
+            "bs16_lnc2_s128_d32_bf16_bias5",
+            "bs1_lnc2_s128_d64_fp32_bias5",
+            "bs1_lnc2_s128_d128_causal_fp32_bias5",
+            "bs2_lnc2_s256_d32_fp32_bias5",
+            "bs16_lnc2_s256_d64_causal_bf16_bias5",
+            "bs1_lnc2_s1024_d128_causal_bf16_bias5",
+        ],
+    )
+    def test_attention_cte_position_bias_dense_large_bias(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        platform_target: Platforms,
+        bs,
+        seqlen,
+        d,
+        lnc,
+        tp_k,
+        causal_mask,
+        dtype,
+        bias_scale,
+    ):
+        """Dense ``position_bias`` with O(1-10) magnitude. At x0.01 an error in how the bias
+        reaches the scores stays under rtol, so these cases use a bias that is comparable to
+        QK, a non-unit softmax scale, and batches tiled across the launch grid."""
+        if platform_target.is_trn3():
+            pytest.xfail("NKI-2105: nc_matmul(accumulate=True) broken on trn3")
+        np.random.seed(42)
+        compiler_args = CompilerArgs(platform_target=platform_target, logical_nc_config=lnc)
+        softmax_scale = 1.0 if causal_mask else 1.0 / math.sqrt(d)
+        rng = np.random.default_rng(1234)
+        bias = rng.standard_normal((bs, seqlen, seqlen)).astype(np.float32) * bias_scale
+        position_bias = bias if dtype == np.float32 else dt.static_cast(bias, dtype)
+
+        def input_generator(test_config):
+            return build_attention_cte_input(
+                bs=bs,
+                bs_kv=bs,
+                d=d,
+                dtype=dtype,
+                seqlen_q=seqlen,
+                seqlen_kv=seqlen,
+                is_prefix_caching=False,
+                seqlen_kv_prior=None,
+                prior_used_len=None,
+                tp_q=True,
+                tp_k=tp_k,
+                tp_out=False,
+                sink=False,
+                softmax_scale=softmax_scale,
+                causal_mask=causal_mask,
+                sliding_window=0,
+                use_cp=False,
+                cp_strided_q_slicing=False,
+                cp_degree=None,
+                cp_rank_id=None,
+                cache_softmax=False,
+                position_bias=position_bias,
+            )
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=attention_cte,
+            torch_ref=torch_ref_wrapper(attention_cte_torch_ref),
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=_output_tensors,
+            collector=collector,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=compiler_args,
+            rtol=2e-2,
+            atol=1e-5,
+        )
+
+    @pytest.mark.parametrize(
+        "bs, seqlen, d, sliding_window, bias_scale",
+        [
+            (1, 256, 64, 128, 0.01),
+            (1, 512, 128, 128, 0.01),
+            (1, 1024, 128, 128, 0.01),
+            (1, 2048, 128, 128, 0.01),
+            (1, 4096, 128, 128, 0.01),
+            (1, 8192, 128, 128, 0.01),
+            (1, 1536, 128, 128, 0.01),
+            (1, 256, 64, 128, 5.0),
+            (2, 512, 128, 128, 5.0),
         ],
         ids=[
             "swa_s256_d64_sw128",
@@ -2526,6 +2775,8 @@ class TestRangedAttentionCTEKernels:
             "swa_s4096_d128_sw128",
             "swa_s8192_d128_sw128",
             "swa_s1536_d128_sw128",
+            "swa_s256_d64_sw128_bias5",
+            "swa_bs2_s512_d128_sw128_bias5",
         ],
     )
     def test_attention_cte_position_bias_dense_swa(
@@ -2537,6 +2788,7 @@ class TestRangedAttentionCTEKernels:
         seqlen,
         d,
         sliding_window,
+        bias_scale,
     ):
         """Dense ``position_bias`` with sliding-window attention — exercises the
         dynamic range_select mask path."""
@@ -2545,7 +2797,7 @@ class TestRangedAttentionCTEKernels:
         np.random.seed(42)
         compiler_args = CompilerArgs(platform_target=platform_target)
 
-        position_bias = np_random_sample()(shape=(bs, seqlen, seqlen), dtype=nl.bfloat16) * 0.01
+        position_bias = np_random_sample()(shape=(bs, seqlen, seqlen), dtype=nl.bfloat16) * bias_scale
 
         def input_generator(test_config):
             return build_attention_cte_input(
@@ -2589,16 +2841,18 @@ class TestRangedAttentionCTEKernels:
         )
 
     @pytest.mark.parametrize(
-        "bs, seqlen, seqlen_prior, prior_used_len, d",
+        "bs, seqlen, seqlen_prior, prior_used_len, d, bias_scale",
         [
-            pytest.param(1, 256, 512, 256, 64, marks=pytest.mark.fast),
-            (1, 384, 512, 256, 64),
-            (1, 512, 512, 512, 128),
-            (1, 1024, 512, 512, 128),
-            (1, 1536, 1024, 768, 128),
-            (1, 2048, 1024, 512, 128),
-            (1, 4096, 2048, 1024, 128),
-            (1, 8192, 4096, 4096, 128),
+            pytest.param(1, 256, 512, 256, 64, 0.01, marks=pytest.mark.fast),
+            (1, 384, 512, 256, 64, 0.01),
+            (1, 512, 512, 512, 128, 0.01),
+            (1, 1024, 512, 512, 128, 0.01),
+            (1, 1536, 1024, 768, 128, 0.01),
+            (1, 2048, 1024, 512, 128, 0.01),
+            (1, 4096, 2048, 1024, 128, 0.01),
+            (1, 8192, 4096, 4096, 128, 0.01),
+            (1, 256, 512, 256, 64, 5.0),
+            (2, 512, 512, 512, 128, 5.0),
         ],
         ids=[
             "pc_s256_prior512_pul256_d64",
@@ -2609,6 +2863,8 @@ class TestRangedAttentionCTEKernels:
             "pc_s2048_prior1024_pul512_d128",
             "pc_s4096_prior2048_pul1024_d128",
             "pc_s8192_prior4096_pul4096_d128",
+            "pc_s256_prior512_pul256_d64_bias5",
+            "pc_bs2_s512_prior512_pul512_d128_bias5",
         ],
     )
     def test_attention_cte_position_bias_dense_prefix_caching(
@@ -2621,6 +2877,7 @@ class TestRangedAttentionCTEKernels:
         seqlen_prior,
         prior_used_len,
         d,
+        bias_scale,
     ):
         """Dense ``position_bias`` laid out in the kernel's padded
         ``[prior_padded | active]`` KV layout."""
@@ -2632,7 +2889,7 @@ class TestRangedAttentionCTEKernels:
         from nkilib_src.nkilib.core.utils.allocator import align_to
 
         seqlen_kv_total = align_to(seqlen_prior, 512) + seqlen
-        position_bias = np_random_sample()(shape=(bs, seqlen, seqlen_kv_total), dtype=nl.bfloat16) * 0.01
+        position_bias = np_random_sample()(shape=(bs, seqlen, seqlen_kv_total), dtype=nl.bfloat16) * bias_scale
 
         def input_generator(test_config):
             return build_attention_cte_input(
@@ -2739,24 +2996,30 @@ class TestRangedAttentionCTEKernels:
         return banded, active_offset, total_band_cols
 
     @pytest.mark.parametrize(
-        "bs, bs_kv, seqlen, d, sliding_window, prior_band_width, seqlen_prior, prior_used_len, use_sink",
+        "bs, bs_kv, seqlen, d, sliding_window, prior_band_width, seqlen_prior, prior_used_len, use_sink, bias_scale",
         [
             # SWA only (no prior band, no prefix caching).
-            (1, None, 256, 64, 128, 0, None, None, False),
-            (1, None, 512, 128, 128, 0, None, None, False),
-            (2, None, 256, 64, 128, 0, None, None, False),
+            (1, None, 256, 64, 128, 0, None, None, False, 0.01),
+            (1, None, 512, 128, 128, 0, None, None, False, 0.01),
+            (2, None, 256, 64, 128, 0, None, None, False, 0.01),
             # SWA + prefix caching (prior band active).
-            (1, None, 256, 64, 128, 128, 128, 128, False),
-            (1, None, 256, 64, 128, 128, 128, 64, False),
-            pytest.param(1, None, 256, 64, 128, 128, 128, 0, False, marks=pytest.mark.fast),
+            (1, None, 256, 64, 128, 128, 128, 128, False, 0.01),
+            (1, None, 256, 64, 128, 128, 128, 64, False, 0.01),
+            pytest.param(1, None, 256, 64, 128, 128, 128, 0, False, 0.01, marks=pytest.mark.fast),
             # GQA + sinks.
-            pytest.param(4, 2, 256, 64, 128, 128, 128, 128, True, marks=pytest.mark.fast),
-            (4, 2, 256, 64, 128, 128, 128, 64, True),
+            pytest.param(4, 2, 256, 64, 128, 128, 128, 128, True, 0.01, marks=pytest.mark.fast),
+            (4, 2, 256, 64, 128, 128, 128, 64, True, 0.01),
             # Production scale.
-            (1, None, 1024, 128, 128, 0, None, None, False),
-            (1, None, 2048, 128, 128, 0, None, None, False),
-            (1, None, 4096, 128, 128, 0, None, None, False),
-            (1, None, 8192, 128, 128, 0, None, None, False),
+            (1, None, 1024, 128, 128, 0, None, None, False, 0.01),
+            (1, None, 2048, 128, 128, 0, None, None, False, 0.01),
+            (1, None, 4096, 128, 128, 0, None, None, False, 0.01),
+            (1, None, 8192, 128, 128, 0, None, None, False, 0.01),
+            # Prior band spans two 512 K-tiles with a narrow band -> banded prior
+            # out-of-band (return False) + partial-band memset arcs (3562/3567/3737).
+            pytest.param(1, None, 256, 64, 128, 128, 640, 600, False, 0.01, marks=pytest.mark.fast),
+            (1, None, 256, 64, 128, 0, None, None, False, 5.0),
+            (1, None, 256, 64, 128, 128, 128, 64, False, 5.0),
+            (4, 2, 256, 64, 128, 128, 128, 128, True, 5.0),
         ],
         ids=[
             "swa_s256_d64",
@@ -2771,6 +3034,10 @@ class TestRangedAttentionCTEKernels:
             "swa_s2048_d128",
             "swa_s4096_d128",
             "swa_s8192_d128",
+            "swa_prefix_prior_oob_s256_prior640_pul600",
+            "swa_s256_d64_bias5",
+            "swa_prefix_s256_prior128_pul64_bias5",
+            "gqa_sink_swa_prefix_s256_pul128_bias5",
         ],
     )
     def test_attention_cte_position_bias_banded(
@@ -2787,6 +3054,7 @@ class TestRangedAttentionCTEKernels:
         seqlen_prior,
         prior_used_len,
         use_sink,
+        bias_scale,
     ):
         """Banded ``position_bias`` with causal SWA. Builds the banded tensor from
         an equivalent dense bias (zeroed outside the band) so both kernel and
@@ -2819,7 +3087,7 @@ class TestRangedAttentionCTEKernels:
                 np_random_sample()(shape=(bs, seqlen, seqlen_kv_total), dtype=nl.bfloat16),
                 dtype=np.float32,
             )
-            * 0.01
+            * bias_scale
         )
 
         # Zero prior padding past prior_band_width.
@@ -2923,6 +3191,7 @@ class TestRangedAttentionCTEKernels:
             cp_striped_input=False,
             skip_output_normalization=False,
             allow_vector_exp=True,
+            out_dtype=None,
         ):
             return attention_cte_torch_ref(
                 q=q,

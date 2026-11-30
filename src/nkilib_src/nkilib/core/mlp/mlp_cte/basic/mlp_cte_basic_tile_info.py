@@ -64,12 +64,12 @@ def build_src_proj_weights_int_dma_tile(intermediate_size: int, bxs_dim_tile: Ti
     The gate and up weights are contiguous along I in HBM, so the I extent of the load is what sets
     how much contiguous HBM one descriptor covers. H stays tiled at the partition dim size.
     """
-    FMAX = nl.tile_size.gemm_moving_fmax
+    F_MAX = nl.tile_size.gemm_moving_fmax
     dma_tile_size = min(
-        FMAX * calc_weight_dma_slice_count(bxs_dim_tile),
-        get_ceil_aligned_size(intermediate_size, FMAX),
+        F_MAX * calc_weight_dma_slice_count(bxs_dim_tile),
+        get_ceil_aligned_size(intermediate_size, F_MAX),
     )
-    return TiledDimInfo.build_with_subtiling(intermediate_size, dma_tile_size, FMAX)
+    return TiledDimInfo.build_with_subtiling(intermediate_size, dma_tile_size, F_MAX)
 
 
 def build_down_proj_weights_hidden_dma_tile(hidden_size: int, bxs_dim_tile: TiledDimInfo) -> TiledDimInfo:
@@ -78,12 +78,12 @@ def build_down_proj_weights_hidden_dma_tile(hidden_size: int, bxs_dim_tile: Tile
     The down weights are contiguous along H in HBM. I is contracted over, so it has to stay tiled at
     the partition dim size and the load remains 2D.
     """
-    FMAX = nl.tile_size.gemm_moving_fmax
+    F_MAX = nl.tile_size.gemm_moving_fmax
     dma_tile_size = min(
-        FMAX * calc_weight_dma_slice_count(bxs_dim_tile),
-        get_ceil_aligned_size(hidden_size, FMAX),
+        F_MAX * calc_weight_dma_slice_count(bxs_dim_tile),
+        get_ceil_aligned_size(hidden_size, F_MAX),
     )
-    return TiledDimInfo.build_with_subtiling(hidden_size, dma_tile_size, FMAX)
+    return TiledDimInfo.build_with_subtiling(hidden_size, dma_tile_size, F_MAX)
 
 
 def get_src_proj_weights_ring_buffer_count(
@@ -241,7 +241,7 @@ def get_output_tile_tensor_info(
 ##########################################
 
 
-def footprint_B(shape, dtype) -> int:
+def footprint_B(shape: tuple[int, ...], dtype: nl.DType) -> int:
     """Calculate the size of a tensor along the free dimension in bytes.
 
     Args:

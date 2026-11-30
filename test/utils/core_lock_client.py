@@ -15,7 +15,7 @@
 Lock client for executing lock operations on remote hosts over SSH.
 
 Provides flock-guarded execution of lock_helpers.py commands on remote hosts
-via fabric2.Connection.
+via fabric2.Connection, and unlocked calls of its rendezvous checks.
 """
 
 from __future__ import annotations
@@ -23,13 +23,16 @@ from __future__ import annotations
 import functools
 import json
 import logging
-import os
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 # fabric2 is imported lazily (see _is_fabric_connection)
 if TYPE_CHECKING:
     import fabric2
+
+# This file imports only from ``scripts/``: it is copied, with the helper there, into another package that has
+# nothing else of this package beside it.
 
 # Redundant aliases on the timing constants mark them as intentional re-exports
 # so the client reads identical values without redefining them. The deployed
@@ -43,10 +46,13 @@ from .scripts.remote_lock_scripts import (  # noqa: F401
 from .scripts.remote_lock_scripts import (  # noqa: F401
     POLL_PERIOD as POLL_PERIOD,
 )
+from .scripts.remote_lock_scripts import SCRIPT_VERSION as _HELPER_SCRIPT_VERSION
 from .scripts.remote_lock_scripts import (  # noqa: F401
     STALE_THRESHOLD as STALE_THRESHOLD,
 )
 from .scripts.remote_lock_scripts import (  # noqa: F401
+    CheckResult,
+    LockHelperOutdatedError,
     LockResult,
     LockStatus,
 )
@@ -76,27 +82,35 @@ REMOTE_FLOCK_FILE = f"{REMOTE_LOCK_DIR}/atomic_lock"
 REMOTE_LOCK_HELPERS = f"{REMOTE_LOCK_DIR}/lock_helpers.py"
 
 # Default locking protocol version for hosts without version file
-DEFAULT_LOCKING_PROTOCOL_VERSION = 5
+DEFAULT_LOCKING_PROTOCOL_VERSION = 8
 
-# Build-time guard: this constant and the deployed v5 queue verbs must move
-# together. Fail fast at import if the constant drifts from the protocol the
-# verbs implement, rather than silently regressing hosts.
-assert DEFAULT_LOCKING_PROTOCOL_VERSION == 5, "locking protocol constant must stay pinned to v5"
+# Build-time guard: the protocol version equals the SCRIPT_VERSION of the helper
+# this client deploys, whose rendezvous check verbs (see run_check) and release
+# by entry id (see release) it calls as well as its queue verbs; fail fast at
+# import if the two drift apart. The guard ties the two constants only and
+# checks nothing on a host: a host keeps a deployed helper of this version even
+# when that helper predates the check verbs, which a check then reports (see
+# LockHelperOutdatedError). A host whose infra_version.json this client creates
+# records this version as the least a client must support, so clients of an
+# older protocol, whose releases are matched by expiry alone, refuse that host.
+assert DEFAULT_LOCKING_PROTOCOL_VERSION == _HELPER_SCRIPT_VERSION == 8, (
+    "locking protocol constant must stay pinned to v8, the version of the helper this client deploys"
+)
 
 # JSON key in version file
 MIN_CLIENT_VERSION_KEY = "minClientLockingVersion"
 
 # Default timeouts
-# Uniform hard-cap hold window: a lock is never renewed, so this
-# doubles as the truthful worst-case release time. The on-core capture is wrapped
-# in a shorter shell ``timeout`` so the cap never truncates a real in-progress
-# capture.
-# MEGA_LOCK_TIMEOUT raises the cap for long-running single-tenant captures. The GPT-OSS
-# 36-layer fp8-packed KV-update NEFF executes for ~56 s on device, which overruns the derived
-# capture timeout (DEFAULT_LOCK_TIMEOUT_SECONDS - 5 = 55 s in profiler_utils) and truncates the
-# capture. The default stays 60 so shared-fleet behaviour is unchanged; the GPT-OSS runners
-# under steering_private/gptoss_dma_json_rev15_nki07/run_scripts/ export MEGA_LOCK_TIMEOUT=900.
-DEFAULT_LOCK_TIMEOUT_SECONDS = int(os.environ.get("MEGA_LOCK_TIMEOUT", "60"))
+# Hold window of a lock whose caller names none, and the hold budget of an inference request whose test declares none.
+# A lock is never renewed, so this doubles as the truthful worst-case release time; the capture inside it is stopped on
+# its host before the lock expires. A caller whose capture needs another window names it in each lock call; an inference
+# test declares it as InferenceArgs.hold_budget_seconds.
+DEFAULT_LOCK_TIMEOUT_SECONDS = 60
+
+# Seconds one lock helper call over a RemoteExecutor may take, from sending it to reading its result. The helper waits up
+# to 30 s for its file lock before it runs the call, so this leaves as long again for the call to run and travel; a call
+# that has not been answered by then fails, and the executor drops its channel rather than send the call again.
+LOCK_RPC_TIMEOUT_SECONDS = 60
 
 # Path to the local helper script that gets deployed to remote hosts
 _LOCAL_LOCK_HELPERS_PATH = Path(__file__).parent / "scripts" / "remote_lock_scripts.py"
@@ -222,9 +236,44 @@ def _remote_lock_operation(lock_file, helpers_file, command, args, kwargs=None, 
         "worst_case_eta": lr.worst_case_eta,
         "bumped": lr.bumped,
         "re_enqueued": lr.re_enqueued,
+        # An older deployed helper's LockResult has no assembled field.
+        "assembled": getattr(lr, "assembled", False),
         "should_reset_cores": lr.should_reset_cores,
     }
     return result
+
+
+def _remote_helper_call(helpers_file, command, args, kwargs=None):
+    """Load lock_helpers module and call one of its rendezvous checks without the flock: they touch no lock state.
+
+    Returns the check's result as a dict. A verb that is not a rendezvous check is refused before anything is loaded or
+    run, with ``{"error": "not_a_check_verb", "verb": command}``, and a check the deployed module lacks, as one deployed
+    before the checks were added to it does, is reported with ``{"error": "unknown_verb", "verb": command}``.
+    """
+    import importlib.util
+    import sys
+
+    # The names of CheckVerb: only these run without the flock.
+    if command not in ("check_port_bindable", "start_rendezvous_listener", "check_rendezvous_reachable"):
+        return {"error": "not_a_check_verb", "verb": command}
+    spec = importlib.util.spec_from_file_location("lock_helpers", helpers_file)
+    assert spec is not None and spec.loader is not None
+    lh = importlib.util.module_from_spec(spec)
+    sys.modules["lock_helpers"] = lh
+    spec.loader.exec_module(lh)
+    check = getattr(lh, command, None)
+    if check is None:
+        return {"error": "unknown_verb", "verb": command}
+    return check(*args, **(kwargs or {})).to_dict()
+
+
+class CheckVerb(Enum):
+    """A rendezvous check of the deployed lock helper, by the name of its function: the only verbs that run without the
+    file lock (see ``run_check``), since they touch no lock state."""
+
+    CHECK_PORT_BINDABLE = "check_port_bindable"
+    START_RENDEZVOUS_LISTENER = "start_rendezvous_listener"
+    CHECK_RENDEZVOUS_REACHABLE = "check_rendezvous_reachable"
 
 
 # =============================================================================
@@ -294,6 +343,7 @@ def initialize_and_deploy(executor) -> int:
     """
     version_data = executor.call_function(
         _remote_initialize,
+        timeout=LOCK_RPC_TIMEOUT_SECONDS,
         lock_dir=REMOTE_LOCK_DIR,
         lock_file=REMOTE_FLOCK_FILE,
         version_file=REMOTE_VERSION_JSON,
@@ -308,6 +358,7 @@ def _run_lock_helper(executor, command: str, *args, **kwargs) -> LockResult:
     """Run a lock helper command via RemoteExecutor."""
     resp = executor.call_function(
         _remote_lock_operation,
+        timeout=LOCK_RPC_TIMEOUT_SECONDS,
         lock_file=REMOTE_FLOCK_FILE,
         helpers_file=REMOTE_LOCK_HELPERS,
         command=command,
@@ -324,14 +375,69 @@ def _run_lock_helper(executor, command: str, *args, **kwargs) -> LockResult:
         worst_case_eta=resp.get("worst_case_eta"),
         bumped=resp.get("bumped", False),
         re_enqueued=resp.get("re_enqueued", False),
+        assembled=resp.get("assembled", False),
         should_reset_cores=resp.get("should_reset_cores", True),
     )
 
 
+def run_check(executor, verb: CheckVerb, *args, host_id: str, rpc_timeout_seconds: float, **kwargs) -> CheckResult:
+    """Run the deployed lock helper's rendezvous check ``verb`` on ``executor``'s host, ``host_id``, without the file
+    lock.
+
+    ``args`` and ``kwargs`` go to the helper function as they are, its own time bounds among them. The call waits for
+    its answer no longer than ``rpc_timeout_seconds`` from when it is made (see ``RemoteExecutor.call``); one that is
+    not answered by then, whose check raised or whose answer cannot be read raises.
+
+    Raises:
+        LockHelperOutdatedError: The host's deployed helper has no such check, as one deployed before the checks were
+            added to it does; no check can pass there until it is redeployed.
+        RemoteExecutorError: The call was not answered in time, its channel failed, the check raised, or its answer is
+            not a check result this client can read.
+        SSHException, OSError, EOFError: The executor had to reopen its connection, and could not.
+    """
+    # Imported here: remote_executor imports this module, through host_communication.
+    from .remote_executor import RemoteExecutorError  # noqa: PLC0415
+
+    response = executor.call_function(
+        _remote_helper_call,
+        timeout=rpc_timeout_seconds,
+        helpers_file=REMOTE_LOCK_HELPERS,
+        command=verb.value,
+        args=list(args),
+        kwargs=kwargs if kwargs else None,
+    )
+    if isinstance(response, dict) and response.get("error") == "unknown_verb":
+        raise LockHelperOutdatedError(host_id, verb.value, REMOTE_LOCK_HELPERS)
+    try:
+        return CheckResult.from_dict(response)
+    except (KeyError, ValueError, TypeError) as e:
+        raise RemoteExecutorError(
+            f"[{host_id}] the lock helper's answer to {verb.value} cannot be read: {response!r}"
+        ) from e
+
+
 def release(
-    executor, core_ids: list[int], version: int, caller_id: str | None = None, expected_expiry: int | None = None
+    executor,
+    core_ids: list[int],
+    version: int,
+    caller_id: str | None = None,
+    expected_expiry: int | None = None,
+    clean_exit: bool = True,
+    entry_id: str | None = None,
 ) -> LockResult:
-    """Release previously acquired physical cores."""
+    """Release previously acquired physical cores.
+
+    ``clean_exit=False`` tells the helper the run on the cores failed, so their staged lnc history is dropped.
+    ``entry_id`` names the queue entry the cores were committed under; with it the deployed helper unlocks only the
+    cores still locked under that entry and ``expected_expiry``, so the release can be sent again safely. Both are
+    sent only when they carry information, so a call without them stays compatible with an older helper. The result's
+    ``cores`` are the cores the helper unlocked (None from a helper older than SCRIPT_VERSION 8).
+    """
+    extra_kwargs: dict[str, object] = {}
+    if not clean_exit:
+        extra_kwargs["clean_exit"] = False
+    if entry_id is not None:
+        extra_kwargs["entry_id"] = entry_id
     return _run_lock_helper(
         executor,
         "release",
@@ -340,6 +446,7 @@ def release(
         version,
         caller_id=caller_id,
         expected_expiry=expected_expiry,
+        **extra_kwargs,
     )
 
 
@@ -353,8 +460,21 @@ def poll(
     ready: bool,
     lnc_config: int,
     caller_id: str | None = None,
+    hold: bool = False,
+    hold_cap_seconds: int | None = None,
 ) -> LockResult:
-    """Poll the FIFO core-allocation queue (fast-path / enqueue / commit)."""
+    """Poll the FIFO core-allocation queue (fast-path / enqueue / commit).
+
+    ``hold`` is sent only when True so a default call stays compatible with an
+    older deployed helper that does not accept it. ``hold_cap_seconds`` bounds
+    how long a held entry keeps an assembled region before it is bumped; it is
+    sent only together with ``hold`` and only when not None.
+    """
+    extra_kwargs: dict[str, bool | int] = {}
+    if hold:
+        extra_kwargs["hold"] = True
+        if hold_cap_seconds is not None:
+            extra_kwargs["hold_cap_seconds"] = hold_cap_seconds
     return _run_lock_helper(
         executor,
         "poll",
@@ -367,6 +487,7 @@ def poll(
         ready,
         lnc_config,
         caller_id=caller_id,
+        **extra_kwargs,
     )
 
 

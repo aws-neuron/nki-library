@@ -24,22 +24,45 @@ These sub-kernels can be used by any algorithm that requires LNC-sharded gate/up
 including all-expert, selective-load, or custom MoE implementations.
 """
 
+import os
 from typing import Optional
 
 import nki.isa as nisa
 import nki.language as nl
 
-# ── PROTOTYPE: MoE gate/up weight prefetch (retry under the TRACER frontend) ──
+# ── PROTOTYPE: MoE gate/up weight prefetch ──
 # Overlap optimization for the GPT-OSS decode mega kernel: _decode_layer_body DMAs
 # this rank's fused gate_up MXFP4 weight into SBUF EARLY (before attention_block_tkg)
 # so the ~9 MB HBM->SBUF load overlaps attention instead of stalling the first MoE
 # gate matmul. The prefetch enqueues the SBUF buffer per (gate/up) index; the leaf
 # loader pops it FIFO (matches sequential per-layer prefetch-then-consume) instead of
-# alloc+DMA. NOTE: this exact module-global-FIFO pattern was REJECTED by the parser
-# frontend ("expected string" on the .append). Retrying now that the kernel runs
-# under the TRACER frontend (CompilerArgs.nki_compilation_mode=tracer), which
-# executes python more literally. Not thread-safe / prototype only.
+# alloc+DMA. The tracer executes these FIFO operations at trace time.
+# Not thread-safe / prototype only.
 _GATE_UP_PREFETCH_FIFO: dict = {0: [], 1: []}
+
+
+def gate_up_weight_dma_kwargs(gate_or_up_idx: int, default_dge_mode=nisa.dge_mode.none) -> dict:
+    """dma_copy engine/dge_mode kwargs for the gate (idx 0) / up (idx 1) expert weight load.
+
+    VLLM_NEURON_MEGA_GATE_W_DMA_ENGINE / VLLM_NEURON_MEGA_UP_W_DMA_ENGINE name a nisa.engine
+    (e.g. "scalar", "gpsimd") to issue the weight DMA from; "none" leaves the DMA on
+    default_dge_mode (a static descriptor) with no engine pin. engine= requires dge_mode=hwdge
+    (ISA assert), so an engine also switches the DMA to HW DGE. Same convention as
+    VLLM_NEURON_MEGA_WOUT_DMA_ENGINE.
+
+    Default "scalar": as static descriptors the two 4.7 MB loads of the first expert's weights
+    are released right after the attention-input AllGather and saturate the 16 DMA engines for
+    ~20 us, so the attention's own input load and K/V gathers queue behind them and the first
+    attention instruction starts ~26 us after the AllGather instead of ~5 us. Issued from the
+    otherwise idle Scalar HWDGE queue they no longer delay the attention, and they still arrive
+    long before the MoE needs them (measured on the real-data step-253 replay: even-layer
+    attention window 68 -> 48 us, run -420 us, outputs bit-identical).
+    """
+    var = "VLLM_NEURON_MEGA_GATE_W_DMA_ENGINE" if gate_or_up_idx == 0 else "VLLM_NEURON_MEGA_UP_W_DMA_ENGINE"
+    eng = os.environ.get(var, "scalar")
+    if eng and eng != "none":
+        return {"engine": getattr(nisa.engine, eng), "dge_mode": nisa.dge_mode.hwdge}
+    return {"dge_mode": default_dge_mode}
 
 
 def prefetch_gate_up_weight_sb(weight, expert_idx, gate_or_up_idx, H, I_local, I_offset, I_local_padded, name):
@@ -50,7 +73,7 @@ def prefetch_gate_up_weight_sb(weight, expert_idx, gate_or_up_idx, H, I_local, I
     I_buf = I_local_padded if I_local_padded > 0 else I_local
     TILE_H = nl.tile_size.pmax
     n_H512_tiles = H // MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM
-    weight_sb = nl.ndarray((TILE_H, n_H512_tiles, I_buf), dtype=weight.dtype, buffer=nl.sbuf, name=name)
+    weight_sb = alloc_weight_sb((TILE_H, n_H512_tiles, I_buf), weight.dtype, name=name)
     weight_view = (
         weight.select(dim=0, index=expert_idx)
         .select(dim=1, index=gate_or_up_idx)
@@ -61,19 +84,26 @@ def prefetch_gate_up_weight_sb(weight, expert_idx, gate_or_up_idx, H, I_local, I
     # because per-DMA issue overhead at 128 ranks exceeds the queue occupancy it saves; and DMA QoS
     # priority is inert for this traffic mix at both extremes (0 and 3). See
     # scheduling-experiment/FULL128_TUNING.md.
+    _dma_name = dma_name(f"gu_w_prefetch_e{expert_idx}_{gate_or_up_idx}")
     if I_buf > I_local:
-        nisa.memset(dst=weight_sb[...], value=0, engine=nisa.gpsimd_engine)
-        nisa.dma_copy(src=weight_view, dst=weight_sb[:, :, :I_local], dge_mode=nisa.dge_mode.none)
+        memset_weight_sb(
+            weight_sb,
+            0,
+            engine=nisa.gpsimd_engine,
+            name=inst_name(f"gu_w_prefetch_memset_e{expert_idx}_{gate_or_up_idx}"),
+        )
+        dma_weight_sb(weight_sb, weight_view, _dma_name, f_cols=I_local, dge_mode=nisa.dge_mode.none)
     else:
-        nisa.dma_copy(src=weight_view, dst=weight_sb[...], dge_mode=nisa.dge_mode.none)
+        dma_weight_sb(weight_sb, weight_view, _dma_name, dge_mode=nisa.dge_mode.none)
     _GATE_UP_PREFETCH_FIFO[gate_or_up_idx].append(weight_sb)
     return weight_sb
 
 
 # Common utils
 from ...utils.common_types import ActFnType
+from ...utils.dma_names import dma_name, inst_name
 from ...utils.kernel_assert import kernel_assert
-from ...utils.kernel_helpers import div_ceil, get_nl_act_fn_from_type
+from ...utils.kernel_helpers import div_ceil, get_nl_act_fn_from_type, mega_flag_default_on
 
 # Shared MX constants
 from .projection_mx_constants import (
@@ -86,6 +116,20 @@ from .projection_mx_constants import (
     _q_width,
     pad_to_valid_qmx_partitions,
 )
+from .split_weight_sb import alloc_weight_sb, dma_weight_sb, memset_weight_sb
+
+# VLLM_NEURON_MEGA_SCALE_PACK64 (default ON): pack the gate/up MX scale into 64 SBUF partitions
+# (16 per quadrant at offsets {0,4,8,12}) instead of 16 (4 per quadrant), folding the 4_I factor
+# out of the free dim (per-DMA [4 P, I B] -> [16 P, I/4 B], same bytes, ~2.66x faster; SBUF/partition
+# 4x smaller). Requires the HBM scale in the packed layout [E_L, 2, 64, H/512, I/4] (the harness
+# remaps it via test/utils/mx_utils.pack64_gate_up_scale); load_gate_up_weight_scale_bias asserts it.
+_SCALE_PACK64 = mega_flag_default_on("VLLM_NEURON_MEGA_SCALE_PACK64")
+# Partition EXTENT of the packed scale AP. "rest" is CORRECT and the default; it is LOAD-BEARING.
+# "4" (nl.ds(4k, 4)) compiles clean but is NUMERICALLY WRONG -- it names only one quadrant's rows so
+# the other 3 quadrants read the wrong scales (golden cosine ~0.1). "rest" = nl.ds(4k, 128-4k) spans
+# every quadrant so 4k acts purely as the within-quadrant start offset the ISA scale_pidx expects.
+# A compile-only probe CANNOT catch this -- validate against the numerical golden.
+_SCALE_PACK64_EXT = os.environ.get("VLLM_NEURON_MEGA_SCALE_PACK64_EXT", "rest")
 
 
 def gate_up_projection_mx(
@@ -109,6 +153,7 @@ def gate_up_projection_mx(
     input_quant_hbm: Optional[nl.NkiTensor] = None,
     input_scale_hbm: Optional[nl.NkiTensor] = None,
     is_software_quant: bool = False,
+    name_base: str = None,
 ) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Compute gate and up projections with clamping, activation function, and MX quantization.
@@ -194,9 +239,24 @@ def gate_up_projection_mx(
     last_tile_I_size = I_local - (n_total_I512_tiles - 1) * MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM
     last_I_pdim_sz = last_tile_I_size // _q_width
     if last_I_pdim_sz < TILE_I:
-        nisa.memset(dst=out_sb[...], value=0.0, engine=nisa.gpsimd_engine)
-        nisa.memset(dst=out_quant_sb[...], value=0.0, engine=nisa.gpsimd_engine)
-        nisa.memset(dst=out_scale_sb[...], value=0.0, engine=nisa.gpsimd_engine)
+        nisa.memset(
+            dst=out_sb[...],
+            value=0.0,
+            engine=nisa.gpsimd_engine,
+            name=inst_name(f"{name_base}_out_memset") if name_base is not None else None,
+        )
+        nisa.memset(
+            dst=out_quant_sb[...],
+            value=0.0,
+            engine=nisa.gpsimd_engine,
+            name=inst_name(f"{name_base}_quant_memset") if name_base is not None else None,
+        )
+        nisa.memset(
+            dst=out_scale_sb[...],
+            value=0.0,
+            engine=nisa.gpsimd_engine,
+            name=inst_name(f"{name_base}_scale_memset") if name_base is not None else None,
+        )
 
     """
     Step 3: Fused gate projection, projection clamping (optional), activation function.
@@ -216,8 +276,16 @@ def gate_up_projection_mx(
             input_tile_scale = nl.ndarray(
                 (TILE_H, n_H512_tiles, tile_T_actual), dtype=input_scale_hbm.dtype, buffer=nl.sbuf
             )
-            nisa.dma_copy(dst=input_tile_quant, src=input_quant_hbm[:, :, tile_T_slice])
-            nisa.dma_copy(dst=input_tile_scale, src=input_scale_hbm[:, :, tile_T_slice])
+            nisa.dma_copy(
+                dst=input_tile_quant,
+                src=input_quant_hbm[:, :, tile_T_slice],
+                name=dma_name(f"gu_input_quant_load_gate_t{tile_t}"),
+            )
+            nisa.dma_copy(
+                dst=input_tile_scale,
+                src=input_scale_hbm[:, :, tile_T_slice],
+                name=dma_name(f"gu_input_scale_load_gate_t{tile_t}"),
+            )
             cur_input_quant = input_tile_quant
             cur_input_scale = input_tile_scale
             cur_tile_T_slice = nl.ds(0, tile_T_actual)
@@ -243,6 +311,7 @@ def gate_up_projection_mx(
             n_total_I512_tiles=n_total_I512_tiles,
             I_local=I_local,
             is_software_quant=is_software_quant,
+            name_base=f"{name_base}_gate" if name_base is not None else None,
         )
 
         # Step 3.2: PSUM eviction + bias + clamp + activation (after all H tiles complete)
@@ -268,11 +337,17 @@ def gate_up_projection_mx(
                     data2=gate_bias_sb.ap(
                         [[n_total_I512_tiles * I_4, cur_I_pdim_sz], [0, tile_T_actual], [1, I_4]], offset=tile_i * I_4
                     ),
+                    name=inst_name(f"{name_base}_gate_psum_bias_t{tile_t}_i{tile_i}")
+                    if name_base is not None
+                    else None,
                 )
             else:
                 nisa.tensor_copy(
                     dst=out_sb[:cur_I_pdim_sz, tile_i, tile_T_slice, :],
                     src=out_psum_lst[tile_i].ap([[I_4 * TILE_T, cur_I_pdim_sz], [1, tile_T_actual], [TILE_T, I_4]]),
+                    name=inst_name(f"{name_base}_gate_psum_copy_t{tile_t}_i{tile_i}")
+                    if name_base is not None
+                    else None,
                 )
 
             # STATIC_MX: dequant then bias
@@ -282,6 +357,9 @@ def gate_up_projection_mx(
                     op=nl.copy,
                     data=out_sb[:cur_I_pdim_sz, tile_i, tile_T_slice, :],
                     scale=gate_dequant_scale[:cur_I_pdim_sz, :],
+                    name=inst_name(f"{name_base}_gate_dq_static_t{tile_t}_i{tile_i}")
+                    if name_base is not None
+                    else None,
                 )
                 if gate_bias_sb != None:
                     nisa.tensor_tensor(
@@ -292,6 +370,9 @@ def gate_up_projection_mx(
                             [[n_total_I512_tiles * I_4, cur_I_pdim_sz], [0, tile_T_actual], [1, I_4]],
                             offset=tile_i * I_4,
                         ),
+                        name=inst_name(f"{name_base}_gate_dq_static_bias_t{tile_t}_i{tile_i}")
+                        if name_base is not None
+                        else None,
                     )
 
             # ROW_MX: per-column weight dequant, then per-token input dequant, then bias
@@ -303,6 +384,9 @@ def gate_up_projection_mx(
                         op=nl.copy,
                         data=out_sb[:cur_I_pdim_sz, tile_i, tile_T_slice, i_q],
                         scale=gate_dequant_scale[:cur_I_pdim_sz, i_col : i_col + 1],
+                        name=inst_name(f"{name_base}_gate_dq_row_w_t{tile_t}_i{tile_i}_q{i_q}")
+                        if name_base is not None
+                        else None,
                     )
                 for i_q in nl.affine_range(I_4):
                     nisa.tensor_tensor(
@@ -310,6 +394,9 @@ def gate_up_projection_mx(
                         data1=out_sb[:cur_I_pdim_sz, tile_i, tile_T_slice, i_q],
                         data2=input_dequant_scale[:cur_I_pdim_sz, :tile_T_actual, 0],
                         op=nl.multiply,
+                        name=inst_name(f"{name_base}_gate_dq_row_in_t{tile_t}_i{tile_i}_q{i_q}")
+                        if name_base is not None
+                        else None,
                     )
                 if gate_bias_sb != None:
                     nisa.tensor_tensor(
@@ -320,6 +407,9 @@ def gate_up_projection_mx(
                             [[n_total_I512_tiles * I_4, cur_I_pdim_sz], [0, tile_T_actual], [1, I_4]],
                             offset=tile_i * I_4,
                         ),
+                        name=inst_name(f"{name_base}_gate_dq_row_bias_t{tile_t}_i{tile_i}")
+                        if name_base is not None
+                        else None,
                     )
 
             # Step 3.3: Clamp projection output to [clamp_lower_limit, clamp_upper_limit] (optional)
@@ -327,6 +417,7 @@ def gate_up_projection_mx(
                 tensor=out_sb[:cur_I_pdim_sz, tile_i, tile_T_slice, :],
                 clamp_upper_limit=gate_clamp_upper_limit,
                 clamp_lower_limit=gate_clamp_lower_limit,
+                name_base=f"{name_base}_gate_clamp_t{tile_t}_i{tile_i}" if name_base is not None else None,
             )
 
             # Step 3.4: Compute activation function
@@ -335,6 +426,7 @@ def gate_up_projection_mx(
                     dst=out_sb[:cur_I_pdim_sz, tile_i, tile_T_slice, :],
                     data=out_sb[:cur_I_pdim_sz, tile_i, tile_T_slice, :],
                     op=get_nl_act_fn_from_type(hidden_act_fn),
+                    name=inst_name(f"{name_base}_gate_act_t{tile_t}_i{tile_i}") if name_base is not None else None,
                 )
 
     """
@@ -355,8 +447,16 @@ def gate_up_projection_mx(
             input_tile_scale = nl.ndarray(
                 (TILE_H, n_H512_tiles, tile_T_actual), dtype=input_scale_hbm.dtype, buffer=nl.sbuf
             )
-            nisa.dma_copy(dst=input_tile_quant, src=input_quant_hbm[:, :, tile_T_slice])
-            nisa.dma_copy(dst=input_tile_scale, src=input_scale_hbm[:, :, tile_T_slice])
+            nisa.dma_copy(
+                dst=input_tile_quant,
+                src=input_quant_hbm[:, :, tile_T_slice],
+                name=dma_name(f"gu_input_quant_load_up_t{tile_t}"),
+            )
+            nisa.dma_copy(
+                dst=input_tile_scale,
+                src=input_scale_hbm[:, :, tile_T_slice],
+                name=dma_name(f"gu_input_scale_load_up_t{tile_t}"),
+            )
             cur_input_quant = input_tile_quant
             cur_input_scale = input_tile_scale
             cur_tile_T_slice = nl.ds(0, tile_T_actual)
@@ -383,6 +483,7 @@ def gate_up_projection_mx(
             n_total_I512_tiles=n_total_I512_tiles,
             I_local=I_local,
             is_software_quant=is_software_quant,
+            name_base=f"{name_base}_up" if name_base is not None else None,
         )
 
         # Step 4.2: PSUM eviction + bias + clamp + gate*up + quantize (after all H tiles complete)
@@ -409,11 +510,13 @@ def gate_up_projection_mx(
                     data2=up_bias_sb.ap(
                         [[n_total_I512_tiles * I_4, cur_I_pdim_sz], [0, tile_T_actual], [1, I_4]], offset=tile_i * I_4
                     ),
+                    name=inst_name(f"{name_base}_up_psum_bias_t{tile_t}_i{tile_i}") if name_base is not None else None,
                 )
             else:
                 nisa.tensor_copy(
                     dst=intermediate_tile_sb[:cur_I_pdim_sz, 0, :tile_T_actual, :],
                     src=up_psum_lst[tile_i].ap([[I_4 * TILE_T, cur_I_pdim_sz], [1, tile_T_actual], [TILE_T, I_4]]),
+                    name=inst_name(f"{name_base}_up_psum_copy_t{tile_t}_i{tile_i}") if name_base is not None else None,
                 )
 
             # STATIC_MX: dequant then bias
@@ -423,6 +526,7 @@ def gate_up_projection_mx(
                     op=nl.copy,
                     data=intermediate_tile_sb[:cur_I_pdim_sz, 0, :tile_T_actual, :],
                     scale=up_dequant_scale[:cur_I_pdim_sz, :],
+                    name=inst_name(f"{name_base}_up_dq_static_t{tile_t}_i{tile_i}") if name_base is not None else None,
                 )
                 if up_bias_sb != None:
                     nisa.tensor_tensor(
@@ -433,6 +537,9 @@ def gate_up_projection_mx(
                             [[n_total_I512_tiles * I_4, cur_I_pdim_sz], [0, tile_T_actual], [1, I_4]],
                             offset=tile_i * I_4,
                         ),
+                        name=inst_name(f"{name_base}_up_dq_static_bias_t{tile_t}_i{tile_i}")
+                        if name_base is not None
+                        else None,
                     )
 
             # ROW_MX: per-column weight dequant, then per-token input dequant, then bias
@@ -444,6 +551,9 @@ def gate_up_projection_mx(
                         op=nl.copy,
                         data=intermediate_tile_sb[:cur_I_pdim_sz, 0, :tile_T_actual, i_q],
                         scale=up_dequant_scale[:cur_I_pdim_sz, i_col : i_col + 1],
+                        name=inst_name(f"{name_base}_up_dq_row_w_t{tile_t}_i{tile_i}_q{i_q}")
+                        if name_base is not None
+                        else None,
                     )
                 for i_q in nl.affine_range(I_4):
                     nisa.tensor_tensor(
@@ -451,6 +561,9 @@ def gate_up_projection_mx(
                         data1=intermediate_tile_sb[:cur_I_pdim_sz, 0, :tile_T_actual, i_q],
                         data2=input_dequant_scale[:cur_I_pdim_sz, :tile_T_actual, 0],
                         op=nl.multiply,
+                        name=inst_name(f"{name_base}_up_dq_row_in_t{tile_t}_i{tile_i}_q{i_q}")
+                        if name_base is not None
+                        else None,
                     )
                 if up_bias_sb != None:
                     nisa.tensor_tensor(
@@ -461,6 +574,9 @@ def gate_up_projection_mx(
                             [[n_total_I512_tiles * I_4, cur_I_pdim_sz], [0, tile_T_actual], [1, I_4]],
                             offset=tile_i * I_4,
                         ),
+                        name=inst_name(f"{name_base}_up_dq_row_bias_t{tile_t}_i{tile_i}")
+                        if name_base is not None
+                        else None,
                     )
 
             # Step 4.3: Clamp projection output to [clamp_lower_limit, clamp_upper_limit]
@@ -468,6 +584,7 @@ def gate_up_projection_mx(
                 tensor=intermediate_tile_sb[:cur_I_pdim_sz, 0, :tile_T_actual, :],
                 clamp_upper_limit=up_clamp_upper_limit,
                 clamp_lower_limit=up_clamp_lower_limit,
+                name_base=f"{name_base}_up_clamp_t{tile_t}_i{tile_i}" if name_base is not None else None,
             )
 
             # Step 4.4: Multiply completed up tile with corresponding gate tile
@@ -476,6 +593,7 @@ def gate_up_projection_mx(
                 data1=out_sb[:cur_I_pdim_sz, tile_i, tile_T_slice, :],
                 op=nl.multiply,
                 data2=intermediate_tile_sb[:cur_I_pdim_sz, 0, :tile_T_actual, :],
+                name=inst_name(f"{name_base}_gateup_mul_t{tile_t}_i{tile_i}") if name_base is not None else None,
             )
 
             # Step 4.5: MX quantize combined gate * up tile
@@ -488,6 +606,7 @@ def gate_up_projection_mx(
                     src=out_sb[:qmx_I_pdim_sz, tile_i, tile_T_slice, :],
                     dst=out_quant_sb[:qmx_I_pdim_sz, tile_i, tile_T_slice],
                     dst_scale=out_scale_sb[:qmx_I_pdim_sz, tile_i, tile_T_slice],
+                    name=inst_name(f"{name_base}_qmx_t{tile_t}_i{tile_i}") if name_base is not None else None,
                 )
 
     if is_software_quant:
@@ -508,6 +627,7 @@ def load_gate_up_weight_scale_bias(
     I_offset: int,
     I_local_padded: int = 0,
     skip_scale_load: bool = False,
+    skip_weight_dma: bool = False,
 ) -> tuple[nl.NkiTensor, nl.NkiTensor, Optional[nl.NkiTensor]]:
     """
     Load gate or up projection weight, scale, and bias (optional) for one expert using static DMA.
@@ -567,26 +687,53 @@ def load_gate_up_weight_scale_bias(
     # when expert_gate_up_weights.shape[0] != num_layers) passes golden at L=2 but does NOT execute
     # at L36 -- `kmgr_exec ... error: 1004`. Long-lived SBUF ranges spanning many layers break
     # execution in this mega kernel; a depth-2 variant also regressed +0.53 ms. Pop per layer.
-    _pref = _fifo.pop(0) if _fifo else None
-    if _pref is not None:
-        weight_sb = _pref.view(weight.dtype)
-    else:
-        weight_sb = nl.ndarray(weight_sb_shape, dtype=base_weight.dtype, buffer=nl.sbuf)
-        # Load weight: index expert and gate/up, then slice I dimension using tile-based offset
-        # Shape: [E_L, 128_H, 2, H/512, I] -> [128_H, H/512, I_local] -> padded to [128_H, H/512, I_buf]
-        weight_view = (
-            base_weight.select(dim=0, index=expert_idx)
-            .select(dim=1, index=gate_or_up_idx)
-            .slice(dim=2, start=I_offset, end=I_offset + I_local)
-        )
+    if skip_weight_dma:
+        # Allocate the weight buffer only; the weight DMA is issued later at the compute site
+        # (see _dma_expert_weights) so it can be conditional / use a different dge_mode. Zero the
+        # padded columns once here, since _dma_expert_weights only writes [:, :, :I_local].
+        kernel_assert(not _fifo, "gate_up prefetch FIFO must be empty when skip_weight_dma=True")
+        weight_sb = alloc_weight_sb(weight_sb_shape, base_weight.dtype)
         if needs_padding:
-            nisa.memset(dst=weight_sb[...], value=0, engine=nisa.gpsimd_engine)
-            nisa.dma_copy(src=weight_view, dst=weight_sb[:, :, :I_local], dge_mode=nisa.dge_mode.none)
-        else:
-            nisa.dma_copy(src=weight_view, dst=weight_sb[...], dge_mode=nisa.dge_mode.none)
+            memset_weight_sb(
+                weight_sb,
+                0,
+                engine=nisa.gpsimd_engine,
+                name=inst_name(f"gu_w_skip_pad_memset_e{expert_idx}_{gate_or_up_idx}"),
+            )
         weight_sb = weight_sb.view(weight.dtype)
+    else:
+        _pref = _fifo.pop(0) if _fifo else None
+        if _pref is not None:
+            weight_sb = _pref.view(weight.dtype)
+        else:
+            weight_sb = alloc_weight_sb(weight_sb_shape, base_weight.dtype)
+            # Load weight: index expert and gate/up, then slice I dimension using tile-based offset
+            # Shape: [E_L, 128_H, 2, H/512, I] -> [128_H, H/512, I_local] -> padded to [128_H, H/512, I_buf]
+            weight_view = (
+                base_weight.select(dim=0, index=expert_idx)
+                .select(dim=1, index=gate_or_up_idx)
+                .slice(dim=2, start=I_offset, end=I_offset + I_local)
+            )
+            if needs_padding:
+                memset_weight_sb(
+                    weight_sb,
+                    0,
+                    engine=nisa.gpsimd_engine,
+                    name=inst_name(f"gu_w_load_memset_e{expert_idx}_{gate_or_up_idx}"),
+                )
+            dma_weight_sb(
+                weight_sb,
+                weight_view,
+                dma_name(f"gu_w_load_e{expert_idx}_{gate_or_up_idx}"),
+                f_cols=I_local if needs_padding else None,
+                **gate_up_weight_dma_kwargs(gate_or_up_idx),
+            )
+            weight_sb = weight_sb.view(weight.dtype)
     scale_dtype = nl.uint8 if skip_scale_load else scale.dtype
-    scale_sb = None if skip_scale_load else nl.ndarray(weight_sb_shape, dtype=scale_dtype, buffer=nl.sbuf)
+    # PACK64: scale lives in 64 partitions with the 4_I factor folded out of the free dim, so the
+    # buffer is (TILE_H, n_H512, I/4) instead of weight_sb_shape -- 4x less SBUF per partition.
+    _scale_sb_shape = (TILE_H, n_H512_tiles, I_buf // _q_width) if _SCALE_PACK64 else weight_sb_shape
+    scale_sb = None if skip_scale_load else nl.ndarray(_scale_sb_shape, dtype=scale_dtype, buffer=nl.sbuf)
     bias_sb = nl.ndarray(bias_sb_shape, dtype=bias.dtype, buffer=nl.sbuf) if is_bias else None
 
     """
@@ -600,34 +747,73 @@ def load_gate_up_weight_scale_bias(
         n_quadrants_needed = div_ceil(n_scale_partitions, SCALE_P_ELEM_PER_QUADRANT)
 
         if needs_padding:
-            nisa.memset(dst=scale_sb[...], value=0.0, engine=nisa.gpsimd_engine)
+            nisa.memset(
+                dst=scale_sb[...],
+                value=0.0,
+                engine=nisa.gpsimd_engine,
+                name=inst_name(f"gu_scale_load_memset_e{expert_idx}_{gate_or_up_idx}"),
+            )
 
         DMA_FREE_DIM_TILE = 1024
         n_I_tiles = div_ceil(I_local, DMA_FREE_DIM_TILE)
 
-        for quadrant_idx in nl.affine_range(n_quadrants_needed):
-            for i_tile_idx in nl.affine_range(n_I_tiles):
-                i_start = i_tile_idx * DMA_FREE_DIM_TILE
-                i_size = min(DMA_FREE_DIM_TILE, I_local - i_start)
-                scale_view = (
+        if _SCALE_PACK64:
+            # PACK64 is a co-design with the caller's HBM layout, so verify it at trace time rather
+            # than emitting a DMA that reads OOB (or, worse, one that compiles and computes garbage).
+            #   unpacked [E_L, 16, 2,  H/512, I  ] -> shape[1:3] == (16, 2)
+            #   packed   [E_L, 2,  64, H/512, I/4] -> shape[1:3] == (2, 64)
+            kernel_assert(
+                scale.shape[1] == 2 and scale.shape[2] == SCALE_P_ELEM_PER_QUADRANT * _q_width * 4,
+                f"VLLM_NEURON_MEGA_SCALE_PACK64 is enabled (it is ON by default) but the gate/up MX "
+                f"scale has the UNPACKED layout {tuple(scale.shape)}. Either remap the HBM scale to "
+                f"[E_L, 2, 64, H/512, I/4] (see pack64_gate_up_scale() in test/utils/mx_utils.py) or "
+                f"set VLLM_NEURON_MEGA_SCALE_PACK64=0.",
+            )
+            # HBM is [E_L, 2, 64, H/512, I/4]; per quadrant copy 16 contiguous rows into SBUF
+            # partitions 16q..16q+15. 4 DMAs (one per quadrant); the 32-partition dst stride is
+            # inexpressible so 4 is the floor, same as unpacked.
+            _n_pack_p = SCALE_P_ELEM_PER_QUADRANT * _q_width  # 16 rows per quadrant
+            for quadrant_idx in nl.affine_range(n_quadrants_needed):
+                pack_view = (
                     scale.select(dim=0, index=expert_idx)
-                    .slice(
-                        dim=0,
-                        start=SCALE_P_ELEM_PER_QUADRANT * quadrant_idx,
-                        end=SCALE_P_ELEM_PER_QUADRANT * (quadrant_idx + 1),
-                    )
-                    .select(dim=1, index=gate_or_up_idx)
-                    .slice(dim=2, start=I_offset + i_start, end=I_offset + i_start + i_size)
+                    .select(dim=0, index=gate_or_up_idx)
+                    .slice(dim=0, start=_n_pack_p * quadrant_idx, end=_n_pack_p * (quadrant_idx + 1))
                 )
                 nisa.dma_copy(
-                    src=scale_view,
-                    dst=scale_sb[
-                        nl.ds(SBUF_QUADRANT_SIZE * quadrant_idx, SCALE_P_ELEM_PER_QUADRANT),
-                        :,
-                        i_start : i_start + i_size,
-                    ],
-                    dge_mode=nisa.dge_mode.none,
+                    src=pack_view,
+                    dst=scale_sb[nl.ds(SBUF_QUADRANT_SIZE * quadrant_idx, _n_pack_p), :, :],
+                    # Sync HWDGE (was static DGE). engine= requires dge_mode=hwdge (ISA assert).
+                    engine=nisa.engine.sync,
+                    dge_mode=nisa.dge_mode.hwdge,
+                    name=dma_name(f"gu_scale_e{expert_idx}_{gate_or_up_idx}_q{quadrant_idx}"),
                 )
+        else:
+            for quadrant_idx in nl.affine_range(n_quadrants_needed):
+                for i_tile_idx in nl.affine_range(n_I_tiles):
+                    i_start = i_tile_idx * DMA_FREE_DIM_TILE
+                    i_size = min(DMA_FREE_DIM_TILE, I_local - i_start)
+                    scale_view = (
+                        scale.select(dim=0, index=expert_idx)
+                        .slice(
+                            dim=0,
+                            start=SCALE_P_ELEM_PER_QUADRANT * quadrant_idx,
+                            end=SCALE_P_ELEM_PER_QUADRANT * (quadrant_idx + 1),
+                        )
+                        .select(dim=1, index=gate_or_up_idx)
+                        .slice(dim=2, start=I_offset + i_start, end=I_offset + i_start + i_size)
+                    )
+                    nisa.dma_copy(
+                        src=scale_view,
+                        dst=scale_sb[
+                            nl.ds(SBUF_QUADRANT_SIZE * quadrant_idx, SCALE_P_ELEM_PER_QUADRANT),
+                            :,
+                            i_start : i_start + i_size,
+                        ],
+                        # Sync HWDGE (was static DGE). engine= requires dge_mode=hwdge (ISA assert).
+                        engine=nisa.engine.sync,
+                        dge_mode=nisa.dge_mode.hwdge,
+                        name=dma_name(f"gu_scale_e{expert_idx}_{gate_or_up_idx}_q{quadrant_idx}_i{i_tile_idx}"),
+                    )
 
     tile_offset = I_offset // MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM
 
@@ -637,7 +823,12 @@ def load_gate_up_weight_scale_bias(
         I_p_bias_in_hbm = bias.shape[1]
 
         if I_p_bias_in_hbm < TILE_I:
-            nisa.memset(dst=bias_sb[...], value=0.0, engine=nisa.gpsimd_engine)
+            nisa.memset(
+                dst=bias_sb[...],
+                value=0.0,
+                engine=nisa.gpsimd_engine,
+                name=inst_name(f"gu_bias_load_memset_e{expert_idx}_{gate_or_up_idx}"),
+            )
 
         bias_view = (
             bias.select(dim=0, index=expert_idx)
@@ -648,6 +839,7 @@ def load_gate_up_weight_scale_bias(
             src=bias_view,
             dst=bias_sb[:I_p_bias_in_hbm, :, :],
             dge_mode=nisa.dge_mode.none,
+            name=dma_name(f"gu_bias_e{expert_idx}_{gate_or_up_idx}"),
         )
 
     return weight_sb, scale_sb, bias_sb
@@ -657,6 +849,7 @@ def _clamp_tensor(
     tensor: nl.NkiTensor,
     clamp_upper_limit: Optional[float],
     clamp_lower_limit: Optional[float],
+    name_base: str = None,
 ) -> None:
     """
     Apply optional clamping to a tensor in-place.
@@ -677,6 +870,7 @@ def _clamp_tensor(
             operand0=clamp_upper_limit,
             op1=nl.maximum if clamp_lower_limit != None else None,
             operand1=clamp_lower_limit,
+            name=inst_name(name_base) if name_base is not None else None,
         )
 
 
@@ -692,6 +886,7 @@ def _projection_matmul_mx(
     n_total_I512_tiles: int,
     I_local: int,
     is_software_quant: bool = False,
+    name_base: str = None,
 ) -> None:
     """
     Perform MX matmul accumulation over H tiles and I tiles.
@@ -724,12 +919,33 @@ def _projection_matmul_mx(
             for q_width_I_idx in range(_q_width):
                 weight_I_offset = tile_i * MAX_MATMULT_MX_UNPACKED_CONTRACT_DIM + q_width_I_idx * cur_I128_tile_sz
                 weight_I_slice = nl.ds(weight_I_offset, cur_I128_tile_sz)
+                # PACK64: the 4_I factor is folded out of the free dim, so this group's scale is its
+                # quadrant's rows at base partition 4*q_width_I_idx and the free index collapses to
+                # tile_i*cur_I128_tile_sz. The partition EXTENT is load-bearing: "rest" (128-4k)
+                # spans all quadrants; "4" compiles clean but reads the wrong scales (see module note).
+                if _SCALE_PACK64 and not is_software_quant:
+                    _p_base = SCALE_P_ELEM_PER_QUADRANT * q_width_I_idx  # 0, 4, 8, 12
+                    _p_ext = {
+                        "4": SCALE_P_ELEM_PER_QUADRANT,  # one quadrant's rows (numerically wrong)
+                        "quad": SBUF_QUADRANT_SIZE,  # one quadrant of extent (untested)
+                        "rest": nl.tile_size.pmax - _p_base,  # spans all 4 quadrants (correct)
+                    }[_SCALE_PACK64_EXT]
+                    _s_ap = weight_scale_sb[
+                        nl.ds(_p_base, _p_ext),
+                        tile_h,
+                        nl.ds(tile_i * cur_I128_tile_sz, cur_I128_tile_sz),
+                    ]
+                elif is_software_quant:
+                    _s_ap = weight_scale_sb[:, :cur_I128_tile_sz]
+                else:
+                    _s_ap = weight_scale_sb[:, tile_h, weight_I_slice]
                 nisa.nc_matmul_mx(
                     dst=out_psum_lst[tile_i][:cur_I128_tile_sz, q_width_I_idx, :tile_T_actual],
                     stationary=weight_sb[:, tile_h, weight_I_slice],
                     moving=input_quant_sb[:, tile_h, tile_T_slice],
-                    stationary_scale=weight_scale_sb[:, :cur_I128_tile_sz]
-                    if is_software_quant
-                    else weight_scale_sb[:, tile_h, weight_I_slice],
+                    stationary_scale=_s_ap,
                     moving_scale=input_scale_sb[:, tile_h, tile_T_slice],
+                    name=inst_name(f"{name_base}_mm_h{tile_h}_i{tile_i}_q{q_width_I_idx}")
+                    if name_base is not None
+                    else None,
                 )

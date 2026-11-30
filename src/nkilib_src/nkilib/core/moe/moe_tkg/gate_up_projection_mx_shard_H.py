@@ -24,12 +24,11 @@ LNC Sharding Strategy: H dimension
 These sub-kernels can be used by any algorithm that requires H-sharded gate/up projection.
 """
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
 from ...quantization.fp8_quantize import pre_combine_dequant_scales
+from ...utils.allocator import SbufManager
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import (
     PSUM_BANK_SIZE,
@@ -58,12 +57,12 @@ def gate_up_projection_mx_tp_shard_H(
     weight_scale: nl.NkiTensor,
     bias_sb: nl.NkiTensor,
     cfg: ProjConfig,
-    w_dequant_scale=None,
-    input_dequant_scale=None,
-    sbm=None,
+    w_dequant_scale: nl.NkiTensor | None = None,
+    input_dequant_scale: nl.NkiTensor | None = None,
+    sbm: SbufManager | None = None,
     psum_bank_offset: int = 0,
     name_prefix: str = None,
-    out_sb=None,
+    out_sb: nl.NkiTensor | None = None,
 ) -> nl.NkiTensor:
     """
     Performs the Gate/Up projection. This is the TP version of the projection, i.e. the output will be in transposed
@@ -409,7 +408,7 @@ def _load_gate_up_weights(
     gate_up_weights: nl.NkiTensor,
     shard_id: int,
     n_H512_tile_sharded: int,
-    gate_up_weights_E_offset: Optional[nl.NkiTensor],
+    gate_up_weights_E_offset: nl.NkiTensor | None,
 ) -> nl.NkiTensor:
     """
     Load fused gate/up weights from HBM into a pre-allocated SBUF buffer.
@@ -498,9 +497,9 @@ def _load_gate_up_scales(
 
 
 def _alloc_gate_up_bias_sb(
-    gate_up_bias: Optional[nl.NkiTensor],
+    gate_up_bias: nl.NkiTensor | None,
     n_I512_tile: int,
-) -> Optional[list]:
+) -> list | None:
     """
     Allocate double-buffered SBUF buffers for fused gate/up bias.
 
@@ -521,8 +520,8 @@ def _load_gate_up_bias(
     gate_up_bias: nl.NkiTensor,
     n_I512_tile: int,
     I: int,
-    gate_up_weights_E_offset: Optional[nl.NkiTensor],
-    gate_up_bias_E_offset: Optional[nl.NkiTensor],
+    gate_up_weights_E_offset: nl.NkiTensor | None,
+    gate_up_bias_E_offset: nl.NkiTensor | None,
 ) -> nl.NkiTensor:
     """
     Load fused gate/up bias from HBM into a pre-allocated SBUF buffer, with zero-padding when I < 512.
@@ -580,13 +579,13 @@ def process_fused_gate_up_projection_mxfp4(
     hidden_scale: nl.NkiTensor,
     weight_sb: nl.NkiTensor,
     gate_up_scale_sb: nl.NkiTensor,
-    bias_sb: Optional[nl.NkiTensor],
+    bias_sb: nl.NkiTensor | None,
     output: nl.NkiTensor,
     attrs: MLPParameters,
     dims: MLPTKGConstantsDimensionSizes,
-    gate_dequant_scale: Optional[nl.NkiTensor] = None,
-    up_dequant_scale: Optional[nl.NkiTensor] = None,
-    input_dequant_scale: Optional[nl.NkiTensor] = None,
+    gate_dequant_scale: nl.NkiTensor | None = None,
+    up_dequant_scale: nl.NkiTensor | None = None,
+    input_dequant_scale: nl.NkiTensor | None = None,
 ):
     """
     Process gate and up projection, including the activation of gate projection and the final elem-wise multiply:

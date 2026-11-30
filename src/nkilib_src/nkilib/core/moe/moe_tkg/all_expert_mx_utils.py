@@ -16,7 +16,6 @@
 
 from dataclasses import dataclass
 
-import nki
 import nki.isa as nisa
 import nki.language as nl
 
@@ -99,8 +98,8 @@ class AllExpertMXKernelConfig(nl.NKIObject):
     up_clamp_upper_limit: float
     input_in_sbuf: bool
     output_in_sbuf: bool
-    activation_compute_dtype: nki.dtype = nl.bfloat16
-    expert_affinities_dtype: nki.dtype = nl.bfloat16
+    activation_compute_dtype: nl.DType = nl.bfloat16
+    expert_affinities_dtype: nl.DType = nl.bfloat16
     is_static_quant: bool = False
     is_row_quant: bool = False
 
@@ -264,7 +263,7 @@ class ExpertWeightsSBUF(nl.NKIObject):
     dummy_scale_tile_sb: nl.NkiTensor = None  # SW quant: shared 2D [128, F] dummy scale (all-127)
 
 
-def alloc_dummy_scale_tile(_pmax=128, free_dim=512):
+def alloc_dummy_scale_tile(_pmax: int = 128, free_dim: int = 512):
     """Allocate a 2D dummy MX scale tile [_pmax, free_dim] (all-127, i.e. scale=1.0).
 
     SW quant path uses this shared 2D tile in place of the normal per-tile 3D scale
@@ -290,7 +289,7 @@ def alloc_dummy_scale_tile(_pmax=128, free_dim=512):
 def init_all_expert_mx_configs(
     mlp_params: MLPParameters,
     output: nl.NkiTensor,
-    activation_compute_dtype: nki.dtype = nl.bfloat16,
+    activation_compute_dtype: nl.DType = nl.bfloat16,
     sharding_strategy: MoELNCShardingStrategy = None,
 ) -> tuple[AllExpertMXInputTensors, AllExpertMXKernelConfig, AllExpertMXDimensions, AllExpertMXDynamismConfig]:
     """

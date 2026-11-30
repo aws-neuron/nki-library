@@ -20,14 +20,14 @@ supporting iterative processing of large sequences through multiple segments.
 """
 
 import math
-from typing import Optional
 
 import nki.isa as nisa
 import nki.language as nl
 
 from ..utils.attention_reduce import _MAX_FREE_TILES, reduce_one_batch
 from ..utils.kernel_assert import kernel_assert
-from ..utils.kernel_helpers import get_verified_program_sharding_info
+from ..utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
+from ..utils.logging import get_logger
 from ..utils.modular_allocator import ModularAllocator
 from .attention_cte import (
     _D_TILE_SZ,
@@ -43,8 +43,10 @@ from .fused_segmented_attention import (
     fused_segmented_attention_impl_multihead,
 )
 
+logger = get_logger("attention_segmented_cte")
 
-def _q_head_ap(q, batch_id, num_tokens, tp_q, seq_start=0):
+
+def _q_head_ap(q: nl.NkiTensor, batch_id: int, num_tokens: int, tp_q: bool, seq_start: int = 0):
     """One head's Q rows as an access pattern over ``q``, honouring ``q``'s real strides.
 
     ``q``'s declared shape is ``(bs_q, seqlen_q, head_dim)`` when ``tp_q`` and the
@@ -144,15 +146,15 @@ def ceil_nisa_kernel(src_t: nl.NkiTensor, dst_t: nl.NkiTensor, p_size: int, f_si
 
 
 def load_kv_cache(
-    k_cache,
-    v_cache,
-    block_tables,
-    k_sbuf,
-    v_sbuf,
-    b_i,
-    h_i,
-    block_table_offset,
-    num_blocks,
+    k_cache: nl.NkiTensor,
+    v_cache: nl.NkiTensor,
+    block_tables: nl.NkiTensor,
+    k_sbuf: list[list[nl.NkiTensor]],
+    v_sbuf: list[list[nl.NkiTensor]],
+    b_i: int,
+    h_i: int,
+    block_table_offset: nl.NkiTensor,
+    num_blocks: int,
     allocator: ModularAllocator,
     k_pre_transposed: bool = False,
     fp8_packed: bool = False,
@@ -212,7 +214,7 @@ def load_kv_cache(
     # Chunk the loading into iterations of up to MAX_BLOCKS_PER_LOAD blocks each.
     # This avoids SBUF dimension constraints on block index tensors.
     MAX_BLOCKS_PER_LOAD = 128
-    num_chunks = math.ceil(num_blocks / MAX_BLOCKS_PER_LOAD)
+    num_chunks = div_ceil(num_blocks, MAX_BLOCKS_PER_LOAD)
 
     for chunk_i in range(num_chunks):
         chunk_start = chunk_i * MAX_BLOCKS_PER_LOAD
@@ -321,8 +323,7 @@ def load_kv_cache(
                     )
 
                     for blk_idx in range(chunk_num_blocks):
-                        i = blk_idx // num_blocks_per_k_tile
-                        j = blk_idx % num_blocks_per_k_tile
+                        i, j = divmod(blk_idx, num_blocks_per_k_tile)
                         # Gather one block out of the batched dma_transpose output
                         # (k_tp_bf16 interleaves blocks with stride chunk_num_blocks)
                         # directly into its k_sbuf slot. The fp8 destination is viewed
@@ -367,8 +368,7 @@ def load_kv_cache(
                 )
 
                 for blk_idx in range(chunk_num_blocks):
-                    i = blk_idx // num_blocks_per_k_tile
-                    j = blk_idx % num_blocks_per_k_tile
+                    i, j = divmod(blk_idx, num_blocks_per_k_tile)
 
                     for d_idx in range(num_d_tiles_k):
                         d_offset = d_idx * d_tile_size_k
@@ -500,8 +500,7 @@ def load_kv_cache(
                     # Any unwritten K-tile tail is handled by the MM1 num_f bound and
                     # the upstream memset that zeroes k_cache_sbuf.
                     for blk_idx in range(chunk_num_blocks):
-                        i = blk_idx // num_blocks_per_k_tile
-                        j = blk_idx % num_blocks_per_k_tile
+                        i, j = divmod(blk_idx, num_blocks_per_k_tile)
                         nisa.tensor_copy(
                             src=k_sbuf_tmp.ap(
                                 pattern=[
@@ -517,7 +516,7 @@ def load_kv_cache(
                         )
             else:
                 if head_dim <= 128:
-                    print(
+                    logger.warn(
                         f"WARNING: chunk_num_blocks={chunk_num_blocks} is not a multiple of 16. "
                         f"Falling back to per-block dma_copy + nc_transpose for K cache loading."
                     )
@@ -542,8 +541,7 @@ def load_kv_cache(
                 )
 
                 for blk_idx in range(chunk_num_blocks):
-                    i = blk_idx // num_blocks_per_k_tile
-                    j = blk_idx % num_blocks_per_k_tile
+                    i, j = divmod(blk_idx, num_blocks_per_k_tile)
 
                     for d_idx in range(num_d_tiles_k):
                         d_offset = d_idx * d_tile_size_k
@@ -693,12 +691,12 @@ def _attention_segmented_cte_swa_impl(
     tp_q: bool,
     tp_out: bool,
     sliding_window: int,
-    sink: Optional[nl.NkiTensor],
+    sink: nl.NkiTensor | None,
     num_q_heads: int = 1,
     k_pre_transposed: bool = False,
     fp8_packed: bool = False,
-    k_scale: Optional[nl.NkiTensor] = None,
-    v_scale: Optional[nl.NkiTensor] = None,
+    k_scale: nl.NkiTensor | None = None,
+    v_scale: nl.NkiTensor | None = None,
     allow_vector_exp: bool = True,
 ):
     """
@@ -741,9 +739,9 @@ def _attention_segmented_cte_swa_impl(
     kernel_assert(seqlen_q % 128 == 0, f"Query seqlen {seqlen_q} must be a multiple of 128")
 
     # D-tile parameters for 2D K/V SBUF layout
-    num_d_tiles = math.ceil(head_dim / _D_TILE_SZ)
+    num_d_tiles = div_ceil(head_dim, _D_TILE_SZ)
     d_tile_size_par_dim = min(head_dim, _D_TILE_SZ)
-    num_d_tiles_free_dim = math.ceil(head_dim / (_V_D_TILE_SZ))
+    num_d_tiles_free_dim = div_ceil(head_dim, _V_D_TILE_SZ)
     d_tile_size_free_dim = min(head_dim, _V_D_TILE_SZ)
 
     # Derive num_kv_heads from v_cache shape for GQA mapping (v_cache's
@@ -795,7 +793,7 @@ def _attention_segmented_cte_swa_impl(
     effective_prior_size = sliding_window - 1  # Max prior tokens
     # Must load at least _K_TILE_SZ/block_size blocks so load_kv_cache can fill K tiles
     min_blocks_per_k_tile = _K_TILE_SZ // block_size
-    num_prior_blocks_to_load = max(math.ceil(effective_prior_size / block_size), min_blocks_per_k_tile)
+    num_prior_blocks_to_load = max(div_ceil(effective_prior_size, block_size), min_blocks_per_k_tile)
 
     # Calculate effective_prior_len = min(num_prior_blocks_to_load * block_size, prior_tokens)
     # We use the loaded block count (not sw-1) because attention_cte's SWA mask
@@ -825,7 +823,7 @@ def _attention_segmented_cte_swa_impl(
         sink_reload_sbuf = allocator.alloc_sbuf_tensor(shape=sink.shape, dtype=sink.dtype, align_to=4)
         nisa.dma_copy(dst=sink_reload_sbuf, src=sink)
 
-        def _mask_sink_prior(_):
+        def _mask_sink_prior(_: nisa.VirtualRegister):
             nisa.dma_copy(dst=sink_masked, src=sink_reload_sbuf)
 
         nl.fori_loop(0, no_prior_reg, _mask_sink_prior)
@@ -844,9 +842,9 @@ def _attention_segmented_cte_swa_impl(
     )
     # Allocate K/V sbuf for active segment (sized by seqlen_q, not prior_seg_size)
     num_active_blocks_swa = seqlen_q // block_size
-    num_k_tiles_active_swa = math.ceil(seqlen_q / _K_TILE_SZ)
+    num_k_tiles_active_swa = div_ceil(seqlen_q, _K_TILE_SZ)
     num_v_tiles_active_swa = num_k_tiles_active_swa * (_K_TILE_SZ // _V_TILE_SZ)
-    num_grps = math.ceil(seqlen_q / 128)
+    num_grps = div_ceil(seqlen_q, 128)
 
     k_sbuf_dtype = k_cache.dtype
     v_sbuf_dtype = v_cache.dtype
@@ -890,7 +888,7 @@ def _attention_segmented_cte_swa_impl(
     # Prior KV tile counts (compile-time, used by both primary and remainder paths)
     # attention_cte derives seqlen_k_prior = len(k_prior_sbuf) * _K_TILE_SZ
     # V tiles must be consistent: num_v_tiles = num_k_tiles * (_K_TILE_SZ // _V_TILE_SZ)
-    num_prior_k_tiles = math.ceil(num_prior_blocks_to_load * block_size / _K_TILE_SZ)
+    num_prior_k_tiles = div_ceil(num_prior_blocks_to_load * block_size, _K_TILE_SZ)
     num_prior_v_tiles = num_prior_k_tiles * (_K_TILE_SZ // _V_TILE_SZ)
 
     # Allocate prior KV SBUF once outside the loop (reused across iterations)
@@ -913,8 +911,8 @@ def _attention_segmented_cte_swa_impl(
         batch_id = b + bs_offset  # Global bs_q index
 
         # Derive batch index and KV head index from batch_id for GQA
-        b_i = batch_id // num_q_heads
-        h_i = (batch_id % num_q_heads) * num_kv_heads // num_q_heads
+        b_i, q_h_i = divmod(batch_id, num_q_heads)
+        h_i = q_h_i * num_kv_heads // num_q_heads
 
         # Copy this batch's query data (layout matches tp_q)
         nisa.dma_copy(
@@ -1062,7 +1060,7 @@ def _attention_segmented_cte_swa_impl(
     # Core 0 handles Q[0 : ceil(num_grps/2)*128], Core 1 handles Q[ceil(num_grps/2)*128 :
     # num_grps*128]. For num_grps == 1 the split is degenerate — Core 0 does the full
     # remainder and Core 1 short-circuits.
-    core0_grp_length = (num_grps + 1) // 2
+    core0_grp_length = div_ceil(num_grps, 2)
     core1_grp_length = num_grps // 2
     if shard_id == 0:
         grp_length = core0_grp_length
@@ -1078,9 +1076,9 @@ def _attention_segmented_cte_swa_impl(
         # active-offset math to step past Core 0's active region).
         effective_q_tokens = grp_length * 128
         num_blocks_per_effective_seg = effective_q_tokens // block_size
-        num_k_tiles_per_effective_seg = math.ceil(effective_q_tokens / _K_TILE_SZ)
-        num_v_tiles_per_effective_seg = math.ceil(effective_q_tokens / _V_TILE_SZ)
-        num_grps_effective = math.ceil(effective_q_tokens / 128)
+        num_k_tiles_per_effective_seg = div_ceil(effective_q_tokens, _K_TILE_SZ)
+        num_v_tiles_per_effective_seg = div_ceil(effective_q_tokens, _V_TILE_SZ)
+        num_grps_effective = div_ceil(effective_q_tokens, 128)
 
         core0_q_tokens = core0_grp_length * 128
         core0_num_blocks_per_effective_seg = core0_q_tokens // block_size
@@ -1166,8 +1164,8 @@ def _attention_segmented_cte_swa_impl(
                 operand1=num_prior_blocks_to_load * block_size,
             )
         # Derive batch/head indices for the remainder batch
-        rem_b_i = last_batch // num_q_heads
-        rem_h_i = (last_batch % num_q_heads) * num_kv_heads // num_q_heads
+        rem_b_i, rem_q_h_i = divmod(last_batch, num_q_heads)
+        rem_h_i = rem_q_h_i * num_kv_heads // num_q_heads
 
         # Load active KV cache for this core's portion
         load_kv_cache(
@@ -1339,15 +1337,15 @@ def attention_segmented_cte(
     scale: float = 1.0,
     tp_q: bool = True,
     tp_out: bool = False,
-    sliding_window: Optional[int] = None,
-    sink: Optional[nl.NkiTensor] = None,
+    sliding_window: int | None = None,
+    sink: nl.NkiTensor | None = None,
     num_q_heads: int = 1,
     k_pre_transposed: bool = False,
     fp8_packed: bool = False,
-    k_scale: Optional[nl.NkiTensor] = None,
-    v_scale: Optional[nl.NkiTensor] = None,
-    kvp_q_offset: Optional[nl.NkiTensor] = None,
-    kvp_rank_id: Optional[nl.NkiTensor] = None,
+    k_scale: nl.NkiTensor | None = None,
+    v_scale: nl.NkiTensor | None = None,
+    kvp_q_offset: nl.NkiTensor | None = None,
+    kvp_rank_id: nl.NkiTensor | None = None,
     kvp_group_size: int = 0,
     kvp_cp_offset_int: int = 0,
     kvp_seg_block_offset_int: int = 0,
@@ -1531,9 +1529,9 @@ def attention_segmented_cte(
     bs, max_blocks_per_seq = block_tables.shape
 
     # D-tile parameters for 2D K/V SBUF layout
-    num_d_tiles = math.ceil(head_dim / _D_TILE_SZ)
+    num_d_tiles = div_ceil(head_dim, _D_TILE_SZ)
     d_tile_size_par_dim = min(head_dim, _D_TILE_SZ)
-    num_d_tiles_free_dim = math.ceil(head_dim / (_V_D_TILE_SZ))
+    num_d_tiles_free_dim = div_ceil(head_dim, _V_D_TILE_SZ)
     d_tile_size_free_dim = min(head_dim, _V_D_TILE_SZ)
 
     # Get sharding info for multi-core parallelization
@@ -1584,7 +1582,7 @@ def attention_segmented_cte(
     # incomplete. Done before the SWA dispatch so both paths benefit.
     padded_width = (max_blocks_per_seq // num_blocks_per_seg + 1) * num_blocks_per_seg
 
-    if padded_width > max_blocks_per_seq:
+    if padded_width > max_blocks_per_seq:  # pragma: no branch - padded_width always > max_blocks_per_seq
         block_tables_internal = nl.ndarray(shape=(bs, padded_width), dtype=block_tables.dtype, buffer=nl.private_hbm)
         pad_addr = allocator.get_current_address()
         pad_scratch = allocator.alloc_sbuf_tensor(shape=(bs, padded_width), dtype=block_tables.dtype)
@@ -1626,13 +1624,13 @@ def attention_segmented_cte(
             allow_vector_exp=allow_vector_exp,
         )
 
-    num_k_tiles_per_seg = math.ceil(prior_seg_size / _K_TILE_SZ)
+    num_k_tiles_per_seg = div_ceil(prior_seg_size, _K_TILE_SZ)
     num_v_tiles_per_seg = num_k_tiles_per_seg * (_K_TILE_SZ // _V_TILE_SZ)
-    num_grps = math.ceil(seqlen_q / 128)
+    num_grps = div_ceil(seqlen_q, 128)
 
     # Active segment tile/block counts (may differ from prior when seqlen_q != prior_seg_size)
     num_active_blocks = seqlen_q // block_size
-    num_k_tiles_active = math.ceil(seqlen_q / _K_TILE_SZ)
+    num_k_tiles_active = div_ceil(seqlen_q, _K_TILE_SZ)
     num_v_tiles_active = num_k_tiles_active * (_K_TILE_SZ // _V_TILE_SZ)
 
     # K/V sbuf must be large enough for both active and prior segments
@@ -1792,8 +1790,8 @@ def attention_segmented_cte(
         sink_list = [] if sink is not None else None
         for b_idx in range(num_bs_per_shard):
             batch_id = b_idx + bs_offset
-            batch_b_i = batch_id // num_q_heads
-            batch_h_i = (batch_id % num_q_heads) * num_kv_head // num_q_heads
+            batch_b_i, batch_q_h_i = divmod(batch_id, num_q_heads)
+            batch_h_i = batch_q_h_i * num_kv_head // num_q_heads
             b_i_list.append(batch_b_i)
             h_i_list.append(batch_h_i)
             nisa.dma_copy(
@@ -1970,9 +1968,9 @@ def attention_segmented_cte(
     #
     # Prior-segment chunking reuses the top-level prior_seg_size on both cores so
     # num_full_prior_segments_i32 is identical across cores; this keeps the 3
-    # nl.dynamic_range loops inside fused_segmented_attention_impl iterating the
+    # nl.fori_loop loops inside fused_segmented_attention_impl iterating the
     # same number of times (LNC2 sync requirement).
-    core0_grp_length = (num_grps + 1) // 2
+    core0_grp_length = div_ceil(num_grps, 2)
     core1_grp_length = num_grps // 2
     if shard_id == 0:
         grp_length = core0_grp_length
@@ -1981,7 +1979,7 @@ def attention_segmented_cte(
         grp_length = core1_grp_length
         grp_start = core0_grp_length
 
-    # Both cores must enter the remainder block with matching dynamic_range
+    # Both cores must enter the remainder block with matching fori_loop
     # iteration counts to satisfy LNC2 basic-block symmetry (NCC_IXGM002).
     # When num_grps == 1, Core 1's grp_length == 0 — instead of short-
     # circuiting (which would leave Core 1's IR with fewer basic blocks
@@ -2002,10 +2000,10 @@ def attention_segmented_cte(
         # Per-shard active-segment token/tile counts (drive load_kv_cache + fused_impl's
         # active processing; NOT the dynamic prior-segment loops).
         # Uses effective_grp_length so Core 1's dummy path still has valid
-        # (non-zero) sizing for the allocations and dynamic_range parameters.
+        # (non-zero) sizing for the allocations and fori_loop parameters.
         effective_q_tokens = effective_grp_length * 128
         num_blocks_per_effective_seg = effective_q_tokens // block_size
-        num_k_tiles_per_effective_seg = math.ceil(effective_q_tokens / _K_TILE_SZ)
+        num_k_tiles_per_effective_seg = div_ceil(effective_q_tokens, _K_TILE_SZ)
         num_v_tiles_per_effective_seg = num_k_tiles_per_effective_seg * (_K_TILE_SZ // _V_TILE_SZ)
 
         # Core 0's active-segment sizing — used by Core 1's "+1 extra iteration" to
@@ -2013,13 +2011,13 @@ def attention_segmented_cte(
         # segment size below (ceil so it's >= core1's).
         core0_q_tokens = core0_grp_length * 128
         core0_num_blocks_per_effective_seg = core0_q_tokens // block_size
-        core0_num_k_tiles_per_effective_seg = math.ceil(core0_q_tokens / _K_TILE_SZ)
+        core0_num_k_tiles_per_effective_seg = div_ceil(core0_q_tokens, _K_TILE_SZ)
         core0_num_v_tiles_per_effective_seg = core0_num_k_tiles_per_effective_seg * (_K_TILE_SZ // _V_TILE_SZ)
 
         # Shared effective prior-segment size for the remainder's fused_impl call.
         # Both cores pass the same value so num_full_prior_segments (computed from
         # prior_tokens / effective_prior_seg_size_shared) is identical across
-        # cores and the 3 inner nl.dynamic_range loops iterate in lockstep
+        # cores and the 3 inner nl.fori_loop loops iterate in lockstep
         # (LNC2 sync requirement).
         #
         # Use the top-level prior_seg_size so the remainder path iterates the
@@ -2033,7 +2031,7 @@ def attention_segmented_cte(
         # using prior_seg_size fits.
         effective_prior_seg_size_shared = prior_seg_size
         num_blocks_per_effective_seg_shared = effective_prior_seg_size_shared // block_size
-        num_k_tiles_per_effective_seg_shared = math.ceil(effective_prior_seg_size_shared / _K_TILE_SZ)
+        num_k_tiles_per_effective_seg_shared = div_ceil(effective_prior_seg_size_shared, _K_TILE_SZ)
         num_v_tiles_per_effective_seg_shared = num_k_tiles_per_effective_seg_shared * (_K_TILE_SZ // _V_TILE_SZ)
 
         # Sequence start position for this core's Q slice. Core 1's dummy
@@ -2152,8 +2150,8 @@ def attention_segmented_cte(
             )
 
         # Derive batch/head indices for remainder batch
-        rem_b_i = last_batch // num_q_heads
-        rem_h_i = (last_batch % num_q_heads) * num_kv_head // num_q_heads
+        rem_b_i, rem_q_h_i = divmod(last_batch, num_q_heads)
+        rem_h_i = rem_q_h_i * num_kv_head // num_q_heads
 
         # Process this core's portion. The remainder is a single Q item with
         # LNC2 secondary-sharding scaffolding (50/50 sequence split, dummy-core

@@ -35,15 +35,14 @@ from ....core.moe.moe_cte.moe_cte_utils import (
     SkipMode,
     calculate_expert_affinities,
     compute_intermediate_states,
-    div_ceil,
     load_block_expert,
-    stream_shuffle_broadcast,
 )
 from ....core.utils import common_types
 from ....core.utils.allocator import SbufManager, sizeinbytes
 from ....core.utils.kernel_assert import kernel_assert
-from ....core.utils.kernel_helpers import get_program_sharding_info
+from ....core.utils.kernel_helpers import div_ceil, get_program_sharding_info
 from ....core.utils.logging import get_logger
+from ....core.utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 
 BLOCK_PARALLEL_FACTOR = 1
 FUSE_AFFINITY_INTO_OUTPUT = (

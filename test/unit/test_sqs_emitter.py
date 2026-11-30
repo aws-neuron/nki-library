@@ -27,7 +27,7 @@ from ..utils.sqs_emitter import SQSEmitter
 _SESSION = SessionContext(
     target="trn2",
     trace_mode="compile_and_infer",
-    nki_compilation_mode="parser",
+    nki_compilation_mode="tracer",
     sqs_queue_url="https://sqs.us-east-1.amazonaws.com/123456789/test-queue",
 )
 
@@ -92,7 +92,7 @@ class TestSQSEmitter:
         # Session-level fields from emitter
         assert payload["Target"] == "trn2"
         assert payload["TraceMode"] == "compile_and_infer"
-        assert payload["NkiCompilationMode"] == "parser"
+        assert payload["NkiCompilationMode"] == "tracer"
         assert "RunType" not in payload
         assert "Username" not in payload
         assert "VersionSetEid" not in payload
@@ -137,7 +137,7 @@ class TestSQSEmitter:
         assert payload["KernelName"] == "attention_cte"
         assert payload["Target"] == "trn2"
         assert payload["TraceMode"] == "compile_and_infer"
-        assert payload["NkiCompilationMode"] == "parser"
+        assert payload["NkiCompilationMode"] == "tracer"
         assert "RunType" not in payload
         assert "Username" not in payload
         assert payload["IsRelease"] is False

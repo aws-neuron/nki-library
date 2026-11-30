@@ -23,11 +23,12 @@ MXFP4/MXFP8-quantized MoE operations. Key functionality includes:
 """
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 import nki.isa as nisa
 import nki.language as nl
 
+from ...utils.allocator import SbufManager
 from ...utils.common_types import ActFnType, ExpertAffinityScaleMode
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import (
@@ -35,10 +36,11 @@ from ...utils.kernel_helpers import (
     PSUM_BANK_SIZE,
     _psum_alloc,
     _sbm_alloc,
+    div_ceil,
     get_program_sharding_info,
     reduce,
 )
-from .moe_cte_utils import SkipMode, div_ceil
+from .moe_cte_utils import SkipMode
 
 # --- HARDWARE CONSTANTS ---
 
@@ -329,9 +331,9 @@ class ProjConfig(nl.NKIObject):
         self.n_I512_tile = I512_tiling_info[0]
         n_I512_tile_lnc_sharded, n_I512_tile_lnc_sharded_r = divmod(self.n_I512_tile, self.n_prgs)
         self.n_I512_tile_lnc_sharded = n_I512_tile_lnc_sharded
-        kernel_assert(n_I512_tile_lnc_sharded_r == 0, "I need to be multiple of 1024")
+        kernel_assert(n_I512_tile_lnc_sharded_r == 0, f"I need to be multiple of 1024 ({n_I512_tile_lnc_sharded_r=})")
         self.r_I512_tile = I512_tiling_info[1]
-        kernel_assert(self.r_I512_tile == 0, "I need to be multiple of 1024")
+        kernel_assert(self.r_I512_tile == 0, f"I need to be multiple of 1024 ({self.r_I512_tile=})")
         self.n_total_I512_tile = self.n_I512_tile + (self.r_I512_tile > 0)
         n_total_I512_tile_lnc_sharded, _ = divmod(self.n_total_I512_tile, self.n_prgs)
         self.n_total_I512_tile_lnc_sharded = n_total_I512_tile_lnc_sharded
@@ -468,10 +470,10 @@ class BWMMMXConfigs(nl.NKIObject):
     linear_bias: bool
     activation_function: ActFnType
     fuse_gate_and_up_load: bool
-    gate_clamp_upper_limit: Optional[float]
-    gate_clamp_lower_limit: Optional[float]
-    up_clamp_upper_limit: Optional[float]
-    up_clamp_lower_limit: Optional[float]
+    gate_clamp_upper_limit: float | None
+    gate_clamp_lower_limit: float | None
+    up_clamp_upper_limit: float | None
+    up_clamp_lower_limit: float | None
     qtz_dtype: Any
     # When True, gate_up_proj_scale and down_proj_scale are passed in PACKED HBM layout:
     #   gate_up_proj_scale: uint8[E, _pmax=128, n_packed_gup, 2, I]
@@ -522,6 +524,7 @@ def load_fp8_hidden_states_mx(
     skip_dma: SkipMode,
     token_indices_on_p: nl.NkiTensor,
     block_hidden_concat: nl.NkiTensor,
+    dma_priority: int | None = None,
 ):
     """Prefetch (gather only) PRE-QUANTIZED fp8 hidden states for one block.
 
@@ -538,6 +541,10 @@ def load_fp8_hidden_states_mx(
         skip_dma (SkipMode): Padding tokens are skipped via oob_mode.skip.
         token_indices_on_p (nl.NkiTensor): [_pmax, B//_pmax] int32 token ids on partitions for this block.
         block_hidden_concat (nl.NkiTensor): Dest [_pmax, B//_pmax, H_load] gathered concat rows.
+        dma_priority (int): Optional DMA QoS priority (0-3, lower is higher) for the gather DMAs.
+
+    Returns:
+        list: The gather DMA instructions, so callers can order later instructions after them.
     """
     B = dims.B
     H_concat = inps.hidden_states.shape[-1]
@@ -548,8 +555,9 @@ def load_fp8_hidden_states_mx(
     # hidden+scale in one indirect DMA. Affinities region is extracted later.
     row_load = H_concat
 
+    gather_insts = []
     for b_tile_idx in range(n_B_tiles):
-        nisa.dma_copy(
+        _gather = nisa.dma_copy(
             src=inps.hidden_states.ap(
                 pattern=[[H_concat, blk_T], [1, row_load]],
                 offset=0,
@@ -562,16 +570,19 @@ def load_fp8_hidden_states_mx(
             dst=block_hidden_concat[0:blk_T, b_tile_idx, 0:row_load],
             oob_mode=nisa.oob_mode.skip if skip_dma.skip_token else nisa.oob_mode.error,
             dge_mode=nisa.dge_mode.swdge,
+            priority=dma_priority,
         )
+        gather_insts.append(_gather)
+    return gather_insts
 
 
 def transpose_fp8_hidden_states(
     dims: BWMMMXDimensionSizes,
-    prj_cfg,
+    prj_cfg: ProjConfig,
     block_hidden_concat: nl.NkiTensor,
     hidden_qtz_sb: nl.NkiTensor,
     hidden_scale_sb: nl.NkiTensor,
-    sbm=None,
+    sbm: SbufManager | None = None,
 ):
     """PE-transpose prefetched fp8 hidden + uint8 MX scales into the matmul-ready layout.
 
@@ -688,7 +699,7 @@ def load_hidden_states_mx(
     block_hidden_states: nl.NkiTensor = None,
     block_hidden_states_T: nl.NkiTensor = None,
     use_dma_transpose: bool = False,
-    sbm=None,
+    sbm: SbufManager | None = None,
 ):
     """
     Load hidden states from HBM to SBUF with optional DMA transpose.
@@ -822,11 +833,11 @@ def load_hidden_states_mx(
 def compute_hidden_index_vector(
     inps: InputTensors,
     buffers: SharedBuffers,
-    block_idx,
+    block_idx: nl.NkiTensor | int,
     dims: BWMMMXDimensionSizes,
     skip_dma: SkipMode,
     is_block_idx_dynamic: bool = False,
-    sbm=None,
+    sbm: SbufManager | None = None,
 ):
     """
     Compute token-to-hidden-state index mapping for indirect DGE loading.
@@ -876,7 +887,9 @@ def compute_hidden_index_vector(
     # Load token indices for current block using appropriate DGE mode
     if is_block_idx_dynamic:
         total_size = reduce(op='mul', input=token_position_to_id.shape, initial_value=1)
-        kernel_assert(total_size % dims.B == 0, "token_position_to_id shape must be divisible by B")
+        kernel_assert(
+            total_size % dims.B == 0, f"token_position_to_id shape must be divisible by B ({total_size=}, {dims.B=})"
+        )
         token_indices = _sbm_alloc(
             sbm, (1, dims.B), dtype=nl.int32, name=f"hiv_token_indices_dyn{block_idx}", align=SBUF_QUADRANT_SIZE
         )
@@ -1021,7 +1034,7 @@ def sbuf_layout_adapter(
     src: nl.NkiTensor,
     dst: nl.NkiTensor,
     dims: BWMMMXDimensionSizes,
-    sbm=None,
+    sbm: SbufManager | None = None,
 ):
     """
     Transpose tensor layout in SBUF for MXFP4 quantization alignment.
@@ -1113,7 +1126,7 @@ def sbuf_layout_adapter(
 
 def load_and_quantize_hidden_states(
     inps: InputTensors,
-    block_idx,
+    block_idx: nl.NkiTensor,
     buffers: SharedBuffers,
     dims: BWMMMXDimensionSizes,
     kernel_cfg: BWMMMXConfigs,
@@ -1121,8 +1134,8 @@ def load_and_quantize_hidden_states(
     is_block_idx_dynamic: bool = False,
     use_dma_transpose: bool = False,
     use_fp32_transpose: bool = False,
-    sbm=None,
-    in_quant_recip: Optional[nl.NkiTensor] = None,
+    sbm: SbufManager | None = None,
+    in_quant_recip: nl.NkiTensor | None = None,
 ):
     """
     Load, transpose, and quantize hidden states for current block.
@@ -1206,7 +1219,7 @@ def _generate_expert_index_vector(
     n_quadrants_needed: int,
     n_remaining_partition: int = 0,
     name_prefix: str = "eiv",
-    sbm=None,
+    sbm: SbufManager | None = None,
     dst_int32: nl.NkiTensor = None,
 ) -> nl.NkiTensor:
     """
@@ -1278,7 +1291,7 @@ def _generate_expert_index_vector(
     return token_indices_on_p
 
 
-def apply_clamp(tensor, upper_limit, lower_limit):
+def apply_clamp(tensor: nl.NkiTensor, upper_limit: float | None, lower_limit: float | None):
     """Apply optional upper and/or lower clamping to a tensor in-place. No-op if both limits are None."""
     if upper_limit != None and lower_limit != None:
         nisa.tensor_scalar(tensor, tensor, op0=nl.minimum, operand0=upper_limit, op1=nl.maximum, operand1=lower_limit)

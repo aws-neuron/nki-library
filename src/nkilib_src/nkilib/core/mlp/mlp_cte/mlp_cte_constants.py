@@ -15,9 +15,7 @@
 """MLP CTE constants and configuration parameters for data types, buffer counts, and sharding."""
 
 from dataclasses import dataclass
-from typing import Optional
 
-import nki
 import nki.isa as nisa
 import nki.language as nl
 
@@ -46,7 +44,7 @@ class MlpBxsIndices(nl.NKIObject):
     batch_idx: int
     bxs_tile_idx: int
 
-    def get_tensor_name(self, object_name: str, suffix: Optional[str] = None) -> str:
+    def get_tensor_name(self, object_name: str, suffix: str | None = None) -> str:
         base_name = (
             f"{object_name}__shard{self.shard_idx}__prog{self.program_id}__"
             f"batch{self.batch_idx}__bxs{self.bxs_tile_idx}"
@@ -69,14 +67,14 @@ MAX_AVAILABLE_SBUF_SIZE = 224 * 1024 - 16384 - 8 - 256
 @dataclass
 class MLPCTEConstants(nl.NKIObject):
     # Compute data type used for matmuls, etc.
-    compute_data_type: nki.dtype
+    compute_data_type: nl.DType
     # Data type used for activations
-    activation_data_type: nki.dtype
-    hidden_tile_data_type: nki.dtype
-    src_proj_quant_data_type: nki.dtype
-    down_proj_quant_data_type: nki.dtype
+    activation_data_type: nl.DType
+    hidden_tile_data_type: nl.DType
+    src_proj_quant_data_type: nl.DType
+    down_proj_quant_data_type: nl.DType
     # Data type used for normalization weights and biases
-    norm_weights_bias_data_type: nki.dtype
+    norm_weights_bias_data_type: nl.DType
     # Bias vector of zeros used for activation functions
     bxs_dim_subtile_zero_bias_vector_sbuf: nl.NkiTensor
     # Bias vector of the epsilon value used for activation functions
@@ -85,7 +83,7 @@ class MLPCTEConstants(nl.NKIObject):
     mx_stationary_neutral_scale_sbuf: nl.NkiTensor
     mx_moving_neutral_scale_sbuf: nl.NkiTensor
     # PSUM accumulation parameters
-    psum_accumulation_data_type: nki.dtype
+    psum_accumulation_data_type: nl.DType
     psum_fmax: int
     # Constants for weights buffering to facilitate overlapped loads
     src_proj_weights_max_buffer_count: int
@@ -97,13 +95,13 @@ class MLPCTEConstants(nl.NKIObject):
     # True if PE transpose should be used
     use_pe_xpose_flag: bool
     # The data type to be used for writing to PSUM for transposes
-    xpose_data_type: nki.dtype
+    xpose_data_type: nl.DType
     # The sharded dimension
     sharded_dim: ShardedDim
     # The size along the sharded dimension we are processing
-    shard_size: Optional[int]
+    shard_size: int | None
     # The global offset into the sharded dimension where our processing starts
-    shard_offset: Optional[int]
+    shard_offset: int | None
     # Total number of programs
     total_programs: int
 
@@ -119,7 +117,7 @@ class MLPCTEConstants(nl.NKIObject):
         return self.shard_offset if self.sharded_dim == ShardedDim.INTERMEDIATE else 0
 
 
-def _get_compute_data_type(mlp_params: MLPParameters) -> nki.dtype:
+def _get_compute_data_type(mlp_params: MLPParameters) -> nl.DType:
     """Determine compute data type based on input tensor type.
 
     Selects appropriate compute data type for internal calculations.
@@ -147,10 +145,12 @@ def _get_compute_data_type(mlp_params: MLPParameters) -> nki.dtype:
 def _get_xpose_data_type(
     mlp_params: MLPParameters,
     use_pe_xpose_flag: bool,
-    compute_data_type: nki.dtype,
-    src_proj_quant_data_type: nki.dtype,
+    compute_data_type: nl.DType,
+    src_proj_quant_data_type: nl.DType,
 ):
-    if use_pe_xpose_flag and nisa.get_nc_version() >= nisa.nc_version.gen3:
+    if (
+        use_pe_xpose_flag and nisa.get_nc_version() >= nisa.nc_version.gen3
+    ):  # pragma: no branch - use_pe_xpose hardcoded True and fleet is gen3+, nc<gen3 (pre-trn2) arc dead
         if mlpp_has_quantized_weights(mlp_params):
             return src_proj_quant_data_type
         else:
@@ -297,7 +297,7 @@ def cleanup_mlp_cte_constants(mlp_params: MLPParameters, sbm: SbufManager):
     Intended Usage:
         Called at end of shard execution to clean up allocated memory
     """
-    if sbm != None:
+    if sbm != None:  # pragma: no branch - sbm always non-None from callers, sbm-None arc dead
         if mlp_params.quant_params.is_dtype_mx():
             sbm.pop_heap()  # mx_moving_neutral_scale_sbuf
             sbm.pop_heap()  # mx_stationary_neutral_scale_sbuf

@@ -31,10 +31,20 @@ from nkilib_src.nkilib.experimental.mla.deepseek.mla_vup_oproj_cte_torch import 
 
 from test.integration.nkilib.core.qkv.test_qkv_common import _reduce_mx_scale_to_compact_block128
 from test.integration.nkilib.utils.tensor_generators import generate_stabilized_mx_data
-from test.utils.common_dataclasses import CompilerArgs, Platforms
+from test.utils.common_dataclasses import CompilerArgs, ModelTestType, Platforms, prepare_model_parametrize
+from test.utils.model_test_configs import no_model_configs
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
 from test.utils.test_orchestrator import Orchestrator
 from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
+
+try:
+    from test.integration.nkilib.experimental.mla.config.test_mla_vup_oproj_cte import (
+        MODEL_PARAM_NAMES,
+        mla_vup_oproj_cte_model_configs,
+    )
+except ImportError:
+    MODEL_PARAM_NAMES = "batch, seqlen, hidden, L, D_V, HID"
+    mla_vup_oproj_cte_model_configs = no_model_configs()
 
 
 def _ds128_to_native32(compact_scale, in_dim, out_dim):
@@ -178,6 +188,7 @@ TEST_PARAMS_BF16 = [
     pytest.param(1, 512,  64, 512, 256, 6144, id="glm_S512"),
     pytest.param(1, 1024, 64, 512, 256, 6144, id="glm_S1024"),
     pytest.param(1, 2048, 64, 512, 256, 6144, id="glm_S2048_64h"),
+    pytest.param(1, 16384, 64, 512, 256, 6144, id="glm_S16384_64h"),
 
     # ---- vary HID ----
     pytest.param(1, 256, 8, 512, 256, 512,  id="glm_HID512"),
@@ -201,7 +212,7 @@ TEST_PARAMS_BF16_FAST = [TEST_PARAMS_BF16[0], TEST_PARAMS_BF16[4]]
 # fmt: on
 
 
-@pytest_test_metadata(name="SparseMlaVupMxOprojKernelCte")
+@pytest_test_metadata(name="SparseMlaVupMxOprojKernelCte", tags=["model"])
 @pytest_marks(["attention", "sparse_mla_vupmx_oproj_cte"])
 class TestSparseMlaVupMxOprojKernelCte:
     """Standalone MX V-up + MX o_proj (kernel batch)."""
@@ -285,3 +296,33 @@ class TestSparseMlaVupMxOprojKernelCte:
         self, test_manager: Orchestrator, platform_target: Platforms, batch, seqlen, hidden, L, D_V, HID
     ):
         self._run_bf16(test_manager, platform_target, batch, seqlen, hidden, L, D_V, HID)
+
+
+@pytest_marks(["attention", "cte", "model", "mx", "sparse_mla_vupmx_oproj_cte"])
+class TestSparseMlaVupOprojCteModel:
+    """Model-driven tests for the MLA V-up + o_proj CTE kernel, organized by tier.
+
+    Parametrized from the same set as configuration/test_vector_metadata/, which is what feeds
+    the kernel-to-model benchmark dashboard, so a config registered there is a config that runs.
+
+    Carries no @pytest_test_metadata of its own: one annotation per file is enforced, and the
+    kernel is already named by the class above.
+
+    The ``mx`` mark does not describe this kernel's arithmetic: these configs run the bf16 path.
+    The trn3 model lane admits a model test only if it carries one of the MX marks, and per the
+    lane owner we carry ``mx`` rather than widening that group. It is lane selection, not a
+    precision declaration.
+    """
+
+    _OPTIMAL_PARAMS, _OPTIMAL_IDS = prepare_model_parametrize(
+        {
+            ModelTestType.OPTIMAL: mla_vup_oproj_cte_model_configs.get(ModelTestType.OPTIMAL, []),
+        }
+    )
+
+    @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+    @pytest.mark.optimal
+    @pytest.mark.parametrize(MODEL_PARAM_NAMES, _OPTIMAL_PARAMS, ids=_OPTIMAL_IDS)
+    def test_optimal(self, test_manager: Orchestrator, platform_target: Platforms, batch, seqlen, hidden, L, D_V, HID):
+        """OPTIMAL: the GLM-5.3 configs the benchmark dashboard tracks, bf16 V-up + o_proj."""
+        TestSparseMlaVupMxOprojKernelCte()._run_bf16(test_manager, platform_target, batch, seqlen, hidden, L, D_V, HID)

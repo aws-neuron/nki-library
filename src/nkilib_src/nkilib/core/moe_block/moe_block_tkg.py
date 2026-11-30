@@ -14,8 +14,6 @@
 
 """MoE Block kernel for token generation with RMSNorm, RouterTopK, and Expert MLPs."""
 
-from typing import Optional
-
 import nki
 import nki.isa as nisa
 import nki.language as nl
@@ -28,6 +26,7 @@ from ..subkernels.rmsnorm_tkg import _rmsnorm_tkg_dloc
 from ..subkernels.rmsnorm_tkg import rmsnorm_tkg as _rmsnorm_tkg
 from ..utils.common_types import ActFnType, ExpertAffinityScaleMode, MoEBlockIOLayout, RouterActFnType
 from ..utils.kernel_assert import kernel_assert
+from ..utils.kernel_helpers import div_ceil
 from .moe_block_tkg_utils import (
     ExpertConfig,
     MoEBlockTKGDims,
@@ -48,17 +47,17 @@ def moe_block_tkg(
     router_weights: nl.NkiTensor,
     expert_gate_up_weights: nl.NkiTensor,
     expert_down_weights: nl.NkiTensor,
-    shared_expert_gate_w: Optional[nl.NkiTensor] = None,
-    shared_expert_up_w: Optional[nl.NkiTensor] = None,
-    shared_expert_down_w: Optional[nl.NkiTensor] = None,
-    expert_gate_up_weights_scale: Optional[nl.NkiTensor] = None,
-    expert_down_weights_scale: Optional[nl.NkiTensor] = None,
-    router_bias: Optional[nl.NkiTensor] = None,
-    expert_gate_up_bias: Optional[nl.NkiTensor] = None,
-    expert_down_bias: Optional[nl.NkiTensor] = None,
-    shared_expert_gate_bias: Optional[nl.NkiTensor] = None,
-    shared_expert_up_bias: Optional[nl.NkiTensor] = None,
-    shared_expert_down_bias: Optional[nl.NkiTensor] = None,
+    shared_expert_gate_w: nl.NkiTensor | None = None,
+    shared_expert_up_w: nl.NkiTensor | None = None,
+    shared_expert_down_w: nl.NkiTensor | None = None,
+    expert_gate_up_weights_scale: nl.NkiTensor | None = None,
+    expert_down_weights_scale: nl.NkiTensor | None = None,
+    router_bias: nl.NkiTensor | None = None,
+    expert_gate_up_bias: nl.NkiTensor | None = None,
+    expert_down_bias: nl.NkiTensor | None = None,
+    shared_expert_gate_bias: nl.NkiTensor | None = None,
+    shared_expert_up_bias: nl.NkiTensor | None = None,
+    shared_expert_down_bias: nl.NkiTensor | None = None,
     eps: float = 1e-6,
     top_k: int = 1,
     router_act_fn: RouterActFnType = RouterActFnType.SIGMOID,
@@ -66,22 +65,22 @@ def moe_block_tkg(
     norm_topk_prob: bool = False,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.NO_SCALE,
     hidden_act_fn: ActFnType = ActFnType.SiLU,
-    hidden_act_scale_factor: Optional[float] = None,
-    hidden_act_bias: Optional[float] = None,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
-    router_mm_dtype=nl.bfloat16,
-    hidden_actual: Optional[int] = None,
+    hidden_act_scale_factor: float | None = None,
+    hidden_act_bias: float | None = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
+    router_mm_dtype: nl.DType = nl.bfloat16,
+    hidden_actual: int | None = None,
     skip_router_logits: bool = False,
     is_all_expert: bool = False,
-    rank_id: Optional[nl.NkiTensor] = None,
-    residual: Optional[nl.NkiTensor] = None,
-    expert_gate_up_input_scale: Optional[nl.NkiTensor] = None,
-    expert_down_input_scale: Optional[nl.NkiTensor] = None,
+    rank_id: nl.NkiTensor | None = None,
+    residual: nl.NkiTensor | None = None,
+    expert_gate_up_input_scale: nl.NkiTensor | None = None,
+    expert_down_input_scale: nl.NkiTensor | None = None,
     is_all_expert_dynamic: bool = False,
-    block_size: Optional[int] = None,
+    block_size: int | None = None,
     inp_layout: MoEBlockIOLayout = MoEBlockIOLayout.B_S_H,
     outp_layout: MoEBlockIOLayout = MoEBlockIOLayout.B_S_H,
 ):
@@ -233,14 +232,14 @@ def moe_block_tkg(
     # Transposed I/O validation
     if inp_layout == _T_LAYOUT:
         kernel_assert(not is_mxfp_all_expert, "inp_layout=_128_Nprgs_Hfree_T not supported with MX quantization")
-        kernel_assert(dims.T <= 128, "inp_layout=_128_Nprgs_Hfree_T not supported with T > 128")
+        kernel_assert(dims.T <= 128, f"inp_layout=_128_Nprgs_Hfree_T not supported with T > 128 ({dims.T=})")
         kernel_assert(
             expert_config.is_all_expert or dims.T <= 1,
-            "inp_layout=_128_Nprgs_Hfree_T not supported with selective expert and T > 1",
+            f"inp_layout=_128_Nprgs_Hfree_T not supported with selective expert and T > 1 ({dims.T=})",
         )
     if outp_layout == _T_LAYOUT:
         kernel_assert(not is_mxfp_all_expert, "outp_layout=_128_Nprgs_Hfree_T not supported with MX quantization")
-        kernel_assert(dims.T <= 128, "outp_layout=_128_Nprgs_Hfree_T not supported with T > 128")
+        kernel_assert(dims.T <= 128, f"outp_layout=_128_Nprgs_Hfree_T not supported with T > 128 ({dims.T=})")
 
     # Step 1: perform RMSNorm (with optional MX quantization for MXFP all-expert mode)
     # Determine tile size for T-dimension tiling
@@ -302,7 +301,7 @@ def moe_block_tkg(
     # Tile RMSNorm + Router (SBUF OOM), spill pre-quantized output to HBM,
     # then pass full-T HBM tensors to _moe_tkg. The all_expert_mx path accesses
     # the pre-quantized HBM data per-tile via nl.ds() slicing internally.
-    num_tiles = (dims.T + tile_T - 1) // tile_T
+    num_tiles = div_ceil(dims.T, tile_T)
     total_T = dims.T
     num_H512_tiles = dims.H // (_pmax * _q_width)
 
@@ -493,26 +492,26 @@ def _moe_block_tkg_no_t_tiling(
     norm_topk_prob: bool,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode,
     hidden_act_fn: ActFnType,
-    router_mm_dtype,
+    router_mm_dtype: nl.DType,
     skip_router_logits: bool,
-    expert_gate_up_weights_scale: Optional[nl.NkiTensor] = None,
-    expert_down_weights_scale: Optional[nl.NkiTensor] = None,
-    router_bias: Optional[nl.NkiTensor] = None,
-    expert_gate_up_bias: Optional[nl.NkiTensor] = None,
-    expert_down_bias: Optional[nl.NkiTensor] = None,
-    residual: Optional[nl.NkiTensor] = None,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
-    rank_id: Optional[nl.NkiTensor] = None,
-    expert_gate_up_input_scale: Optional[nl.NkiTensor] = None,
-    expert_down_input_scale: Optional[nl.NkiTensor] = None,
+    expert_gate_up_weights_scale: nl.NkiTensor | None = None,
+    expert_down_weights_scale: nl.NkiTensor | None = None,
+    router_bias: nl.NkiTensor | None = None,
+    expert_gate_up_bias: nl.NkiTensor | None = None,
+    expert_down_bias: nl.NkiTensor | None = None,
+    residual: nl.NkiTensor | None = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
+    rank_id: nl.NkiTensor | None = None,
+    expert_gate_up_input_scale: nl.NkiTensor | None = None,
+    expert_down_input_scale: nl.NkiTensor | None = None,
     is_all_expert_dynamic: bool = False,
-    block_size: Optional[int] = None,
-    moe_output: Optional[nl.NkiTensor] = None,
-    inp_layout: Optional[MoEBlockIOLayout] = None,
-    outp_layout: Optional[MoEBlockIOLayout] = None,
+    block_size: int | None = None,
+    moe_output: nl.NkiTensor | None = None,
+    inp_layout: MoEBlockIOLayout | None = None,
+    outp_layout: MoEBlockIOLayout | None = None,
 ):
     """Single-tile code path — used when no T-tiling is needed (tile_T == T)."""
     _T_LAYOUT = MoEBlockIOLayout._128_Nprgs_Hfree_T

@@ -125,7 +125,8 @@ def rmsnorm_quant_kernel(
         residual_out = norm1 + residual
         output = [optional RMSNorm(residual_out, ln_w, eps) ->] Quantize(...)
 
-    TODO: Specify intended usage range (e.g., sequence length, batch size).
+    Supports a hidden size (last dimension) of up to 16384 and up to 65536 rows: B <= 2 and
+    S <= 32768 for 3D input.
 
     Dimensions:
         B: Batch size (first dimension of input)

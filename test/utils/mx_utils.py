@@ -189,6 +189,51 @@ def pack64_gate_up_scale(scale):
     return np.ascontiguousarray(x.reshape(*lead, g, q_n * k_n * r_n, n_h512, n_ti * j_n))
 
 
+def unpack64_gate_up_scale(scale):
+    """Exact inverse of :func:`pack64_gate_up_scale`.
+
+    ``[..., 2, 64, H/512, I/4]  ->  [..., 16, 2, H/512, I]``
+
+    Leading dimensions are passed through. CPU goldens that are handed the kernel's
+    PACK64 HBM layout use this to recover the natural per-(quadrant, row) scale.
+
+    Args:
+        scale: np.ndarray with trailing dims ``(2, 64, H/512, I/4)``.
+
+    Returns:
+        np.ndarray, C-contiguous, with those dims replaced by ``(16, 2, H/512, I)``.
+    """
+    *lead, g, p64, n_h512, i_q = scale.shape
+    q_n, r_n = 16 // SCALE_ROWS_PER_QUADRANT, SCALE_ROWS_PER_QUADRANT  # 4 quadrants x 4 rows
+    k_n, j_n = SCALE_ROWS_PER_QUADRANT, 128
+    n_ti = i_q // j_n
+    assert p64 == q_n * k_n * r_n, f"expected {q_n * k_n * r_n} packed scale partitions, got {p64}"
+    assert i_q == n_ti * j_n, f"I/4={i_q} is not a multiple of {j_n}"
+
+    n_lead = len(lead)
+    x = scale.reshape(*lead, g, q_n, k_n, r_n, n_h512, n_ti, j_n)
+    # relative axes after reshape: 0=g 1=q 2=k_n 3=r 4=n_h512 5=n_ti 6=j_n
+    # target order:                q, r, g, n_h512, n_ti, k_n, j_n
+    perm = tuple(range(n_lead)) + tuple(n_lead + a for a in (1, 3, 0, 4, 5, 2, 6))
+    x = np.transpose(x, perm)
+    return np.ascontiguousarray(x.reshape(*lead, q_n * r_n, g, n_h512, n_ti * k_n * j_n))
+
+
+def is_pack64_gate_up_scale(scale) -> bool:
+    """True when ``scale`` has the PACK64 trailing dims ``(2, 64, H/512, I/4)`` rather than ``(16, 2, H/512, I)``."""
+    return scale is not None and scale.ndim >= 4 and scale.shape[-4] == 2 and scale.shape[-3] == 64
+
+
+def maybe_unpack64_gate_up_scale(scale):
+    """:func:`unpack64_gate_up_scale` when ``scale`` is in the PACK64 layout, else the scale unchanged.
+
+    For CPU references that are handed the kernel's input tensor as-is: the kernel needs
+    the PACK64 layout when ``VLLM_NEURON_MEGA_SCALE_PACK64`` is on, the torch refs index
+    the natural one, and the remap is exact so both see identical values.
+    """
+    return unpack64_gate_up_scale(scale) if is_pack64_gate_up_scale(scale) else scale
+
+
 def scale_pack64_enabled() -> bool:
     """True when the GIGA kernel's PACK64 gate/up scale path is active.
 

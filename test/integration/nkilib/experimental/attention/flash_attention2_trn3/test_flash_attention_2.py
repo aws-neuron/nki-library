@@ -167,7 +167,7 @@ class TestNeurotileFlashAttention2:
     @pytest_parametrize(
         "q_fill, k_fill, std",
         [
-            # Simulator sums instead of maxing on activate2's chained reduce (NKI-2608). Passes on hardware.
+            # Known simulator issue: it sums instead of maxing on activate2's chained reduce. Passes on hardware.
             pytest.param(
                 5.0,
                 5.0,

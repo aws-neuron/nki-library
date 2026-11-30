@@ -14,8 +14,6 @@
 
 """MLP CTE basic quantization functions for ROW and STATIC quantization types."""
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -38,8 +36,8 @@ def perform_intermediate_quantization(
     bxs_tile_idx: int,
     src_proj_res_sbuf_list: list[nl.NkiTensor],
     quantized_output_sbuf_list: list[nl.NkiTensor],
-    dequant_scales_output_sbuf_list: Optional[nl.NkiTensor],
-    static_input_quant_scale_sbuf: Optional[nl.NkiTensor],
+    dequant_scales_output_sbuf_list: list[nl.NkiTensor] | None,
+    static_input_quant_scale_sbuf: nl.NkiTensor | None,
     sbm: SbufManager,
 ):
     if mlp_params.quant_params.is_logical_quant_static():
@@ -52,7 +50,9 @@ def perform_intermediate_quantization(
             quantized_output_sbuf_list,
             static_input_quant_scale_sbuf,
         )
-    elif mlp_params.quant_params.is_quant_row():
+    elif (
+        mlp_params.quant_params.is_quant_row()
+    ):  # pragma: no branch - quant is STATIC or ROW under is_quant(), exhaustive elif false arc dead
         _perform_intermediate_row_quantization(
             mlp_params,
             tile_info,
@@ -73,7 +73,7 @@ def _perform_intermediate_static_quantization(
     bxs_tile_idx: int,
     src_proj_res_sbuf_list: list[nl.NkiTensor],
     quantized_output_sbuf_list: list[nl.NkiTensor],
-    static_input_quant_scale_sbuf: Optional[nl.NkiTensor],
+    static_input_quant_scale_sbuf: nl.NkiTensor | None,
 ):
     bxs_dim_tile = tile_info.bxs_dim_tile
     int_dim_tile = tile_info.src_proj_intermediate_dim_tile
@@ -124,7 +124,7 @@ def _perform_intermediate_row_quantization(
     bxs_tile_idx: int,
     src_proj_res_sbuf_list: list[nl.NkiTensor],
     quantized_output_sbuf_list: list[nl.NkiTensor],
-    row_dequant_scales_sbuf_list: Optional[nl.NkiTensor],
+    row_dequant_scales_sbuf_list: list[nl.NkiTensor] | None,
     sbm: SbufManager,
 ):
     bxs_dim_tile = tile_info.bxs_dim_tile
@@ -134,7 +134,7 @@ def _perform_intermediate_row_quantization(
     max_pos_val = get_max_positive_value_for_dtype(constants.down_proj_quant_data_type)
     rounded_intermediate_dim = int_dim_tile.tile_count * int_dim_tile.tile_size
 
-    if sbm != None:
+    if sbm != None:  # pragma: no branch - sbm always non-None (alloc used unconditionally), sbm-None arc dead
         sbm.open_scope("row_quantization")
 
     quant_abs_sbuf_list = []
@@ -222,5 +222,5 @@ def _perform_intermediate_row_quantization(
             bias=bias_vector[:p_bxs_size, 0:1],
         )
 
-    if sbm != None:
+    if sbm != None:  # pragma: no branch - sbm always non-None, sbm-None arc dead
         sbm.close_scope()  # row_quantization

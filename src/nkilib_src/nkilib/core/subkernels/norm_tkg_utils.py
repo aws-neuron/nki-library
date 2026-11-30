@@ -15,7 +15,6 @@
 """Utility functions for normalization kernels in token generation mode."""
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
 
 import nki.isa as nisa
 import nki.language as nl
@@ -56,10 +55,10 @@ _RMSNORM_QMX_SHARDING_THRESHOLD = 4
 
 
 def pe_transpose(
-    src,
-    dst,
+    src: nl.NkiTensor,
+    dst: nl.NkiTensor,
     tile_size: int,
-    dtype,
+    dtype: nl.DType,
     sbm: SbufManager,
     psum_bank_base: int = 0,
 ):
@@ -129,7 +128,7 @@ def validate_shapes(
     input_view: nl.NkiTensor,
     gamma_view: nl.NkiTensor,
     output_view: nl.NkiTensor,
-) -> Tuple[int, int, int, int]:
+) -> tuple[int, int, int, int]:
     """
     Validate tensor shapes for normalization operations.
 
@@ -177,7 +176,7 @@ def validate_shapes_shard_on_h(
     input_view: nl.NkiTensor,
     gamma_view: nl.NkiTensor,
     output_view: nl.NkiTensor,
-) -> Tuple[int, int, int, int, int, int]:
+) -> tuple[int, int, int, int, int, int]:
     """
     Validate tensor shapes for normalization with H-dimension sharding.
 
@@ -329,7 +328,7 @@ def load_input_to_sbuf(
     num_H_shards: int,
     hidden_dim_tp: bool = False,
     shard_on_h: bool = False,
-    sbm: Optional[SbufManager] = None,
+    sbm: SbufManager | None = None,
 ) -> nl.NkiTensor:
     """
     Load input data from HBM to SBUF with appropriate layout transformation.
@@ -578,24 +577,24 @@ class RmsNormMXQuantizeConfig(nl.NKIObject):
 
 
 def validate_rmsnorm_mx_quantize_tkg(
-    input_shape,
-    gamma_shape,
-    output_shape,
-    output_quant_dtype,
-    output_quant_shape,
-    output_quant_buffer,
-    output_scale_shape,
-    output_scale_buffer,
-    output_dtype,
-    eps=1e-6,
-    hidden_actual=None,
-    hidden_dim_tp=True,
-    has_residual=False,
-    residual_shape=None,
-    has_output_residual=False,
-    output_residual_shape=None,
-    is_static_mx=False,
-    has_output_input_dequant_scale=False,
+    input_shape: tuple[int, ...],
+    gamma_shape: tuple[int, ...],
+    output_shape: tuple[int, ...],
+    output_quant_dtype: nl.DType | None,
+    output_quant_shape: tuple[int, ...] | None,
+    output_quant_buffer: nl.MemoryRegion | None,
+    output_scale_shape: tuple[int, ...] | None,
+    output_scale_buffer: nl.MemoryRegion | None,
+    output_dtype: nl.DType,
+    eps: float = 1e-6,
+    hidden_actual: int | None = None,
+    hidden_dim_tp: bool = True,
+    has_residual: bool = False,
+    residual_shape: tuple[int, ...] | None = None,
+    has_output_residual: bool = False,
+    output_residual_shape: tuple[int, ...] | None = None,
+    is_static_mx: bool = False,
+    has_output_input_dequant_scale: bool = False,
 ):
     """
     Validate inputs and build RmsNormMXQuantizeDims and RmsNormMXQuantizeConfig.
@@ -618,7 +617,9 @@ def validate_rmsnorm_mx_quantize_tkg(
     kernel_assert(gamma_shape == (1, H), f"Malformed shape of gamma {gamma_shape}")
     kernel_assert(hidden_dim_tp, "Only hidden_dim_tp=True is supported")
     kernel_assert(output_shape == (H0, BxS, H1), f"Expected output.shape = {(H0, BxS, H1)}")
-    kernel_assert(output_dtype in [nl.float16, nl.bfloat16], "output.dtype must be float16 or bfloat16")
+    kernel_assert(
+        output_dtype in [nl.float16, nl.bfloat16], f"output.dtype must be float16 or bfloat16 ({output_dtype=})"
+    )
 
     # Output quantization config (skip when output_quant=None for bf16-only mode)
     is_output_quant_in_sbuf = output_quant_buffer == nl.sbuf if output_quant_buffer != None else False
@@ -655,7 +656,9 @@ def validate_rmsnorm_mx_quantize_tkg(
     # Residual validation
     is_residual_add = has_residual
     if is_residual_add:
-        kernel_assert(input_shape == residual_shape, "input and residual shapes must match")
+        kernel_assert(
+            input_shape == residual_shape, f"input and residual shapes must match ({input_shape=}, {residual_shape=})"
+        )
         kernel_assert(has_output_residual, "output_residual required when residual provided")
         kernel_assert(output_residual_shape == (BxS, H), f"expected output_residual shape (B*S, H)={(BxS, H)}")
         kernel_assert(H1 % 8 == 0, f"Expected H1 divisible by 8 with fused residual add")
@@ -673,7 +676,10 @@ def validate_rmsnorm_mx_quantize_tkg(
     # Tiling strategy
     BxS_tile_size = get_token_tile_size(shard_size)
     num_BxS_tiles = shard_size // BxS_tile_size
-    kernel_assert(shard_size % BxS_tile_size == 0, "shard_size must be divisible by BxS_tile_size")
+    kernel_assert(
+        shard_size % BxS_tile_size == 0,
+        f"shard_size must be divisible by BxS_tile_size ({shard_size=}, {BxS_tile_size=})",
+    )
 
     # STATIC_MX validation
     if is_static_mx and output_quant_shape != None:

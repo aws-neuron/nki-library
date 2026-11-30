@@ -82,7 +82,7 @@ def rmsnorm_mx_prefill(
     n_group: int = 1,
     topk_group: int = 1,
     routed_scaling_factor: float = 1.0,
-    qmx_output_dtype=nl.float8_e4m3fn_x4,
+    qmx_output_dtype: nl.DType = nl.float8_e4m3fn_x4,
     pack_scales: bool = True,
     pack_affinities: bool = False,
     unpadded_hidden_size: int = None,
@@ -91,6 +91,8 @@ def rmsnorm_mx_prefill(
     hidden_interleaved: bool = False,
 ):
     """Fused RMSNorm [T,H] + MX quantization (+ optional router top-K) for prefill.
+
+    Supports H a multiple of 512, and with the router enabled E <= 512 experts and top_k <= 8.
 
     Dimensions:
         B: batch, S: sequence, T = B*S tokens
@@ -535,7 +537,7 @@ def rmsnorm_mx_prefill(
 
 
 def _broadcast_gamma_once(
-    sbm: SbufManager, gamma_view: nl.NkiTensor, gamma_bc: nl.NkiTensor, H: int, gamma_dtype
+    sbm: SbufManager, gamma_view: nl.NkiTensor, gamma_bc: nl.NkiTensor, H: int, gamma_dtype: nl.DType
 ) -> None:
     """Broadcast gamma [1, H] across all 128 token partitions, once.
 
@@ -576,7 +578,7 @@ def _fused_norm_router_transpose_quantize(
     H: int,
     num_H512: int,
     unpadded_hidden_size: int,
-    compute_dtype,
+    compute_dtype: nl.DType,
     tile_idx: int,
     router_weights_sb: nl.NkiTensor = None,
     router_logits_psum: nl.NkiTensor = None,
@@ -752,22 +754,22 @@ def _fused_norm_router_transpose_quantize(
 
 
 def _router_topk_from_logits(
-    sbm,
-    logits_psum,
-    bias_bcast,
-    expert_index,
-    expert_affinities,
-    tok_off,
-    n_tok,
-    E,
-    top_k,
-    act_fn,
-    expert_ids,
-    inv_rms,
-    tile_idx,
-    out_packed=None,
-    affin_off=0,
-    row_region=0,
+    sbm: SbufManager,
+    logits_psum: nl.NkiTensor,
+    bias_bcast: nl.NkiTensor | None,
+    expert_index: nl.NkiTensor,
+    expert_affinities: nl.NkiTensor | None,
+    tok_off: int,
+    n_tok: int,
+    E: int,
+    top_k: int,
+    act_fn: RouterActFnType,
+    expert_ids: nl.NkiTensor,
+    inv_rms: nl.NkiTensor,
+    tile_idx: int,
+    out_packed: nl.NkiTensor | None = None,
+    affin_off: int = 0,
+    row_region: int = 0,
 ):
     """Top-K + activation + one-hot scatter from accumulated router logits; store this tile's rows.
 
@@ -878,24 +880,24 @@ def _router_topk_from_logits(
 
 
 def _router_noaux_tc_from_logits(
-    sbm,
-    logits_psum,
-    bias_bcast,
-    expert_affinities,
-    tok_off,
-    n_tok,
-    E,
-    top_k,
-    n_group,
-    topk_group,
-    experts_per_group,
-    routed_scaling_factor,
-    expert_ids,
-    inv_rms,
-    tile_idx,
-    out_packed=None,
-    affin_off=0,
-    row_region=0,
+    sbm: SbufManager,
+    logits_psum: nl.NkiTensor,
+    bias_bcast: nl.NkiTensor,
+    expert_affinities: nl.NkiTensor | None,
+    tok_off: int,
+    n_tok: int,
+    E: int,
+    top_k: int,
+    n_group: int,
+    topk_group: int,
+    experts_per_group: int,
+    routed_scaling_factor: float,
+    expert_ids: nl.NkiTensor,
+    inv_rms: nl.NkiTensor,
+    tile_idx: int,
+    out_packed: nl.NkiTensor | None = None,
+    affin_off: int = 0,
+    row_region: int = 0,
 ):
     """Group-limited noaux_tc router from accumulated logits; store this tile's affinities.
 
@@ -1177,7 +1179,16 @@ def _spill_packed(
     )
 
 
-def _apply_activation_single_tile(act_fn, dst_3d, src_3d, T, k, exp_v, exp_sum, negmax):
+def _apply_activation_single_tile(
+    act_fn: RouterActFnType,
+    dst_3d: nl.NkiTensor,
+    src_3d: nl.NkiTensor,
+    T: int,
+    k: int,
+    exp_v: nl.NkiTensor,
+    exp_sum: nl.NkiTensor,
+    negmax: nl.NkiTensor,
+):
     """Apply sigmoid/softmax to the [T, 1, k] top-K values.
 
     On Trn3 B0+ the SOFTMAX path uses nisa.exponential (Vector/DVE engine), which fuses
@@ -1219,7 +1230,17 @@ def _apply_activation_single_tile(act_fn, dst_3d, src_3d, T, k, exp_v, exp_sum, 
         nisa.tensor_scalar(dst=dst_3d[0:T, 0, 0:k], data=exp_v[0:T, :], op0=nl.multiply, operand0=exp_sum[0:T, :])
 
 
-def _scatter_one_hot(expert_affinities, affin_topk, idx_topk, T, E, k, idx_fp32, contrib_bufs, expert_ids):
+def _scatter_one_hot(
+    expert_affinities: nl.NkiTensor,
+    affin_topk: nl.NkiTensor,
+    idx_topk: nl.NkiTensor,
+    T: int,
+    E: int,
+    k: int,
+    idx_fp32: nl.NkiTensor,
+    contrib_bufs: list[nl.NkiTensor],
+    expert_ids: nl.NkiTensor,
+):
     """Scatter the compact top-K result into the dense [T, E] affinity table (zero elsewhere).
 
     Turns the per-token top-K (which expert + what score) into the dense output: each token's k
@@ -1270,7 +1291,14 @@ def _scatter_one_hot(expert_affinities, affin_topk, idx_topk, T, E, k, idx_fp32,
 
 
 def _tile_section_bytes(
-    H: int, num_H512: int, E: int, top_k: int, compute_dtype, qmx_output_dtype, in_dtype, emit_norm_bf16=False
+    H: int,
+    num_H512: int,
+    E: int,
+    top_k: int,
+    compute_dtype: nl.DType,
+    qmx_output_dtype: nl.DType,
+    in_dtype: nl.DType,
+    emit_norm_bf16: bool = False,
 ) -> int:
     """Per-partition SBUF bytes one per-tile section consumes (one buffer set the interleave rotates).
 

@@ -14,9 +14,6 @@
 
 """QKV TKG MXFP Projection Kernel for token generation with MX quantization."""
 
-import math
-from typing import Optional, Tuple
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -49,25 +46,25 @@ _MX_PACK_FACTOR = 4
 def _qkv_tkg_mx_impl(
     hidden: nl.NkiTensor,
     weights_qtz_hbm: nl.NkiTensor,
-    norm_w: Optional[nl.NkiTensor] = None,
+    norm_w: nl.NkiTensor | None = None,
     fused_add: bool = False,
-    mlp_prev: Optional[nl.NkiTensor] = None,
-    attn_prev: Optional[nl.NkiTensor] = None,
-    d_head: Optional[int] = None,
-    num_kv_heads: Optional[int] = None,
-    num_q_heads: Optional[int] = None,
+    mlp_prev: nl.NkiTensor | None = None,
+    attn_prev: nl.NkiTensor | None = None,
+    d_head: int | None = None,
+    num_kv_heads: int | None = None,
+    num_q_heads: int | None = None,
     output_layout: QKVOutputLayout = QKVOutputLayout.BSD,
     eps: float = 1e-6,
     norm_type: NormType = NormType.RMS_NORM,
     quantization_type: QuantizationType = QuantizationType.MX,
     is_h_dim_4h_transposed: bool = False,
-    weight_scales_hbm: Optional[nl.NkiTensor] = None,
-    input_scale_hbm: Optional[nl.NkiTensor] = None,
+    weight_scales_hbm: nl.NkiTensor | None = None,
+    input_scale_hbm: nl.NkiTensor | None = None,
     output_in_sbuf: bool = False,
-    qkv_bias: Optional[nl.NkiTensor] = None,
-    norm_bias: Optional[nl.NkiTensor] = None,
-    hidden_actual: Optional[int] = None,
-    sbm: Optional[SbufManager] = None,
+    qkv_bias: nl.NkiTensor | None = None,
+    norm_bias: nl.NkiTensor | None = None,
+    hidden_actual: int | None = None,
+    sbm: SbufManager | None = None,
 ) -> nl.NkiTensor:
     """
     QKV MXFP Projection Kernel for Token Generation
@@ -305,9 +302,9 @@ def _load_hidden_and_apply_rms_norm(
     hidden_hbm: nl.NkiTensor,
     output_sb: nl.NkiTensor,
     cfg: QKV_TKG_MXFP_Config,
-    gamma_hbm: Optional[nl.NkiTensor],
-    eps: Optional[float] = 1e-6,
-    hidden_actual: Optional[int] = None,
+    gamma_hbm: nl.NkiTensor | None,
+    eps: float | None = 1e-6,
+    hidden_actual: int | None = None,
 ):
     """
     Loads the input to hidden_sb and (optionally) applies RMSNorm.
@@ -362,7 +359,7 @@ def _load_hidden_and_apply_rms_norm(
 def _quantize_mx_input(
     hidden_sb: nl.NkiTensor,
     cfg: QKV_TKG_MXFP_Config,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Quantize hidden states for MXFP matmul.
 
@@ -419,7 +416,7 @@ def _quantize_static_mx_input(
     hidden_sb: nl.NkiTensor,
     input_scale_hbm: nl.NkiTensor,
     cfg: QKV_TKG_MXFP_Config,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]:
     """
     Software static quantization for STATIC_MX: static_quantization + dummy MX scales (127).
 
@@ -477,7 +474,7 @@ def _quantize_static_mx_input(
 def _quantize_row_mx_input(
     hidden_sb: nl.NkiTensor,
     cfg: QKV_TKG_MXFP_Config,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor]:
     """
     Per-token dynamic quantization for ROW_MX: row_quantization + dummy MX scales (127).
 
@@ -529,8 +526,8 @@ def _qkv_tkg_projection_mxfp(
     weights_qtz_hbm: nl.NkiTensor,
     weight_scales_hbm: nl.NkiTensor,
     cfg: QKV_TKG_MXFP_Config,
-    bias_hbm: Optional[nl.NkiTensor] = None,
-    input_scale: Optional[nl.NkiTensor] = None,
+    bias_hbm: nl.NkiTensor | None = None,
+    input_scale: nl.NkiTensor | None = None,
 ) -> nl.NkiTensor:
     """
     QKV MXFP Projection:
@@ -606,12 +603,12 @@ def _qkv_tkg_projection_mxfp(
     )
 
     # Calculate MXFP tiling constants
-    NUM_WEIGHT_LOAD_BLOCKS = math.ceil(H_packed_shard / WEIGHT_LOAD_BLOCK_SIZE)
+    NUM_WEIGHT_LOAD_BLOCKS = div_ceil(H_packed_shard, WEIGHT_LOAD_BLOCK_SIZE)
     # NUM_128_TILES_PER_WEIGHT_LOAD_BLOCK is the same constant as in non-MXFP kernel, however we are
     # processing 4x tiles per WEIGHT_LOAD_BLOCK. WEIGHT_LOAD_BLOCK is number of rows of H we
     # load/process at once, e.g., load only [2048, I] and do the compute.
-    NUM_128_TILES_PER_WEIGHT_LOAD_BLOCK = math.ceil(WEIGHT_LOAD_BLOCK_SIZE / P_MAX)
-    NUM_I_BLOCKS = math.ceil(I / I_BLOCK_SIZE)
+    NUM_128_TILES_PER_WEIGHT_LOAD_BLOCK = div_ceil(WEIGHT_LOAD_BLOCK_SIZE, P_MAX)
+    NUM_I_BLOCKS = div_ceil(I, I_BLOCK_SIZE)
 
     # Allocate output in HBM with physical (unpadded) BxS
     output_hbm = nl.ndarray((BxS, I), dtype=hidden_orig_dtype, buffer=nl.shared_hbm)
@@ -714,7 +711,7 @@ def _qkv_tkg_projection_mxfp(
         # Process WEIGHT_LOAD_BLOCK_SIZE at a time, e.g., load [WEIGHT_LOAD_BLOCK_SIZE, I] and do the compute.
         for h_weight_block in TiledRange(H_packed_shard, WEIGHT_LOAD_BLOCK_SIZE):
             # TODO: Remove this once below loops are changed to TiledRange.
-            num_128_tiles_in_current_weight_load_block = math.ceil(h_weight_block.size / P_MAX)
+            num_128_tiles_in_current_weight_load_block = div_ceil(h_weight_block.size, P_MAX)
 
             # Buffer index for double-buffering (cycles 0, 1, 0, 1, ...)
             weight_buffer_idx = h_weight_block.index % NUM_W_BUFFERS

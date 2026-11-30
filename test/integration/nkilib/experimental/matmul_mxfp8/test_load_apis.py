@@ -29,25 +29,25 @@ import nki.language as nl
 import numpy as np
 import pytest
 from nkilib_src.nkilib.experimental.moe.bwd.moe_bwd_parameters import SkipMode
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
-    P_MAX,
-    QuantScheme,
-    SwizzleMode,
-    TensorDescriptor,
-    TensorOrientation,
-    TileLocation,
-)
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_utils import (
+from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._common_utils import (
     create_and_set_active_sbm,
     get_active_sbm,
     with_active_sbm,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.load_apis import (
+from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._load_apis import (
+    P_MAX,
     load_tile_PE_Swizzle_1x32,
     load_tile_PE_swizzle_wrapX,
 )
-from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.quantize_mxfp8_utils import (
+from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils._quantize_mxfp8_utils import (
     INTERLEAVE_FACTOR,
+)
+from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
+    QuantScheme,
+    SwizzleMode,
+    TensorDescriptor,
+    TensorOrientation,
+    _TileLocation,
 )
 
 from test.integration.nkilib.experimental.matmul_mxfp8 import utils as matmul_utils
@@ -145,7 +145,7 @@ def pe_transpose_load_kernel(
         current_k_offset = k_offset + k_idx * tile_k
 
         if indices_sbuf is not None:
-            load_loc = TileLocation(
+            load_loc = _TileLocation(
                 tensor=td,
                 tile_k=tile_k,
                 tile_f=tile_f,
@@ -154,7 +154,7 @@ def pe_transpose_load_kernel(
                 vector_offset=indices_sbuf,
             )
         else:
-            load_loc = TileLocation(
+            load_loc = _TileLocation(
                 tensor=td,
                 tile_k=tile_k,
                 tile_f=tile_f,
@@ -162,7 +162,7 @@ def pe_transpose_load_kernel(
                 f_offset=f_offset,
             )
 
-        data_store_loc = TileLocation(
+        data_store_loc = _TileLocation(
             tensor=TensorDescriptor(data=data_sbuf, is_swizzled=True, orientation=TensorOrientation.K_BY_F),
             tile_k=physical_tile_k,
             tile_f=tile_f,
@@ -522,7 +522,7 @@ class TestBF16PETransposeIndirect:
 
         NUM_SUB_TILES = tile_f // P_MAX
         row_indices_flat = rng.choice(F, size=tile_f, replace=False).astype(np.int32)
-        row_indices = row_indices_flat.reshape(P_MAX, NUM_SUB_TILES, order='F')
+        row_indices = np.ascontiguousarray(row_indices_flat.reshape(P_MAX, NUM_SUB_TILES, order='F'))
 
         framework = UnitTestFramework(
             test_manager=test_manager,
@@ -586,7 +586,7 @@ class TestBF16PETransposeOOBSkip:
         row_indices_flat = np.concatenate([valid_indices, padding_indices])
 
         NUM_SUB_TILES = tile_f // P_MAX
-        row_indices = row_indices_flat.reshape(P_MAX, NUM_SUB_TILES, order='F')
+        row_indices = np.ascontiguousarray(row_indices_flat.reshape(P_MAX, NUM_SUB_TILES, order='F'))
 
         framework = UnitTestFramework(
             test_manager=test_manager,
@@ -635,7 +635,7 @@ class TestBF16PETransposeOOBSkip:
         row_indices_flat[valid_positions] = valid_indices
 
         NUM_SUB_TILES = tile_f // P_MAX
-        row_indices = row_indices_flat.reshape(P_MAX, NUM_SUB_TILES, order='F')
+        row_indices = np.ascontiguousarray(row_indices_flat.reshape(P_MAX, NUM_SUB_TILES, order='F'))
 
         framework = UnitTestFramework(
             test_manager=test_manager,
@@ -734,7 +734,7 @@ class TestBF16PETransposeMultiK:
 
         NUM_SUB_TILES = tile_f // P_MAX
         row_indices_flat = rng.choice(F, size=tile_f, replace=False).astype(np.int32)
-        row_indices = row_indices_flat.reshape(P_MAX, NUM_SUB_TILES, order='F')
+        row_indices = np.ascontiguousarray(row_indices_flat.reshape(P_MAX, NUM_SUB_TILES, order='F'))
 
         framework = UnitTestFramework(
             test_manager=test_manager,
@@ -850,7 +850,7 @@ def pe_transpose_load_kf_kernel(
         buffer=nl.sbuf,
     )
 
-    load_loc = TileLocation(
+    load_loc = _TileLocation(
         tensor=td,
         tile_k=tile_k,
         tile_f=tile_f,
@@ -858,7 +858,7 @@ def pe_transpose_load_kf_kernel(
         f_offset=f_offset,
     )
 
-    data_store_loc = TileLocation(
+    data_store_loc = _TileLocation(
         tensor=TensorDescriptor(data=data_sbuf, is_swizzled=True, orientation=TensorOrientation.K_BY_F),
         tile_k=physical_tile_k,
         tile_f=tile_f,
@@ -1070,7 +1070,7 @@ def pe_transpose_load_kf_indirect_kernel(
         buffer=nl.sbuf,
     )
 
-    load_loc = TileLocation(
+    load_loc = _TileLocation(
         tensor=td,
         tile_k=tile_k,
         tile_f=tile_f,
@@ -1079,7 +1079,7 @@ def pe_transpose_load_kf_indirect_kernel(
         vector_offset=indices_sbuf,
     )
 
-    data_store_loc = TileLocation(
+    data_store_loc = _TileLocation(
         tensor=TensorDescriptor(data=data_sbuf, is_swizzled=True, orientation=TensorOrientation.K_BY_F),
         tile_k=physical_tile_k,
         tile_f=tile_f,
@@ -1222,7 +1222,7 @@ class TestBF16PETransposeKbyFIndirect:
 
         NUM_SUB_TILES = tile_f // P_MAX
         row_indices_flat = rng.choice(K, size=tile_f, replace=False).astype(np.int32)
-        row_indices = row_indices_flat.reshape(P_MAX, NUM_SUB_TILES, order='F')
+        row_indices = np.ascontiguousarray(row_indices_flat.reshape(P_MAX, NUM_SUB_TILES, order='F'))
 
         framework = UnitTestFramework(
             test_manager=test_manager,
@@ -1270,7 +1270,7 @@ class TestBF16PETransposeKbyFIndirect:
         row_indices_flat = np.concatenate([valid_indices, padding_indices])
 
         NUM_SUB_TILES = tile_f // P_MAX
-        row_indices = row_indices_flat.reshape(P_MAX, NUM_SUB_TILES, order='F')
+        row_indices = np.ascontiguousarray(row_indices_flat.reshape(P_MAX, NUM_SUB_TILES, order='F'))
 
         framework = UnitTestFramework(
             test_manager=test_manager,
@@ -1333,14 +1333,14 @@ def pe_1x32_load_fk_kernel(
         buffer=nl.sbuf,
     )
 
-    load_loc = TileLocation(
+    load_loc = _TileLocation(
         tensor=td,
         tile_k=tile_k,
         tile_f=tile_f,
         k_offset=k_offset,
         f_offset=f_offset,
     )
-    data_store_loc = TileLocation(
+    data_store_loc = _TileLocation(
         tensor=TensorDescriptor(data=data_sbuf, is_swizzled=True, orientation=TensorOrientation.K_BY_F),
         tile_k=physical_tile_k,
         tile_f=tile_f,
@@ -1390,14 +1390,14 @@ def pe_1x32_load_kf_kernel(
         buffer=nl.sbuf,
     )
 
-    load_loc = TileLocation(
+    load_loc = _TileLocation(
         tensor=td,
         tile_k=tile_k,
         tile_f=tile_f,
         k_offset=k_offset,
         f_offset=f_offset,
     )
-    data_store_loc = TileLocation(
+    data_store_loc = _TileLocation(
         tensor=TensorDescriptor(data=data_sbuf, is_swizzled=True, orientation=TensorOrientation.K_BY_F),
         tile_k=physical_tile_k,
         tile_f=tile_f,

@@ -1,2 +1,2 @@
-__version__ = '0.0.0.0dev0+100a53e9'
-__buildtime__ = 'Sep 21 2026, 18:10:09 UTC'
+__version__ = '0.0.0.0a0+aca8145b'
+__buildtime__ = 'Oct 12 2026, 23:14:56 UTC'

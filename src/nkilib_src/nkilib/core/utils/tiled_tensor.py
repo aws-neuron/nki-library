@@ -20,8 +20,6 @@ element of the TiledTensor represents a tile in the base tensor. TiledTensor
 is fully interoperable with NkiTensor.
 """
 
-from typing import Tuple
-
 import nki.language as nl
 
 
@@ -62,22 +60,22 @@ class TiledTensor(nl.NKIObject):
     # The source tensor wrapped as a NkiTensor for uniform handling
     _source_view: nl.NkiTensor
     # The logical shape of the source tensor (used for tile boundary clipping)
-    _source_shape: Tuple[int, ...]
+    _source_shape: tuple[int, ...]
     # The tile size for each source dimension (one entry per source dim)
-    _tile_size: Tuple[int, ...]
+    _tile_size: tuple[int, ...]
     # The original grid shape at construction time (one entry per source dim),
     # used to unravel flat tile indices back to per-source-dim coordinates
-    _full_grid_shape: Tuple[int, ...]
+    _full_grid_shape: tuple[int, ...]
     # The current grid shape after select/slice/reshape_dim/etc. operations
-    _grid_shape: Tuple[int, ...]
+    _grid_shape: tuple[int, ...]
     # Strides in flat tile-index space, mirroring NkiTensor's stride model;
     # grid_strides[i] is the flat-index step when advancing one position in grid dim i
-    _grid_strides: Tuple[int, ...]
+    _grid_strides: tuple[int, ...]
     # Offset into the flat tile-index space (the flat index of the first selected tile)
     _grid_offset: int
     # Maps each current grid dimension to its originating source dimension index;
     # -1 indicates a virtual dim (from expand_dim) or mixed dim (from flatten across source dims)
-    _dim_map: Tuple[int, ...]
+    _dim_map: tuple[int, ...]
     # The dtype of the source tensor (may change via reinterpret_cast)
     _dtype: object
 
@@ -677,23 +675,24 @@ class TiledTensor(nl.NKIObject):
                     elem_step = tile_step * self._tile_size[d]
                     n_tiles = self._grid_shape[gd]
 
-                    if elem_step > self._tile_size[d]:
-                        # Take a range divisible by elem_step from start_elem
-                        n_full_blocks = self._source_shape[d] // elem_step
-                        range_end = n_full_blocks * elem_step
-                        view = view.slice(view_dim, start_elem, range_end)
-                        # Reshape into (n_full_blocks, elem_step)
-                        view = view.reshape_dim(view_dim, (n_full_blocks, elem_step))
-                        # Slice outer dim to select only the n_tiles blocks
-                        view = view.slice(view_dim, 0, n_tiles)
-                        # Slice inner dim to tile_size
-                        view = view.slice(view_dim + 1, 0, self._tile_size[d])
-                        # This source dim produced 2 view dims
-                        view_dim = view_dim + 2
-                    else:
-                        end_elem = min(start_elem + total_count * self._tile_size[d], self._source_shape[d])
-                        view = view.slice(view_dim, start_elem, end_elem)
-                        view_dim = view_dim + 1
+                    # A non-contiguous group has grid stride = (factor >= 2) * suffix_product,
+                    # so tile_step >= 2 and elem_step is always > tile_size[d] here.
+                    kernel_assert(
+                        elem_step > self._tile_size[d],
+                        "non-contiguous strided group must have elem_step > tile_size",
+                    )
+                    # Take a range divisible by elem_step from start_elem
+                    n_full_blocks = self._source_shape[d] // elem_step
+                    range_end = n_full_blocks * elem_step
+                    view = view.slice(view_dim, start_elem, range_end)
+                    # Reshape into (n_full_blocks, elem_step)
+                    view = view.reshape_dim(view_dim, (n_full_blocks, elem_step))
+                    # Slice outer dim to select only the n_tiles blocks
+                    view = view.slice(view_dim, 0, n_tiles)
+                    # Slice inner dim to tile_size
+                    view = view.slice(view_dim + 1, 0, self._tile_size[d])
+                    # This source dim produced 2 view dims
+                    view_dim = view_dim + 2
 
         return view
 

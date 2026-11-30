@@ -23,7 +23,7 @@ attribute 'alloc_stack'`` failure under simulation only.
 
 import threading
 
-from nkilib.experimental.mxfp_utils.mxfp8_utils import common_utils
+from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils import _common_utils
 
 
 def test_active_sbm_is_thread_local():
@@ -39,13 +39,13 @@ def test_active_sbm_is_thread_local():
     def worker(name: str) -> None:
         try:
             # A freshly spawned thread starts with no active manager.
-            assert common_utils.get_active_sbm() is None, "fresh thread should have no SBM"  # noqa: S101
-            common_utils.create_and_set_active_sbm()
+            assert _common_utils.get_active_sbm() is None, "fresh thread should have no SBM"  # noqa: S101
+            _common_utils.create_and_set_active_sbm()
             both_set.wait()  # both threads now hold their own manager at the same time
-            seen[name] = common_utils.get_active_sbm()
-            common_utils.clear_active_sbm()
+            seen[name] = _common_utils.get_active_sbm()
+            _common_utils.clear_active_sbm()
             # Clearing this thread's manager must not be observable as anything but None here.
-            assert common_utils.get_active_sbm() is None, "clear should reset this thread's SBM"  # noqa: S101
+            assert _common_utils.get_active_sbm() is None, "clear should reset this thread's SBM"  # noqa: S101
         except BaseException as exc:  # noqa: BLE001 - surface worker failure in the main thread
             errors[name] = exc
 

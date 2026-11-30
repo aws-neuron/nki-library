@@ -14,8 +14,8 @@
 """All-to-all-v training kernels for MoE.
 
 Public kernels:
-    permute_a2av            - capacity-bounded gather + all-to-all-v
-    unpermute_a2av          - capacity-bounded all-to-all-v + scatter
+    permute_a2av            - capacity-bounded expert-major gather + all-to-all-v
+    unpermute_a2av          - capacity-bounded all-to-all-v + scatter-add
 
 Internal helpers (module-private, not part of the public API; see
 ``a2av_train_utils``):

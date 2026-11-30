@@ -153,7 +153,16 @@ COMPARISON_CASES = (
     _case("util62_bimodal_b16_c128k_s4", (16, 16, 16, 16, 4, 4, 4, 4), 4, "bimodal"),
     _case("util75_bimodal_b16_c128k_s4", (16, 16, 16, 16, 8, 8, 8, 8), 4, "bimodal"),
     _case("util87_bimodal_b16_c128k_s4", (16, 16, 16, 16, 12, 12, 12, 12), 4, "bimodal"),
+    _case("util90_bimodal_b16_c128k_s4", (16, 16, 16, 16, 13, 13, 13, 13), 4, "bimodal"),
     _case("util100_uniform_b16_c128k_s4", (16,) * 8, 4, "uniform"),
+    # Slot width at the acceptance utilization. All three of s2/s4/s8 do the SAME 232
+    # slot-tiles here, so they isolate the merge workspace (staged_records grows as
+    # num_groups x num_sources) from tile elimination.
+    _case("util90_bimodal_b16_c128k_s2", (16, 16, 16, 16, 13, 13, 13, 13), 2, "bimodal", "util90_bimodal_b16_c128k_s4"),
+    _case("util90_bimodal_b16_c128k_s8", (16, 16, 16, 16, 13, 13, 13, 13), 8, "bimodal", "util90_bimodal_b16_c128k_s4"),
+    _case(
+        "util90_bimodal_b16_c128k_s16", (16, 16, 16, 16, 13, 13, 13, 13), 16, "bimodal", "util90_bimodal_b16_c128k_s4"
+    ),
     # Slot width: two and eight slots over the 32K length vectors above, so
     # each shares that vector's unpacked baseline.
     _case("util62_bimodal_b16_c32k_s2", (4, 4, 4, 4, 1, 1, 1, 1), 2, "bimodal", "util62_bimodal_b16_c32k_s4"),
@@ -211,7 +220,13 @@ EXISTING_UNPACKED_CASES = {
     "util100_uniform_b16_c16k_s4": "test_attn_tkg_unpacked_uniform16k_lnc2_d64_baseline",
 }
 
+# Packed kernels require num_slots <= batch / lnc, so these widths are legal only when one NC
+# owns the whole batch. They stay in the spec pools for the LNC1 ladders and leave every
+# mirrored LNC2 sweep; _assert_lnc2_cases_route below rejects a wide case missing from here.
+LNC1_ONLY_CASE_IDS = frozenset({"util90_bimodal_b16_c128k_s16"})
+
 PACKED_SWEEP_CASES = tuple(case for case in COMPARISON_CASES if case["id"] not in EXISTING_PACKED_CASES)
+assert LNC1_ONLY_CASE_IDS <= {case["id"] for case in PACKED_SWEEP_CASES}, "stale id in LNC1_ONLY_CASE_IDS"
 
 
 def _build_unpacked_cases(comparisons, excluded_baseline_ids=()):
@@ -253,6 +268,9 @@ _FP8_PACKED_AUTO_ALLOC_SLOT_VARIANTS = {
     "util75_bimodal_b16_c16k_s8",
     "util75_bimodal_b16_c32k_s8",
     "util87_bimodal_b16_c128k_s8",
+    "util90_bimodal_b16_c128k_s8",
+    "util90_bimodal_b16_c128k_s2",
+    "util90_bimodal_b16_c128k_s16",
     "util62_bimodal_b32_c32k_s8",
     "util87_bimodal_b32_c32k_s8",
     "util100_uniform_b32_c32k_s8",
@@ -269,11 +287,11 @@ FP8_PACKED_AUTO_ALLOC_SWEEP_SPECS = tuple(
     if (case["slots"] == 4 and case["id"] not in EXISTING_PACKED_CASES)
     or case["id"] in _FP8_PACKED_AUTO_ALLOC_SLOT_VARIANTS
 )
-assert len(FP8_PACKED_AUTO_ALLOC_SWEEP_SPECS) == 44
-assert sum(case["slots"] == 4 for case in FP8_PACKED_AUTO_ALLOC_SWEEP_SPECS) == 28
-assert sum(case["slots"] == 2 for case in FP8_PACKED_AUTO_ALLOC_SWEEP_SPECS) == 2
-assert sum(case["slots"] == 8 for case in FP8_PACKED_AUTO_ALLOC_SWEEP_SPECS) == 13
-assert sum(case["slots"] == 16 for case in FP8_PACKED_AUTO_ALLOC_SWEEP_SPECS) == 1
+assert len(FP8_PACKED_AUTO_ALLOC_SWEEP_SPECS) == 48
+assert sum(case["slots"] == 4 for case in FP8_PACKED_AUTO_ALLOC_SWEEP_SPECS) == 29
+assert sum(case["slots"] == 2 for case in FP8_PACKED_AUTO_ALLOC_SWEEP_SPECS) == 3
+assert sum(case["slots"] == 8 for case in FP8_PACKED_AUTO_ALLOC_SWEEP_SPECS) == 14
+assert sum(case["slots"] == 16 for case in FP8_PACKED_AUTO_ALLOC_SWEEP_SPECS) == 2
 
 
 # A slot-width variant reuses its length vector's unpacked baseline. The two
@@ -288,7 +306,7 @@ FP8_PACKED_AUTO_ALLOC_UNPACKED_CASES = _build_unpacked_cases(FP8_PACKED_AUTO_ALL
     }
     for spec in GPT_OSS_BATCH8_128K_FOCUS_SPECS
 )
-assert len(FP8_PACKED_AUTO_ALLOC_UNPACKED_CASES) == 30
+assert len(FP8_PACKED_AUTO_ALLOC_UNPACKED_CASES) == 31
 
 
 def _fp8_sampler(value_range=None):
@@ -1419,19 +1437,55 @@ def _build_packed_sweep_case(spec):
     }
 
 
-GENERATED_PACKED_SWEEP_CASES = tuple(_build_packed_sweep_case(spec) for spec in PACKED_SWEEP_CASES)
+def _assert_lnc2_cases_route(cases):
+    """Fail collection on an LNC2 case that the packed route builder rejects.
+
+    The kernel and the builder reject such a case only at run time, and builds run only fast
+    tests, so it would otherwise first fail in the pipeline.
+    """
+    for case in cases:
+        # The block-level sweep runs these at LNC2 whatever the case records.
+        assert case["lnc"] == 2, f"{case['name']} has lnc={case['lnc']}; these lists run at LNC2"
+        try:
+            _build_packed_accumulator_ti_tables(
+                case["schedule"],
+                case["d_head"],
+                case["q_head"] * case["s_active"],
+                rows_per_nc=len(case["schedule"]) // 2,
+                bs_per_nc=len(case["lengths"]) // 2,
+            )
+        except ValueError as error:
+            raise AssertionError(
+                f"{case['name']}: {error} (a width legal only at LNC1 belongs in LNC1_ONLY_CASE_IDS)"
+            ) from error
+
+
+# The LNC1-only cases are built in the same mirrored layout; the LNC1 ladders read only
+# their lengths and width and repack them onto one NC.
+_ALL_GENERATED_PACKED_SWEEP_CASES = tuple(_build_packed_sweep_case(spec) for spec in PACKED_SWEEP_CASES)
+GENERATED_PACKED_SWEEP_CASES = tuple(
+    case for case in _ALL_GENERATED_PACKED_SWEEP_CASES if case["name"] not in LNC1_ONLY_CASE_IDS
+)
 # Reuse the generic schedules selected above, then append the asymmetric
 # fixed-row regression cases built from their dedicated specifications.
-_GENERATED_PACKED_SWEEP_CASES_BY_NAME = {case["name"]: case for case in GENERATED_PACKED_SWEEP_CASES}
-GENERATED_FP8_PACKED_AUTO_ALLOC_SEQ_PACKED_CASES = tuple(
+_GENERATED_PACKED_SWEEP_CASES_BY_NAME = {case["name"]: case for case in _ALL_GENERATED_PACKED_SWEEP_CASES}
+_ALL_GENERATED_FP8_PACKED_AUTO_ALLOC_SEQ_PACKED_CASES = tuple(
     dict(_GENERATED_PACKED_SWEEP_CASES_BY_NAME[spec["id"]], fp8_kv=True, fp8_packed=True)
     for spec in FP8_PACKED_AUTO_ALLOC_SWEEP_SPECS
 ) + tuple(
     dict(_build_batch8_128k_focus_case(spec), fp8_kv=True, fp8_packed=True) for spec in GPT_OSS_BATCH8_128K_FOCUS_SPECS
 )
-assert len(GENERATED_FP8_PACKED_AUTO_ALLOC_SEQ_PACKED_CASES) == (
+assert len(_ALL_GENERATED_FP8_PACKED_AUTO_ALLOC_SEQ_PACKED_CASES) == (
     len(FP8_PACKED_AUTO_ALLOC_SWEEP_SPECS) + len(GPT_OSS_BATCH8_128K_FOCUS_SPECS)
 )
+GENERATED_FP8_PACKED_AUTO_ALLOC_SEQ_PACKED_CASES = tuple(
+    case for case in _ALL_GENERATED_FP8_PACKED_AUTO_ALLOC_SEQ_PACKED_CASES if case["name"] not in LNC1_ONLY_CASE_IDS
+)
+GENERATED_FP8_PACKED_AUTO_ALLOC_LNC1_ONLY_CASES = tuple(
+    case for case in _ALL_GENERATED_FP8_PACKED_AUTO_ALLOC_SEQ_PACKED_CASES if case["name"] in LNC1_ONLY_CASE_IDS
+)
+_assert_lnc2_cases_route(GENERATED_PACKED_SWEEP_CASES)
+_assert_lnc2_cases_route(GENERATED_FP8_PACKED_AUTO_ALLOC_SEQ_PACKED_CASES)
 
 
 @pytest_marks(["attention", "tkg"])

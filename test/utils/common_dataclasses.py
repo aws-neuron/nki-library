@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import ipaddress
+import json
 import logging
 import os
 import sys
@@ -47,6 +49,11 @@ else:
 import numpy.typing as npt
 
 from .metrics_collector import IMetricsCollector
+
+# Linux NAME_MAX: the longest a single path component (a file or directory name) may
+# be, in bytes. Test node IDs become output directory names, both locally and on the
+# fleet hosts, so every producer of such a name checks against this.
+MAX_PATH_COMPONENT_LENGTH = 255
 
 # Directory name for inference artifacts
 INF_ARTIFACT_DIR_NAME = "infer_result"
@@ -226,7 +233,6 @@ class TraceMode(Enum):
     Simulator = "simulation"
     Debugger = "debugger"
     NkiStandaloneTracer = "nki_standalone_tracer"
-    NkiStandaloneParser = "nki_standalone_parser"
 
     @staticmethod
     def create(mode: str):
@@ -261,16 +267,22 @@ class HostProvisioningResult:
     failed claim should wait for a host rather than fail immediately."""
 
 
+@dataclass(frozen=True)
+class JunitProperty:
+    """A ``<property>`` a test reports in its junit testcase."""
+
+    name: str
+    value: str
+
+
 class NKICompilationMode(Enum):
-    parser = "parser"
     tracer = "tracer"
 
 
 class SeparationPassMode(Enum):
     NONE = "none"
-    DIRECT = "direct"
-    INDIRECT = "indirect"
-    INDIRECT_SERIALIZE = "indirect-serialize"  # Indirect separation with ordered edges between all moved loads
+    DEFAULT = "default"
+    SERIALIZE_LOADS = "serialize-loads"  # Separation with ordered edges between all moved loads
 
 
 class UploadProfileMode(Enum):
@@ -519,24 +531,6 @@ class Platforms(StrEnum):
         else:
             return self.value
 
-    def get_nc_gen(self) -> str:
-        # Imported lazily: nki is not installed in every environment that imports this module.
-        try:
-            import nki.isa as nisa
-        except ModuleNotFoundError as exc:
-            raise ImportError("nki.isa is required for get_nc_gen() but is not installed") from exc
-
-        gen_map = {
-            Platforms.TRN1: nisa.nc_version.gen2,
-            Platforms.TRN2: nisa.nc_version.gen3,
-            Platforms.TRN3: nisa.nc_version.gen4,
-            Platforms.TRN3_A0: nisa.nc_version.gen4,
-            Platforms.TRN3_PDS: nisa.nc_version.gen4,
-            Platforms.TRN3_PDS_A0: nisa.nc_version.gen4,
-        }
-
-        return gen_map[self].name
-
 
 @runtime_checkable
 class PlatformAware(Protocol):
@@ -571,11 +565,37 @@ class ResolvedHost:
     source when it resolves the host (0 if unknown / not probed); it drives capacity-based
     routing in the host-state store — a host with fewer cores than a request needs is
     ineligible for it.
+
+    ``logical_host_id``/``logical_host_rank``/``logical_host_size`` identify the multi-node
+    deployment the host belongs to (hosts sharing an id form one deployment), the host's index
+    within it, and the deployment's host count. All are ``None`` for a single-node host or when
+    the host's tooling does not report them.
+
+    ``collective_address`` is the address peers use for collective traffic with this host, as its
+    source reports it. It can differ from ``ssh_host``, which may be a public or proxied
+    destination peers cannot use. It is a candidate rather than proof of reachability, and
+    ``None`` when no address is known.
     """
 
     ssh_host: str
     host_type: Platforms
     num_physical_cores: int = 0
+    logical_host_id: str | None = None
+    logical_host_rank: int | None = None
+    logical_host_size: int | None = None
+    collective_address: str | None = None
+
+
+def default_collective_address(ssh_host: str) -> str | None:
+    """The collective address of a host reached directly at ``ssh_host`` when nothing better is
+    known: ``ssh_host`` itself if it is an IP address literal, else ``None``. A name is never used,
+    since it may be an SSH-config alias that only this controller resolves, or one that routes
+    through a proxy."""
+    try:
+        ipaddress.ip_address(ssh_host)
+    except ValueError:
+        return None
+    return ssh_host
 
 
 class InstanceSize(StrEnum):
@@ -624,9 +644,8 @@ class CompilerArgs:
     dump_after_lowering: bool
     separation_pass_mode: SeparationPassMode
     enable_device_dump: bool  # Inserts a device_print after each ISA instruction to dump intermediate tensors. WARNING: Local debug only. High disk/perf impact.
-    # Per-test NKI compiler frontend override. None => use the session/CLI default
-    # (--nki-compilation-mode, default parser). Set to NKICompilationMode.tracer to
-    # pin the tracer frontend for a test regardless of how the suite is invoked.
+    # Per-test NKI compilation mode. None uses the session/CLI setting
+    # (--nki-compilation-mode). The only supported frontend is tracer.
     nki_compilation_mode: "NKICompilationMode | None"
     # Per-test allocator/scheduler flow override, one of
     # nki.compiler.ncc_driver.COMPILE_MODES. None => use the session/CLI default
@@ -658,9 +677,9 @@ class CompilerArgs:
         if os.environ.get("NKILIB_ENABLE_SEPARATION_ANALYSIS"):
             sep_mode = os.environ.get("NKILIB_ENABLE_SEPARATION_ANALYSIS")
             if sep_mode == "serialize":
-                self.separation_pass_mode = SeparationPassMode.INDIRECT_SERIALIZE
+                self.separation_pass_mode = SeparationPassMode.SERIALIZE_LOADS
             else:
-                self.separation_pass_mode = SeparationPassMode.INDIRECT
+                self.separation_pass_mode = SeparationPassMode.DEFAULT
         if logical_nc_config is None:
             self.logical_nc_config = self.__get_logical_nc_config_for_platform__()
         else:
@@ -691,6 +710,14 @@ class InferenceArgs:
         1  # Number of collective ranks (each rank is a logical NeuronCore). Default 1 = no collectives
     )
     env_vars: Optional[dict[str, str]] = None
+    # Total committed hardware-hold window in seconds: launch, execution, kill grace, and
+    # cleanup all fit inside it. None holds the cores for the default 60 s; a test whose capture
+    # needs another window declares it here, shorter or longer, up to
+    # hold_budget.MAX_HOLD_BUDGET_SECONDS. Resolved by hold_budget.resolve_hold_budget, which
+    # rejects rather than clamps a budget the request cannot use.
+    hold_budget_seconds: Optional[int] = None
+    # Files copied next to the NEFF before execution, so env_vars can name them by a ./ path.
+    extra_artifact_files: Optional[list[str]] = None
 
     def __post_init__(self):
         """Set default num_runs based on enable_determinism_check"""
@@ -789,3 +816,140 @@ class NeuronDeviceInfo:
         if max_id - min_id + 1 == len(self.neuroncore_ids):
             return f"{min_id}-{max_id}"
         return ",".join(str(id) for id in self.neuroncore_ids)
+
+
+# neuron-ls JSON flags, newest first. ``--output-format json`` adds instance-level info (incl.
+# multi-node topology); older neuron-ls only supports ``--json-output``, which emits the bare
+# device list.
+NEURON_LS_JSON_ARGS: tuple[tuple[str, ...], ...] = (("--output-format", "json"), ("--json-output",))
+
+# A newer neuron-ls can print warning lines (with CRLF ends) ahead of its JSON on stdout. Only lines
+# opening with this prefix, and only before the JSON, are skipped. It is spliced into an awk ERE as is.
+NEURON_LS_WARNING_PREFIX = "WARNING:"
+
+
+@dataclass(frozen=True)
+class StrippedNeuronLsOutput:
+    """neuron-ls stdout past its leading warning lines, and the lines skipped."""
+
+    text: str
+    skipped: tuple[str, ...]
+
+
+def strip_neuron_ls_warnings(stdout: str) -> StrippedNeuronLsOutput:
+    """``stdout`` with CRLF line ends made LF and its leading ``WARNING:`` lines removed.
+
+    Only lines that open with ``WARNING:`` (after leading whitespace) are removed, and only before
+    the JSON: any other text before it stays, so it still fails to parse.
+    """
+    text = stdout.replace("\r\n", "\n")
+    skipped: list[str] = []
+    while True:
+        body = text.lstrip()
+        if not body.startswith(NEURON_LS_WARNING_PREFIX):
+            return StrippedNeuronLsOutput(text, tuple(skipped))
+        line, _, text = body.partition("\n")
+        skipped.append(line)
+
+
+def looks_like_json(stdout: str) -> bool:
+    """Whether stdout, past any leading ``WARNING:`` lines, opens a JSON object or array.
+
+    An old neuron-ls rejects an unknown flag by printing ``unknown flag `output-format'`` to
+    STDOUT, not stderr, so neither the stream nor the exit code alone distinguishes a rejected
+    attempt from a good one. The shape of the payload, on a zero exit, decides.
+    """
+    return strip_neuron_ls_warnings(stdout).text.lstrip()[:1] in ("{", "[")
+
+
+def neuron_ls_json_command(neuron_ls_bin: str) -> str:
+    """Shell command running neuron-ls with JSON output, falling back to the legacy flag when
+    the installed neuron-ls predates ``--output-format``. LNC is forced so physical-core counting
+    matches what the worker will see. Parse the output with :meth:`NeuronLsReport.from_stdout`.
+
+    The first attempt's stdout is captured instead of streamed: an old neuron-ls writes its
+    ``unknown flag`` complaint there, and streaming it would prepend garbage to the fallback's
+    JSON. The first attempt's output is taken only when it exited 0 and, past any leading
+    ``WARNING:`` lines, opens JSON (as :func:`looks_like_json` reads it), as the provisioning
+    readiness gate's ``neuron_ls_json`` does; otherwise the fallback runs. The warning lines go
+    through to the parser, which skips and logs them. Both attempts keep stderr out of stdout, so
+    nothing neuron-ls writes there can reach the parser, even where the remote exec merges the two
+    streams; a failed fallback replays its stderr and keeps its exit status, so the caller can
+    report why. A host without awk, or whose awk cannot read the output, falls back to the legacy
+    flag.
+    """
+    env = f"NEURON_LOGICAL_NC_CONFIG={NeuronDeviceInfo.logical_neuroncore_config}"
+    new_args, legacy_args = (" ".join(args) for args in NEURON_LS_JSON_ARGS)
+    # Prints the first character of the first line that is neither blank nor a warning line.
+    first_payload_char = (
+        "LC_ALL=C awk '!found && !/^[[:space:]]*("
+        + NEURON_LS_WARNING_PREFIX
+        + '.*)?$/ { sub(/^[[:space:]]+/, ""); print substr($0, 1, 1); found = 1 }\' 2>/dev/null'
+    )
+    # The fallback's stdout streams through fd 3; its stderr is captured, then replayed on failure only.
+    fallback = (
+        f"{{ err=$({env} {neuron_ls_bin} {legacy_args} 2>&1 >&3 3>&-); rc=$?; }} 3>&1; "
+        "[ \"$rc\" -eq 0 ] || { printf '%s\\n' \"$err\" >&2; (exit \"$rc\"); }"
+    )
+    return (
+        f"out=$({env} {neuron_ls_bin} {new_args} 2>/dev/null); rc=$?; "
+        f"case \"$rc:$(printf '%s\\n' \"$out\" | {first_payload_char})\" in "
+        "0:[\\[{]) printf '%s\\n' \"$out\" ;; "
+        f"*) {fallback} ;; esac"
+    )
+
+
+@dataclass
+class NeuronLsReport:
+    """Parsed neuron-ls JSON output in either format.
+
+    ``--output-format json`` emits ``{"instance_info": {...}, "devices": [...]}``; the multi-node
+    deployment is taken from ``instance_info.ultraserver_info`` (its id alone decides membership).
+    That format omits the per-device ``instance_type`` (it lives once under ``instance_info``), so it
+    is copied onto every device that lacks one, giving callers the same device shape in both formats.
+    Legacy ``--json-output`` emits only the device list, so the ``logical_host_*`` fields stay
+    ``None``, as they do for a single-node host.
+    """
+
+    devices: list[NeuronDeviceInfo]
+    logical_host_id: str | None = None
+    logical_host_rank: int | None = None
+    logical_host_size: int | None = None
+
+    @classmethod
+    def from_stdout(cls, stdout: str) -> "NeuronLsReport":
+        """Parse neuron-ls stdout. Leading ``WARNING:`` lines are skipped and logged (see
+        :func:`strip_neuron_ls_warnings`). Raises ``json.JSONDecodeError``/``ValueError``/``KeyError`` on
+        malformed output; empty JSON (``[]``, ``{}``, ``null``) yields no devices."""
+        stripped = strip_neuron_ls_warnings(stdout)
+        for line in stripped.skipped:
+            logging.getLogger(__name__).warning("Skipped a neuron-ls warning line before its JSON: %r", line[:300])
+        data = json.loads(stripped.text)
+        if not data:
+            return cls(devices=[])
+        if isinstance(data, list):
+            return cls(devices=[NeuronDeviceInfo.from_dict(device) for device in data])
+        if not isinstance(data, dict):
+            raise ValueError(f"unexpected neuron-ls JSON type: {type(data).__name__}")
+
+        instance_info = data.get("instance_info") or {}
+        instance_type = instance_info.get("instance_type") or ""
+        devices = [
+            NeuronDeviceInfo.from_dict({**device, "instance_type": device.get("instance_type") or instance_type})
+            for device in data.get("devices") or []
+        ]
+        ultraserver_info = instance_info.get("ultraserver_info") or {}
+        raw_id = ultraserver_info.get("ultraserver_id")
+        if raw_id is None or str(raw_id) == "":
+            return cls(devices=devices)
+        return cls(
+            devices=devices,
+            logical_host_id=str(raw_id),
+            logical_host_rank=ultraserver_info.get("ultraserver_instance_index"),
+            logical_host_size=ultraserver_info.get("ultraserver_size"),
+        )
+
+    @property
+    def total_physical_cores(self) -> int:
+        """Physical cores across all devices, as ``Host.get_total_physical_cores`` computes them."""
+        return sum(len(d.neuroncore_ids) * d.logical_neuroncore_config for d in self.devices)

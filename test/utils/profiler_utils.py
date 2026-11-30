@@ -15,8 +15,11 @@
 Utility functions for neuron-explorer command generation.
 """
 
+import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Optional
 
 from .core_lock_client import DEFAULT_LOCK_TIMEOUT_SECONDS
@@ -26,6 +29,208 @@ NEURON_RT_UCODE_LIB_PATH: str = "NEURON_RT_UCODE_LIB_PATH"
 NEURON_RT_DBG_SEQ_IRAM_BLOCK_SIZES_KB: str = "NEURON_RT_DBG_SEQ_IRAM_BLOCK_SIZES_KB"
 NEURON_RT_INSTR_FETCH_ON_H2D: str = "NEURON_RT_INSTR_FETCH_ON_H2D"
 NEURON_RT_ULTRASERVER_MODE: str = "NEURON_RT_ULTRASERVER_MODE"
+
+# Seconds `timeout` waits after sending TERM before it sends KILL to a capture that is still running.
+KILL_GRACE_SECONDS = 3
+# Seconds of the hold budget that neither the capture nor its kill grace may use, left for launching
+# the capture and tearing it down inside the lease.
+CLEANUP_MARGIN_SECONDS = 2
+# Seconds the controller keeps waiting past the remote cutoff for the capture's result to arrive. A capture's output is
+# written to its log while it runs, and the log is printed only once the capture has ended (see the orchestrator's
+# logged capture), so the result arrives after the cutoff by the time that replay takes, which grows with the log. 15 s
+# leaves room to replay a large log, as one with debug logging across many ranks is; a wait sized for the exit status
+# alone could expire during the replay and take a capture its remote deadline stopped for one whose result was lost.
+RESPONSE_DELIVERY_ALLOWANCE_SECONDS = 15
+# Shortest capture duration worth launching.
+MIN_CAPTURE_SECONDS = 5
+# Exit status of a capture command that refused to start because less than `MIN_CAPTURE_SECONDS` was left before its
+# core lock expires. Distinct from timeout's 124 (TERM) and 137 (KILL) and from the shell's 126/127.
+CAPTURE_START_REFUSED_EXIT_CODE = 97
+# Exit statuses of the explorer that the capture command reports as others, so that each status the command's wrapping
+# gives a meaning to can only come from that wrapping: the explorer's own `CAPTURE_START_REFUSED_EXIT_CODE` would read
+# as a refused start, and its own 255 as a lost connection to a host reached over native ssh, which reports such a loss
+# as 255. timeout's 124 and 137 pass through unchanged, as does every other status.
+CAPTURE_EXIT_CODE_REMAP: Mapping[int, int] = MappingProxyType({CAPTURE_START_REFUSED_EXIT_CODE: 96, 255: 254})
+# Shell variable holding the duration a capture fixes on its execution host as it starts.
+_CAPTURE_SECONDS_VARIABLE = "__D"
+# Shell variable holding the execution host's clock, in epoch seconds, as the capture starts.
+_HOST_CLOCK_VARIABLE = "__now"
+# Shell variable holding the exit status the capture command reports.
+_CAPTURE_STATUS_VARIABLE = "__rc"
+# Shell variable holding the pid of the capture's `timeout`, which is also the id of the process group `timeout` runs
+# the capture in.
+_CAPTURE_GROUP_VARIABLE = "__pg"
+# Statement with which the capture command's subshell ignores an interrupt or hang-up of the session that started it,
+# so that it is still there to kill the capture's process group once `timeout` returns (see `_run_then_kill_group`).
+# Neither reaches the capture itself: a terminal signals its foreground process group, and `timeout` runs the capture
+# in a group of its own.
+_IGNORE_SESSION_SIGNALS = "trap '' INT HUP;"
+
+
+class InsufficientCaptureBudgetError(ValueError):
+    """The hold budget cannot fit the minimum capture plus its kill grace and cleanup margin."""
+
+
+def _run_then_kill_group(timed_capture: str) -> str:
+    """Brace group that runs `timed_capture`, a `timeout` invocation, keeps its exit status in
+    `_CAPTURE_STATUS_VARIABLE`, then sends KILL to the process group `timeout` ran the capture in.
+
+    `timeout` makes itself and the capture a process group of their own, whose id is its pid, and signals that group
+    only at its deadline or when it is signalled itself. It returns as soon as the capture process ends, on TERM, on its
+    own or killed from outside, so a process the capture started that is still running then would run on, on cores the
+    reported status releases. Killing the group once `timeout` has returned, as `timeout` itself does when its kill
+    grace lapses, ends such a process before the status is reported; KILL cannot be caught, though a killed process may
+    still be finishing its exit, and holding its device, when the status is reported. The kill is sent by the subshell
+    that waits for `timeout`, so it holds only while that subshell lives: a kill of the subshell itself, as a SIGKILL of
+    the whole process tree, leaves only `timeout`'s own bound on the capture, and the shells around it report the
+    subshell's death as an ordinary status. A process that moved to another group is not reached. The id of a group
+    that still has a member is not reused, and killing a group that has none fails quietly. `timeout` runs in the
+    background, inside the braces `time` measures, so that `$!` is its own pid; a shell without job control gives a
+    command it runs in the background /dev/null as its standard input.
+    """
+    group, status = _CAPTURE_GROUP_VARIABLE, _CAPTURE_STATUS_VARIABLE
+    return f'{{ {timed_capture} & {group}=$!; wait "${group}"; {status}=$?; kill -KILL -- "-${group}" 2>/dev/null; }}'
+
+
+def _exit_with_remapped_status() -> str:
+    """Shell statements that exit with the status `_run_then_kill_group` kept, remapped by `CAPTURE_EXIT_CODE_REMAP`."""
+    status = _CAPTURE_STATUS_VARIABLE
+    arms = " ".join(f"{code}) {status}={reported} ;;" for code, reported in CAPTURE_EXIT_CODE_REMAP.items())
+    return f'case "${status}" in {arms} esac; exit "${status}"'
+
+
+@dataclass(frozen=True)
+class CaptureTimeout:
+    """Deadline for one capture: TERM after `duration_seconds`, then KILL `kill_after_seconds` later.
+
+    `timeout` enforces the deadline on the execution host, so it still holds if the controller or its connection goes
+    away. It sends KILL only while the capture process itself is still running; whatever the capture leaves in its
+    process group once `timeout` returns, at the deadline or before, the capture command kills (see
+    `ProfilerCommands.capture_command_for`), as long as the command's subshell that waits for `timeout` lives: a kill of
+    that subshell itself, as a SIGKILL of the whole process tree, leaves the capture only `timeout`'s own bound. A
+    killed process may still be finishing its exit when the command reports its status.
+
+    `remote_expiry_epoch` is the epoch second, on the execution host's clock, at which the capture's core lock expires.
+    With it, the capture fixes its duration on that host as it starts: the time left until the expiry less the kill
+    grace and the cleanup margin, and at most `duration_seconds`, so a start delayed after planning still ends inside
+    the lock. A start that leaves less than `MIN_CAPTURE_SECONDS`, or that reads no time from the host's clock, exits
+    with `CAPTURE_START_REFUSED_EXIT_CODE` without launching the capture. `None` runs every capture for
+    `duration_seconds`.
+    """
+
+    duration_seconds: int
+    kill_after_seconds: int
+    remote_expiry_epoch: int | None = None
+
+    def __post_init__(self) -> None:
+        # `timeout` reads a zero duration as "no limit" and a zero kill-after as "never send KILL",
+        # so either would silently drop the deadline.
+        for name, value in (
+            ("duration_seconds", self.duration_seconds),
+            ("kill_after_seconds", self.kill_after_seconds),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer number of seconds, got {value!r}")
+        # The duration is computed by integer arithmetic in the shell, which fails on any other value.
+        epoch = self.remote_expiry_epoch
+        if epoch is not None and (isinstance(epoch, bool) or not isinstance(epoch, int)):
+            raise ValueError(f"remote_expiry_epoch must be an integer epoch second, got {epoch!r}")
+
+    @classmethod
+    def within(cls, hold_budget_seconds: float, *, remote_expiry_epoch: int | None = None) -> "CaptureTimeout":
+        """Longest capture whose duration, kill grace and cleanup margin fit in `hold_budget_seconds`.
+
+        A fractional budget is floored, so the capture never outlasts it.
+
+        Raises:
+            InsufficientCaptureBudgetError: Less than `MIN_CAPTURE_SECONDS` would remain for the capture.
+        """
+        duration = math.floor(hold_budget_seconds) - KILL_GRACE_SECONDS - CLEANUP_MARGIN_SECONDS
+        if duration < MIN_CAPTURE_SECONDS:
+            raise InsufficientCaptureBudgetError(
+                f"hold budget {hold_budget_seconds:g}s leaves {duration}s for capture after the "
+                f"{KILL_GRACE_SECONDS}s kill grace and {CLEANUP_MARGIN_SECONDS}s cleanup margin; "
+                f"at least {MIN_CAPTURE_SECONDS}s is required"
+            )
+        return cls(duration, KILL_GRACE_SECONDS, remote_expiry_epoch)
+
+    @property
+    def controller_wait_seconds(self) -> int:
+        """Controller-side wait for the result: the longest remote cutoff (duration plus kill grace) plus delivery
+        time."""
+        return self.duration_seconds + self.kill_after_seconds + RESPONSE_DELIVERY_ALLOWANCE_SECONDS
+
+    def earliest_term_seconds(self, lease_left_seconds: float) -> float:
+        """Soonest this deadline can stop the capture with TERM, counted from a launch that began with at least
+        `lease_left_seconds` left on the capture's lock.
+
+        That is `duration_seconds`, unless the lock expires on its own: `start_guard` then cuts the duration of a
+        capture that starts late to the time left until the expiry less the kill grace and cleanup margin, so TERM can
+        come that much before an expiry at least `lease_left_seconds` after the launch. A status of `timeout` that
+        arrives sooner did not come from this deadline.
+        """
+        if self.remote_expiry_epoch is None:
+            return float(self.duration_seconds)
+        left = lease_left_seconds - self.kill_after_seconds - CLEANUP_MARGIN_SECONDS
+        return max(0.0, min(float(self.duration_seconds), left))
+
+    def shell_prefix(self) -> str:
+        """`timeout` invocation that sends TERM at the deadline and KILL after the grace; with a lock expiry, the
+        deadline is the duration `start_guard` fixed."""
+        duration = self.duration_seconds if self.remote_expiry_epoch is None else f'"${_CAPTURE_SECONDS_VARIABLE}"'
+        return f"timeout --kill-after={self.kill_after_seconds} {duration}"
+
+    def start_guard(self) -> str:
+        """Shell statements that fix the capture's duration from the host clock as the capture starts, or exit with
+        `CAPTURE_START_REFUSED_EXIT_CODE` when too little is left before the lock expires; empty without an expiry.
+
+        A clock that reads nothing refuses the start too: the arithmetic would count the missing time as 0, leaving the
+        capture its whole planned duration however late it started.
+        """
+        if self.remote_expiry_epoch is None:
+            return ""
+        seconds, now, refused = _CAPTURE_SECONDS_VARIABLE, _HOST_CLOCK_VARIABLE, CAPTURE_START_REFUSED_EXIT_CODE
+        left = f"{self.remote_expiry_epoch} - {now} - {self.kill_after_seconds} - {CLEANUP_MARGIN_SECONDS}"
+        return (
+            f'{now}=$(date +%s); [ -n "${now}" ] || exit {refused}; '
+            f"{seconds}=$(( {left} )); "
+            f'[ "${seconds}" -ge {MIN_CAPTURE_SECONDS} ] || exit {refused}; '
+            f'[ "${seconds}" -le {self.duration_seconds} ] || {seconds}={self.duration_seconds};'
+        )
+
+
+@dataclass(frozen=True)
+class MemberLayout:
+    """Ranks that one capture process runs in a collective world that may span several hosts.
+
+    The process runs `workers_on_member` workers, and worker j has global rank `global_rank_offset + j` in a
+    world of `world_size` ranks. `profile_this_member` selects whether this process profiles its first worker
+    or runs without profiling.
+    """
+
+    world_size: int
+    workers_on_member: int
+    global_rank_offset: int
+    profile_this_member: bool
+
+    def __post_init__(self) -> None:
+        for name, value, minimum in (
+            ("world_size", self.world_size, 1),
+            ("workers_on_member", self.workers_on_member, 1),
+            ("global_rank_offset", self.global_rank_offset, 0),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+                raise ValueError(f"{name} must be an integer of at least {minimum}, got {value!r}")
+        last_rank = self.global_rank_offset + self.workers_on_member - 1
+        if last_rank >= self.world_size:
+            raise ValueError(
+                f"ranks {self.global_rank_offset}..{last_rank} do not fit in a world of {self.world_size} ranks"
+            )
+
+    @property
+    def is_single_node(self) -> bool:
+        """Whether this process runs every rank of the world."""
+        return self.workers_on_member == self.world_size
 
 
 def extract_and_filter_output_files(stdout: str, download_all: bool) -> list[str]:
@@ -72,6 +277,7 @@ class ProfilerCommands:
     """Container for all neuron-explorer commands and expected files."""
 
     capture_cmd: str
+    capture_timeout: CaptureTimeout
     show_cmd: str
     json_generation_cmd: str
     env_vars_cmd: str
@@ -95,6 +301,8 @@ class ProfilerCommands:
         force_clean_input_writes: bool = False,
         separation_pass_enabled: bool = False,
         explorer_binary_path: str = "neuron-explorer",
+        capture_timeout: Optional[CaptureTimeout] = None,
+        member_layout: Optional[MemberLayout] = None,
     ):
         """
         Build all neuron-explorer commands for capture, show-session, and JSON generation.
@@ -119,27 +327,58 @@ class ProfilerCommands:
                 executions, so that tensors from previous runs don't clobber subsequent executions.
                 Useful for kernels with aliased input tensors AND using tensor cache.
             separation_pass_enabled: Whether separation pass is enabled (adds --ignore-exec-errors)
+            capture_timeout: Deadline for the capture in `capture_cmd` and `get_hardware_command()`. Defaults
+                to the longest capture that fits in the default lock timeout. `capture_command_for` and
+                `hardware_command_for` render the same capture under another deadline.
+            member_layout: Ranks this capture process runs when the collective world may span several
+                processes. `None` or a whole-world layout renders the single-process collective arguments; a
+                partial layout renders the world size, this process's worker count and its first global rank.
+                A member not selected for profiling runs as if `hw_profile_enabled` were False.
+
+        Raises:
+            ValueError: `member_layout` disagrees with `collective_ranks`, or `profile_all_ranks` is set for a
+                layout that covers only part of the world.
         """
+        if member_layout is not None:
+            if member_layout.world_size != collective_ranks:
+                raise ValueError(
+                    f"member_layout.world_size={member_layout.world_size} does not match "
+                    f"collective_ranks={collective_ranks}"
+                )
+            if profile_all_ranks and not member_layout.is_single_node:
+                raise ValueError("profiling all ranks is not supported when the world spans several capture processes")
+        profiles_capture = hw_profile_enabled and (member_layout is None or member_layout.profile_this_member)
+
         self.hw_profile_enabled = hw_profile_enabled
         self.collective_ranks = collective_ranks
-        if hw_profile_enabled:
-            self.expected_ntff_files = self._generate_expected_ntff_files(num_runs, profile_all_runs, profile_all_ranks)
+        if profiles_capture:
+            self.expected_ntff_files = self._generate_expected_ntff_files(
+                num_runs,
+                profile_all_runs,
+                profile_all_ranks,
+                first_global_rank=0 if member_layout is None else member_layout.global_rank_offset,
+            )
         else:
             self.expected_ntff_files = []
         profiler_exec_args = self._generate_profiler_exec_args(num_runs, profile_all_runs, save_all_outputs)
-        collective_args = self._generate_collective_args(collective_ranks, profile_all_ranks)
+        collective_args = self._generate_collective_args(
+            collective_ranks, profile_all_ranks, member_layout, profiles_capture
+        )
 
-        # Timeout should be less than lock timeout to avoid hanging past lock expiration
-        timeout_seconds = DEFAULT_LOCK_TIMEOUT_SECONDS - 5
-
-        capture_cmd_parts = [
+        self.capture_timeout = (
+            capture_timeout if capture_timeout is not None else CaptureTimeout.within(DEFAULT_LOCK_TIMEOUT_SECONDS)
+        )
+        # Parts of the capture command that do not depend on its deadline; capture_command_for adds the
+        # start guard and the wrapper that bounds the capture and kills what it leaves in its process group.
+        self._capture_time_format = (
             "TIMEFORMAT='NEURON_PROFILE_CAPTURE_TIME: %R'; time"
-            if hw_profile_enabled
-            else "TIMEFORMAT='NEFF_EXECUTION_TIME: %R'; time",
-            f"timeout {timeout_seconds}",
+            if profiles_capture
+            else "TIMEFORMAT='NEFF_EXECUTION_TIME: %R'; time"
+        )
+        capture_invocation_parts = [
             profiler_binary_path,
             "capture",
-            "" if hw_profile_enabled else "--disable-profile",
+            "" if profiles_capture else "--disable-profile",
             "--save-output",
             "--neff file.neff",
             "--write-tensors-per-exec alias" if force_clean_input_writes else "",
@@ -148,7 +387,8 @@ class ProfilerCommands:
             collective_args,
             kernel_input_args,
         ]
-        self.capture_cmd = f"({' '.join(filter(None, capture_cmd_parts))})"
+        self._capture_invocation = " ".join(filter(None, capture_invocation_parts))
+        self.capture_cmd = self.capture_command_for(self.capture_timeout)
 
         # Build show-session commands for each ntff file
         # Use -j flag to output JSON to stdout, redirect to file, stderr (logs) goes to console
@@ -228,9 +468,32 @@ class ProfilerCommands:
         else:
             self.env_vars_cmd = ""
 
+    def capture_command_for(self, capture_timeout: CaptureTimeout) -> str:
+        """The capture command bounded by `capture_timeout` (must run inside core lock).
+
+        The start guard runs first, fixing the duration the capture runs for, so a refused start neither launches
+        nor times the capture; its `exit` leaves only this command's subshell. The subshell then ignores an interrupt or
+        hang-up of the session that started it, which do not reach the capture, so that once `timeout` returns it is
+        still there, even after the session was lost, to kill the process group `timeout` ran the capture in (see
+        `_run_then_kill_group`): when the command reports a status, no process the capture started in that group runs
+        on, unless the subshell itself was killed, whose death the shells around it report as a status. It then exits
+        with that status, remapped by `CAPTURE_EXIT_CODE_REMAP`.
+        """
+        parts = [
+            capture_timeout.start_guard(),
+            _IGNORE_SESSION_SIGNALS,
+            self._capture_time_format,
+            _run_then_kill_group(f"{capture_timeout.shell_prefix()} {self._capture_invocation}"),
+        ]
+        return f"({' '.join(filter(None, parts))}; {_exit_with_remapped_status()})"
+
+    def hardware_command_for(self, capture_timeout: CaptureTimeout) -> str:
+        """Environment setup plus the capture bounded by `capture_timeout` (must run inside core lock)."""
+        return " && ".join(filter(None, [self.env_vars_cmd, self.capture_command_for(capture_timeout)]))
+
     def get_hardware_command(self) -> str:
         """Commands that require Neuron hardware (must run inside core lock)."""
-        return " && ".join(filter(None, [self.env_vars_cmd, self.capture_cmd]))
+        return self.hardware_command_for(self.capture_timeout)
 
     def get_post_lock_command(self) -> str:
         """Commands that do NOT require hardware (can run after core lock release)."""
@@ -239,7 +502,7 @@ class ProfilerCommands:
         )
 
     def _generate_expected_ntff_files(
-        self, num_runs: int, profile_all_runs: bool, profile_all_ranks: bool
+        self, num_runs: int, profile_all_runs: bool, profile_all_ranks: bool, first_global_rank: int = 0
     ) -> list[str]:
         """
         Generate list of expected ntff file names based on configuration.
@@ -249,22 +512,24 @@ class ProfilerCommands:
         - --num-exec=N (N>1): creates profile.ntff for exec 1, profile_exec_2.ntff, ..., profile_exec_N.ntff
         - --num-exec=N --profile-nth-exec=M: creates profile_exec_M.ntff (or profile.ntff if N=1)
         - For collectives with --collectives-profile-id=all: creates profile_rank_N.ntff for each rank
-        - For collectives with --collectives-profile-id=0: creates profile_rank_0.ntff (rank 0 only)
+        - For collectives with --collectives-profile-id=0: creates profile_rank_R.ntff, where R is the global
+          rank of the process's first worker (0 unless the world spans several capture processes)
 
         Args:
             num_runs: Total number of kernel executions
             profile_all_runs: Whether to profile all executions or just the last (controls --profile-nth-exec)
             profile_all_ranks: Whether to profile all ranks or just rank 0 (controls --collectives-profile-id)
+            first_global_rank: Global rank of this process's first worker
 
         Returns:
             List of expected ntff file names
         """
-        # Determine base names: for collectives, one per rank or just rank 0; otherwise just "profile"
+        # Determine base names: for collectives, one per rank or just the first worker; otherwise just "profile"
         if self.collective_ranks > 1:
             if profile_all_ranks:
                 bases = [f"profile_rank_{rank}" for rank in range(self.collective_ranks)]
             else:
-                bases = ["profile_rank_0"]
+                bases = [f"profile_rank_{first_global_rank}"]
         else:
             bases = ["profile"]
 
@@ -306,17 +571,38 @@ class ProfilerCommands:
 
         return args
 
-    def _generate_collective_args(self, collective_ranks: int, profile_all_ranks: bool) -> str:
+    def _generate_collective_args(
+        self,
+        collective_ranks: int,
+        profile_all_ranks: bool,
+        member_layout: Optional[MemberLayout],
+        profiles_capture: bool,
+    ) -> str:
         """
         Generate neuron-explorer collective arguments.
 
         Args:
             collective_ranks: Number of collective ranks
             profile_all_ranks: Whether to profile all ranks or just rank 0 (controls --collectives-profile-id)
+            member_layout: Ranks this process runs when the world may span several capture processes
+            profiles_capture: Whether this process records a hardware profile
 
         Returns:
             String of neuron-explorer arguments for collectives
         """
+        if member_layout is not None and not member_layout.is_single_node:
+            # --collectives-worker-count: ranks in the whole world
+            # --collectives-workers-per-node: workers in this process
+            # --collectives-worker-start-id: global rank of this process's first worker
+            args = (
+                f"--collectives-worker-count={member_layout.world_size} "
+                f"--collectives-workers-per-node={member_layout.workers_on_member} "
+                f"--collectives-worker-start-id={member_layout.global_rank_offset}"
+            )
+            # The profile id is a worker index within this process, so 0 selects its first worker. An
+            # unprofiled process omits it: --disable-profile already applies to every worker.
+            return f"{args} --collectives-profile-id=0" if profiles_capture else args
+
         if collective_ranks <= 1:
             return ""
 

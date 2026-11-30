@@ -89,7 +89,9 @@ def _mlp_tkg_hw_mx_impl(
     # Section 1: Normalization (Optional)
     hidden_tensor = params.hidden_tensor
     if mlpp_has_normalization(params):
-        if mlpp_has_rms_normalization(params):
+        if mlpp_has_rms_normalization(
+            params
+        ):  # pragma: no branch - one-directional: normalization is RMS (assert forbids LayerNorm), LayerNorm else arc dead
             rmsnorm_out = nl.ndarray((dims.H0, dims.T, dims.H1), dtype=io_dtype, buffer=nl.sbuf)
             norm_weights = params.norm_params.normalization_weights_tensor
             eps = params.eps
@@ -296,7 +298,9 @@ def mlp_tkg_quad_fp8_mx(
     tile_size = min(BS_TILE_SIZE, T)
 
     if params.store_output_in_sbuf or params.input_in_sbuf:
-        kernel_assert(T <= tile_size, "store_output_in_sbuf/input_in_sbuf requires BxS <= BS_TILE_SIZE")
+        kernel_assert(
+            T <= tile_size, f"store_output_in_sbuf/input_in_sbuf requires BxS <= BS_TILE_SIZE ({T=}, {tile_size=})"
+        )
 
     if not params.input_in_sbuf:
         hidden = params.hidden_tensor.reshape((T, H))

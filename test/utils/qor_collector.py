@@ -22,6 +22,7 @@ import csv
 import fcntl
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -76,11 +77,15 @@ def collect_qor_from_test_dir(test_dir: str, qor_output_dir: str, session_id: st
             record: dict[str, Any] = {"TestName": data.get("TestName", test_name)}
             for metric in QOR_METRICS:
                 record[metric] = data.get(metric, -1.0)
+        except Exception as e:
+            logger.warning(f"Failed to parse metrics JSON {json_file}: {e}")
+            continue
 
+        try:
             _append_qor_record(record, qor_output_dir, session_id)
             return True
         except Exception as e:
-            logger.warning(f"Failed to parse metrics JSON {json_file}: {e}")
+            logger.warning(f"Failed to append the QoR record from {json_file} to the CSV in {qor_output_dir}: {e}")
 
     return False
 
@@ -100,11 +105,19 @@ def _append_qor_record(record: dict[str, Any], qor_output_dir: str, session_id: 
     with open(filepath, "a", newline="") as f:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)
         try:
+            # Under the lock, look at the file as it is now: another worker sharing this
+            # session's file may have written the header after this handle was opened, and an
+            # append handle's position is only updated by its own writes.
+            f.seek(0, os.SEEK_END)
             if f.tell() == 0:
                 writer = csv.DictWriter(f, fieldnames=fieldnames)
                 writer.writeheader()
             else:
                 writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writerow(record)
+            # Flush before unlocking: the header and row sit in the handle's buffer until
+            # then, and a worker that takes the lock after LOCK_UN but before this handle is
+            # closed would otherwise see an empty file and write a second header.
+            f.flush()
         finally:
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)

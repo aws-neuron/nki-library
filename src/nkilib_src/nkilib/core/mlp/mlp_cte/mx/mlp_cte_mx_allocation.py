@@ -14,12 +14,12 @@
 
 """MLP CTE MX allocation functions for MX, STATIC_MX, and ROW_MX quantization types."""
 
-import math
 from typing import Callable
 
 import nki.language as nl
 
 from ....utils.allocator import SbufManager, sizeinbytes
+from ....utils.kernel_helpers import div_ceil
 from ...mlp_parameters import MLPParameters, mlpp_input_has_mx_block_scale, mlpp_input_has_packed_scale
 from ..mlp_cte_constants import MlpBxsIndices, MLPCTEConstants
 from .mlp_cte_mx_tile_info import (
@@ -60,7 +60,7 @@ def allocate_hidden_tensor_tile(
         )
         hidden_tile_sbuf_list.append(hidden_tensor)
         if mlpp_input_has_mx_block_scale(mlp_params):
-            n_packed = math.ceil(tile_info.src_proj_hidden_dim_tile.tile_count / 4)
+            n_packed = div_ceil(tile_info.src_proj_hidden_dim_tile.tile_count, 4)
             hidden_scale_tensor = alloc_scale(
                 (nl.tile_size.pmax, n_packed, tile_info.src_proj_bxs_dim_tile.subtile_dim_info.tile_size),
                 dtype=nl.uint8,
@@ -86,7 +86,7 @@ def allocate_intermediate_tensor_tile(
     constants: MLPCTEConstants,
     indices: MlpBxsIndices,
     name: str,
-    dtype,
+    dtype: nl.DType,
     intermediate_tensor_sbuf_list: list,
     alloc: Callable,
 ):
@@ -168,7 +168,9 @@ def allocate_src_projection_scales(
     name: str,
     alloc: Callable,
 ):
-    if not (mlp_params.quant_params.is_quant_row_mx() or mlp_params.quant_params.is_quant_mx()):
+    if not (
+        mlp_params.quant_params.is_quant_row_mx() or mlp_params.quant_params.is_quant_mx()
+    ):  # pragma: no branch - called only under preload (MX/ROW_MX), return-None arc dead
         return None
 
     scales_tensor_shape, scales_tensor_dtype = get_gate_up_scales_tensor_info(
@@ -219,7 +221,9 @@ def allocate_down_projection_scales(
     down_proj_scales_sbuf_list: list,
     alloc: Callable,
 ):
-    if not (mlp_params.quant_params.is_quant_row_mx() or mlp_params.quant_params.is_quant_mx()):
+    if not (
+        mlp_params.quant_params.is_quant_row_mx() or mlp_params.quant_params.is_quant_mx()
+    ):  # pragma: no branch - called only under preload (MX/ROW_MX), return-None arc dead
         return None
 
     hidden_dim_tile = tile_info.down_proj_hidden_dim_tile

@@ -14,9 +14,8 @@
 
 """MLP CTE basic tensor I/O operations for non-MX quantization types."""
 
-from typing import Callable, Optional
+from typing import Callable
 
-import nki
 import nki.isa as nisa
 import nki.language as nl
 
@@ -216,8 +215,8 @@ def load_hidden_tensor_tile_opt_fused_add(
     constants: MLPCTEConstants,
     indices: MlpBxsIndices,
     output_tile_sbuf_list: list[nl.NkiTensor],
-    output_tile_scales_sbuf_list: Optional[nl.NkiTensor],
-    output_stored_add_tensor_hbm: Optional[nl.NkiTensor],
+    output_tile_scales_sbuf_list: list[nl.NkiTensor] | None,
+    output_stored_add_tensor_hbm: nl.NkiTensor | None,
 ):
     if mlpp_has_fused_add(mlp_params):
         load_fused_hidden_tensor_tile(mlp_params, tile_info, constants, indices, output_tile_sbuf_list)
@@ -239,21 +238,27 @@ def load_hidden_tensor_tile_opt_fused_add(
             load_packed_hidden_scales(mlp_params, tile_info, constants, indices, output_tile_scales_sbuf_list)
 
 
-def load_bias_vector(bias_tensor_hbm: nl.NkiTensor, data_type: nki.dtype, allocator: Callable) -> nl.NkiTensor:
+def load_bias_vector(
+    bias_tensor_hbm: nl.NkiTensor,
+    data_type: nl.DType,
+    allocator: Callable,
+    offset: int = 0,
+    size: int | None = None,
+) -> nl.NkiTensor:
     shuffle_group_size = 32
     num_broadcasts = nl.tile_size.pmax // shuffle_group_size
-    bias_vector_len = bias_tensor_hbm.shape[1]
+    bias_vector_len = bias_tensor_hbm.shape[1] - offset if size is None else size
     bias_tensor_sbuf = allocator((nl.tile_size.pmax, bias_vector_len), dtype=data_type)
 
     kernel_assert(
         bias_tensor_hbm.shape[0] == 1,
-        "Internal error: Bias vector first dimension should be of length 1",
+        f"Internal error: Bias vector first dimension should be of length 1 ({bias_tensor_hbm.shape[0]=})",
     )
 
     shuffle_mask = [0] * shuffle_group_size
     nisa.dma_copy(
         dst=bias_tensor_sbuf[0:1, 0:bias_vector_len],
-        src=bias_tensor_hbm[0:1, 0:bias_vector_len],
+        src=bias_tensor_hbm[0:1, offset : offset + bias_vector_len],
     )
     for b in range(num_broadcasts):
         nisa.nc_stream_shuffle(
@@ -323,7 +328,7 @@ def load_source_projection_row_scales(
 
 def load_vector_across_partitions(
     vector_tensor_hbm: nl.NkiTensor,
-    data_type: nki.dtype,
+    data_type: nl.DType,
     allocator: Callable,
     tensor_name: str,
 ) -> nl.NkiTensor:

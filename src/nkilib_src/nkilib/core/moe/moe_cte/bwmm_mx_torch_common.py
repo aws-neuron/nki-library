@@ -17,7 +17,7 @@
 Implements the per-block MoE loop using MX projection torch refs from mlp_proj_mx_torch.py.
 """
 
-from typing import Any, Optional
+from typing import Any
 
 import neuron_dtypes as dt
 import nki.language as nl
@@ -26,6 +26,7 @@ import torch
 
 from ...mlp.mlp_parameters import MLPQuantizationParameters
 from ...utils.common_types import ActFnType, ExpertAffinityScaleMode
+from ...utils.kernel_helpers import div_ceil
 from ...utils.mx_torch_common import (
     quantize_to_mx,
     unpack_float4_x4,
@@ -44,7 +45,7 @@ _q_width = 4
 _q_height = 8
 
 
-def _get_unpack_fn(weight_dtype):
+def _get_unpack_fn(weight_dtype: Any):
     """Return the appropriate unpack function for the given MX weight dtype."""
     dtype_str = str(weight_dtype)
     if 'float4_e2m1fn' in dtype_str:
@@ -56,7 +57,7 @@ def _get_unpack_fn(weight_dtype):
     raise ValueError(f"Unsupported weight dtype: {weight_dtype}")
 
 
-def _quantize_hidden_to_mx(hidden_np, H, BxS):
+def _quantize_hidden_to_mx(hidden_np: np.ndarray, H: int, BxS: int):
     """Quantize raw hidden states to MX float8_e4m3fn format.
 
     Args:
@@ -75,7 +76,7 @@ def _quantize_hidden_to_mx(hidden_np, H, BxS):
     return hidden_mx, hidden_scale
 
 
-def _to_numpy(x):
+def _to_numpy(x: torch.Tensor | np.ndarray | None):
     """Convert torch tensor or numpy array to numpy float32."""
     if x is None:
         return None
@@ -91,23 +92,23 @@ def bwmm_mx_blockwise_loop(
     down_proj_weight: torch.Tensor,
     token_position_to_id: torch.Tensor,
     block_to_expert: torch.Tensor,
-    gate_up_proj_scale: Optional[torch.Tensor],
-    down_proj_scale: Optional[torch.Tensor],
+    gate_up_proj_scale: torch.Tensor | None,
+    down_proj_scale: torch.Tensor | None,
     block_size: int,
     activation_function: ActFnType,
     skip_dma: SkipMode,
     weight_dtype: Any,
     is_tensor_update_accumulating: bool,
     expert_affinities_scaling_mode: ExpertAffinityScaleMode,
-    gate_and_up_proj_bias: Optional[torch.Tensor] = None,
-    down_proj_bias: Optional[torch.Tensor] = None,
-    conditions: Optional[torch.Tensor] = None,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
+    gate_and_up_proj_bias: torch.Tensor | None = None,
+    down_proj_bias: torch.Tensor | None = None,
+    conditions: torch.Tensor | None = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
     separate_outputs: bool = False,
-    quant_params: Optional[MLPQuantizationParameters] = None,
+    quant_params: MLPQuantizationParameters | None = None,
 ) -> dict:
     """Core per-block MoE loop for MX kernels, shared by shard-on-block and shard-on-I.
 
@@ -130,7 +131,7 @@ def bwmm_mx_blockwise_loop(
 
     # Ensure weight/scale are numpy (x4 packed types can't be torch tensors)
     # Handle uint16/uint32 (torch tensors from torch_ref_wrapper) or numpy x4 arrays
-    def _ensure_numpy_weights(w):
+    def _ensure_numpy_weights(w: torch.Tensor | np.ndarray):
         if isinstance(w, torch.Tensor):
             return w.numpy()
         return w
@@ -373,7 +374,7 @@ def bwmm_mx_blockwise_loop(
             from ...utils.mx_torch_common import mx_matmul as _mx_matmul
 
             inter_t = mult_t.float()
-            I_padded_q = (I_TP + _q_width - 1) // _q_width
+            I_padded_q = div_ceil(I_TP, _q_width)
             if I_TP < 512:
                 inter_t = inter_t[:I_padded_q]
             inter_flat = inter_t.permute(1, 0, 2, 3).reshape(-1, B * _q_width).numpy()

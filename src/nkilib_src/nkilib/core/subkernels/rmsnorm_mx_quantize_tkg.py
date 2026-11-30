@@ -14,8 +14,6 @@
 
 """Fused optional residual add + RMSNorm + MX quantization kernel optimized for token generation (decoding) phase."""
 
-from typing import Optional
-
 import nki
 import nki.isa as nisa
 import nki.language as nl
@@ -24,7 +22,14 @@ from ..mlp.mlp_tkg.projection_mx_constants import _q_width
 from ..quantization.fp8_quantize import row_quantization, static_quantization
 from ..utils.kernel_helpers import div_ceil
 from ..utils.stream_shuffle_broadcast import stream_shuffle_broadcast
-from .norm_tkg_utils import _1B_XPOSE_PSUM_STEP, _MX_SCALE_DTYPE, _UINT8_TP_VIEW_DTYPE, validate_rmsnorm_mx_quantize_tkg
+from .norm_tkg_utils import (
+    _1B_XPOSE_PSUM_STEP,
+    _MX_SCALE_DTYPE,
+    _UINT8_TP_VIEW_DTYPE,
+    RmsNormMXQuantizeConfig,
+    RmsNormMXQuantizeDims,
+    validate_rmsnorm_mx_quantize_tkg,
+)
 
 
 @nki.jit
@@ -32,18 +37,18 @@ def rmsnorm_mx_quantize_tkg(
     input: nl.NkiTensor,
     gamma: nl.NkiTensor,
     output: nl.NkiTensor,
-    output_quant: Optional[nl.NkiTensor] = None,
-    output_scale: Optional[nl.NkiTensor] = None,
-    residual: Optional[nl.NkiTensor] = None,
-    output_residual: Optional[nl.NkiTensor] = None,
+    output_quant: nl.NkiTensor | None = None,
+    output_scale: nl.NkiTensor | None = None,
+    residual: nl.NkiTensor | None = None,
+    output_residual: nl.NkiTensor | None = None,
     eps: float = 1e-6,
-    hidden_actual: Optional[int] = None,
+    hidden_actual: int | None = None,
     hidden_dim_tp: bool = True,
-    gate_up_in_scale: Optional[nl.NkiTensor] = None,
-    output_input_dequant_scale: Optional[nl.NkiTensor] = None,
+    gate_up_in_scale: nl.NkiTensor | None = None,
+    output_input_dequant_scale: nl.NkiTensor | None = None,
     is_row_quant: bool = False,
     is_static_mx: bool = False,
-    output_row_dequant_scale: Optional[nl.NkiTensor] = None,
+    output_row_dequant_scale: nl.NkiTensor | None = None,
     skip_output_gather: bool = False,
 ):
     """
@@ -52,6 +57,7 @@ def rmsnorm_mx_quantize_tkg(
     When output_quant=None, performs RMSNorm (+ optional residual add) only, producing bf16 output
     without any quantization. This mode is used by STATIC_MX all-expert to defer quantization
     to the per-expert loop downstream.
+    Supports H divisible by 512 (1024 when the fused residual add is used), and B*S >= 256 when the fused residual add is used. Trn3+ (gen4+) only.
 
     Dimensions:
         B: Batch size
@@ -86,6 +92,9 @@ def rmsnorm_mx_quantize_tkg(
         output_row_dequant_scale (Optional[nl.NkiTensor]): [pmax, B*S, 1], Pre-allocated SBUF buffer for
             per-token dequant scales. Required when is_row_quant is True. Populated with per-token
             scales from row_quantization, with LNC sendrecv exchange across cores.
+        skip_output_gather (bool): If True, skips the LNC sendrecv exchange of the unquantized output, so each core
+            holds only its own BxS shard of output. Use when the downstream router_topk also shards on BxS.
+            Default is False.
 
     Returns:
         None. Results are written to pre-allocated output tensors:
@@ -373,15 +382,15 @@ def rmsnorm_mx_quantize_tkg(
 
 
 def _load_hidden_compute_residual(
-    dims,
-    cfg,
-    input_hbm_view,
-    residual_hbm_view,
-    input_tile_sb,
-    residual_sb,
-    hbm_tile_offset,
-    tile_BxS_start_idx,
-    residual_tile_BxS_slice,
+    dims: RmsNormMXQuantizeDims,
+    cfg: RmsNormMXQuantizeConfig,
+    input_hbm_view: nl.NkiTensor,
+    residual_hbm_view: nl.NkiTensor | None,
+    input_tile_sb: nl.NkiTensor,
+    residual_sb: nl.NkiTensor | None,
+    hbm_tile_offset: int,
+    tile_BxS_start_idx: int,
+    residual_tile_BxS_slice: nl.DynamicSlice,
 ):
     """Load input (+ optional residual) from HBM with DMA transpose and compute residual add."""
     input_src_view = (
@@ -425,16 +434,16 @@ def _load_hidden_compute_residual(
 
 
 def _compute_rmsnorm(
-    dims,
-    cfg,
-    hidden_sb,
-    input_tile_sb,
-    output,
-    gamma_sb,
-    zero_bias,
-    reduction_const_matrix,
-    eps_loaded,
-    output_tile_BxS_slice,
+    dims: RmsNormMXQuantizeDims,
+    cfg: RmsNormMXQuantizeConfig,
+    hidden_sb: nl.NkiTensor,
+    input_tile_sb: nl.NkiTensor,
+    output: nl.NkiTensor,
+    gamma_sb: nl.NkiTensor,
+    zero_bias: nl.NkiTensor,
+    reduction_const_matrix: nl.NkiTensor,
+    eps_loaded: nl.NkiTensor,
+    output_tile_BxS_slice: nl.DynamicSlice,
 ):
     """Compute RMSNorm on tile: output = (hidden * gamma) / RMS(hidden)."""
 
@@ -466,20 +475,20 @@ def _compute_rmsnorm(
 
 
 def _swizzle_quantize_mx(
-    dims,
-    cfg,
-    output,
-    output_tile_swizzled,
-    output_quant,
-    output_quant_sb,
-    output_scale,
-    output_scale_sb,
-    output_input_dequant_scale,
-    output_tile_BxS_slice,
-    quant_tile_BxS_slice,
-    is_row_quant,
-    output_row_dequant_scale,
-    tile_BxS_offset,
+    dims: RmsNormMXQuantizeDims,
+    cfg: RmsNormMXQuantizeConfig,
+    output: nl.NkiTensor,
+    output_tile_swizzled: nl.NkiTensor,
+    output_quant: nl.NkiTensor,
+    output_quant_sb: nl.NkiTensor,
+    output_scale: nl.NkiTensor | None,
+    output_scale_sb: nl.NkiTensor,
+    output_input_dequant_scale: nl.NkiTensor | None,
+    output_tile_BxS_slice: nl.DynamicSlice,
+    quant_tile_BxS_slice: nl.DynamicSlice,
+    is_row_quant: bool,
+    output_row_dequant_scale: nl.NkiTensor | None,
+    tile_BxS_offset: int,
 ):
     """Swizzle normalized output and quantize to MX format."""
 
@@ -567,7 +576,9 @@ def _swizzle_quantize_mx(
             )
 
 
-def _transpose_qmx_output(dims, cfg, src_sb, dst_sb):
+def _transpose_qmx_output(
+    dims: RmsNormMXQuantizeDims, cfg: RmsNormMXQuantizeConfig, src_sb: nl.NkiTensor, dst_sb: nl.NkiTensor
+):
     """Transpose from [H0, num_H512_tiles, shard_size] to [pmax, shard_size/pmax, num_H512_tiles * H0].
 
     Determines PSUM sizing and strided transpose based on src dtype:
@@ -618,7 +629,7 @@ def _transpose_qmx_output(dims, cfg, src_sb, dst_sb):
             )
 
 
-def _transpose_residual(dims, cfg, residual_sb):
+def _transpose_residual(dims: RmsNormMXQuantizeDims, cfg: RmsNormMXQuantizeConfig, residual_sb: nl.NkiTensor):
     """
     PE transpose residual_sb from [H0, shard_size, H1] to [pmax, num_pmax_token_tiles, H].
 
@@ -666,7 +677,14 @@ def _transpose_residual(dims, cfg, residual_sb):
     return residual_transposed_sb
 
 
-def _spill_tiled_sb_to_hbm(src_sb, dst_hbm, shard_size, BxS_offset, total_free, dst_free_offset=0):
+def _spill_tiled_sb_to_hbm(
+    src_sb: nl.NkiTensor,
+    dst_hbm: nl.NkiTensor,
+    shard_size: int,
+    BxS_offset: int,
+    total_free: int,
+    dst_free_offset: int = 0,
+):
     """DMA spill from tiled SBUF [pmax, n_tiles, total_free] to a region of HBM [..., dst_total_free].
 
     Args:
@@ -678,8 +696,7 @@ def _spill_tiled_sb_to_hbm(src_sb, dst_hbm, shard_size, BxS_offset, total_free, 
         dst_free_offset: Starting offset along the free (last) dimension of dst_hbm.
     """
     pmax = nl.tile_size.pmax
-    num_full_tiles = shard_size // pmax
-    remainder = shard_size % pmax
+    num_full_tiles, remainder = divmod(shard_size, pmax)
     src_view = src_sb
     dst_view = dst_hbm
     dst_total_free = dst_view.shape[-1]

@@ -37,11 +37,29 @@ from test.utils.common_dataclasses import (
     CompilerArgs,
     CustomValidator,
     CustomValidatorWithOutputTensorData,
+    ModelTestType,
     Platforms,
+    prepare_model_parametrize,
 )
 from test.utils.comparators import maxAllClose
 from test.utils.metrics_collector import IMetricsCollector
+from test.utils.model_test_configs import no_model_configs
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
+
+try:
+    from test.integration.nkilib.core.rmsnorm.test_rmsnorm_mx_prefill_model_config import (
+        NORM_PARAM_NAMES,
+        ROUTER_PARAM_NAMES,
+        rmsnorm_mx_prefill_norm_model_configs,
+        rmsnorm_mx_prefill_router_model_configs,
+    )
+except ImportError:
+    NORM_PARAM_NAMES = "batch, seqlen, hidden, use_residual, lnc, hidden_interleaved"
+    ROUTER_PARAM_NAMES = (
+        "batch, seqlen, hidden, expert, n_group, topk_group, top_k, routed_scaling_factor, lnc, pack_affinities"
+    )
+    rmsnorm_mx_prefill_norm_model_configs = no_model_configs()
+    rmsnorm_mx_prefill_router_model_configs = no_model_configs()
 from test.utils.test_orchestrator import Orchestrator
 from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
 
@@ -493,6 +511,14 @@ class TestRmsNormMxPrefill:
         (1, 512, 2048, 256, 8, 4, 8, 2.5, 2, False),
         (1, 512, 2048, 256, 8, 4, 8, 2.5, 2, True),   # packed fp32 affinities
         (1, 128, 7168, 256, 8, 4, 8, 2.5, 2, False),
+        # GLM-5.3 post-attention norm fused with its noaux_tc router: hidden 6144, 256 experts,
+        # top_k 8. n_group and topk_group are 1, i.e. ungrouped: GLM does not use the node-limited
+        # routing DeepSeek does, so the group-limiting step is a no-op over a single group of 256.
+        # Per-rank token counts are the CP64
+        # shards of the two deployment contexts, 2048 for 128k and 16384 for 1M. Affinities are
+        # packed into the row tail, which is what the downstream bwmm reads in-kernel.
+        (1, 2048, 6144, 256, 1, 1, 8, 2.5, 2, True),
+        (1, 16384, 6144, 256, 1, 1, 8, 2.5, 2, True),
     ]
     # fmt: on
 
@@ -713,6 +739,10 @@ class TestRmsNormMxPrefill:
         (1, 128, 7168, True, 2, False),     # residual add + LNC=2
         (1, 512, 2048, False, 2, True),     # interleaved, LNC=2 multi-tile
         (1, 128, 7168, True, 2, True),      # interleaved + residual add
+        # GLM-5.3 input_layernorm, emitting bf16 for attention. Natural H, residual fused (the
+        # block carries a residual stream), at the CP64 shards of the 128k and 1M contexts.
+        (1, 2048, 6144, True, 2, False),
+        (1, 16384, 6144, True, 2, False),
     ]
     # fmt: on
 
@@ -870,4 +900,92 @@ class TestRmsNormMxPrefill:
                 platform_target=platform_target,
             ),
             custom_comparator=_comparator,
+        )
+
+
+@pytest_marks(["rmsnorm", "quantization", "model", "mx", "rmsnorm_mx_prefill_kernel"])
+class TestRmsNormMxPrefillModel:
+    """Model-driven tests for the fused RMSNorm MX prefill kernel, organized by tier.
+
+    Two tables rather than one, because GLM-5.3 runs this kernel twice per decoder layer in
+    different configurations: input_layernorm emitting bf16 for attention on all 78 layers, and
+    the post-attention norm fused with the noaux_tc router on the 75 MoE layers. The aggregation
+    registers them under separate kernel keys for the same reason.
+
+    Both method names begin with `test_optimal`, which is what KernelModelBenchmark matches result
+    documents on; the two are told apart by their Params rather than by name.
+
+    Carries no @pytest_test_metadata of its own: one annotation per file is enforced, and the
+    kernel is already named by the class above.
+    """
+
+    _NORM_PARAMS, _NORM_IDS = prepare_model_parametrize(
+        {ModelTestType.OPTIMAL: rmsnorm_mx_prefill_norm_model_configs.get(ModelTestType.OPTIMAL, [])}
+    )
+    _ROUTER_PARAMS, _ROUTER_IDS = prepare_model_parametrize(
+        {ModelTestType.OPTIMAL: rmsnorm_mx_prefill_router_model_configs.get(ModelTestType.OPTIMAL, [])}
+    )
+
+    @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+    @pytest.mark.optimal
+    @pytest.mark.parametrize(NORM_PARAM_NAMES, _NORM_PARAMS, ids=_NORM_IDS)
+    def test_optimal(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        collector: IMetricsCollector,
+        batch: int,
+        seqlen: int,
+        hidden: int,
+        use_residual: bool,
+        lnc: int,
+        hidden_interleaved: bool,
+    ):
+        """OPTIMAL: GLM-5.3 input_layernorm, emitting bf16 for attention."""
+        TestRmsNormMxPrefill().test_rmsnorm_mx_prefill_emit_norm_bf16(
+            test_manager,
+            platform_target,
+            collector,
+            batch,
+            seqlen,
+            hidden,
+            use_residual,
+            lnc,
+            hidden_interleaved,
+        )
+
+    @pytest.mark.platforms(exclude=[Platforms.TRN1, Platforms.TRN2])
+    @pytest.mark.optimal
+    @pytest.mark.parametrize(ROUTER_PARAM_NAMES, _ROUTER_PARAMS, ids=_ROUTER_IDS)
+    def test_optimal_router(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        collector: IMetricsCollector,
+        batch: int,
+        seqlen: int,
+        hidden: int,
+        expert: int,
+        n_group: int,
+        topk_group: int,
+        top_k: int,
+        routed_scaling_factor: float,
+        lnc: int,
+        pack_affinities: bool,
+    ):
+        """OPTIMAL: GLM-5.3 post-attention norm fused with the noaux_tc router."""
+        TestRmsNormMxPrefill().test_rmsnorm_mx_prefill_noaux_tc_router(
+            test_manager,
+            platform_target,
+            collector,
+            batch,
+            seqlen,
+            hidden,
+            expert,
+            n_group,
+            topk_group,
+            top_k,
+            routed_scaling_factor,
+            lnc,
+            pack_affinities,
         )

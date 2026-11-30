@@ -417,12 +417,14 @@ def _post_process_gate_up(
     params: MLPParameters,
     dims: MLPTKGConstantsDimensionSizes,
     sbm: SbufManager,
-    gate_sb_view,
-    up_sb_view,
-    gate_up_recv,
+    gate_sb_view: nl.NkiTensor | None,
+    up_sb_view: nl.NkiTensor,
+    gate_up_recv: nl.NkiTensor | None,
     use_fused_gate_up_sendrecv: bool,
-    gate_up_sb_fp32,
+    gate_up_sb_fp32: nl.NkiTensor | None,
     tiles: MLPTKGConstantsGateUpTileCounts,
+    lora_gate_bias_hbm: nl.NkiTensor | None = None,
+    lora_up_bias_hbm: nl.NkiTensor | None = None,
 ):
     """Post-processing: sendrecv, activation, multiply, transpose."""
     if params.skip_gate_proj:
@@ -476,6 +478,15 @@ def _post_process_gate_up(
 
         _clamp_lower_upper_limit(gate_sb_view, params.gate_clamp_lower_limit, params.gate_clamp_upper_limit)
 
+        if lora_gate_bias_hbm != None:
+            gate_bias = nl.ndarray(lora_gate_bias_hbm.shape, dtype=lora_gate_bias_hbm.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=gate_bias, src=lora_gate_bias_hbm)
+            nisa.tensor_tensor(dst=gate_sb_view, data1=gate_sb_view, data2=gate_bias, op=nl.add)
+        if lora_up_bias_hbm != None:
+            up_bias = nl.ndarray(lora_up_bias_hbm.shape, dtype=lora_up_bias_hbm.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=up_bias, src=lora_up_bias_hbm)
+            nisa.tensor_tensor(dst=up_sb_view, data1=up_sb_view, data2=up_bias, op=nl.add)
+
         nisa.activation(
             dst=gate_sb_view,
             op=get_nl_act_fn_from_type(params.activation_fn),
@@ -523,12 +534,20 @@ def process_gate_up_projection(
     sbm: SbufManager,
     T_offset: int = 0,
     share_memory_scope: bool = False,
+    lora_gate_bias_hbm: nl.NkiTensor | None = None,
+    lora_up_bias_hbm: nl.NkiTensor | None = None,
 ):
     """
     Performs the Gate/Up projection for MLP (T = BxS).
 
     Dispatches to column tiling or LHS/RHS swap path based on
     `params.use_tkg_gate_up_proj_column_tiling`, then runs shared post-processing.
+
+    Args:
+        lora_gate_bias_hbm (nl.NkiTensor, optional): fp32 [T, I] per-token LoRA gate bias in HBM, added to
+            the gate projection result before the activation. Default: None.
+        lora_up_bias_hbm (nl.NkiTensor, optional): fp32 [T, I] per-token LoRA up bias in HBM, added to the
+            up projection result before the gate * up multiply. Default: None.
     """
     if params.use_tkg_gate_up_proj_column_tiling:
         kernel_assert(not share_memory_scope, "share_memory_scope is not supported with column tiling")
@@ -563,6 +582,8 @@ def process_gate_up_projection(
         up_sb_view=up_sb_view,
         gate_up_recv=gate_up_recv,
         use_fused_gate_up_sendrecv=use_fused_gate_up_sendrecv,
+        lora_gate_bias_hbm=lora_gate_bias_hbm,
+        lora_up_bias_hbm=lora_up_bias_hbm,
         gate_up_sb_fp32=gate_up_sb_fp32,
         tiles=tiles,
     )

@@ -68,7 +68,9 @@ def ring_attention_spmd_bwd(
         q_ref (nl.NkiTensor): [B, N, D, S], Query tensor in HBM.
         k_ref (nl.NkiTensor): [B, N, D, S], Key tensor in HBM.
         v_ref (nl.NkiTensor): [B, N, D, S], Value tensor in HBM.
-        o_ref (nl.NkiTensor): [B, N, D, S], Forward output tensor in HBM.
+        o_ref (nl.NkiTensor): [B, N, D, S], Forward output tensor in HBM. Same dtype as q_ref, or
+            float32 (recommended for training: a bf16 O corrupts dP - D for the argmax key of rows
+            whose top attention probability exceeds ~0.998).
         dy_ref (nl.NkiTensor): [B, N, D, S], Upstream gradient tensor in HBM.
         lse_ref (nl.NkiTensor): [B, N, 128, S//128], Log-sum-exp from forward pass in HBM.
         use_causal_mask (bool): Whether to apply causal masking. Default: False.
@@ -716,7 +718,7 @@ def _ring_bwd_impl(
             offset_q=off_q + q_tile_idx * qts,
             offset_dy=off_q + q_tile_idx * qts,
         )
-        o_l = ndarray((dnt,), (dts, group_seqlen), kdt)
+        o_l = ndarray((dnt,), (dts, group_seqlen), o_ref.dtype)
         for d_tile_idx in range(dnt):
             nisa.dma_copy(
                 dst=o_l[d_tile_idx],

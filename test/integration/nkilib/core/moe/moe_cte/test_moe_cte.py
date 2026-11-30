@@ -16,9 +16,13 @@
 
 from typing import final
 
+import nki.isa as nisa
 import nki.language as nl
 import pytest
+from nkilib_src.nkilib.core.moe.moe_cte import bwmm_shard_on_block as bwmm_shard_on_block_module
+from nkilib_src.nkilib.core.moe.moe_cte.moe_cte_utils import TILE_SIZE
 from nkilib_src.nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
+from nkilib_src.nkilib.core.utils.kernel_helpers import div_ceil
 
 from test.integration.nkilib.core.moe.moe_cte.test_moe_cte_common import (
     BWMMFunc,
@@ -36,6 +40,7 @@ except ImportError:
     moe_cte_model_configs = {}
 from test.utils.common_dataclasses import (
     CompilerArgs,
+    InferenceArgs,
     ModelTestType,
     Platforms,
     prepare_model_parametrize,
@@ -208,6 +213,23 @@ _FAST_LNC2_KEYS = frozenset(
 )
 
 
+_ZERO_INIT = bwmm_shard_on_block_module.bwmm_output_initialization
+
+
+def _fill_then_zero_init(output, shard_id=None):
+    """Fill this core's slot of the accumulation buffer with garbage, then zero it as the kernel does."""
+    T, _, H = output.shape
+    for tile_idx in range(div_ceil(T, TILE_SIZE)):
+        num_elements = min(TILE_SIZE, T - tile_idx * TILE_SIZE)
+        if num_elements != 1:
+            garbage = nl.ndarray((TILE_SIZE, H), dtype=output.dtype, buffer=nl.sbuf)
+            nisa.memset(garbage, value=1000.0)
+            nisa.dma_copy(
+                src=garbage[0:num_elements, 0:H], dst=output[nl.ds(tile_idx * TILE_SIZE, num_elements), shard_id, 0:H]
+            )
+    _ZERO_INIT(output, shard_id=shard_id)
+
+
 @pytest_test_metadata(name="MoE BWMM BF16 CTE", tags=["model"])
 @pytest_marks(["moe", "blockwise_mm", "lnc2"])
 @final
@@ -255,6 +277,7 @@ class TestMoeBlockwiseMatMulLnc2:
         is_per_tensor: bool,
         platform_target: Platforms,
         accumulation_dtype=None,
+        inference_args=None,
     ):
         lnc_degree = 2
 
@@ -326,6 +349,7 @@ class TestMoeBlockwiseMatMulLnc2:
             compiler_args=compiler_args,
             rtol=rtol,
             atol=atol,
+            inference_args=inference_args,
         )
 
     FP32_ACCUM_CASES = [
@@ -462,6 +486,81 @@ class TestMoeBlockwiseMatMulLnc2:
             is_per_tensor,
             platform_target,
             accumulation_dtype=nl.float32,
+        )
+
+    # fmt: off
+    # Block size 128 and few intermediate columns: the block loop starts while
+    # the accumulation buffer is still being zeroed.
+    ZERO_INIT_CASES = [
+        pytest.param(BWMMFunc.SHARD_ON_BLOCK, 3072, 1024, 8,   128, 4, 32, nl.bfloat16, 0, False, False, None, ActFnType.SiLU, ExpertAffinityScaleMode.POST_SCALE, None, None, None, None, False, None, False, False, marks=pytest.mark.fast),
+        # GLM-5.3 MoE layer at TP64: 32 of 2048 intermediate columns per rank
+        pytest.param(BWMMFunc.SHARD_ON_BLOCK, 6144, 8192, 256, 128, 8, 32, nl.bfloat16, 0, False, False, None, ActFnType.SiLU, ExpertAffinityScaleMode.POST_SCALE, None, None, None, None, False, None, False, False, marks=pytest.mark.slow_simulation),
+    ]
+    # fmt: on
+
+    @pytest.mark.parametrize(BWMM_LNC2_PARAM_NAMES, ZERO_INIT_CASES)
+    def test_moe_blockwise_mm_kernel_lnc2_zero_init(
+        self,
+        test_manager: Orchestrator,
+        collector: IMetricsCollector,
+        monkeypatch: pytest.MonkeyPatch,
+        bwmm_func: BWMMFunc,
+        hidden: int,
+        tokens: int,
+        expert: int,
+        block_size: int,
+        top_k: int,
+        intermediate: int,
+        dtype,
+        skip: int,
+        bias: bool,
+        training: bool,
+        quantize,
+        act_fn: ActFnType,
+        expert_affinities_scaling_mode: ExpertAffinityScaleMode,
+        gate_cl_upper,
+        gate_cl_lower,
+        up_cl_upper,
+        up_cl_lower,
+        expert_affinity_multiply_on_I: bool,
+        block_sharding_strategy: str,
+        is_block_quant: bool,
+        is_per_tensor: bool,
+        platform_target: Platforms,
+    ):
+        """Shard-on-block with garbage in the accumulation buffer before its zeroing.
+
+        A block that reads its tokens' running sums before the zeroing lands
+        adds the garbage, so the output misses the reference or the runs differ.
+        """
+        monkeypatch.setattr(bwmm_shard_on_block_module, "bwmm_output_initialization", _fill_then_zero_init)
+        self.test_moe_blockwise_mm_kernel_lnc2(
+            test_manager,
+            collector,
+            bwmm_func,
+            hidden,
+            tokens,
+            expert,
+            block_size,
+            top_k,
+            intermediate,
+            dtype,
+            skip,
+            bias,
+            training,
+            quantize,
+            act_fn,
+            expert_affinities_scaling_mode,
+            gate_cl_upper,
+            gate_cl_lower,
+            up_cl_upper,
+            up_cl_lower,
+            expert_affinity_multiply_on_I,
+            block_sharding_strategy,
+            is_block_quant,
+            is_per_tensor,
+            platform_target,
+            inference_args=InferenceArgs(enable_determinism_check=True, num_runs=3),
         )
 
 

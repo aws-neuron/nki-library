@@ -81,6 +81,7 @@ def _bf16_compute_k_slab_tiles(
     out_dim: int,
     sbuf_budget_bytes: int,
     reserve_bytes: int,
+    num_slab_buffers: int = 1,
 ) -> int:
     """Choose the stage-1 weight K-slab size, in 128-row K tiles.
 
@@ -92,9 +93,14 @@ def _bf16_compute_k_slab_tiles(
 
     ``reserve_bytes`` must cover everything live alongside the slab: the staged + transposed
     activation buffers, the stage-1 outputs, and the per-tile working set.
+
+    ``num_slab_buffers`` is how many slabs are resident at once (2 when the slab loop is
+    double-buffered). The budget is divided by it, so the slab is halved and the slab count
+    doubles -- the resident weight bytes are unchanged, but the load of slab i+1 now has
+    somewhere to land while slab i's matmul is still reading the other buffer.
     """
     num_k_tiles = div_ceil(k_dim, _BF16_K_TILE)
-    bytes_per_k_tile = out_dim * 2  # bf16
+    bytes_per_k_tile = out_dim * 2 * num_slab_buffers  # bf16, one tile in every buffer
     budget = sbuf_budget_bytes - reserve_bytes
     if budget < bytes_per_k_tile:
         return 1
@@ -231,6 +237,9 @@ def _transpose_bf16_to_k_major(
     k_tile_sizes: List[int],
     src_row_stride: int = None,
     src_offset: int = 0,
+    out_tile_offset: int = 0,
+    out_num_tiles: int = None,
+    bank_start: int = 0,
 ) -> None:
     """Transpose ``[m_sz, K]`` (M-major, in SBUF) into ``[P_MAX, num_k_tiles, m_pad]`` (K-major).
 
@@ -253,12 +262,21 @@ def _transpose_bf16_to_k_major(
         src_row_stride: per-partition free stride of ``src_sb`` in elements; defaults to
             ``sum(k_tile_sizes)`` (a tightly packed ``[m, K]`` buffer).
         src_offset: element offset of the ``[m_sz, K]`` region inside ``src_sb``.
+        out_tile_offset: first tile slot to write in ``out_sb``, for callers that pack several
+            transposes into one buffer.
+        out_num_tiles: total tile slots in ``out_sb`` (its partition stride). Defaults to the
+            number of tiles THIS call writes, which is only right when the call owns the buffer.
+        bank_start: first transpose PSUM bank to use; banks cycle from there. Advancing it
+            across back-to-back calls stops call n + 1's transpose from waiting on call n's
+            read-out of the same bank.
     """
     P_MAX = nl.tile_size.pmax
     PSUM_BANK_SIZE = _get_psum_bank_size()
     num_k_tiles = len(k_tile_sizes)
     if src_row_stride is None:
         src_row_stride = sum(k_tile_sizes)
+    if out_num_tiles is None:
+        out_num_tiles = num_k_tiles
 
     tp_psum = []
     for bank_id in range(_NUM_TRANSPOSE_BANKS):
@@ -266,12 +284,12 @@ def _transpose_bf16_to_k_major(
             nl.ndarray((P_MAX, m_pad), dtype=nl.bfloat16, buffer=nl.psum, address=(0, bank_id * PSUM_BANK_SIZE))
         )
 
-    # out_sb[p, t, m] lives at free offset t * m_pad + m, partition stride num_k_tiles * m_pad.
-    out_part_stride = num_k_tiles * m_pad
+    # out_sb[p, t, m] lives at free offset t * m_pad + m, partition stride out_num_tiles * m_pad.
+    out_part_stride = out_num_tiles * m_pad
 
     for k_tile_idx in range(num_k_tiles):
         k_rows = k_tile_sizes[k_tile_idx]
-        bank = tp_psum[k_tile_idx % _NUM_TRANSPOSE_BANKS]
+        bank = tp_psum[(bank_start + k_tile_idx) % _NUM_TRANSPOSE_BANKS]
         nisa.nc_transpose(
             data=src_sb.ap(
                 pattern=[[src_row_stride, m_sz], [1, k_rows]],
@@ -282,10 +300,10 @@ def _transpose_bf16_to_k_major(
         nisa.tensor_copy(
             dst=out_sb.ap(
                 pattern=[[out_part_stride, k_rows], [1, m_sz]],
-                offset=k_tile_idx * m_pad,
+                offset=(out_tile_offset + k_tile_idx) * m_pad,
             ),
             src=bank[0:k_rows, 0:m_sz],
-            engine=nisa.scalar_engine if k_tile_idx % 2 == 0 else nisa.vector_engine,
+            engine=nisa.scalar_engine if (bank_start + k_tile_idx) % 2 == 0 else nisa.vector_engine,
         )
 
 
@@ -297,8 +315,13 @@ def _load_x_bf16_tile(
     s_tile_pad: int,
     hidden_dim: int,
     sbm: SbufManager,
+    sbase_sb: nl.NkiTensor = None,
 ) -> None:
     """Load one s-tile of the bf16 activation ``[S, H]`` and transpose it to K-major.
+
+    ``sbase_sb``, when given, is a ``[1, 1]`` int32 SBUF tile holding the s-block's base token
+    index, added to ``s_offset`` at runtime by the DMA (the device-loop driver in
+    ``_qkv_stage_bf16``). ``s_offset`` then carries only the trace-time part.
 
     Writes ``x_t_sb`` ``[P_MAX, ceil(H / 128), s_tile_pad]``. The staging buffer
     (``[s_tile, H]``) lives in an inner scope and is freed before returning, so the caller
@@ -312,7 +335,16 @@ def _load_x_bf16_tile(
     stage_sb = sbm.alloc_stack((P_MAX, hidden_dim), dtype=nl.bfloat16, buffer=nl.sbuf, name=f"x_bf16_stage_{s_offset}")
     nisa.dma_copy(
         dst=stage_sb[0:s_tile_sz, 0:hidden_dim],
-        src=x_2d.ap(pattern=[[hidden_dim, s_tile_sz], [1, hidden_dim]], offset=s_offset * hidden_dim),
+        src=(
+            x_2d.ap(pattern=[[hidden_dim, s_tile_sz], [1, hidden_dim]], offset=s_offset * hidden_dim)
+            if sbase_sb is None
+            else x_2d.ap(
+                pattern=[[hidden_dim, s_tile_sz], [1, hidden_dim]],
+                offset=s_offset * hidden_dim,
+                scalar_offset=sbase_sb,
+                indirect_dim=0,
+            )
+        ),
         dge_mode=dge_mode.hwdge,
     )
     _transpose_bf16_to_k_major(
@@ -336,6 +368,7 @@ def _bf16_matmul_k_range(
     n_dim: int,
     output_psum: List[nl.NkiTensor],
     input_k_tile_base: int = None,
+    weights_col_offset: int = 0,
 ) -> None:
     """Accumulate ``input_t[K slab].T @ weights[K slab]`` into caller-owned PSUM banks.
 
@@ -356,6 +389,9 @@ def _bf16_matmul_k_range(
         output_psum: PSUM banks to accumulate into.
         input_k_tile_base: K-tile index base for ``input_t_sb`` if it differs from
             ``k_tile_start`` (e.g. a per-slab activation buffer starting at tile 0).
+        weights_col_offset: column of ``weights_sb`` where this matmul's N range starts, for
+            callers whose weight buffer holds a WIDER slice than one matmul consumes (see the
+            DMA-group / compute-group split in ``_qkv_stage_bf16``).
     """
     num_n_tiles = div_ceil(n_dim, _F_MAX)
     if input_k_tile_base is None:
@@ -368,18 +404,28 @@ def _bf16_matmul_k_range(
             nisa.nc_matmul(
                 dst=output_psum[i_n][0:m_dim, 0:n_tile_sz],
                 stationary=input_t_sb[0:k_rows, input_k_tile_base + i_k, nl.ds(0, m_dim)],
-                moving=weights_sb[0:k_rows, i_k, nl.ds(i_n * _F_MAX, n_tile_sz)],
+                moving=weights_sb[0:k_rows, i_k, nl.ds(weights_col_offset + i_n * _F_MAX, n_tile_sz)],
             )
 
 
-def _alloc_matmul_psum(num_n_tiles: int) -> List[nl.NkiTensor]:
-    """Allocate ``num_n_tiles`` consecutive ``[P_MAX, _F_MAX]`` bf16 PSUM banks."""
+def _alloc_matmul_psum(num_n_tiles: int, bank_offset: int = 0) -> List[nl.NkiTensor]:
+    """Allocate ``num_n_tiles`` consecutive ``[P_MAX, _F_MAX]`` bf16 PSUM banks.
+
+    ``bank_offset`` places the run at a chosen bank so a caller can alternate between two
+    disjoint runs: a matmul writing one run overlaps the PSUM -> SBUF copy draining the
+    other, instead of waiting for the bank it is about to overwrite.
+    """
     P_MAX = nl.tile_size.pmax
     PSUM_BANK_SIZE = _get_psum_bank_size()
     banks = []
     for bank_id in range(num_n_tiles):
         banks.append(
-            nl.ndarray((P_MAX, _F_MAX), dtype=nl.bfloat16, buffer=nl.psum, address=(0, bank_id * PSUM_BANK_SIZE))
+            nl.ndarray(
+                (P_MAX, _F_MAX),
+                dtype=nl.bfloat16,
+                buffer=nl.psum,
+                address=(0, (bank_offset + bank_id) * PSUM_BANK_SIZE),
+            )
         )
     return banks
 
@@ -425,15 +471,20 @@ def _bf16_matmul(
     n_dim: int,
     sbm: SbufManager,
     name: str = "bf16_matmul",
+    psum_bank_offset: int = 0,
+    weights_col_offset: int = 0,
 ) -> nl.NkiTensor:
     """``input_t.T @ weights`` over the whole ``k_dim`` contraction -> ``[m_dim, n_dim]`` bf16 SBUF.
 
     bf16 sibling of ``_mx_matmul``. Both operands must already be K-major
     (``[P_MAX, ceil(k_dim / 128), *]``).
+
+    ``psum_bank_offset`` selects which PSUM bank run to accumulate in; alternating it across
+    consecutive calls lets one call's matmul overlap the previous call's PSUM read-out.
     """
     k_tile_sizes = _bf16_k_tile_sizes(k_dim)
     num_n_tiles = div_ceil(n_dim, _F_MAX)
-    output_psum = _alloc_matmul_psum(num_n_tiles)
+    output_psum = _alloc_matmul_psum(num_n_tiles, bank_offset=psum_bank_offset)
     _bf16_matmul_k_range(
         input_t_sb,
         weights_sb,
@@ -443,6 +494,7 @@ def _bf16_matmul(
         m_dim=m_dim,
         n_dim=n_dim,
         output_psum=output_psum,
+        weights_col_offset=weights_col_offset,
     )
     return _copy_psum_splits(output_psum, m_dim, [0, n_dim], sbm, name)[0]
 
@@ -511,51 +563,80 @@ def _load_wuk_bf16_group_tiled(
     )
 
 
-def _absorb_q_nope_bf16(
+def _transpose_q_nope_group_bf16(
     q_group_sb: nl.NkiTensor,
+    qnope_t_grp_sb: nl.NkiTensor,
+    group_count: int,
+    group_n: int,
+    qk_head_dim: int,
+    qk_nope_head_dim: int,
+    s_tile_sz: int,
+    s_tile_pad: int,
+) -> None:
+    """Transpose EVERY head's ``q_nope`` in a head group to K-major, in one pass.
+
+    ``q_group_sb`` is ``[s, group_n]`` with head ``r`` at column ``r * qk_head_dim`` and its
+    nope part in the first ``qk_nope_head_dim`` of that, so the nope slices are strided, not
+    contiguous, and each head needs its own transpose. Writing them all into ONE buffer,
+    ``[P_MAX, group_count * num_nope_tiles, s_tile_pad]``, lets the transposes cycle all
+    ``_NUM_TRANSPOSE_BANKS`` PSUM banks continuously across heads.
+
+    Doing this per head instead restarts the bank cycle at 0 for every head, so head r + 1's
+    first transpose waits for head r's first read-out to drain that bank -- and with
+    ``ceil(nope / 128)`` under ``_NUM_TRANSPOSE_BANKS`` the remaining banks simply sit idle.
+    """
+    nope_tile_sizes = _bf16_k_tile_sizes(qk_nope_head_dim)
+    num_nope_tiles = len(nope_tile_sizes)
+    for local_head_idx in range(group_count):
+        tile_base = local_head_idx * num_nope_tiles
+        _transpose_bf16_to_k_major(
+            q_group_sb,
+            qnope_t_grp_sb,
+            m_sz=s_tile_sz,
+            m_pad=s_tile_pad,
+            k_tile_sizes=nope_tile_sizes,
+            src_row_stride=group_n,
+            src_offset=local_head_idx * qk_head_dim,
+            out_tile_offset=tile_base,
+            out_num_tiles=group_count * num_nope_tiles,
+            bank_start=tile_base % _NUM_TRANSPOSE_BANKS,
+        )
+
+
+def _absorb_q_nope_bf16(
+    qnope_t_grp_sb: nl.NkiTensor,
     wuk_sb: nl.NkiTensor,
     q_lift_grp_sb: nl.NkiTensor,
-    group_n: int,
-    q_head_offset: int,
+    nope_tile_base: int,
     wuk_head_slot: int,
     lift_slot: int,
     s_tile_sz: int,
-    s_tile_pad: int,
     qk_nope_head_dim: int,
     kv_lora_rank: int,
-    sbm: SbufManager,
+    lift_bank_base: int = _NUM_TRANSPOSE_BANKS,
 ) -> None:
     """Absorb one head: ``q_lift[s, L] = q_nope[s, nope] @ W_uk[h][nope, L]`` in bf16.
 
-    ``q_nope`` sits in ``q_group_sb`` at column ``q_head_offset`` with row stride
-    ``group_n``, i.e. M-major, so it is first transposed to ``[nope, s]`` (one PE transpose
-    per 128 rows of nope) and then contracted against ``W_uk``'s nope tiles, accumulating
-    over the tiles in PSUM. The result is written into ``q_lift_grp_sb`` at column
-    ``lift_slot`` -- the caller stores the whole head group with one DMA.
+    Takes ``q_nope`` ALREADY K-major, as tile slots
+    ``[nope_tile_base, nope_tile_base + ceil(nope / 128))`` of ``qnope_t_grp_sb`` -- see
+    :func:`_transpose_q_nope_group_bf16`, which transposes the whole head group in one pass.
+    Contracts them against ``W_uk``'s matching nope tiles, accumulating over the tiles in
+    PSUM, and writes the result into ``q_lift_grp_sb`` at column ``lift_slot``; the caller
+    stores the whole head group with one DMA.
 
     Generalizes the MX path's single-tile absorption to any ``qk_nope_head_dim``:
-    ``ceil(nope / 128)`` transposes and ``ceil(nope / 128)`` accumulating matmuls
-    (DeepSeek's 128 -> 1 each, GLM's 192 -> 2 each).
+    ``ceil(nope / 128)`` accumulating matmuls.
+
+    ``lift_bank_base`` is the first PSUM bank of the lift accumulator run; it must sit at or
+    above ``_NUM_TRANSPOSE_BANKS`` so it does not collide with the transpose scratch.
+    Alternating it between two runs across consecutive heads lets head h + 1's matmuls run
+    while head h's accumulator is still being copied to SBUF.
     """
     P_MAX = nl.tile_size.pmax
     PSUM_BANK_SIZE = _get_psum_bank_size()
     nope_tile_sizes = _bf16_k_tile_sizes(qk_nope_head_dim)
     num_nope_tiles = len(nope_tile_sizes)
     num_lift_n_tiles = div_ceil(kv_lora_rank, _F_MAX)
-
-    sbm.open_scope()
-    # Transposed q_nope, K-major: [P_MAX, num_nope_tiles, s_tile_pad].
-    qnope_t_sb = sbm.alloc_stack((P_MAX, num_nope_tiles, s_tile_pad), dtype=nl.bfloat16, buffer=nl.sbuf, name="qnope_t")
-    # Transposes land in the PSUM banks ABOVE the lift accumulators, which are live below.
-    _transpose_bf16_to_k_major(
-        q_group_sb,
-        qnope_t_sb,
-        m_sz=s_tile_sz,
-        m_pad=s_tile_pad,
-        k_tile_sizes=nope_tile_sizes,
-        src_row_stride=group_n,
-        src_offset=q_head_offset,
-    )
 
     lift_psum = []
     for bank_id in range(num_lift_n_tiles):
@@ -564,7 +645,7 @@ def _absorb_q_nope_bf16(
                 (P_MAX, _F_MAX),
                 dtype=nl.bfloat16,
                 buffer=nl.psum,
-                address=(0, (_NUM_TRANSPOSE_BANKS + bank_id) * PSUM_BANK_SIZE),
+                address=(0, (lift_bank_base + bank_id) * PSUM_BANK_SIZE),
             )
         )
 
@@ -575,7 +656,7 @@ def _absorb_q_nope_bf16(
             w_col = wuk_head_slot * kv_lora_rank + i_n * _F_MAX
             nisa.nc_matmul(
                 dst=lift_psum[i_n][0:s_tile_sz, 0:n_tile_sz],
-                stationary=qnope_t_sb[0:k_rows, i_k, nl.ds(0, s_tile_sz)],
+                stationary=qnope_t_grp_sb[0:k_rows, nope_tile_base + i_k, nl.ds(0, s_tile_sz)],
                 moving=wuk_sb[0:k_rows, i_k, nl.ds(w_col, n_tile_sz)],
             )
 
@@ -586,7 +667,6 @@ def _absorb_q_nope_bf16(
             src=lift_psum[i_n][0:s_tile_sz, 0:n_tile_sz],
             engine=nisa.scalar_engine,
         )
-    sbm.close_scope()
 
 
 def _bf16_sbuf_footprint(k_dim: int, n_dim: int) -> Tuple[int, int]:

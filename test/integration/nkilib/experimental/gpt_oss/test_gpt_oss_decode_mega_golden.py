@@ -123,8 +123,9 @@ from .mxfp4_dense_adapter import (
 # selects which variant(s) to run via VLLM_NEURON_MEGA_GIGA (default: c128, matching
 # mainline; e.g. "c512" or "c128,c512"). The kernel entry is loaded lazily per variant
 # so a WIP/broken variant never breaks collection of the others; the mega decode
-# harness + golden below are shared verbatim across all variants (identical entry
-# signature -- the variants differ only in internal context tiling).
+# harness + golden below are shared verbatim across all variants. The entry
+# signatures agree except for optional params a variant may not carry (only c128
+# takes the packed metadata), so the refs align to the loaded entry.
 _GIGA_VARIANTS = {
     "c128": "nkilib_src.nkilib.models.gpt_oss.c128_giga_kernel.experimental.gpt_oss.gpt_oss_decode_layer_dp_tp_ep",
     "c512": "nkilib_src.nkilib.models.gpt_oss.c512_giga_kernel.experimental.gpt_oss.gpt_oss_decode_layer_dp_tp_ep",
@@ -138,6 +139,19 @@ def _load_mega_kernel(variant: str):
     import importlib
 
     return importlib.import_module(_GIGA_VARIANTS[variant]).gpt_oss_decode_mega_kernel
+
+
+def _align_ref_signature(ref, kernel_entry):
+    """Drop ref params the loaded variant's entry does not declare.
+
+    validate_torch_ref_signature compares the two param sets exactly, in both
+    directions, so an optional param present in one variant only (the packed
+    metadata, c128) would make the ref invalid for the other.
+    """
+    kernel_params = set(inspect.signature(kernel_entry).parameters)
+    kept = [p for p in inspect.signature(ref).parameters.values() if p.name in kernel_params]
+    ref.__signature__ = inspect.Signature(kept)
+    return ref
 
 
 def _env_enabled(name: str) -> bool:
@@ -156,6 +170,11 @@ _SHARE_LAYER_INPUTS = _env_enabled("VLLM_NEURON_MEGA_SHARE_LAYER_INPUTS")
 _INPUT_CACHE_DIR = os.environ.get("VLLM_NEURON_MEGA_INPUT_CACHE_DIR", "").strip()
 _INPUT_CACHE_TAG = os.environ.get("VLLM_NEURON_MEGA_INPUT_CACHE_TAG", "default")
 _REUSE_INPUT_ARTIFACTS = os.environ.get("VLLM_NEURON_MEGA_REUSE_INPUT_ARTIFACTS", "").strip()
+# Hardware-hold budget of the capture in seconds, passed as InferenceArgs.hold_budget_seconds; unset keeps the
+# harness default. A full-scale profile that saves every rank's outputs can need far longer than the default.
+_HOLD_BUDGET_SECONDS = (
+    int(os.environ["MEGA_HOLD_BUDGET_SECONDS"]) if os.environ.get("MEGA_HOLD_BUDGET_SECONDS") else None
+)
 
 # Runtime env vars forwarded to every worker process (the harness passes only
 # InferenceArgs.env_vars through; ambient env does not reach the workers).
@@ -501,7 +520,8 @@ _SWIGLU_ALPHA = 1.702
 _GATE_CLAMP_UPPER = 7.0
 _UP_CLAMP_UPPER = 8.0
 _UP_CLAMP_LOWER = -6.0
-_BLOCK_LEN = 128  # block (page) size; matches the production decode configuration
+# KV page size; 128 = the production decode configuration. MEGA_KV_BLOCK_LEN=<n> overrides it for experiments.
+_BLOCK_LEN = int(os.environ.get("MEGA_KV_BLOCK_LEN", "128"))
 _SLIDING_WINDOW = 128  # real 20B SWA window (even layers)
 _P_MAX = 128  # attention kernel partition-tile size (S_ctx must be a multiple)
 _MX = nl.float4_e2m1fn_x4
@@ -1102,6 +1122,8 @@ def make_golden_ref(tp_group, ep_group, tp_size, ep_size, num_layers):
         # This standalone golden uses per-layer stacked caches (not the HMA
         # shared-buffer layout), so kv_cache_update_idx_swa stays None, and
         # layer 0 gets its hidden from x_shard, so x_first_full stays None.
+        # The eight seq_packed_* tensors stay None because this ref is the dense
+        # oracle: packing changes the attention schedule, not the result.
         kv_cache_update_idx_swa=None,
         x_first_full=None,
         # HOST GEN-MASK: pre-generated masks (ignored by this golden ref, which
@@ -1160,6 +1182,14 @@ def make_golden_ref(tp_group, ep_group, tp_size, ep_size, num_layers):
         V_cache_15=None,
         V_cache_16=None,
         V_cache_17=None,
+        seq_packed_attention_mask=None,
+        seq_packed_attention_mask_swa=None,
+        seq_packed_active_blocks_table=None,
+        seq_packed_active_blocks_table_swa=None,
+        seq_packed_q_index_table=None,
+        seq_packed_seq_id_table=None,
+        seq_packed_accumulator_partial_route_table=None,
+        seq_packed_accumulator_group_state_route_table=None,
     ):
         # NOTE: the golden ref uses NO torch.distributed collectives. The
         # SimDistRunner golden harness caps a distributed ref at MAX_COLLECTIVE_PASSES
@@ -1481,6 +1511,7 @@ def make_stub_ref():
         # pregen_mask_full / pregen_mask_swa = host-built attention masks;
         # embed_weight / embed_ids / embed_x_shard_ids = fused-embedding inputs. All
         # default None in the kernel and are unused by this zero-returning stub.
+        # The eight seq_packed_* tensors are likewise unused here.
         kv_cache_update_idx_swa=None,
         x_first_full=None,
         pregen_mask_full=None,
@@ -1528,6 +1559,14 @@ def make_stub_ref():
         V_cache_15=None,
         V_cache_16=None,
         V_cache_17=None,
+        seq_packed_attention_mask=None,
+        seq_packed_attention_mask_swa=None,
+        seq_packed_active_blocks_table=None,
+        seq_packed_active_blocks_table_swa=None,
+        seq_packed_q_index_table=None,
+        seq_packed_seq_id_table=None,
+        seq_packed_accumulator_partial_route_table=None,
+        seq_packed_accumulator_group_state_route_table=None,
     ):
         T_shard, H = x_shard.shape
         res = {"out": np.zeros((T_shard, H), dtype=x_shard.dtype)}
@@ -2183,11 +2222,12 @@ class TestGptOssMegaDecodeGolden:
         # Perf/profiling mode: skip the expensive golden (stub ref = instant) and
         # accept-all validation, so the kernel still compiles + runs on device +
         # profiles without the ~40-min golden pass. Correctness is NOT checked here.
+        mega_kernel = _load_mega_kernel(giga_variant)
         if _SKIP_GOLDEN:
-            torch_ref = make_stub_ref()
+            torch_ref = _align_ref_signature(make_stub_ref(), mega_kernel)
             comparator = _passthrough_comparator
         else:
-            torch_ref = make_golden_ref(tp_group, ep_group, _TP, _RANKS, num_layers)
+            torch_ref = _align_ref_signature(make_golden_ref(tp_group, ep_group, _TP, _RANKS, num_layers), mega_kernel)
             comparator = _cosine_comparator
             # Prime the per-replica out_full cache in THIS (parent) process so the
             # ranks SimDistRunner forks inherit it copy-on-write (DP forwards total
@@ -2220,7 +2260,7 @@ class TestGptOssMegaDecodeGolden:
 
         CollectiveUnitTestFramework(
             test_manager=test_manager,
-            kernel_entry=_load_mega_kernel(giga_variant),
+            kernel_entry=mega_kernel,
             torch_ref=torch_ref,
             per_rank_input_generator=create_inputs,
             collective_ranks=_RANKS,
@@ -2241,6 +2281,7 @@ class TestGptOssMegaDecodeGolden:
                 enable_determinism_check=False,
                 profile_all_ranks=_env_enabled("VLLM_NEURON_MEGA_PROFILE_ALL_RANKS"),
                 env_vars=_WORKER_ENV or None,
+                hold_budget_seconds=_HOLD_BUDGET_SECONDS,
             ),
             profile_only=_SKIP_GOLDEN,
             input_artifacts_directory=_REUSE_INPUT_ARTIFACTS or None,

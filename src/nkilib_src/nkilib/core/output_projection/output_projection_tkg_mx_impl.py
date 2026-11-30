@@ -14,8 +14,6 @@
 
 """MX / STATIC_MX quantized output projection implementation for TKG, not a public-facing API."""
 
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
@@ -41,10 +39,10 @@ def _output_projection_tkg_mx(
     attention: nl.NkiTensor,
     weights_qtz: nl.NkiTensor,
     weight_scales_hbm: nl.NkiTensor,
-    bias: Optional[nl.NkiTensor],
+    bias: nl.NkiTensor | None,
     TRANSPOSE_OUT: bool = False,
-    quantization_type=None,
-    input_scale: Optional[nl.NkiTensor] = None,
+    quantization_type: QuantizationType | None = None,
+    input_scale: nl.NkiTensor | None = None,
 ) -> nl.NkiTensor:
     """
     MX / STATIC_MX quantized output projection for TKG.
@@ -97,7 +95,7 @@ def _output_projection_tkg_mx(
             quantization_type=quantization_type,
             input_scale_hbm=input_scale,
         )
-    else:
+    else:  # pragma: no cover - unreachable: _validate_and_create_config asserts not transpose_out for MX/STATIC_MX
         return _output_projection_tkg_mx_with_transpose_out(
             attention=attention,
             weights_qtz=weights_qtz,
@@ -106,7 +104,7 @@ def _output_projection_tkg_mx(
         )
 
 
-def _change_layout_and_fold_attention(attn_sb):
+def _change_layout_and_fold_attention(attn_sb: nl.NkiTensor):
     """Apply head-folding layout transform to attention already in SBUF.
 
     Transforms from [D_packed, 4, B, N, S] to [D_packed_folded, N_folded, BxS, 4].
@@ -242,7 +240,15 @@ def _change_layout_and_fold_attention(attn_sb):
     return attn_folded_sb
 
 
-def _load_weights_folded(weights_qtz, D_packed_folded, N_folded, H_sharded, H_BLOCK_SIZE, n_prgs, prg_id):
+def _load_weights_folded(
+    weights_qtz: nl.NkiTensor,
+    D_packed_folded: int,
+    N_folded: int,
+    H_sharded: int,
+    H_BLOCK_SIZE: int,
+    n_prgs: int,
+    prg_id: int,
+):
     """Load pre-quantized weights with head folding.
 
     Loads H_shard of weights_qtz with shape [NxD_packed, H, 4] (unpacked fp8_e4m3fn) to SBUF.
@@ -287,7 +293,14 @@ def _load_weights_folded(weights_qtz, D_packed_folded, N_folded, H_sharded, H_BL
 
 
 def _load_weight_scales_folded(
-    weight_scales_hbm, D_packed_folded, N_folded, H, H_sharded, H_BLOCK_SIZE, n_prgs, prg_id
+    weight_scales_hbm: nl.NkiTensor,
+    D_packed_folded: int,
+    N_folded: int,
+    H: int,
+    H_sharded: int,
+    H_BLOCK_SIZE: int,
+    n_prgs: int,
+    prg_id: int,
 ):
     """Load MX weight scales with head folding and quadrant-based addressing.
 
@@ -346,9 +359,9 @@ def _output_projection_tkg_mx_without_transpose_out(
     attention: nl.NkiTensor,
     weights_qtz: nl.NkiTensor,
     weight_scales_hbm: nl.NkiTensor,
-    bias: Optional[nl.NkiTensor],
+    bias: nl.NkiTensor | None,
     quantization_type: QuantizationType = QuantizationType.MX,
-    input_scale_hbm: Optional[nl.NkiTensor] = None,
+    input_scale_hbm: nl.NkiTensor | None = None,
 ) -> nl.NkiTensor:
     """
     MX / STATIC_MX quantized output projection with head folding optimization.
@@ -563,7 +576,7 @@ def _output_projection_tkg_mx_with_transpose_out(
     attention: nl.NkiTensor,
     weights_qtz: nl.NkiTensor,
     weight_scales_hbm: nl.NkiTensor,
-    bias: Optional[nl.NkiTensor],
+    bias: nl.NkiTensor | None,
 ) -> nl.NkiTensor:
     """
     MX quantized output projection with transposed output (not yet implemented).

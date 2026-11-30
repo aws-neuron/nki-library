@@ -14,8 +14,6 @@
 
 """PyTorch reference for attention_kv_parallel_segmented_cte kernel."""
 
-from typing import Optional
-
 import nki.language as nl
 import numpy as np
 import torch
@@ -39,13 +37,13 @@ def attention_kv_parallel_segmented_cte_torch_ref(
     global_q_offset: int = 0,
     tp_out: bool = False,
     sliding_window: int = 0,
-    kvp_rank_id: Optional[np.ndarray] = None,
+    kvp_rank_id: np.ndarray | None = None,
     kvp_group_size: int = 0,
     apc_mode: bool = False,
     valid_num_prior_tokens: np.ndarray = None,
     fp8_packed: bool = False,
-    k_scale: Optional[np.ndarray] = None,
-    v_scale: Optional[np.ndarray] = None,
+    k_scale: np.ndarray | None = None,
+    v_scale: np.ndarray | None = None,
     allow_vector_exp: bool = True,
 ) -> dict:
     """PyTorch reference for attention_kv_parallel_segmented_cte. Same signature as the kernel.

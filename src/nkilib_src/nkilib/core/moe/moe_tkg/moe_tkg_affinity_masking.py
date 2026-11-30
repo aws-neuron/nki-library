@@ -33,7 +33,7 @@ def mask_expert_affinities(
     E_L: int,
     T: int,
     K: int,
-    io_dtype,
+    io_dtype: nl.DType,
     mask_unselected_experts: bool,
     output_in_sbuf: bool,
 ) -> nl.NkiTensor:
@@ -115,7 +115,9 @@ def mask_expert_affinities(
     return expert_affinities_masked
 
 
-def _load_slice_affinities_sbuf(expert_affinities, expert_offset_sbuf, E_L, T, io_dtype):
+def _load_slice_affinities_sbuf(
+    expert_affinities: nl.NkiTensor, expert_offset_sbuf: nl.NkiTensor, E_L: int, T: int, io_dtype: nl.DType
+):
     """Load and slice expert affinities from HBM to SBUF based on rank offset."""
     E = expert_affinities.shape[1]
 
@@ -170,7 +172,9 @@ def _load_slice_affinities_sbuf(expert_affinities, expert_offset_sbuf, E_L, T, i
     return expert_affinities_masked
 
 
-def _slice_affinities_hbm(expert_affinities, expert_offset_sbuf, E_L, T, io_dtype):
+def _slice_affinities_hbm(
+    expert_affinities: nl.NkiTensor, expert_offset_sbuf: nl.NkiTensor, E_L: int, T: int, io_dtype: nl.DType
+):
     """Load and slice expert affinities to shared HBM with LNC sharding."""
     E = expert_affinities.shape[1]
     _, n_prgs, prg_id = get_verified_program_sharding_info()
@@ -201,7 +205,7 @@ def _apply_expert_index_mask(
     E_L: int,
     T: int,
     K: int,
-    io_dtype,
+    io_dtype: nl.DType,
 ):
     """
     Apply masking to expert affinities based on expert_index.

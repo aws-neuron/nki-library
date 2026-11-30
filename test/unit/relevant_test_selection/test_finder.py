@@ -378,7 +378,7 @@ class TestGetRelevantTestDirsEndToEnd:
         assert "experimental/transformer" in rel_dirs
 
     def test_experimental_moe_bwd_change(self):
-        """Single file in experimental/moe/bwd/ should only affect experimental/moe."""
+        """MoE backward changes also select the MLP tests that reuse its helpers."""
         result = self._run_with_files(
             [
                 "src/nkilib_src/nkilib/experimental/moe/bwd/bwmm_bwd_dropless.py",
@@ -386,7 +386,7 @@ class TestGetRelevantTestDirsEndToEnd:
         )
         assert result is not None
         rel_dirs = _rel_test_dirs(result)
-        assert rel_dirs == ["experimental/moe", "experimental/moe_mxfp8"]
+        assert rel_dirs == ["experimental/mlp_mxfp8", "experimental/moe", "experimental/moe_mxfp8"]
 
     def test_impl_file_edit_scopes_to_its_test(self, tmp_path):
         """Editing a kernel's implementation file must scope to that kernel's

@@ -14,8 +14,6 @@
 
 """Output projection CTE kernel for context encoding scenarios with LNC sharding support."""
 
-from typing import Optional
-
 import nki
 import nki.language as nl
 
@@ -45,16 +43,17 @@ from .output_projection_cte_quantization import (
 def output_projection_cte(
     attention: nl.NkiTensor,
     weight: nl.NkiTensor,
-    bias: Optional[nl.NkiTensor] = None,
+    bias: nl.NkiTensor | None = None,
     quantization_type: QuantizationType = QuantizationType.NONE,
-    input_scales: Optional[nl.NkiTensor] = None,
-    weight_scales: Optional[nl.NkiTensor] = None,
-    output_dtype: Optional[type] = None,
+    input_scales: nl.NkiTensor | None = None,
+    weight_scales: nl.NkiTensor | None = None,
+    output_dtype: nl.DType | None = None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
     compact_weight_scales: bool = False,
-    attention_layout: Optional[OProjAttentionLayout] = None,
-    out: Optional[nl.NkiTensor] = None,
+    attention_layout: OProjAttentionLayout | None = None,
+    out: nl.NkiTensor | None = None,
     out_s_offset: int = 0,
+    out_gate: nl.NkiTensor | None = None,
 ) -> nl.NkiTensor:
     """
     Output projection kernel optimized for Context Encoding (CTE/Prefill) scenarios.
@@ -62,6 +61,7 @@ def output_projection_cte(
     Computes out = attention @ weight + bias, typically used to project output scores
     after attention blocks in transformer models. Optimized for large sequence lengths
     (S >= 512). Using this kernel with S < 512 may result in degraded performance.
+    With ``out_gate``, it computes out = out_gate * (attention @ weight + bias).
 
     Dimensions:
         B: Batch size
@@ -77,7 +77,7 @@ def output_projection_cte(
         quantization_type (QuantizationType): Type of quantization (NONE, STATIC for FP8, or MX).
         input_scales (Optional[nl.NkiTensor]): [128, 1], Input scale tensor for FP8 quantization.
         weight_scales (Optional[nl.NkiTensor]): [128, 1], Weight scale tensor for FP8 quantization.
-        output_dtype (Optional[type]): Output data type. Defaults to attention.dtype for non-MX,
+        output_dtype (nl.DType | None): Output data type. Defaults to attention.dtype for non-MX,
             or nl.bfloat16 for MX quantization. Can be set to nl.float16 for higher precision.
         dtype_mode (DtypeMode): Quantization dtype policy for STATIC/ROW
             attention and weight-tile allocation.
@@ -109,6 +109,10 @@ def output_projection_cte(
             one result without a stitching copy.
         out_s_offset (int): Row offset into ``out``'s S dimension for this call's chunk.
             Only meaningful together with ``out``. Float (non-quantized) path only.
+        out_gate (Optional[nl.NkiTensor]): [1, H], Optional per-output-channel gate, for
+            example an AdaLN output gate. The kernel multiplies the weight and the bias by
+            the gate once per H block, so the gated weight is rounded to the weight dtype.
+            Float (non-quantized) path only.
 
     Returns:
         out (nl.NkiTensor): [B, S, H], Output tensor in HBM.
@@ -127,6 +131,9 @@ def output_projection_cte(
         for h_block in range(num_h_blocks):
             w_sbuf = load_weights(weight, h_block)
             bias_sbuf = load_bias(bias, h_block) if bias else None
+            if out_gate:
+                w_sbuf = w_sbuf * out_gate[h_block]
+                bias_sbuf = bias_sbuf * out_gate[h_block] if bias else None
             for b in range(B):
                 for s_block in range(num_s_blocks):
                     attn_sbuf = load_attention(attention, b, s_block)
@@ -145,7 +152,7 @@ def output_projection_cte(
     _, n_prgs, prg_id = get_program_sharding_info()
 
     # Default to 1 program if not in SPMD context (e.g., simulation)
-    if n_prgs == None:
+    if n_prgs == None:  # pragma: no cover - defensive: get_program_sharding_info returns (0,1,0), never None for n_prgs
         n_prgs = 1
         prg_id = 0
 
@@ -195,19 +202,29 @@ def output_projection_cte(
     else:
         out_dtype = attention.dtype
     if out is None:
-        kernel_assert(out_s_offset == 0, "out_s_offset requires a caller-supplied out")
+        kernel_assert(out_s_offset == 0, f"out_s_offset requires a caller-supplied out ({out_s_offset=})")
         out = nl.ndarray((b_size, s_size, h_size), dtype=out_dtype, buffer=nl.shared_hbm)
     else:
         kernel_assert(
             quantization_type == QuantizationType.NONE,
-            "caller-supplied out is only wired up for the float path",
+            f"caller-supplied out is only wired up for the float path ({quantization_type=})",
         )
         out_b, out_s, out_h = out.shape
-        kernel_assert(out_b == b_size, "out batch must match attention batch")
-        kernel_assert(out_h == h_size, "out hidden must match weight hidden")
+        kernel_assert(out_b == b_size, f"out batch must match attention batch ({out_b=}, {b_size=})")
+        kernel_assert(out_h == h_size, f"out hidden must match weight hidden ({out_h=}, {h_size=})")
         kernel_assert(
             out_s_offset >= 0 and out_s_offset + s_size <= out_s,
-            "out_s_offset + S must fit inside out's S dimension",
+            f"out_s_offset + S must fit inside out's S dimension ({out_s_offset=}, {s_size=}, {out_s=})",
+        )
+
+    if out_gate is not None:
+        kernel_assert(
+            quantization_type == QuantizationType.NONE,
+            f"out_gate is only supported on the float path, got quantization_type={quantization_type}",
+        )
+        kernel_assert(
+            len(out_gate.shape) == 2 and out_gate.shape[0] == 1 and out_gate.shape[1] == h_size,
+            f"out_gate must have shape [1, H={h_size}], got {tuple(out_gate.shape)}",
         )
 
     if quant_config.is_enabled and quantization_type == QuantizationType.STATIC:
@@ -279,6 +296,7 @@ def output_projection_cte(
             prg_id=prg_id,
             attention_layout=attention_layout,
             out_s_offset=out_s_offset,
+            out_gate_hbm=out_gate,
         )
 
     return out

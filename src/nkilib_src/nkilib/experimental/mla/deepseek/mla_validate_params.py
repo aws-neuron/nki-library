@@ -240,6 +240,68 @@ def _validate_mla_qkv_inputs(
     )
 
 
+_FP8_CACHE_DTYPES = (nl.float8_e4m3, nl.float8_e4m3fn)
+# Bytes reserved per fp8 cache row for the per-token scale; mirrors mla_qkv_cte._KV_SCALE_REGION.
+_KV_SCALE_REGION = 16
+
+
+def _validate_paged_kv_store(
+    kv_cache_hbm: nl.NkiTensor,
+    slot_mapping_hbm: nl.NkiTensor,
+    kv_cache_fp8_dtype,
+    kv_row_bf16: int,
+    B: int,
+    S: int,
+    precision: MlaPrecision = MlaPrecision.MX,
+) -> None:
+    """Validate the optional fused paged KV cache store args of the MLA QKV kernel."""
+    _PREFIX = "[QKV MLA paged KV store]"
+    if kv_cache_hbm is None and slot_mapping_hbm is None:
+        return
+    kernel_assert(
+        kv_cache_hbm is not None and slot_mapping_hbm is not None,
+        f"{_PREFIX} kv_cache_hbm and slot_mapping_hbm must be given together.",
+    )
+    kernel_assert(
+        precision.is_bf16(),
+        f"{_PREFIX} the paged KV cache store is only supported with MlaPrecision.BF16 (the GLM "
+        f"config), got {precision}. The MX path would also need an OCP-compliant fp8 dtype for the "
+        f"latent span (its weights are float8_e4m3fn_x4, and NCC_EOCP001 forbids mixing OCP and "
+        f"legacy fp8 in one kernel); add it when an MX consumer needs it.",
+    )
+    kernel_assert(
+        kv_cache_hbm.dtype == nl.bfloat16,
+        f"{_PREFIX} kv_cache_hbm must be bfloat16, got {kv_cache_hbm.dtype}. bf16 is the row's "
+        f"CONTAINER, not the latent's format: it keeps the row a single 2-byte dtype so the "
+        f"consumer gathers a whole token in one descriptor and dma_transpose stays legal, while "
+        f"the latent span is bitcast to fp8.",
+    )
+    kernel_assert(
+        kv_cache_fp8_dtype in _FP8_CACHE_DTYPES,
+        f"{_PREFIX} kv_cache_fp8_dtype must be one of "
+        f"{', '.join(str(d) for d in _FP8_CACHE_DTYPES)}, got {kv_cache_fp8_dtype}.",
+    )
+    kernel_assert(
+        len(kv_cache_hbm.shape) >= 2 and kv_cache_hbm.shape[-1] == kv_row_bf16,
+        f"{_PREFIX} kv_cache_hbm's most-minor dim must be {kv_row_bf16} bf16 elements (the fp8 "
+        f"latent bitcast 2-per-bf16, then the scale, then k_pe, padded to a 16-byte row stride), "
+        f"got shape {kv_cache_hbm.shape}.",
+    )
+
+    n_slot_entries = 1
+    for d in slot_mapping_hbm.shape:
+        n_slot_entries *= d
+    kernel_assert(
+        n_slot_entries == B * S,
+        f"{_PREFIX} slot_mapping_hbm must hold one slot per token, i.e. B * S = {B * S} entries, "
+        f"got shape {slot_mapping_hbm.shape}.",
+    )
+    kernel_assert(
+        slot_mapping_hbm.dtype in (nl.int32, nl.uint32),
+        f"{_PREFIX} slot_mapping_hbm must be int32/uint32, got {slot_mapping_hbm.dtype}.",
+    )
+
+
 def _validate_mla_qkv_inputs_bf16(
     x_hbm: nl.NkiTensor,
     wqkv_a_hbm: nl.NkiTensor,
@@ -396,7 +458,11 @@ def _validate_mla_attention_inputs(
     topk_indices_hbm: nl.NkiTensor = None,
     topk_tiled: bool = False,
     dense: bool = False,
-    q_pos_offset_hbm: nl.NkiTensor = None,
+    prior_tokens_hbm: nl.NkiTensor = None,
+    cp_rank_hbm: nl.NkiTensor = None,
+    cp_world_size: int = 1,
+    cp_kv_cache_interleave_size: int = 1,
+    kv_cache_packed: bool = False,
 ) -> None:
     """Validate all inputs to the sparse MLA latent + RoPE attention kernel (kernel A).
 
@@ -406,7 +472,8 @@ def _validate_mla_attention_inputs(
       - The single-batch, single-latent-tile (L == 512) constraints hold.
       - H satisfies the transpose xbar-alignment constraint (multiple of 16, <= P_MAX).
       - The topk index tensor matches the selected layout and yields a legal K.
-      - The optional global query-offset tensor is a single scalar element.
+      - The optional CP scalar tensors (prior_tokens / cp_rank) are single elements and the CP
+        interleave params are powers of two that partition S_kv.
 
     Raises:
         AssertionError: If any validation check fails.
@@ -433,7 +500,12 @@ def _validate_mla_attention_inputs(
         f"path); pass dense=True for the full-prefix/no-indexer case.",
     )
     # Dense (no-indexer) attends all S_kv keys: K == S_kv, topk_indices is an unused dummy.
-    K = c_kv_hbm.shape[1] if dense else ((topk_indices_hbm.shape[3] * 16) if topk_tiled else topk_indices_hbm.shape[2])
+    if dense:
+        # Dense attends every cache slot, so K == S_kv. A packed cache is [S_kv, row], so S_kv is
+        # the major dim there; unpacked is [B, S_kv, L].
+        K = c_kv_hbm.shape[0] if kv_cache_packed else c_kv_hbm.shape[1]
+    else:
+        K = (topk_indices_hbm.shape[3] * 16) if topk_tiled else topk_indices_hbm.shape[2]
 
     # ---- Dimension constraints ----
     kernel_assert(B == 1, f"{_PREFIX} only B == 1 is supported, got B={B}.")
@@ -460,18 +532,33 @@ def _validate_mla_attention_inputs(
         q_pe_hbm.shape[0] == B and q_pe_hbm.shape[1] == S and q_pe_hbm.shape[2] == H,
         f"{_PREFIX} q_pe_hbm leading dims must match q_lift [B, S, H] = [{B}, {S}, {H}], got {q_pe_hbm.shape[:3]}.",
     )
-    kernel_assert(
-        len(c_kv_hbm.shape) == 3 and c_kv_hbm.shape[0] == B and c_kv_hbm.shape[2] == L,
-        f"{_PREFIX} c_kv_hbm must be [B, S_kv, L] with B={B}, L={L}, got {c_kv_hbm.shape}.",
-    )
-    kernel_assert(
-        len(k_pe_hbm.shape) == 3 and k_pe_hbm.shape[0] == B and k_pe_hbm.shape[2] == R,
-        f"{_PREFIX} k_pe_hbm must be [B, S_kv, R] with B={B}, R={R}, got {k_pe_hbm.shape}.",
-    )
-    kernel_assert(
-        c_kv_hbm.shape[1] == k_pe_hbm.shape[1],
-        f"{_PREFIX} c_kv and k_pe must share S_kv, got {c_kv_hbm.shape[1]} vs {k_pe_hbm.shape[1]}.",
-    )
+    if kv_cache_packed:
+        # PACKED: one fused bf16 row per token carrying the fp8 latent, its scale and k_pe, so
+        # c_kv_hbm is [S_kv, row] and k_pe_hbm is unused.
+        _row = div_ceil(L // 2 + 1 + R, 8) * 8
+        kernel_assert(
+            len(c_kv_hbm.shape) == 2 and c_kv_hbm.shape[1] == _row,
+            f"{_PREFIX} with kv_cache_packed the KV cache must be [S_kv, {_row}] (L//2 bf16 fp8 "
+            f"containers + scale + k_pe, padded to a 16-byte row), got {c_kv_hbm.shape}.",
+        )
+        kernel_assert(
+            c_kv_hbm.dtype == nl.bfloat16,
+            f"{_PREFIX} the packed KV cache must be bfloat16 (the row's 2-byte CONTAINER; the "
+            f"latent span is bitcast to fp8), got {c_kv_hbm.dtype}.",
+        )
+    else:
+        kernel_assert(
+            len(c_kv_hbm.shape) == 3 and c_kv_hbm.shape[0] == B and c_kv_hbm.shape[2] == L,
+            f"{_PREFIX} c_kv_hbm must be [B, S_kv, L] with B={B}, L={L}, got {c_kv_hbm.shape}.",
+        )
+        kernel_assert(
+            len(k_pe_hbm.shape) == 3 and k_pe_hbm.shape[0] == B and k_pe_hbm.shape[2] == R,
+            f"{_PREFIX} k_pe_hbm must be [B, S_kv, R] with B={B}, R={R}, got {k_pe_hbm.shape}.",
+        )
+        kernel_assert(
+            c_kv_hbm.shape[1] == k_pe_hbm.shape[1],
+            f"{_PREFIX} c_kv and k_pe must share S_kv, got {c_kv_hbm.shape[1]} vs {k_pe_hbm.shape[1]}.",
+        )
     kernel_assert(
         q_lift_hbm.dtype == nl.bfloat16,
         f"{_PREFIX} q_lift_hbm must have dtype bfloat16, got {q_lift_hbm.dtype}.",
@@ -511,16 +598,45 @@ def _validate_mla_attention_inputs(
             f"{_PREFIX} topk_indices_hbm must have dtype int32, got {topk_indices_hbm.dtype}.",
         )
 
-    # ---- Global query-shard offset (runtime scalar tensor; None = non-CP, offset 0) ----
-    if q_pos_offset_hbm is not None:
+    # ---- CP interleave params + runtime scalar tensors (defaults = non-CP identity) ----
+    # cp_world_size == 1 is the non-CP case; > 1 means the KV cache is stored rank-major
+    # interleaved and topk indices are physical slots (see the kernel's owned() conversion).
+    # A packed cache is [S_kv, row], so tokens are the MAJOR dim there; unpacked is [B, S_kv, L].
+    S_kv = c_kv_hbm.shape[0] if kv_cache_packed else c_kv_hbm.shape[1]
+    kernel_assert(
+        cp_world_size >= 1 and (cp_world_size & (cp_world_size - 1)) == 0,
+        f"{_PREFIX} cp_world_size must be a positive power of two, got {cp_world_size}.",
+    )
+    kernel_assert(
+        cp_kv_cache_interleave_size >= 1 and (cp_kv_cache_interleave_size & (cp_kv_cache_interleave_size - 1)) == 0,
+        f"{_PREFIX} cp_kv_cache_interleave_size must be a positive power of two, got {cp_kv_cache_interleave_size}.",
+    )
+    if cp_world_size > 1:
         kernel_assert(
-            tuple(q_pos_offset_hbm.shape) == (1, 1),
-            f"{_PREFIX} q_pos_offset_hbm must be a [1, 1] scalar tensor, got shape {q_pos_offset_hbm.shape}.",
+            S_kv % cp_world_size == 0,
+            f"{_PREFIX} S_kv ({S_kv}) must be divisible by cp_world_size ({cp_world_size}).",
+        )
+        S_kv_local = S_kv // cp_world_size
+        kernel_assert(
+            (S_kv_local & (S_kv_local - 1)) == 0,
+            f"{_PREFIX} S_kv // cp_world_size ({S_kv_local}) must be a power of two (interleave "
+            f"decode uses it as a shift).",
         )
         kernel_assert(
-            q_pos_offset_hbm.dtype in [nl.int32, nl.uint32, nl.float32],
-            f"{_PREFIX} q_pos_offset_hbm must have dtype int32, uint32 or float32, got {q_pos_offset_hbm.dtype}.",
+            S_kv_local % cp_kv_cache_interleave_size == 0,
+            f"{_PREFIX} cp_kv_cache_interleave_size ({cp_kv_cache_interleave_size}) must divide "
+            f"S_kv // cp_world_size ({S_kv_local}).",
         )
+    for _name, _t in (("prior_tokens_hbm", prior_tokens_hbm), ("cp_rank_hbm", cp_rank_hbm)):
+        if _t is not None:
+            kernel_assert(
+                tuple(_t.shape) == (1, 1),
+                f"{_PREFIX} {_name} must be a [1, 1] scalar tensor, got shape {_t.shape}.",
+            )
+            kernel_assert(
+                _t.dtype in [nl.int32, nl.uint32],
+                f"{_PREFIX} {_name} must have dtype int32 or uint32, got {_t.dtype}.",
+            )
 
 
 def _validate_mla_vupmx_oproj_inputs(

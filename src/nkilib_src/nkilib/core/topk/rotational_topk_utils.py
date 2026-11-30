@@ -16,14 +16,17 @@
 
 import math
 from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple
+from typing import Any
 
 import nki.isa as nisa
 import nki.language as nl
 import numpy as np
 
+from ..._deprecation import deprecated
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil
+from ..utils.kernel_helpers import get_ceil_aligned_size as _get_ceil_aligned_size
+from ..utils.kernel_helpers import reduce as _reduce
 from ..utils.logging import get_logger
 
 logger = get_logger("topk")
@@ -32,7 +35,7 @@ FLOAT32_MIN = np.finfo(np.float32).min.item()
 BFLOAT16_MIN = -9948.0
 
 
-def _get_dtype_min(dtype):
+def _get_dtype_min(dtype: nl.DType):
     """Get minimum value for padding based on dtype."""
     if dtype == nl.bfloat16:
         return BFLOAT16_MIN
@@ -62,13 +65,13 @@ class TopkHardwareParams(nl.NKIObject):
         tile_overhead (int): Fixed overhead cycles per BxS tile iteration
         gather_group_size (int): Max elements per partition that nc_n_gather handles in a
             single ISA group. A gather wider than this splits into ceil(width/group_size)
-            internal groups; the multi-group form corrupts results on hardware
-            (NKILIB-1592), so wide gathers must be tiled to this width.
+            internal groups; the multi-group form corrupts results on hardware,
+            so wide gathers must be tiled to this width.
     """
 
     dve_max_alus: int = 8
     topk_per_stage: int = 8
-    index_dtype: type = nl.uint32
+    index_dtype: nl.DType = nl.uint32
     num_sbuf_quadrants: int = 4
     fixed_dve_inst_overhead: int = 144
     max_free_dim: int = 2**14
@@ -85,36 +88,20 @@ class TopkHardwareParams(nl.NKIObject):
 HW_PARAMS = TopkHardwareParams()
 
 
-def reduce(op: str = 'mul', input_list: Optional[List] = None, initial_value=None):
+@deprecated(since="2.34", use_instead="nkilib.core.utils.kernel_helpers.reduce")
+def reduce(op: str = 'mul', input_list: list[int] | tuple[int, ...] | None = None, initial_value: int | None = None):
     """
     Apply reduction operation over a list of values.
 
     Args:
         op (str): Operation to apply ('mul', 'add', 'max', 'min')
-        input_list (Optional[List]): List of values to reduce
+        input_list (list[int] | tuple[int, ...] | None): Values to reduce
         initial_value: Starting value for reduction
 
     Returns:
         Reduced value after applying operation
     """
-    supported_ops = ['mul', 'add', 'max', 'min']
-    kernel_assert(initial_value != None, "initial_value must be set")
-    kernel_assert(input_list != None, "input_list must be set")
-    kernel_assert(op in supported_ops, f"only ops in {supported_ops} are supported, got {op}")
-    for element in input_list:
-        if op == 'mul':
-            initial_value = initial_value * element
-        elif op == 'add':
-            initial_value = initial_value + element
-        elif op == 'min':
-            initial_value = min(initial_value, element)
-        elif op == 'max':
-            initial_value = max(initial_value, element)
-        # This else only absorbs the phantom false-arc coverage flags off the last
-        # elif; it is unreachable given the supported_ops assert above.
-        else:  # pragma: no cover - unreachable: op validated against supported_ops above
-            kernel_assert(False, f"reduce: no handler for op '{op}' despite passing supported_ops check")
-    return initial_value
+    return _reduce(op=op, input=input_list, initial_value=initial_value)
 
 
 @dataclass(frozen=True, eq=True)
@@ -130,7 +117,7 @@ class TopkConfig(nl.NKIObject):
         k (int): Number of top elements
         sorted (bool): Sort flag
         inp_dtype (np.dtype): Input data type
-        index_dtype (np.dtype): Index data type (nl.uint32)
+        index_dtype (nl.DType): Index data type (nl.uint32)
         BxS (int): Combined batch and sequence dimensions
         vocab_size (int): Vocabulary dimension size
         out_shape (tuple): Output shape (B, S, k)
@@ -140,11 +127,11 @@ class TopkConfig(nl.NKIObject):
         _pmax (int): Maximum partition size
     """
 
-    inp_shape: Tuple
+    inp_shape: tuple
     k: int
     sorted: bool
     inp_dtype: np.dtype
-    index_dtype: np.dtype
+    index_dtype: nl.DType
     BxS: int
     vocab_size: int
     out_shape: tuple
@@ -181,14 +168,14 @@ class TopkConfig(nl.NKIObject):
 
 
 def create_topk_config(
-    inp_shape: Tuple, inp_dtype: np.dtype, k: int, sorted: bool = True, num_programs: int = 2
+    inp_shape: tuple[int, ...], inp_dtype: nl.DType | np.dtype, k: int, sorted: bool = True, num_programs: int = 2
 ) -> TopkConfig:
     """
     Factory function to create a TopkConfig with all derived values pre-calculated.
 
     Args:
-        inp_shape (Tuple): Shape of input tensor (2D or 3D)
-        inp_dtype (np.dtype): Data type of input tensor
+        inp_shape (tuple[int, ...]): Shape of input tensor (2D or 3D)
+        inp_dtype (nl.DType | np.dtype): Data type of input tensor
         k (int): Number of top elements to retrieve
         sorted (bool): Whether to sort the output (default: True)
         num_programs (int): Number of logical cores (default: 2)
@@ -199,7 +186,7 @@ def create_topk_config(
     pmax = 128
     index_dtype = HW_PARAMS.index_dtype
 
-    BxS = reduce('mul', inp_shape[:-1], 1)
+    BxS = _reduce('mul', inp_shape[:-1], 1)
     vocab_size = inp_shape[-1]
     out_shape = tuple(list(inp_shape[:-1]) + [k])
 
@@ -212,7 +199,7 @@ def create_topk_config(
         prg_id = 0
         n_prgs = 1
 
-    per_lnc_BxS = (BxS + n_prgs - 1) // n_prgs
+    per_lnc_BxS = div_ceil(BxS, n_prgs)
 
     config = TopkConfig(
         inp_shape=inp_shape,
@@ -256,7 +243,7 @@ class RotationalTopkConfig(nl.NKIObject):
         prg_id (int): Program ID for SPMD grid
         per_lnc_BxS (int): Batch size per logical core
         inp_dtype (np.dtype): Input data type
-        index_dtype (np.dtype): Index data type
+        index_dtype (nl.DType): Index data type
         local_top_k_per_stage (int): Local top-k per stage
         n_stages (int): Number of rotational stages
         stage_free_size (int): Free dimension size per stage
@@ -269,7 +256,7 @@ class RotationalTopkConfig(nl.NKIObject):
         _shared_const_cache (dict): Cache of shared constant file paths
     """
 
-    inp_shape: Tuple
+    inp_shape: tuple
     BxS: int
     vocab_size: int
     orig_k: int
@@ -278,7 +265,7 @@ class RotationalTopkConfig(nl.NKIObject):
     prg_id: int
     per_lnc_BxS: int
     inp_dtype: np.dtype
-    index_dtype: np.dtype
+    index_dtype: nl.DType
     local_top_k_per_stage: int
     n_stages: int
     stage_free_size: int
@@ -316,7 +303,7 @@ class RotationalTopkConfig(nl.NKIObject):
             )
         )
 
-    def __eq__(self, other):
+    def __eq__(self, other: object):
         if not isinstance(other, RotationalTopkConfig):
             return NotImplemented
         return (
@@ -379,7 +366,7 @@ class RotationalTopkConfig(nl.NKIObject):
             "+" + "=" * 50 + "+",
         ]
         msg = "\n".join(lines)
-        print(msg)
+        logger.debug(msg)
         logger.info(msg)
 
 
@@ -388,7 +375,7 @@ _SMALL_K_THRESHOLD = 64
 
 def _calculate_rotational_constants_baseline(
     orig_k: int, vocab_size: int, pmax: int, BxS_tile: int
-) -> Tuple[int, int, int, int, int]:
+) -> tuple[int, int, int, int, int]:
     """Calculate rotational constants using the simple ideal-stages heuristic.
 
     Used as fallback for small K (<= _SMALL_K_THRESHOLD) where the detailed
@@ -408,7 +395,7 @@ def _calculate_rotational_constants_baseline(
         f"Cannot satisfy HW constraint: need {min_n_stages_for_hw} stages but only {max_n_stages} fit with BxS_tile={BxS_tile}",
     )
 
-    local_top_k_per_stage = get_ceil_aligned_size(div_ceil(orig_k, n_stages), HW_PARAMS.topk_per_stage)
+    local_top_k_per_stage = _get_ceil_aligned_size(div_ceil(orig_k, n_stages), HW_PARAMS.topk_per_stage)
     padded_k = local_top_k_per_stage * n_stages
 
     chunk_size = div_ceil(vocab_size, n_stages)
@@ -433,7 +420,7 @@ def _estimate_rotational_cost(orig_k: int, vocab_size: int, ns: int, sorted: boo
     Returns float('inf') if the configuration violates HW constraints.
     """
     MAX_FREE_DIM = 2**14
-    lk = get_ceil_aligned_size(div_ceil(orig_k, ns), HW_PARAMS.topk_per_stage)
+    lk = _get_ceil_aligned_size(div_ceil(orig_k, ns), HW_PARAMS.topk_per_stage)
     pk = lk * ns
     sf = div_ceil(vocab_size, ns)
     cf = sf + ns * lk
@@ -458,7 +445,7 @@ def _estimate_rotational_cost(orig_k: int, vocab_size: int, ns: int, sorted: boo
 
 def _calculate_rotational_constants(
     orig_k: int, vocab_size: int, pmax: int, BxS_tile: int
-) -> Tuple[int, int, int, int, int]:
+) -> tuple[int, int, int, int, int]:
     """Calculate rotational constants using detailed component-level DVE cost model.
 
     Accounts for topk, sort, gather, rotation, insert, and sync costs separately
@@ -493,7 +480,7 @@ def _calculate_rotational_constants(
         return _calculate_rotational_constants_baseline(orig_k, vocab_size, pmax, BxS_tile)
 
     ns = best_ns
-    lk = get_ceil_aligned_size(div_ceil(orig_k, ns), HW_PARAMS.topk_per_stage)
+    lk = _get_ceil_aligned_size(div_ceil(orig_k, ns), HW_PARAMS.topk_per_stage)
     pk = lk * ns
     sf = div_ceil(vocab_size, ns)
     kernel_assert(sf <= HW_PARAMS.max_free_dim, f"HW constraint: sf={sf}")
@@ -575,7 +562,7 @@ def _find_optimal_tile_size_baseline(
             stage_free_size > HW_PARAMS.max_free_dim
         ):  # pragma: no cover - unreachable: n_stages>=ceil(vocab/max_free) forces stage_free=ceil(vocab/n_stages)<=max_free
             continue
-        k_per_stage = get_ceil_aligned_size(div_ceil(orig_k, n_stages), HW_PARAMS.topk_per_stage)
+        k_per_stage = _get_ceil_aligned_size(div_ceil(orig_k, n_stages), HW_PARAMS.topk_per_stage)
         if stage_free_size + n_stages * k_per_stage > HW_PARAMS.max_free_dim:
             continue
 
@@ -618,12 +605,12 @@ def _exceeds_concatenated_free_dim(orig_k: int, vocab_size: int, tile_size: int,
     if n_stages > max_n_stages:
         return True
     chunk = div_ceil(vocab_size, n_stages)
-    local_k = get_ceil_aligned_size(div_ceil(orig_k, n_stages), HW_PARAMS.topk_per_stage)
+    local_k = _get_ceil_aligned_size(div_ceil(orig_k, n_stages), HW_PARAMS.topk_per_stage)
     return chunk + n_stages * local_k > HW_PARAMS.max_free_dim
 
 
 def create_rotational_topk_config(
-    inp_shape: Tuple, topk_config: TopkConfig, shared_const_cache: Optional[dict] = None
+    inp_shape: tuple, topk_config: TopkConfig, shared_const_cache: dict | None = None
 ) -> RotationalTopkConfig:
     """
     Factory function to create a RotationalTopkConfig with all derived values pre-calculated.
@@ -771,7 +758,7 @@ def unfold_with_pe(
     n_stages: int,
     flat_value: nl.NkiTensor,
     flat_index: nl.NkiTensor,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Un-fold stage-layout (value, global_index) into flat tensors with 0/1 selection matmuls on TensorE.
 
@@ -833,13 +820,13 @@ def build_stage_offsets(n_stages: int, bxs_size: int, stage_free_size: int):
                    [ 8192]]   # partition 5: stage 2
     """
     total_partition_dim = n_stages * bxs_size
-    padded = ((total_partition_dim + 31) // 32) * 32
+    padded = (div_ceil(total_partition_dim, 32)) * 32
     lhs = nl.ndarray((1, padded), dtype=nl.float32, buffer=nl.sbuf)
     nisa.iota(lhs[:, 0:total_partition_dim], pattern=[[0, bxs_size], [stage_free_size, n_stages]])
     offsets = nl.ndarray((padded, 1), dtype=nl.float32, buffer=nl.sbuf)
     # Transpose in <=32-wide chunks, clamping the last chunk to total_partition_dim
     # so it never reads the alignment padding that iota does not fill.
-    n_chunks = (total_partition_dim + 31) // 32
+    n_chunks = div_ceil(total_partition_dim, 32)
     for i in nl.affine_range(n_chunks):
         chunk = min(32, total_partition_dim - i * 32)
         chunk_slice = nl.ds(i * 32, chunk)
@@ -853,7 +840,7 @@ def chunked_nc_n_gather(dst: nl.NkiTensor, data: nl.NkiTensor, indices: nl.NkiTe
 
     A single gather wider than the group size splits into multiple internal ISA groups, and that
     multi-group form corrupts the tail elements of the last BxS tile on hardware while the simulator,
-    which executes the gather atomically, stays correct (NKILIB-1592).
+    which executes the gather atomically, stays correct.
 
     Args:
         dst (nl.NkiTensor): [m, width], Gather destination in SBUF
@@ -931,7 +918,7 @@ def validate_config(topk_config: TopkConfig) -> None:
     )
 
 
-def naive_scanning_topk(inp: nl.NkiTensor, topk_config: TopkConfig) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+def naive_scanning_topk(inp: nl.NkiTensor, topk_config: TopkConfig) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Top-K kernel using scanning approach with DVE instructions.
 
@@ -988,9 +975,9 @@ def naive_scanning_topk(inp: nl.NkiTensor, topk_config: TopkConfig) -> Tuple[nl.
 def topk_core(
     data: nl.NkiTensor,
     k: int,
-    out_vals: Optional[nl.NkiTensor] = None,
-    out_inds: Optional[nl.NkiTensor] = None,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+    out_vals: nl.NkiTensor | None = None,
+    out_inds: nl.NkiTensor | None = None,
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Core top-k implementation using DVE instructions.
 
@@ -1057,7 +1044,7 @@ def sort(
     topk_val_buf: nl.NkiTensor,
     topk_idx_buf: nl.NkiTensor,
     global_topk_idx_buf: nl.NkiTensor,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Sort data by extracting top true_k elements using repeated max8 passes and masking them..
 
@@ -1107,7 +1094,7 @@ def sort(
     return topk_val_buf[:, :true_k], global_topk_idx_buf[:, :true_k]
 
 
-def reshape_with_dma(src, fold_factor, dtype):
+def reshape_with_dma(src: nl.NkiTensor, fold_factor: int, dtype: nl.DType):
     """
     Reshape tensor using DMA operations.
 
@@ -1130,6 +1117,7 @@ def reshape_with_dma(src, fold_factor, dtype):
     return out_sbuf
 
 
+@deprecated(since="2.34", use_instead="nkilib.core.utils.kernel_helpers.get_ceil_aligned_size")
 def get_ceil_aligned_size(size: int, alignment: int) -> int:
     """
     Calculate ceiling-aligned size.
@@ -1141,4 +1129,4 @@ def get_ceil_aligned_size(size: int, alignment: int) -> int:
     Returns:
         int: Smallest multiple of alignment >= size
     """
-    return ((size + alignment - 1) // alignment) * alignment
+    return _get_ceil_aligned_size(size, alignment)

@@ -38,12 +38,14 @@ inter-core collective operations, as each core produces part of the output tenso
 """
 
 from dataclasses import dataclass
-from typing import Any, List, Optional, Union
+from typing import Any
 
 import nki
 import nki.isa as nisa
 import nki.language as nl
 
+from ..lora.lora_parameters import LoRAParameters, LoRAProjection, LoRAWeights
+from ..lora.lora_routing import _lora_per_token_delta
 from ..utils.allocator import BufferManager, align_to, create_auto_alloc_manager, sizeinbytes
 from ..utils.common_types import DtypeMode, QuantizationType
 from ..utils.kernel_assert import kernel_assert
@@ -66,14 +68,17 @@ MAX_VALIDATED_N_TIMES_H_SIZE_FP32 = MAX_VALIDATED_N_TIMES_H_SIZE // 2
 def output_projection_tkg(
     attention: nl.NkiTensor,
     weight: nl.NkiTensor,
-    bias: Optional[nl.NkiTensor] = None,
+    bias: nl.NkiTensor | None = None,
     quantization_type: QuantizationType = QuantizationType.NONE,
-    weight_scale: Optional[nl.NkiTensor] = None,
-    input_scale: Optional[nl.NkiTensor] = None,
+    weight_scale: nl.NkiTensor | None = None,
+    input_scale: nl.NkiTensor | None = None,
     TRANSPOSE_OUT: bool = False,
     OUT_IN_SB: bool = False,
-    sbm: Optional[BufferManager] = None,
+    sbm: BufferManager | None = None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
+    lora_o_A: nl.NkiTensor | None = None,
+    lora_o_B: nl.NkiTensor | None = None,
+    adapter_ids: nl.NkiTensor | None = None,
 ) -> nl.NkiTensor:
     """
     Output Projection Kernel
@@ -82,8 +87,14 @@ def output_projection_tkg(
       out = attention @ weight + bias
     typically used to project the output scores after an attention block in transformer models.
 
+    Optional LoRA: when lora_o_A is provided, each token t adds its adapter's delta
+      out[t] += attention[t] @ lora_o_A[a_t] @ lora_o_B[a_t]
+    where attention[t] is token t's [N * D] input row (feature n * D + d) and a_t = adapter_ids[t].
+
     This kernel is optimized for Token Generation (aka Decode) use cases where sequence length S is
-    small.
+    small. It supports D <= 128. B * S <= 128 is required when OUT_IN_SB=True with TRANSPOSE_OUT=False,
+    and for MX/STATIC_MX. Otherwise B * S is processed in blocks of 128 when TRANSPOSE_OUT=False and in tiles of 512 when TRANSPOSE_OUT=True. With TRANSPOSE_OUT=True,
+    N * H is limited to 163840 (81920 with fp32 weights).
 
     Dimensions:
         B: Batch size
@@ -141,6 +152,15 @@ def output_projection_tkg(
             ``nl.float8_e4m3fn`` (OCP) or ``nl.float8_e4m3`` (NON_OCP) so the
             whole traced module agrees on a single E4M3 variant
             (compiler enforces ``EOCP001``).
+        lora_o_A (Optional[nl.NkiTensor]): LoRA A in HBM. Slot 0 is the reserved all-zero base
+            adapter. Rows past N * D (padding) are ignored.
+            Shape:    [num_slots, N * D (or padded), rank]
+            Indexing: [slot, n * D + d, r]
+        lora_o_B (Optional[nl.NkiTensor]): LoRA B in HBM, full H; each LNC program reads its H shard.
+            Shape:    [num_slots, rank, H]
+        adapter_ids (Optional[nl.NkiTensor]): Adapter slot per token in HBM. Required with LoRA.
+            Shape:    [B * S, 1]
+            Dtype:    nl.int32
 
     Returns:
         out (nl.NkiTensor): Output tensor in HBM. Shape depends on `TRANSPOSE_OUT` parameter.
@@ -154,6 +174,7 @@ def output_projection_tkg(
         - When TRANSPOSE_OUT is True: H must be divisible by 128 * LNC.
         - When TRANSPOSE_OUT is True with float32 dtype: N * H must not exceed 81920.
         - When TRANSPOSE_OUT is True with float16/bfloat16 dtype: N * H must not exceed 163840.
+        - LoRA is only supported with TRANSPOSE_OUT=False and non-MX quantization types.
 
     Pseudocode:
         # Load attention scores
@@ -169,10 +190,15 @@ def output_projection_tkg(
                 if bias is not None:
                     result[h_tile] += bias[h_tile]
         else:
+            if lora_o_A is not None:
+                for t in range(B * S):
+                    lora_delta[t] = attention[t] @ lora_o_A[adapter_ids[t]] @ lora_o_B[adapter_ids[t]]
             for h_block in range(H // (512 * LNC)):
                 result[h_block] = attn_shuffled @ weight[h_block]
                 if bias is not None:
                     result[h_block] += bias[h_block]
+                if lora_o_A is not None:
+                    result[h_block] += lora_delta[:, h_block]
 
         return result
     """
@@ -187,6 +213,20 @@ def output_projection_tkg(
         transpose_out=TRANSPOSE_OUT,
         out_in_sb=OUT_IN_SB,
     )
+
+    # The LoRA delta is only added by the non-transposed, non-MX impl below.
+    use_lora = lora_o_A != None
+    kernel_assert(
+        use_lora or (lora_o_B == None and adapter_ids == None),
+        f"output projection LoRA requires lora_o_A (got lora_o_B={lora_o_B != None}, adapter_ids={adapter_ids != None})",
+    )
+    if use_lora:
+        kernel_assert(
+            not quantization_type.is_mx(), f"LoRA o-proj does not support MX quantization, got {quantization_type}"
+        )
+        kernel_assert(not TRANSPOSE_OUT, f"LoRA o-proj does not support TRANSPOSE_OUT, got {TRANSPOSE_OUT}")
+        lora = LoRAParameters(adapter_ids, {"o": LoRAWeights(lora_o_A, lora_o_B)})
+        _validate_lora_o(attention, lora, cfg)
 
     if quantization_type == QuantizationType.MX or quantization_type == QuantizationType.STATIC_MX:
         return _output_projection_tkg_mx(
@@ -203,6 +243,10 @@ def output_projection_tkg(
         sbm = create_auto_alloc_manager()
 
     sbm.open_scope(name="output_projection_tkg")
+
+    lora_o_bias_sb = None
+    if use_lora:
+        lora_o_bias_sb = _compute_lora_o_delta(attention, lora, cfg, sbm)
 
     quant_config, input_scale_sb = _prepare_quant_scales(
         weight_scale=weight_scale,
@@ -321,6 +365,7 @@ def output_projection_tkg(
             attn_shuffled=attn_shuffled,
             cfg=cfg,
             sbm=sbm,
+            lora_o_bias_sb=lora_o_bias_sb,
         )
 
     else:  # TRANSPOSE_OUT == True
@@ -371,6 +416,7 @@ def output_projection_tkg(
         )
 
     sbm.close_scope()
+
     return result
 
 
@@ -471,10 +517,10 @@ class OutputProjectionTkgConfig(nl.NKIObject):
 def _validate_and_create_config(
     attention: nl.NkiTensor,
     weight: nl.NkiTensor,
-    bias: Optional[nl.NkiTensor] = None,
+    bias: nl.NkiTensor | None = None,
     quantization_type: QuantizationType = QuantizationType.NONE,
-    weight_scale: Optional[nl.NkiTensor] = None,
-    input_scale: Optional[nl.NkiTensor] = None,
+    weight_scale: nl.NkiTensor | None = None,
+    input_scale: nl.NkiTensor | None = None,
     transpose_out: bool = False,
     out_in_sb: bool = False,
 ) -> OutputProjectionTkgConfig:
@@ -559,7 +605,7 @@ def _validate_and_create_config(
         ######## Unsupported Features ####################
         kernel_assert(
             attention.buffer != nl.sbuf,
-            "MX quantization only accepts HBM input.",
+            f"MX quantization only accepts HBM input ({attention.buffer=}).",
         )
         kernel_assert(
             not transpose_out,
@@ -629,7 +675,7 @@ def _validate_and_create_config(
         ######## Unsupported Features ####################
         kernel_assert(
             attention.buffer != nl.sbuf,
-            "STATIC_MX quantization only accepts HBM input.",
+            f"STATIC_MX quantization only accepts HBM input ({attention.buffer=}).",
         )
         kernel_assert(
             not transpose_out,
@@ -796,9 +842,95 @@ def _validate_and_create_config(
     )
 
 
+def _validate_lora_o(attention: nl.NkiTensor, lora: LoRAParameters, cfg: OutputProjectionTkgConfig) -> None:
+    """Validate the LoRA output-projection inputs."""
+    D, B, N, S = attention.shape
+    o_weights = lora.weights("o")
+    kernel_assert(
+        o_weights.B != None,
+        f"LoRA o-proj requires lora_o_B when lora_o_A is given, got lora_o_B present={o_weights.B != None}",
+    )
+    o_weights.validate("o", N * D, cfg.h_size, min_in_rows=True)
+    lora.validate_adapter_ids(B * S)
+
+
+def _compute_lora_o_delta(
+    attention: nl.NkiTensor,
+    lora: LoRAParameters,
+    cfg: OutputProjectionTkgConfig,
+    sbm: BufferManager,
+) -> list[nl.NkiTensor]:
+    """
+    Per-token LoRA output-projection delta for this program's H shard, in SBUF.
+
+    The LoRA input for token t = b * S + s is x_t[n * D + d] = attention[d, b, n, s], the same
+    feature order as the projection weight. With one head and attention in SBUF, attention is
+    already x^T [D, B * S] and is used directly. Otherwise x^T [N * D, tokens] is assembled in HBM
+    one head at a time, with any rows padded in lora_o_A zeroed. The delta is computed for each
+    block of at most 128 tokens, the blocks of the output loop.
+
+    Returns:
+        One delta tile in SBUF per 128-token block. Shape: (block tokens, h_sharded)
+    """
+    D, B, N, S = attention.shape
+    o_weights = lora.weights("o")
+    lora_o_A = o_weights.A
+    adapter_ids = lora.adapter_ids
+    bxs_size = B * S
+    nd_size = N * D
+    nd_padded_size = lora_o_A.shape[1]
+    # A block of 128 tokens must hold whole batch rows to slice attention [D, B, N, S] by batch.
+    kernel_assert(
+        bxs_size <= P_MAX or P_MAX % S == 0,
+        f"LoRA o-proj with more than {P_MAX} tokens requires S to divide {P_MAX}, got B={B}, S={S}",
+    )
+
+    # fp32 inputs keep an fp32 delta; quantized or bf16 inputs use bf16.
+    delta_dtype = nl.float32 if attention.dtype == nl.float32 else nl.bfloat16
+    deltas = []
+    for block in TiledRange(bxs_size, P_MAX):
+        t0, t_size = block.start_offset, block.size
+        delta_sb = sbm.alloc_stack((t_size, cfg.h_sharded), dtype=delta_dtype, buffer=nl.sbuf)
+        projections = [LoRAProjection(o_weights, delta_sb, cfg.h_sharded, cfg.prg_id * cfg.h_sharded)]
+
+        if attention.buffer == nl.sbuf and N == 1 and D <= P_MAX:
+            attn_t = attention.reshape((D, bxs_size))
+            _lora_per_token_delta(
+                t_size, [attn_t[0:D, t0 : t0 + t_size]], D, projections, attention.dtype, adapter_ids, token_offset=t0
+            )
+        else:
+            b0, b_size = t0 // S, t_size // S
+            attn_t_hbm = nl.ndarray((nd_padded_size, b_size, S), dtype=attention.dtype, buffer=nl.private_hbm)
+            attn_t_hbm_2d = attn_t_hbm.reshape((nd_padded_size, t_size))
+            for pad in TiledRange(nd_padded_size - nd_size, P_MAX):
+                zeros = nl.ndarray((pad.size, t_size), dtype=attention.dtype, buffer=nl.sbuf)
+                nisa.memset(dst=zeros, value=0.0)
+                nisa.dma_copy(
+                    dst=attn_t_hbm_2d[nd_size + pad.start_offset : nd_size + pad.end_offset, 0:t_size],
+                    src=zeros,
+                )
+            for n in range(N):
+                head = attention.select(dim=2, index=n)
+                if b_size != B:
+                    head = head.slice(dim=1, start=b0, end=b0 + b_size)
+                nisa.dma_copy(dst=attn_t_hbm[n * D : (n + 1) * D, 0:b_size, 0:S], src=head)
+            _lora_per_token_delta(
+                t_size,
+                attn_t_hbm_2d,
+                nd_padded_size,
+                projections,
+                attention.dtype,
+                adapter_ids,
+                source_is_transposed=True,
+                token_offset=t0,
+            )
+        deltas.append(delta_sb)
+    return deltas
+
+
 def _prepare_quant_scales(
-    weight_scale: Optional[nl.NkiTensor],
-    input_scale: Optional[nl.NkiTensor],
+    weight_scale: nl.NkiTensor | None,
+    input_scale: nl.NkiTensor | None,
     quantization_type: QuantizationType,
     cfg: OutputProjectionTkgConfig,
     sbm: BufferManager,
@@ -847,7 +979,9 @@ def _prepare_bias(
 
     # DMA based broacast is usually faster, especially for high batch.
     use_stream_shuffle_bias_broadcast = False
-    if use_stream_shuffle_bias_broadcast:
+    if (
+        use_stream_shuffle_bias_broadcast
+    ):  # pragma: no cover - dead: constant False; DMA-broadcast (else) is always used
         bias_sb_1d = sbm.alloc_heap((1, cfg.h_sharded), dtype=bias.dtype, buffer=nl.sbuf, align=cfg.align)
         nisa.dma_copy(
             src=bias.reshape_dim(1, (cfg.num_prgs, cfg.h_sharded)).select(dim=1, index=cfg.prg_id),
@@ -869,10 +1003,10 @@ def _prepare_bias(
 
 
 def _prepare_bias_transposed(
-    bias: Optional[nl.NkiTensor],
+    bias: nl.NkiTensor | None,
     cfg: OutputProjectionTkgConfig,
     sbm: BufferManager,
-) -> Optional[nl.NkiTensor]:
+) -> nl.NkiTensor | None:
     """Prepare bias for transposed path: reshape, select prg_id, DMA to SBUF.
 
     Returns bias_sb [h_1_size, h_2_size] in SBUF, or None if no bias.
@@ -890,7 +1024,7 @@ def _prepare_bias_transposed(
 
 
 def _prepare_weight_scales(
-    quant_config: Optional[Union[StaticQuantConfig, RowQuantConfig]],
+    quant_config: StaticQuantConfig | RowQuantConfig | None,
     cfg: OutputProjectionTkgConfig,
     sbm: BufferManager,
     h_block_sizes: list,
@@ -928,7 +1062,7 @@ def _prepare_weight_scales(
 
 
 def _prepare_weight_scales_transposed(
-    quant_config: Optional[Union[StaticQuantConfig, RowQuantConfig]],
+    quant_config: StaticQuantConfig | RowQuantConfig | None,
     cfg: OutputProjectionTkgConfig,
     sbm: BufferManager,
 ):
@@ -1100,8 +1234,8 @@ def _shuffle_attn(
         if cfg.use_double_row:
             # Double row: attn_shuffled[d_size, 2, n_size//2 * b * s]
             # Interleave heads: row_idx = n_group % 2, pair_idx = n_group // 2
-            row_idx = n_group % 2
-            pair_offset = (n_group // 2) * bxs_size
+            pair_idx, row_idx = divmod(n_group, 2)
+            pair_offset = pair_idx * bxs_size
             dst_view = dst_view.select(dim=1, index=row_idx).slice(dim=1, start=pair_offset, end=pair_offset + bxs_size)
         else:
             # Single row: attn_shuffled[d_size, n_size * b * s]
@@ -1114,7 +1248,7 @@ def _shuffle_attn(
     return attn_shuffled
 
 
-def _get_block_sizes_and_offsets(h_sharded, block_size):
+def _get_block_sizes_and_offsets(h_sharded: int, block_size: int):
     """Return (sizes_list, offsets_list) for the given block_size, with a remainder."""
     num_full, remainder = divmod(h_sharded, block_size)
     sizes = [block_size] * num_full
@@ -1129,7 +1263,11 @@ def _get_block_sizes_and_offsets(h_sharded, block_size):
 
 
 def _budget_weight_blocks(
-    num_bxs_tiles: int, w_dtype, cfg: OutputProjectionTkgConfig, sbm: BufferManager, w_scale_dtype=None
+    num_bxs_tiles: int,
+    w_dtype: nl.DType,
+    cfg: OutputProjectionTkgConfig,
+    sbm: BufferManager,
+    w_scale_dtype: nl.DType | None = None,
 ) -> tuple:
     """
     Choose h_block_size, weight slot count, and interleave degree for the
@@ -1238,7 +1376,7 @@ def _budget_weight_blocks(
 
 
 def _load_weight_h_block(
-    w_sbuf_slot: List[nl.NkiTensor],
+    w_sbuf_slot: list[nl.NkiTensor],
     w_shard_hbm: nl.NkiTensor,
     h_block_size: int,
     h_block_offset: int,
@@ -1275,15 +1413,16 @@ def _load_weight_h_block(
 
 
 def _output_projection_tkg_impl(
-    out_hbm_buffer: Optional[nl.NkiTensor],
-    out_hbm_view: Optional[nl.NkiTensor],
-    out_sb: Optional[nl.NkiTensor],
-    bias_sb: Optional[nl.NkiTensor],
+    out_hbm_buffer: nl.NkiTensor | None,
+    out_hbm_view: nl.NkiTensor | None,
+    out_sb: nl.NkiTensor | None,
+    bias_sb: nl.NkiTensor | None,
     w_shard_hbm: nl.NkiTensor,
-    quant_config: Optional[Union[StaticQuantConfig, RowQuantConfig]],
+    quant_config: StaticQuantConfig | RowQuantConfig | None,
     attn_shuffled: nl.NkiTensor,
     cfg: OutputProjectionTkgConfig,
     sbm: BufferManager,
+    lora_o_bias_sb: list[nl.NkiTensor] | None = None,
 ) -> nl.NkiTensor:
     """
     Core implementation for regular (non-transposed) output projection.
@@ -1305,11 +1444,16 @@ def _output_projection_tkg_impl(
         attn_shuffled (nl.NkiTensor): [D, N*B*S], Shuffled attention tensor in SBUF.
         cfg (OutputProjectionTkgConfig): Kernel configuration containing dimensions and options.
         sbm (BufferManager): Buffer manager for SBUF allocation.
+        lora_o_bias_sb (Optional[list[nl.NkiTensor]]): Per-token LoRA delta in SBUF, one [block tokens,
+            h_sharded] tile per 128-token block, or None.
 
     Returns:
         nl.NkiTensor: Output tensor with shape [B*S, H], either from HBM buffer or SBUF.
     """
-    kernel_assert(cfg.out_in_sb == (out_sb != None), "Expected pre-allocated out_sb when cfg.out_in_sb == True")
+    kernel_assert(
+        cfg.out_in_sb == (out_sb != None),
+        f"Expected pre-allocated out_sb when cfg.out_in_sb == True ({cfg.out_in_sb=})",
+    )
     sbm.open_scope("output_projection_tkg_impl")
     bxs_size = cfg.b_size * cfg.s_size
 
@@ -1394,7 +1538,9 @@ def _output_projection_tkg_impl(
                 col_tiling_dim = 128
             elif bxs_block.size <= 32:
                 col_tiling_dim = 32
-                if nisa.get_nc_version() == nisa.nc_version.gen2:
+                if (
+                    nisa.get_nc_version() == nisa.nc_version.gen2
+                ):  # pragma: no cover - gen2/TRN1 legacy path; coverage runs trn2(gen3)+trn3_a0(gen4)
                     # Both the row and column sizes in tile_size cannot be 32
                     col_tiling_dim = 64
             elif bxs_block.size <= 64:
@@ -1490,6 +1636,11 @@ def _output_projection_tkg_impl(
                         else:
                             nisa.tensor_copy(dst=out_sb_slice, src=res_psum_slice, engine=nisa.vector_engine)
 
+                    # LoRA O_proj bias: read directly from SBUF (sbm-protected, no aliasing)
+                    if lora_o_bias_sb != None:
+                        lora_slice = lora_o_bias_sb[bxs_block.index][0 : bxs_block.size, nl.ds(h_offset, f_size)]
+                        nisa.tensor_tensor(dst=out_sb_slice, data1=out_sb_slice, data2=lora_slice, op=nl.add)
+
         if out_hbm_view != None:
             nisa.dma_copy(
                 dst=out_hbm_view.slice(
@@ -1510,7 +1661,7 @@ def _output_projection_tkg_impl(
 
 
 def _budget_weight_blocks_transpose(
-    w_dtype,
+    w_dtype: nl.DType,
     cfg: OutputProjectionTkgConfig,
     sbm: BufferManager,
 ) -> tuple:
@@ -1633,12 +1784,12 @@ def _load_weight_h2_block(
 
 
 def _output_projection_tkg_transpose_out_impl(
-    out_hbm_buffer: Optional[nl.NkiTensor],
-    out_hbm_view: Optional[nl.NkiTensor],
-    out_sb: Optional[nl.NkiTensor],
-    bias_sb: Optional[nl.NkiTensor],
+    out_hbm_buffer: nl.NkiTensor | None,
+    out_hbm_view: nl.NkiTensor | None,
+    out_sb: nl.NkiTensor | None,
+    bias_sb: nl.NkiTensor | None,
     w_shard_hbm: nl.NkiTensor,
-    quant_config: Optional[Union[StaticQuantConfig, RowQuantConfig]],
+    quant_config: StaticQuantConfig | RowQuantConfig | None,
     attn_shuffled: nl.NkiTensor,
     cfg: OutputProjectionTkgConfig,
     sbm: BufferManager,

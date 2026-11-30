@@ -84,3 +84,5 @@ measure_logs/
 measure_logs.prev/
 measure_write.log
 .attempts/
+
+.flexlmrc

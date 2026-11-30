@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -19,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from _pytest.config import Config
 
+from test.unit.test_orchestrator_inference_request import _ExecutionHost, _plan
 from test.utils.common_dataclasses import (
     CompilerArgs,
     InferenceArgs,
@@ -27,8 +29,10 @@ from test.utils.common_dataclasses import (
     Platforms,
     TraceMode,
 )
-from test.utils.host_management import HostManager
-from test.utils.metrics_collector import IMetricsCollector
+from test.utils.hold_budget import HoldBudget, HoldBudgetSource
+from test.utils.host_management import Host, HostManager
+from test.utils.metrics_collector import IMetricsCollector, NoopMetricsCollector
+from test.utils.profiler_utils import CaptureTimeout
 from test.utils.test_orchestrator import FilesystemArgs, Orchestrator
 
 
@@ -104,7 +108,7 @@ def test_stages_lib_into_artifacts_dir(tmp_path):
             platform_target=Platforms.TRN3,
             logical_nc_config=1,
         ),
-        inference_args=SimpleNamespace(collective_ranks=1),
+        inference_args=SimpleNamespace(collective_ranks=1, hold_budget_seconds=None, extra_artifact_files=None),
     )
 
     orchestrator._run_inference(cast(KernelArgs, kernel_under_test), {})
@@ -113,6 +117,8 @@ def test_stages_lib_into_artifacts_dir(tmp_path):
 
 
 def test_env_var_points_at_uploaded_lib(tmp_path):
+    """The runtime is pointed at the library by its path in the capture's working directory, where it is uploaded with
+    the artifacts: the request the host is given carries the variable, and the capture the host renders exports it."""
     artifacts_dir = tmp_path / "artifacts"
     artifacts_dir.mkdir()
     ucode_lib = tmp_path / "libcustom_ucode.so"
@@ -139,21 +145,21 @@ def test_env_var_points_at_uploaded_lib(tmp_path):
         ),
         inference_args=InferenceArgs(),
     )
-    execution_host = MagicMock()
+    execution_host = _ExecutionHost(str(tmp_path / "collected"))
 
-    with patch("test.utils.test_orchestrator.ProfilerCommands") as profiler_commands:
-        profiler_commands.return_value.get_hardware_command.return_value = "capture"
-        profiler_commands.return_value.get_post_lock_command.return_value = ""
+    orchestrator.__run_profiler_on_host__(
+        cast(Host, execution_host),
+        kernel_under_test,
+        {},
+        NoopMetricsCollector(),
+        hold_budget=HoldBudget(effective_seconds=60, source=HoldBudgetSource.DEFAULT, requested_seconds=None),
+    )
 
-        orchestrator.__run_profiler_on_host__(
-            execution_host,
-            kernel_under_test,
-            {},
-            MagicMock(),
-        )
-
-    env_vars = profiler_commands.call_args.kwargs["env_vars"]
-    assert env_vars["NEURON_RT_UCODE_LIB_PATH"] == f"./{ucode_lib.name}"
+    ((request, render_member),) = execution_host.inferences
+    assert request.env_vars["NEURON_RT_UCODE_LIB_PATH"] == f"./{ucode_lib.name}"
+    exports = re.search(r"\bexport ([^&]+) && ", render_member(_plan(CaptureTimeout.within(60))))
+    assert exports is not None
+    assert f"NEURON_RT_UCODE_LIB_PATH=./{ucode_lib.name}" in exports.group(1).split()
 
 
 def test_reuses_per_rank_input_manifest_with_absolute_paths(tmp_path):

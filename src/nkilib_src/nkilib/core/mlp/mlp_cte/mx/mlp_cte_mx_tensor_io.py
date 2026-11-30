@@ -14,13 +14,11 @@
 
 """MLP CTE MX tensor I/O operations for MX, STATIC_MX, and ROW_MX quantization types."""
 
-import math
-from typing import Optional
-
 import nki.isa as nisa
 import nki.language as nl
 
 from ....utils.allocator import SbufManager
+from ....utils.kernel_helpers import div_ceil
 from ....utils.tiled_range import TiledRange
 from ...mlp_parameters import (
     MLPParameters,
@@ -65,8 +63,7 @@ def load_hidden_tensor_tile(
     tensor_bxs_offset = constants.get_bxs_offset()
 
     for bxs_subtile in TiledRange(current_bxs_tile, BXS_SUBTILE_SIZE):  # 128 in BxS
-        bxs_256_subtile_idx = bxs_subtile.index // 2
-        bxs_buffer_idx = bxs_subtile.index % 2
+        bxs_256_subtile_idx, bxs_buffer_idx = divmod(bxs_subtile.index, 2)
         output_tile_sbuf_view = output_tile_sbuf_list[bxs_256_subtile_idx].reshape(
             (
                 nl.tile_size.pmax,  # 128_T
@@ -218,12 +215,12 @@ def load_mx_block_hidden_scales(
     bxs_dim_tile = tile_info.src_proj_bxs_dim_tile
     BXS_SUBTILE_SIZE = bxs_dim_tile.subtile_dim_info.tile_size  # 256
     TILE_H = nl.tile_size.pmax  # 128
-    PMAX = nl.tile_size.pmax  # 128 — max partition dimension for SBUF
+    P_MAX = nl.tile_size.pmax  # 128 — max partition dimension for SBUF
     _FP8_TP_OUT_STEP = 2  # PE fp8 transpose output interleave factor
     _UINT8_TP_VIEW_DTYPE = nl.float8_e5m2  # Same byte width as uint8
 
     n_H512 = mlp_params.hidden_size // 512
-    n_packed = math.ceil(n_H512 / 4)
+    n_packed = div_ceil(n_H512, 4)
 
     bxs_tiles = TiledRange(constants.get_bxs_size(mlp_params), bxs_dim_tile.tile_size)
     current_bxs_tile = bxs_tiles[indices.bxs_tile_idx]
@@ -232,10 +229,10 @@ def load_mx_block_hidden_scales(
     hidden_size_hbm = mlp_params.hidden_tensor.shape[-1]
     scale_region_size = n_packed * TILE_H  # Total scale bytes per token row
 
-    # Staging SBUF: partition dim is capped at 128 (PMAX), so we process 128 tokens at a time.
+    # Staging SBUF: partition dim is capped at 128 (P_MAX), so we process 128 tokens at a time.
     stack_alloc = sbm.alloc_stack if sbm else nl.NkiTensor
     staging_sbuf = stack_alloc(
-        (PMAX, scale_region_size),
+        (P_MAX, scale_region_size),
         dtype=_UINT8_TP_VIEW_DTYPE,
         buffer=nl.sbuf,
         name=indices.get_tensor_name('mx_scale_staging', ''),
@@ -243,14 +240,14 @@ def load_mx_block_hidden_scales(
 
     # PSUM buffer for PE transpose: [128_H, 1, 128_BxS, 2_interleave]
     scale_psum = nl.ndarray(
-        (TILE_H, 1, PMAX, _FP8_TP_OUT_STEP),
+        (TILE_H, 1, P_MAX, _FP8_TP_OUT_STEP),
         dtype=_UINT8_TP_VIEW_DTYPE,
         buffer=nl.psum,
     )
 
     for bxs_subtile in TiledRange(current_bxs_tile, BXS_SUBTILE_SIZE):
         # Process 128 tokens at a time (SBUF partition limit)
-        for chunk in TiledRange(bxs_subtile.size, PMAX):
+        for chunk in TiledRange(bxs_subtile.size, P_MAX):
             chunk_bxs_offset = bxs_subtile.start_offset + chunk.start_offset
 
             # Step 1: DMA copy scale bytes from HBM → staging SBUF (flat, no transpose)
@@ -353,7 +350,7 @@ def load_hidden_tensor_tile_and_scales(
     constants: MLPCTEConstants,
     indices: MlpBxsIndices,
     output_tile_sbuf_list: list[nl.NkiTensor],
-    output_tile_scales_sbuf_list: Optional[nl.NkiTensor],
+    output_tile_scales_sbuf_list: list[nl.NkiTensor] | None,
     sbm: SbufManager = None,
 ):
     if mlpp_has_dma_xpose(mlp_params):
@@ -384,13 +381,13 @@ def load_source_projection_weight_scales(
             src=src_proj_scales_hbm[
                 :INT_SUBTILE_COUNT,
                 nl.ds(
-                    math.ceil(constants.get_intermediate_offset() / int_dim_tile.tile_size),
+                    div_ceil(constants.get_intermediate_offset(), int_dim_tile.tile_size),
                     INT_TILE_COUNT,
                 ),
                 :INT_SUBTILE_SIZE,
             ],
         )
-    elif mlp_params.quant_params.is_quant_mx():
+    elif mlp_params.quant_params.is_quant_mx():  # pragma: no branch - exhaustive (ROW_MX/MX only), false arc dead
         hidden_dim_tile = tile_info.src_proj_hidden_dim_tile
         int_dim_tile = tile_info.intermediate_dim_tile
         H_TILE_COUNT = hidden_dim_tile.tile_count  # H / 512
@@ -426,13 +423,13 @@ def load_source_projection_weight_scales(
                     src_proj_scales_hbm.shape[2] * I_SUBTILE_SIZE * I_SUBTILE_COUNT,
                 )
             )
-            for quadrant_idx in range(math.ceil(H_SUBTILE_COUNT / QUADRANT_SIZE)):
+            for quadrant_idx in range(div_ceil(H_SUBTILE_COUNT, QUADRANT_SIZE)):
                 for h_tile in TiledRange(mlp_params.hidden_size, hidden_dim_tile.tile_size):
-                    slot_idx = h_tile.index % NUM_SLOTS
+                    packed_buf_idx, slot_idx = divmod(h_tile.index, NUM_SLOTS)
                     nisa.dma_copy(
                         dst=src_proj_scales_sbuf[
                             nl.ds(quadrant_idx * QUADRANT_SIZE + slot_idx * PARTITIONS_PER_SLOT, PARTITIONS_PER_SLOT),
-                            h_tile.index // NUM_SLOTS,
+                            packed_buf_idx,
                             : mlp_params.intermediate_size,
                         ],
                         src=src_proj_scales_hbm_view[

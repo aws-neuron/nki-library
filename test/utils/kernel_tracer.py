@@ -11,14 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import functools
 import logging
 import os
+import shutil
+import subprocess
 from dataclasses import dataclass
 from typing import Any, Optional, Tuple
 
 import numpy as np
 from nki.compiler.driver import compile_to_bir  # ty: ignore[unresolved-import]
-from nki.compiler.frontend import ParserFrontend, TracerFrontend  # ty: ignore[unresolved-import]
+from nki.compiler.frontend import TracerFrontend  # ty: ignore[unresolved-import]
 from nki.compiler.ncc_driver import CompileOptions, compile_bir_to_neff  # ty: ignore[unresolved-import]
 
 from .bir_neff_cache import CompiledKernel, compute_cache_key, lookup_cache, store_cache
@@ -45,6 +48,42 @@ DUMP_AFTER_LOWERING_FLAGS = [
     "--internal-backend-options=--print-format=condensed --print-after=translate_nki_ast_to_bir,lower_klir_kernel",
 ]
 
+SEPARATION_FLAG = "--enable-experimental-separate-load-and-compute"
+SEPARATION_FLAG_LEGACY = "--internal-enable-separate-load-and-compute"
+
+# NCC-9599 (CR-307485368) promoted the separation flag from internal to public and
+# renamed its modes, removing the old spellings rather than aliasing them. The three
+# kernels pipelines do not all carry the same compiler, so the spelling has to be
+# chosen per compiler; drop this map and the probe below once the post-rename
+# compiler is in every kernels version set.
+SEPARATION_MODES_LEGACY = {
+    SeparationPassMode.DEFAULT: "indirect",
+    SeparationPassMode.SERIALIZE_LOADS: "indirect-serialize",
+}
+
+
+@functools.lru_cache(maxsize=1)
+def _has_public_separation_flag() -> bool:
+    """Whether the installed neuronx-cc carries the public separation flag (NCC-9599).
+
+    The public flag is listed in `neuronx-cc compile --help`; the internal flag it
+    replaced never was, so presence in the help text is the whole test.
+    """
+    neuronx_cc = shutil.which("neuronx-cc")
+    if neuronx_cc is None:
+        logging.warning("neuronx-cc not on PATH; assuming it has the public separation flag")
+        return True
+
+    help_text = subprocess.run([neuronx_cc, "compile", "--help"], capture_output=True, text=True, check=False).stdout
+    return SEPARATION_FLAG in help_text
+
+
+def _separation_pass_flag(mode: SeparationPassMode) -> str:
+    """Render the separation-pass flag in the spelling this compiler accepts."""
+    if _has_public_separation_flag():
+        return f"{SEPARATION_FLAG}={mode.value}"
+    return f"{SEPARATION_FLAG_LEGACY}={SEPARATION_MODES_LEGACY[mode]}"
+
 
 def _kernel_non_ssa_legalization_opts(kernel_func) -> dict:
     """Forward an @nki.jit kernel's public non-SSA legalization opt-in."""
@@ -52,6 +91,19 @@ def _kernel_non_ssa_legalization_opts(kernel_func) -> dict:
         return {}
 
     return {"non_ssa_legalization": True}
+
+
+def _record_actual_compile_flow(collector: IMetricsCollector, nir_result: Any) -> None:
+    """Record whether nki or neuronx-cc allocated the compile that ran.
+
+    nki recompiles with neuronx-cc allocation when its own allocator fails, and it
+    turns its scheduler off with it, so a compile can run a different flow than the
+    one asked for. Only the NirResult reports what ran. The field is absent on nki
+    versions that predate it.
+    """
+    allocation = getattr(nir_result, "allocation", None)
+    if allocation:
+        collector.add_dimension({"Allocation": allocation})
 
 
 def _collect_neuronx_cc_flags(compiler_args: CompilerArgs, validation_args: ValidationArgs | None = None) -> list[str]:
@@ -71,9 +123,7 @@ def _collect_neuronx_cc_flags(compiler_args: CompilerArgs, validation_args: Vali
         additional_args.extend(birsim_flags)
 
     if compiler_args.separation_pass_mode != SeparationPassMode.NONE:
-        additional_args.append(
-            f"--internal-enable-separate-load-and-compute={compiler_args.separation_pass_mode.value}"
-        )
+        additional_args.append(_separation_pass_flag(compiler_args.separation_pass_mode))
 
     if compiler_args.dump_after_lowering:
         additional_args.extend(DUMP_AFTER_LOWERING_FLAGS)
@@ -141,8 +191,7 @@ def trace_kernel(
 ) -> Optional[CompiledKernel]:
     """Compile NKI kernel to MLIR, and optionally to NEFF.
 
-    Uses the given frontend (ParserFrontend or TracerFrontend) for
-    Python → MLIR compilation. The frontend handles _unwrap_kernel
+    Uses TracerFrontend for Python → MLIR compilation. The frontend handles _unwrap_kernel
     internally, so @nki.jit-decorated kernels work transparently.
 
     compile_mode selects the allocator/scheduler flow, one of
@@ -152,17 +201,11 @@ def trace_kernel(
 
     Returns a CompiledKernel for CompileAndInfer mode, None otherwise.
     """
-    if frontendMode == NKICompilationMode.parser:
-        frontend = ParserFrontend()
-    elif frontendMode == NKICompilationMode.tracer:
-        frontend = TracerFrontend()
-    else:
-        raise RuntimeError(f"Unrecognized NKI compilation mode: {frontendMode}, only valid modes are tracer and parser")
+    if frontendMode != NKICompilationMode.tracer:
+        raise RuntimeError(f"Unrecognized NKI compilation mode: {frontendMode}, only valid mode is tracer")
+    frontend = TracerFrontend()
 
     enable_device_dump = kernel_under_test.compiler_input.enable_device_dump
-    if enable_device_dump:
-        # ParserFrontend doesn't support device_dump, switch to TracerFrontend
-        frontend = TracerFrontend()
 
     # Build cleaned input dict (strip .must_alias_input suffixes)
     cleaned_input = {}
@@ -204,6 +247,8 @@ def trace_kernel(
             compile_opts=compile_opts,
             output_names=output_names,
         )
+
+    _record_actual_compile_flow(collector, result)
 
     if mode not in (
         TraceMode.CompileOnly,

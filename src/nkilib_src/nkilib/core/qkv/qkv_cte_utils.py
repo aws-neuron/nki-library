@@ -17,9 +17,8 @@ This module contains utility classes and functions for the QKV CTE kernel includ
 """
 
 # Standard Library
-import math
 from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple
+from typing import Any
 
 import nki
 import nki.language as nl
@@ -38,6 +37,8 @@ from ..utils.common_types import (
 )
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import (
+    NUM_HW_PSUM_BANKS,
+    div_ceil,
     get_max_positive_value_for_dtype,
     get_program_sharding_info,
     resolve_fp8_e4m3_dtype,
@@ -47,6 +48,8 @@ from ..utils.logging import get_logger
 _logger = get_logger("qkv_cte")
 
 ROW_MX_TAIL_SCALE_BYTES = 4  # float32 per-row scale appended to each input row
+# Widest fused QKV dim whose 512-column fp32 PSUM banks all fit at once for one S tile (8 x 512).
+_MAX_UNTILED_FUSED_QKV_DIM = NUM_HW_PSUM_BANKS * 512
 
 
 # Represents unmodified user inputs, no additional data members.
@@ -94,60 +97,60 @@ class QKV_CTE_UserInput(nl.NKIObject):
     fused_qkv_weights: nl.NkiTensor
     output_layout: QKVOutputLayout
     # -- Bias
-    bias: Optional[nl.NkiTensor]
+    bias: nl.NkiTensor | None
     # -- Fused Residual Add
-    fused_residual_add: Optional[bool]
-    mlp_prev: Optional[nl.NkiTensor]
-    attention_prev: Optional[nl.NkiTensor]
+    fused_residual_add: bool | None
+    mlp_prev: nl.NkiTensor | None
+    attention_prev: nl.NkiTensor | None
     # --- Fused Norm Related
     fused_norm_type: NormType
-    gamma_norm_weights: Optional[nl.NkiTensor]
-    layer_norm_bias: Optional[nl.NkiTensor]
-    norm_eps: Optional[float]
-    hidden_actual: Optional[int]
+    gamma_norm_weights: nl.NkiTensor | None
+    layer_norm_bias: nl.NkiTensor | None
+    norm_eps: float | None
+    hidden_actual: int | None
     # --- Fused RoPE Related
-    fused_rope: Optional[bool]
-    cos_cache: Optional[nl.NkiTensor]
-    sin_cache: Optional[nl.NkiTensor]
-    d_head: Optional[int]
-    num_q_heads: Optional[int]
-    num_kv_heads: Optional[int]
+    fused_rope: bool | None
+    cos_cache: nl.NkiTensor | None
+    sin_cache: nl.NkiTensor | None
+    d_head: int | None
+    num_q_heads: int | None
+    num_kv_heads: int | None
     # --- KV Cache Related
-    k_cache: Optional[nl.NkiTensor]
-    v_cache: Optional[nl.NkiTensor]
-    k_scale: Optional[nl.NkiTensor]
-    v_scale: Optional[nl.NkiTensor]
-    fp8_max: Optional[float]
-    fp8_min: Optional[float]
-    kv_dtype: Optional[Any]
+    k_cache: nl.NkiTensor | None
+    v_cache: nl.NkiTensor | None
+    k_scale: nl.NkiTensor | None
+    v_scale: nl.NkiTensor | None
+    fp8_max: float | None
+    fp8_min: float | None
+    kv_dtype: Any | None
     # --- Block KV Cache Related
     use_block_kv: bool
     transpose_k_cache: bool
     fp8_packed: bool
     head_split_kv_cache: bool
-    block_size: Optional[int]
-    slot_mapping: Optional[nl.NkiTensor]
+    block_size: int | None
+    slot_mapping: nl.NkiTensor | None
     # --- Performance Related
     store_output_in_sbuf: bool
-    sbm: Optional[SbufManager]
+    sbm: SbufManager | None
     use_auto_allocation: bool
     load_input_with_DMA_transpose: bool
     # --- Quantization Related
     quantization_type: QuantizationType
-    qkv_w_scale: Optional[nl.NkiTensor]
-    qkv_in_scale: Optional[nl.NkiTensor]
+    qkv_w_scale: nl.NkiTensor | None
+    qkv_in_scale: nl.NkiTensor | None
     is_input_swizzled: bool
     weight_layout: QKVWeightLayout
     # --- QK-Norm Related
-    qk_norm_pre_rope: Optional[QKNormConfig]
-    qk_norm_post_rope: Optional[QKNormConfig]
+    qk_norm_pre_rope: QKNormConfig | None
+    qk_norm_post_rope: QKNormConfig | None
     # --- Strided Input
-    strided_input_config: Optional[StridedInputConfig]
-    output_hbm: Optional[nl.NkiTensor]
+    strided_input_config: StridedInputConfig | None
+    output_hbm: nl.NkiTensor | None
     # --- Optional per-segment sum-of-squares outputs (each [B, S, 1])
-    q_squared_sum_out: Optional[nl.NkiTensor] = None
-    k_squared_sum_out: Optional[nl.NkiTensor] = None
-    v_squared_sum_out: Optional[nl.NkiTensor] = None
+    q_squared_sum_out: nl.NkiTensor | None = None
+    k_squared_sum_out: nl.NkiTensor | None = None
+    v_squared_sum_out: nl.NkiTensor | None = None
     # --- FP8 E4M3 dtype mode. See DtypeMode enum.
     dtype_mode: DtypeMode = DtypeMode.NON_OCP
 
@@ -156,9 +159,9 @@ class QKV_CTE_UserInput(nl.NKIObject):
 @dataclass
 class QKV_Quant_Config(nl.NKIObject):
     quantization_type: QuantizationType
-    qkv_w_scale: Optional[nl.NkiTensor] = None  # weight quant scale for qkv projection
-    qkv_in_scale: Optional[nl.NkiTensor] = None  # in_scale are same for q, k, v
-    quant_dtype: Optional[Any] = None  # Follow _fp8_e4m3_dtype for fp8 and fused_qkv_weights.dtype for other cases
+    qkv_w_scale: nl.NkiTensor | None = None  # weight quant scale for qkv projection
+    qkv_in_scale: nl.NkiTensor | None = None  # in_scale are same for q, k, v
+    quant_dtype: Any | None = None  # Follow _fp8_e4m3_dtype for fp8 and fused_qkv_weights.dtype for other cases
     has_mx_static_dequant_scales: bool = False
     has_row_mx_dequant: bool = False
     has_mx_native_row_input_dequant: bool = False
@@ -202,14 +205,14 @@ class QKV_CTE_Config(nl.NKIObject):
     use_kv_cache: bool
     use_kv_quantization: bool
     kv_dtype: Any
-    fp8_max: Optional[float]
-    fp8_min: Optional[float]
+    fp8_max: float | None
+    fp8_min: float | None
     # Block KV Cache
     use_block_kv: bool
     transpose_k_cache: bool
     fp8_packed: bool
     head_split_kv_cache: bool
-    block_size: Optional[int]
+    block_size: int | None
     # Additional Internal Config
     load_input_with_DMA_transpose: bool
     compute_mm_dtype: Any
@@ -222,36 +225,36 @@ class QKV_CTE_Config(nl.NKIObject):
     quantization_config: QKV_Quant_Config
     is_input_swizzled: bool
     # QK-Norm
-    qk_norm_pre_rope: Optional[QKNormConfig]
-    qk_norm_post_rope: Optional[QKNormConfig]
+    qk_norm_pre_rope: QKNormConfig | None
+    qk_norm_post_rope: QKNormConfig | None
     # Strided Input
-    strided_input_config: Optional[StridedInputConfig]
+    strided_input_config: StridedInputConfig | None
 
     def print(self):
         """
         Print all data members of the QKV_CTE_Config class.
         Useful for Debug
         """
-        print(f"")
-        print("QKV_CTE_Config Data Members:")
-        print("User Requested:")
-        print(f"  output_layout:        {self.output_layout}")
-        print(f"  weight_layout         {self.weight_layout}")
-        print(f"  add_bias:             {self.add_bias}")
-        print(f"  fused_residual_add:   {self.fused_residual_add}")
-        print(f"  fused_norm_type:      {self.fused_norm_type}")
-        print(f"  add_layer_norm_bias:  {self.add_layer_norm_bias}")
-        print(f"  fused_rope:           {self.fused_rope}")
-        print(f"  use_auto_allocation:  {self.use_auto_allocation}")
-        print("Additional Internal Config:")
-        print(f"  load_input_with_DMA_transpose: {self.load_input_with_DMA_transpose}")
-        print(f"  compute_mm_dtype:     {self.compute_mm_dtype}")
-        print(f"  act_dtype:            {self.act_dtype}")
-        print(f"  psum_transpose_dtype:  {self.psum_transpose_dtype}")
-        print(f"  use_BxS_input_reshape: {self.use_BxS_input_reshape}")
-        print(f"  total_available_sbuf_space_to_this_kernel {self.total_available_sbuf_space_to_this_kernel}")
-        print(f"  quantization_config:  {self.quantization_config}")
-        print(f"")
+        _logger.debug(f"")
+        _logger.debug("QKV_CTE_Config Data Members:")
+        _logger.debug("User Requested:")
+        _logger.debug(f"  output_layout:        {self.output_layout}")
+        _logger.debug(f"  weight_layout         {self.weight_layout}")
+        _logger.debug(f"  add_bias:             {self.add_bias}")
+        _logger.debug(f"  fused_residual_add:   {self.fused_residual_add}")
+        _logger.debug(f"  fused_norm_type:      {self.fused_norm_type}")
+        _logger.debug(f"  add_layer_norm_bias:  {self.add_layer_norm_bias}")
+        _logger.debug(f"  fused_rope:           {self.fused_rope}")
+        _logger.debug(f"  use_auto_allocation:  {self.use_auto_allocation}")
+        _logger.debug("Additional Internal Config:")
+        _logger.debug(f"  load_input_with_DMA_transpose: {self.load_input_with_DMA_transpose}")
+        _logger.debug(f"  compute_mm_dtype:     {self.compute_mm_dtype}")
+        _logger.debug(f"  act_dtype:            {self.act_dtype}")
+        _logger.debug(f"  psum_transpose_dtype:  {self.psum_transpose_dtype}")
+        _logger.debug(f"  use_BxS_input_reshape: {self.use_BxS_input_reshape}")
+        _logger.debug(f"  total_available_sbuf_space_to_this_kernel {self.total_available_sbuf_space_to_this_kernel}")
+        _logger.debug(f"  quantization_config:  {self.quantization_config}")
+        _logger.debug(f"")
 
 
 # Represents tensor dimensions of input tensors.
@@ -295,14 +298,14 @@ class QKV_CTE_Dims(nl.NKIObject):
     S_shard_offset: int
     H: int  # Hidden Dimension
     I: int  # Fused QKV Dimension = heads * num_heads, 2nd dimension of the weight matrix.
-    H_actual: Optional[int]
-    d_head: Optional[int]
-    num_q_heads: Optional[int]
-    num_kv_heads: Optional[int]
-    num_heads: Optional[int]
+    H_actual: int | None
+    d_head: int | None
+    num_q_heads: int | None
+    num_kv_heads: int | None
+    num_heads: int | None
     # -- QKV Dimension Info (for KV quantization) -- #
-    q_dim: Optional[int]  # num_q_heads * d_head
-    kv_dim: Optional[int]  # num_kv_heads * d_head
+    q_dim: int | None  # num_q_heads * d_head
+    kv_dim: int | None  # num_kv_heads * d_head
     # -- Additional Tile Info -- #
     num_128_tiles_per_H: int
     num_512_tiles_per_H: int
@@ -318,32 +321,32 @@ class QKV_CTE_Dims(nl.NKIObject):
         Print all data members of the QKV_CTE_Dims class.
         Useful for Debug
         """
-        print(f"")
-        print("QKV_CTE_Dims Data Members:")
-        print(f"  B_orig:               {self.B_orig}")
-        print(f"  S_orig:               {self.S_orig}")
-        print(f"  BxS:                  {self.BxS}")
-        print(f"  B:                    {self.B}")
-        print(f"  S:                    {self.S}")
-        print(f"  S_shard:              {self.S_shard}")
-        print(f"  S_shard_offset:       {self.S_shard_offset}")
-        print(f"  H:                    {self.H}")
-        print(f"  I:                    {self.I}")
-        print(f"  H_actual:             {self.H_actual}")
-        print(f"  d_head:               {self.d_head}")
-        print(f"  num_q_heads:          {self.num_q_heads}")
-        print(f"  num_kv_heads:         {self.num_kv_heads}")
-        print(f"  num_heads:            {self.num_heads}")
-        print(f"  num_128_tiles_per_H:   {self.num_128_tiles_per_H}")
-        print(f"  num_512_tiles_per_H:   {self.num_512_tiles_per_H}")
-        print(f"  num_512_tiles_per_I:   {self.num_512_tiles_per_I}")
-        print(f"  NUM_WEIGHT_BUFFERS_DEFAULT: {self.NUM_WEIGHT_BUFFERS_DEFAULT}")
-        print(f"  WEIGHT_LOAD_BLOCK_SIZE_PER_H_DEFAULT: {self.WEIGHT_LOAD_BLOCK_SIZE_PER_H_DEFAULT}")
-        print(f"  MAX_S_MULTI_BUFFER_DEGREE: {self.MAX_S_MULTI_BUFFER_DEGREE}")
-        print(f"")
+        _logger.debug(f"")
+        _logger.debug("QKV_CTE_Dims Data Members:")
+        _logger.debug(f"  B_orig:               {self.B_orig}")
+        _logger.debug(f"  S_orig:               {self.S_orig}")
+        _logger.debug(f"  BxS:                  {self.BxS}")
+        _logger.debug(f"  B:                    {self.B}")
+        _logger.debug(f"  S:                    {self.S}")
+        _logger.debug(f"  S_shard:              {self.S_shard}")
+        _logger.debug(f"  S_shard_offset:       {self.S_shard_offset}")
+        _logger.debug(f"  H:                    {self.H}")
+        _logger.debug(f"  I:                    {self.I}")
+        _logger.debug(f"  H_actual:             {self.H_actual}")
+        _logger.debug(f"  d_head:               {self.d_head}")
+        _logger.debug(f"  num_q_heads:          {self.num_q_heads}")
+        _logger.debug(f"  num_kv_heads:         {self.num_kv_heads}")
+        _logger.debug(f"  num_heads:            {self.num_heads}")
+        _logger.debug(f"  num_128_tiles_per_H:   {self.num_128_tiles_per_H}")
+        _logger.debug(f"  num_512_tiles_per_H:   {self.num_512_tiles_per_H}")
+        _logger.debug(f"  num_512_tiles_per_I:   {self.num_512_tiles_per_I}")
+        _logger.debug(f"  NUM_WEIGHT_BUFFERS_DEFAULT: {self.NUM_WEIGHT_BUFFERS_DEFAULT}")
+        _logger.debug(f"  WEIGHT_LOAD_BLOCK_SIZE_PER_H_DEFAULT: {self.WEIGHT_LOAD_BLOCK_SIZE_PER_H_DEFAULT}")
+        _logger.debug(f"  MAX_S_MULTI_BUFFER_DEGREE: {self.MAX_S_MULTI_BUFFER_DEGREE}")
+        _logger.debug(f"")
 
 
-def _is_enum_like(x):
+def _is_enum_like(x: object):
     """Duck-type check for an Enum member: has str .name and int .value.
 
     Used to validate ``QKNormConfig.q_norm``/``k_norm``. A strict
@@ -358,7 +361,7 @@ def _is_enum_like(x):
     return hasattr(x, "name") and isinstance(x.name, str) and hasattr(x, "value") and isinstance(x.value, int)
 
 
-def _validate_qk_norm_config(args, config_name, config):
+def _validate_qk_norm_config(args: QKV_CTE_UserInput, config_name: str, config: QKNormConfig | None):
     """
     Validate norm func values, beta rejection, and gamma/beta weight shapes for a single QKNormConfig.
     """
@@ -475,7 +478,7 @@ def _validate_user_inputs(args: QKV_CTE_UserInput):
 
     Notes:
         - H must be <= 24576 and divisible by 128
-        - I must be <= 4096
+        - I must be <= 4096 when fused RoPE, QK-norm or STATIC_MX quantization is used
         - Validates consistency between input/weight shapes
         - Validates fused operation requirements (residual add, normalization, RoPE)
         - Validates output layout requirements
@@ -533,13 +536,17 @@ def _validate_user_inputs(args: QKV_CTE_UserInput):
         f" Limitation of the current kernel implementation. ",
     )
 
-    # I
-    if not args.quantization_type.is_mx():
+    # Wider I is I-group tiled; RoPE, QK-norm and STATIC_MX dequant evict every PSUM bank at once.
+    if I > _MAX_UNTILED_FUSED_QKV_DIM:
         kernel_assert(
-            I <= 4096,
-            f"[QKV CTE Kernel] weights.shape[1] must be <= 4096, but got {I}."
-            f" Kernel matrix multiplication is optimized for performance for I <= 4096, and does not provide support for "
-            f" larger weights.shape[1] at the moment.",
+            not args.fused_rope and args.qk_norm_pre_rope == None and args.qk_norm_post_rope == None,
+            f"[QKV CTE Kernel] fused RoPE and QK-norm require weights.shape[1] <= {_MAX_UNTILED_FUSED_QKV_DIM},"
+            f" but got {I}.",
+        )
+        kernel_assert(
+            args.quantization_type != QuantizationType.STATIC_MX,
+            f"[QKV CTE Kernel] STATIC_MX quantization requires weights.shape[1] <= {_MAX_UNTILED_FUSED_QKV_DIM},"
+            f" but got {I}.",
         )
 
     if not args.quantization_type.is_mx():
@@ -684,7 +691,7 @@ def _validate_user_inputs(args: QKV_CTE_UserInput):
     # every other path writes output_hbm and is governed by the BSD/NBSd arms instead.
     kernel_assert(
         args.output_layout != QKVOutputLayout.BNSd or use_kv_cache,
-        "[QKV CTE Kernel] BNSd output layout requires a KV cache (k_cache/v_cache).",
+        f"[QKV CTE Kernel] BNSd output layout requires a KV cache (k_cache/v_cache) ({args.output_layout=}).",
     )
     if use_kv_cache:
         kernel_assert(
@@ -945,7 +952,7 @@ def _validate_user_inputs(args: QKV_CTE_UserInput):
         )
         kernel_assert(
             args.quantization_type not in (QuantizationType.MX, QuantizationType.ROW_MX),
-            "[QKV CTE Kernel] q/k/v_squared_sum_out are not supported with MX quantization.",
+            f"[QKV CTE Kernel] q/k/v_squared_sum_out are not supported with MX quantization ({args.quantization_type=}).",
         )
         kernel_assert(
             args.k_cache is None and args.v_cache is None,
@@ -982,7 +989,7 @@ def _validate_user_inputs(args: QKV_CTE_UserInput):
         )
         kernel_assert(
             args.qk_norm_pre_rope.q_norm == NormType.RMS_NORM and args.qk_norm_pre_rope.k_norm == NormType.RMS_NORM,
-            "[QKV CTE Kernel] gamma_fused_in_rope_caches requires both q_norm and k_norm to be NormType.RMS_NORM.",
+            f"[QKV CTE Kernel] gamma_fused_in_rope_caches requires both q_norm and k_norm to be NormType.RMS_NORM ({args.qk_norm_pre_rope.q_norm=}, {args.qk_norm_pre_rope.k_norm=}).",
         )
         kernel_assert(
             args.qk_norm_pre_rope.q_gamma_norm_weights is None and args.qk_norm_pre_rope.k_gamma_norm_weights is None,
@@ -1001,7 +1008,7 @@ def _validate_user_inputs(args: QKV_CTE_UserInput):
         _validate_strided_input_config(args)
 
 
-def _validate_strided_input_config(args: QKV_CTE_UserInput, dims: Optional[QKV_CTE_Dims] = None):
+def _validate_strided_input_config(args: QKV_CTE_UserInput, dims: QKV_CTE_Dims | None = None):
     """
     Validate StridedInputConfig constraints.
 
@@ -1249,7 +1256,9 @@ def _build_config(args: QKV_CTE_UserInput) -> QKV_CTE_Config:
     # dtype_mode only for the opaque "float8e4" sentinel.
     if args.quantization_type in (QuantizationType.STATIC, QuantizationType.ROW):
         weight_dtype_str = str(args.fused_qkv_weights.dtype)
-        if weight_dtype_str == "float8e4":
+        if (
+            weight_dtype_str == "float8e4"
+        ):  # pragma: no cover - unreachable: no NKI dtype stringifies to "float8e4" (str(nl.float8_e4m3)=="float8_e4m3"); a real weight tensor's dtype-str never equals this opaque sentinel
             quant_config.quant_dtype = _fp8_e4m3_dtype
         else:
             quant_config.quant_dtype = args.fused_qkv_weights.dtype
@@ -1363,9 +1372,9 @@ def _get_tensor_dimensions(args: QKV_CTE_UserInput, cfg: QKV_CTE_Config) -> QKV_
     # For sharded kernel, calculate S_shard_offset based on shard index.
     S_shard_offset = shard_id * S_shard_base
 
-    num_128_tiles_per_H = math.ceil(H / 128)
-    num_512_tiles_per_H = math.ceil(H / 512)
-    num_512_tiles_per_I = math.ceil(I / 512)
+    num_128_tiles_per_H = div_ceil(H, 128)
+    num_512_tiles_per_H = div_ceil(H, 512)
+    num_512_tiles_per_I = div_ceil(I, 512)
     NUM_WEIGHT_BUFFERS_DEFAULT = 4
     WEIGHT_LOAD_BLOCK_SIZE_PER_H_DEFAULT = 1024
     MAX_S_MULTI_BUFFER_DEGREE = 5
@@ -1403,7 +1412,7 @@ def _get_tensor_dimensions(args: QKV_CTE_UserInput, cfg: QKV_CTE_Config) -> QKV_
     )
 
 
-def _mx_partition_splits(h_packed: int) -> Tuple[List[int], List[int]]:
+def _mx_partition_splits(h_packed: int) -> tuple[list[int], list[int]]:
     """Split a partition count into valid nc_matmul_mx sizes (32, 64, or 128).
 
     Returns (starts, sizes) as two separate lists.
@@ -1418,6 +1427,10 @@ def _mx_partition_splits(h_packed: int) -> Tuple[List[int], List[int]]:
         return [0], [64]
     if h_packed == 96:
         return [0, 64], [64, 32]
-    if h_packed == 128:
+    if (
+        h_packed == 128
+    ):  # pragma: no branch - exhaustive: h_packed is one of {32,64,96,128}; 32/64/96 returned above, so 128 always true here
         return [0], [128]
-    kernel_assert(False, f"h_packed must be 32, 64, 96, or 128, got {h_packed}")
+    kernel_assert(
+        False, f"h_packed must be 32, 64, 96, or 128, got {h_packed}"
+    )  # pragma: no cover - unreachable: h_packed validated to {32,64,96,128}, all handled above

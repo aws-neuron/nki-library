@@ -90,6 +90,8 @@ def matmul_mxfp8_backward_torch_ref(
     disable_dma_transpose=False,
     weights_is_f_by_k=False,
     input_is_f_by_k=False,
+    psum_copy_in_ratio=None,
+    strided_copy_swizzle_1x32_ratio=None,
 ):
     """Compute golden backward pass: dX = dY @ W, dW = dY^T @ X.
 
@@ -239,3 +241,122 @@ class TestMatmulMxfp8GenericBackwardKernel:
     def test_matmul_mxfp8_backward(self, test_manager, platform_target, M, K, N, description):
         """Test backward pass computes correct input and weight gradients."""
         self._run_backward_test(test_manager, platform_target, M, K, N)
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("ratio", [0.0, 0.25, 0.5, 1.0], ids=["off", "quarter", "half", "all"])
+def test_backward_feature_ratios(test_manager, platform_target, ratio):
+    """Exercise both standalone backward phases, including a split K tail."""
+    from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import MatmulMxfp8KernelConfig
+    from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import LncShardingMode, QuantScheme
+
+    if not platform_target.is_trn3():
+        pytest.skip("MXFP8 requires TRN3.")
+    M, K, N = 896, 128, 1536
+    rng = np.random.RandomState(42)
+
+    def phase_config(m, k, n):
+        return MatmulMxfp8KernelConfig(
+            m,
+            k,
+            n,
+            tile_m=128,
+            tile_k=512,
+            tile_n=128,
+            TILES_IN_BLOCK_M=1,
+            TILES_IN_BLOCK_N=1,
+            TILES_IN_BLOCK_K=1,
+            TILES_IN_LOAD_M=1,
+            TILES_IN_LOAD_N=1,
+            quant_scheme=QuantScheme._1x32,
+            lnc_sharding=LncShardingMode.OFF,
+        )
+
+    kwargs = {
+        "output_grad": rng.normal(size=(M, N)).astype(nl.bfloat16),
+        "weights": rng.normal(size=(N, K)).astype(nl.bfloat16),
+        "input_activation": rng.normal(size=(M, K)).astype(nl.bfloat16),
+        "input_grad_config": phase_config(M, N, K),
+        "weight_grad_config": phase_config(N, M, K),
+        "output_dtype": nl.float32,
+        "run_with_lnc2": False,
+        "quant_scheme": "1x32",
+        "float8_dtype": "float8_e4m3fn",
+        "disable_dma_transpose": True,
+        "psum_copy_in_ratio": ratio,
+        "strided_copy_swizzle_1x32_ratio": ratio,
+    }
+    framework = UnitTestFramework(
+        test_manager=test_manager,
+        kernel_entry=matmul_mxfp8_generic_backward_kernel.matmul_mxfp8_backward,
+        torch_ref=matmul_mxfp8_backward_torch_ref,
+        kernel_input_generator=lambda _: kwargs,
+        output_tensor_descriptor=lambda _: {
+            "input_grad": np.zeros((M, K), dtype=np.float32),
+            "weight_grad": np.zeros((N, K), dtype=np.float32),
+        },
+    )
+    framework.run_test(
+        None,
+        compiler_args=common_dataclasses.CompilerArgs(platform_target=platform_target, logical_nc_config=1),
+        custom_comparator=_bwd_comparator,
+    )
+
+
+@pytest.mark.parametrize(
+    "M,K,N,logical",
+    [
+        pytest.param(512, 512, 512, True, marks=pytest.mark.fast),
+        (1024, 1024, 2048, True),
+        (512, 520, 512, True),
+        (2048, 1024, 640, True),
+    ]
+    # Qwen3-32B TP4 uBS2 linears (W [N, K]): qkv, o_proj, gate/up, down; swizzled and logical.
+    + [
+        (8192, K, N, logical)
+        for K, N in ((5120, 2560), (2048, 5120), (5120, 6400), (6400, 5120))
+        for logical in (False, True)
+    ],
+)
+def test_backward_logical_layout_weights(test_manager, platform_target, M, K, N, logical):
+    """W pre-quantized blocked along N: logical (data [N, K], scales [N // 32, K]) or swizzled."""
+    from nkilib_src.nkilib.experimental.quantize_mxfp8.quantize_mxfp8_torch import quantize_block_mxfp8_torch_ref
+
+    if not platform_target.is_trn3():
+        pytest.skip("MXFP8 requires TRN3.")
+    rng = np.random.default_rng(42)
+    weights = rng.standard_normal((N, K)).astype(np.float32).astype(nl.bfloat16)
+    # W [N, K] contracts N in dX, so it is quantized K-by-F.
+    quantized = quantize_block_mxfp8_torch_ref(
+        weights,
+        "float8_e4m3fn",
+        quant_scheme="1x32",
+        src_orientation=TensorOrientation.K_BY_F,
+        logical_layout=logical,
+    )
+    kwargs = {
+        "output_grad": rng.standard_normal((M, N)).astype(np.float32).astype(nl.bfloat16),
+        "weights": quantized["quantized_data_hbm"],
+        "input_activation": rng.standard_normal((M, K)).astype(np.float32).astype(nl.bfloat16),
+        "output_dtype": nl.float32,
+        "run_with_lnc2": False,
+        "weight_scales": quantized["quantized_scales_hbm"],
+        "weights_is_swizzled": not logical,
+        "quant_scheme": "1x32",
+        "float8_dtype": "float8_e4m3fn",
+    }
+    framework = UnitTestFramework(
+        test_manager=test_manager,
+        kernel_entry=matmul_mxfp8_generic_backward_kernel.matmul_mxfp8_backward,
+        torch_ref=matmul_mxfp8_backward_torch_ref,
+        kernel_input_generator=lambda _: kwargs,
+        output_tensor_descriptor=lambda _: {
+            "input_grad": np.zeros((M, K), dtype=np.float32),
+            "weight_grad": np.zeros((N, K), dtype=np.float32),
+        },
+    )
+    framework.run_test(
+        None,
+        compiler_args=common_dataclasses.CompilerArgs(platform_target=platform_target, logical_nc_config=1),
+        custom_comparator=_bwd_comparator,
+    )

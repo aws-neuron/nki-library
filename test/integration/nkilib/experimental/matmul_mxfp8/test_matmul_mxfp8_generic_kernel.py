@@ -27,6 +27,7 @@ import pytest
 from nkilib_src.nkilib.experimental.matmul_mxfp8 import matmul_mxfp8_generic_kernel
 from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_torch import matmul_mxfp8_torch_ref
 from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import TensorOrientation
+from nkilib_src.nkilib.experimental.quantize_mxfp8.quantize_mxfp8_torch import quantize_block_mxfp8_torch_ref
 from typing_extensions import override
 
 from test.integration.nkilib.experimental.matmul_mxfp8 import (
@@ -36,10 +37,6 @@ from test.integration.nkilib.experimental.matmul_mxfp8 import (
     random_input_generator,
 )
 from test.integration.nkilib.experimental.matmul_mxfp8 import utils as matmul_utils
-from test.integration.nkilib.experimental.quantize_mxfp8.test_quantize_mxfp8_utils import (
-    Q_TILE_K,
-    generate_golden_packed_scales,
-)
 from test.utils import common_dataclasses, coverage_parametrized_tests, test_orchestrator
 from test.utils.mx_utils import quantize_mx_golden
 from test.utils.pytest_test_metadata import pytest_marks, pytest_test_metadata
@@ -331,7 +328,7 @@ GRID_PACKED_SCALES = [
         seed=52,
         tile_k=512,
         enable_scale_packing=True,
-        fast_subset={0, 1, 2},
+        fast_subset={0},
     ),
     config_helper.TestConfig(
         M=2048,
@@ -437,7 +434,6 @@ GRID_UNSWIZZLED = [
         TILES_IN_LOAD_N=1,
         description="Square Matrix",
         seed=52,
-        fast_subset={2},
     ),
     config_helper.TestConfig(
         M=1024,
@@ -521,7 +517,6 @@ GRID_UNSWIZZLED = [
         description="lhs not swizzled, rhs swizzled",
         seed=52,
         spill_reload=False,
-        fast_subset={1, 2},
     ),
     config_helper.TestConfig(
         M=1024,
@@ -542,7 +537,6 @@ GRID_UNSWIZZLED = [
         description="rhs not swizzled, lhs swizzled",
         seed=52,
         spill_reload=False,
-        fast_subset={1, 2},
     ),
     config_helper.TestConfig(
         M=1024,
@@ -563,7 +557,7 @@ GRID_UNSWIZZLED = [
         description="lhs pre quantized, rhs not swizzled",
         seed=52,
         spill_reload=False,
-        fast_subset={1, 2},
+        fast_subset={1},
     ),
     config_helper.TestConfig(
         M=1024,
@@ -820,7 +814,6 @@ GRID_UNSWIZZLED_K_DIV_128 = [
         description="Unswizzled LHS only, K=640",
         seed=52,
         spill_reload=False,
-        fast_subset={2},
     ),
     # Non divisible N
     config_helper.TestConfig(
@@ -879,7 +872,6 @@ GRID_UNSWIZZLED_K_DIV_128 = [
         description="Unswizzled LHS only, K=640",
         seed=52,
         spill_reload=False,
-        fast_subset={0, 1},
     ),
     # Spill reload
     config_helper.TestConfig(
@@ -899,7 +891,6 @@ GRID_UNSWIZZLED_K_DIV_128 = [
         description="Spill reload",
         seed=52,
         spill_reload=True,
-        fast_subset={0, 1},
     ),
     # Scale packing
     config_helper.TestConfig(
@@ -918,7 +909,6 @@ GRID_UNSWIZZLED_K_DIV_128 = [
         TILES_IN_LOAD_N=1,
         description="Enable scale packing",
         enable_scale_packing=True,
-        fast_subset={1},
     ),
 ]
 
@@ -942,7 +932,6 @@ GRID_PE_SWIZZLE = [
         description="PE swizzle: minimal",
         seed=52,
         load_with_PE_swizzle=True,
-        fast_subset={2},
     ),
     config_helper.TestConfig(
         M=2048,
@@ -1243,6 +1232,7 @@ GRID_K_BY_F = [
         seed=52,
         lhs_orientation=TensorOrientation.K_BY_F,
         rhs_orientation=TensorOrientation.K_BY_F,
+        fast_subset={2},
     ),
     config_helper.TestConfig(
         M=520,
@@ -1264,6 +1254,7 @@ GRID_K_BY_F = [
         seed=52,
         lhs_orientation=TensorOrientation.K_BY_F,
         rhs_orientation=TensorOrientation.K_BY_F,
+        fast_subset={2},
     ),
     # NOTE: K-by-F requires F (M for LHS, N for RHS) to be a multiple of MIN_F_FOR_QUANTIZATION (8).
 ]
@@ -1317,18 +1308,7 @@ def build_matmul_inputs(conf):
     # wrapX scatters a feature's K into four quarters; 1x32 packs four consecutive
     # K values per feature. Pre-quantized operands are quantized from this layout,
     # so it must match the scheme the kernel loads with.
-    # wrapX must also match the DGT loader the kernel uses: fast DMA reads a K remainder
-    # as one partial tile, the legacy path decomposes it into 256/128 sub-tiles. These are
-    # different (both valid) K permutations at remainder 384, so a pre-swizzled operand
-    # built with the wrong one mispairs k-terms against a DGT-loaded operand.
-    if conf.quant_scheme == "1x32":
-        swizzle = matmul_utils.swizzle_tensor_1x32
-    else:
-
-        def swizzle(src_tensor):
-            return matmul_utils.swizzle_tensor(
-                src_tensor, fast_dma_transpose=getattr(conf, 'fast_dma_transpose', False)
-            )
+    swizzle = matmul_utils.swizzle_tensor_1x32 if conf.quant_scheme == "1x32" else matmul_utils.swizzle_tensor
 
     lhs_swizzled = swizzle(lhs_fp32.numpy().astype(nl.bfloat16).T)
     rhs_swizzled = swizzle(rhs_fp32.numpy().astype(nl.bfloat16))
@@ -1338,7 +1318,7 @@ def build_matmul_inputs(conf):
         lhs = lhs_swizzled
     elif conf.lhs_orientation == TensorOrientation.K_BY_F:
         # K-by-F: [K, M] layout
-        lhs = lhs_fp32.numpy().astype(nl.bfloat16).T
+        lhs = np.ascontiguousarray(lhs_fp32.numpy().astype(nl.bfloat16).T)
     else:
         lhs = lhs_fp32.numpy().astype(nl.bfloat16)
 
@@ -1348,7 +1328,7 @@ def build_matmul_inputs(conf):
         # K-by-F: [K, N] layout
         rhs = rhs_fp32.numpy().astype(nl.bfloat16)
     else:
-        rhs = rhs_fp32.numpy().astype(nl.bfloat16).T
+        rhs = np.ascontiguousarray(rhs_fp32.numpy().astype(nl.bfloat16).T)
 
     float8_dtype_x4 = conf.float8_dtype + "_x4" if not conf.float8_dtype.endswith("_x4") else conf.float8_dtype
     float8_dtype_non_x4 = (
@@ -1363,10 +1343,7 @@ def build_matmul_inputs(conf):
 
     if conf.lhs_dtype == constants.MatrixPrecision.MXFP8 or conf.lhs_dtype == constants.MatrixPrecision.MXFP8_X4:
         lhs_quantized_data, lhs_quantized_scales_packed = quantize_mx_golden(lhs_swizzled, nl_float8_dtype_x4)
-        if conf.enable_scale_packing:
-            lhs_quantized_scales = generate_golden_packed_scales(lhs_quantized_scales_packed, conf.K, conf.M, Q_TILE_K)
-        else:
-            lhs_quantized_scales = matmul_utils.resize_scales_compact_to_oversized_2d(lhs_quantized_scales_packed)
+        lhs_quantized_scales = matmul_utils.to_hbm_scales(lhs_quantized_scales_packed)
         lhs = lhs_quantized_data
         lhs_scales = lhs_quantized_scales
         if conf.lhs_dtype == constants.MatrixPrecision.MXFP8:
@@ -1374,10 +1351,7 @@ def build_matmul_inputs(conf):
 
     if conf.rhs_dtype == constants.MatrixPrecision.MXFP8 or conf.rhs_dtype == constants.MatrixPrecision.MXFP8_X4:
         rhs_quantized_data, rhs_quantized_scales_packed = quantize_mx_golden(rhs_swizzled, nl_float8_dtype_x4)
-        if conf.enable_scale_packing:
-            rhs_quantized_scales = generate_golden_packed_scales(rhs_quantized_scales_packed, conf.K, conf.N, Q_TILE_K)
-        else:
-            rhs_quantized_scales = matmul_utils.resize_scales_compact_to_oversized_2d(rhs_quantized_scales_packed)
+        rhs_quantized_scales = matmul_utils.to_hbm_scales(rhs_quantized_scales_packed)
         rhs = rhs_quantized_data
         rhs_scales = rhs_quantized_scales
         if conf.rhs_dtype == constants.MatrixPrecision.MXFP8:
@@ -1418,7 +1392,12 @@ def build_matmul_inputs(conf):
         ),
         **({"lnc_2_shard_rhs": conf.lnc_2_shard_rhs} if conf.lnc_2_shard_rhs is not None else {}),
         "quant_scheme": conf.quant_scheme,
-        "enable_psum_copy_in": conf.enable_psum_copy_in,
+        "psum_copy_in_ratio": conf.psum_copy_in_ratio,
+        **(
+            {"strided_copy_swizzle_1x32_ratio": conf.strided_copy_swizzle_1x32_ratio}
+            if conf.strided_copy_swizzle_1x32_ratio is not None
+            else {}
+        ),
         **({"disable_dma_transpose": True} if getattr(conf, "disable_dma_transpose", False) else {}),
     }
 
@@ -1870,13 +1849,13 @@ def _mxfp8_comparator(conf, output_dtype, gpu_golden_enabled=False):
 
 
 _ABBREVS = {
-    "lhs_is_swizzled": "lw",
-    "rhs_is_swizzled": "rw",
-    "lhs_dtype": "ld",
-    "rhs_dtype": "rd",
-    "output_dtype": "od",
-    "tile_loop_order": "tl",
-    "block_loop_order": "bl",
+    "lhs_is_swizzled": "u",
+    "rhs_is_swizzled": "v",
+    "lhs_dtype": "a",
+    "rhs_dtype": "b",
+    "output_dtype": "o",
+    "tile_loop_order": "t",
+    "block_loop_order": "g",
     "float8_dtype": "f",
     "lhs_dist": "x",
     "rhs_dist": "y",
@@ -1885,11 +1864,11 @@ _ABBREVS = {
     "k_chain": "k",
     "spill_reload": "s",
     "enable_scale_packing": "p",
-    "enable_psum_copy_in": "c",
+    "psum_copy_in_ratio": "c",
     "lnc_2_shard_rhs": "h",
     "run_with_lnc2": "l",
-    "lhs_orientation": "lo",
-    "rhs_orientation": "ro",
+    "lhs_orientation": "i",
+    "rhs_orientation": "j",
 }
 
 # TODO: Add quant_scheme=["wrapX", "1x32"] to test_matmul_mxfp8_sweep once pre-quantized/pre-swizzled
@@ -1916,7 +1895,6 @@ GRID_1X32 = [
         description="1x32: minimal",
         seed=52,
         quant_scheme="1x32",
-        fast_subset={0, 1, 2},
     ),
     config_helper.TestConfig(
         M=2048,
@@ -1937,7 +1915,6 @@ GRID_1X32 = [
         description="1x32: square matrix",
         seed=52,
         quant_scheme="1x32",
-        fast_subset={2},
     ),
     config_helper.TestConfig(
         M=1024,
@@ -1978,7 +1955,6 @@ GRID_1X32 = [
         description="1x32: non-divisible M",
         seed=52,
         quant_scheme="1x32",
-        fast_subset={0, 1, 2},
     ),
     config_helper.TestConfig(
         M=1024,
@@ -2000,7 +1976,6 @@ GRID_1X32 = [
         run_with_lnc2=False,
         seed=52,
         quant_scheme="1x32",
-        fast_subset={0, 1, 2},
     ),
     config_helper.TestConfig(
         M=1024,
@@ -2021,7 +1996,6 @@ GRID_1X32 = [
         description="1x32: non-divisible K",
         seed=52,
         quant_scheme="1x32",
-        fast_subset={0, 1, 2},
     ),
     config_helper.TestConfig(
         M=640,
@@ -2043,7 +2017,6 @@ GRID_1X32 = [
         run_with_lnc2=False,
         seed=52,
         quant_scheme="1x32",
-        fast_subset={0, 1, 2},
     ),
     config_helper.TestConfig(
         M=4096,
@@ -2064,7 +2037,6 @@ GRID_1X32 = [
         description="1x32: large shape 4096x4096x1536",
         seed=52,
         quant_scheme="1x32",
-        fast_subset={0, 1, 2},
     ),
     # K-by-F 1x32 (both operands unswizzled K-by-F): the layout the fused backward feeds.
     config_helper.TestConfig(
@@ -2088,7 +2060,6 @@ GRID_1X32 = [
         quant_scheme="1x32",
         lhs_orientation=TensorOrientation.K_BY_F,
         rhs_orientation=TensorOrientation.K_BY_F,
-        fast_subset={0, 1, 2},
     ),
     config_helper.TestConfig(
         M=1024,
@@ -2111,7 +2082,6 @@ GRID_1X32 = [
         quant_scheme="1x32",
         lhs_orientation=TensorOrientation.K_BY_F,
         rhs_orientation=TensorOrientation.K_BY_F,
-        fast_subset={0, 1, 2},
     ),
     # K-by-F 1x32 with a sub-128 partial-F operand (N=520 -> RHS free dim not %128).
     config_helper.TestConfig(
@@ -2136,7 +2106,6 @@ GRID_1X32 = [
         quant_scheme="1x32",
         lhs_orientation=TensorOrientation.K_BY_F,
         rhs_orientation=TensorOrientation.K_BY_F,
-        fast_subset={0, 1, 2},
     ),
     # Flexible K: K=2304 (K % 512 != 0) tiles as 4 x 512 + a 256 remainder that load_block
     # loads via the 1x32 path. Mirrors the Qwen3-235B TP4 QKV backward dX contraction.
@@ -2159,7 +2128,7 @@ GRID_1X32 = [
         description="1x32 flexible-K: K=2304 tile_k=512 (256 remainder)",
         seed=52,
         quant_scheme="1x32",
-        fast_subset={0, 1, 2},
+        fast_subset={0},
     ),
     # Flexible K with a K-by-F operand (the layout the fused QKV backward dX phase feeds).
     config_helper.TestConfig(
@@ -2183,7 +2152,6 @@ GRID_1X32 = [
         quant_scheme="1x32",
         lhs_orientation=TensorOrientation.K_BY_F,
         rhs_orientation=TensorOrientation.K_BY_F,
-        fast_subset={0, 1, 2},
     ),
     # Flexible K where the 384 remainder splits into a 256 + a 128 sub-tile (K=1920 = 3 x 512 + 384).
     config_helper.TestConfig(
@@ -2205,7 +2173,6 @@ GRID_1X32 = [
         description="1x32 flexible-K: K=1920 tile_k=512 (256+128 remainder)",
         seed=52,
         quant_scheme="1x32",
-        fast_subset={0, 1, 2},
     ),
 ]
 
@@ -2392,7 +2359,6 @@ class TestMatmulMxfp8GenericKernel:
         )
         self.run_matmul_mxfp8_generic_test(test_manager, compiler_args, conf, gpu_golden_enabled=False)
 
-    @pytest.mark.fast
     @pytest.mark.parametrize("conf", populate_tests(GRID_K_BY_F))
     def test_matmul_mxfp8_k_by_f(self, test_manager, conf, platform_target):
         """Test matmul with K-by-F unswizzled BF16 inputs (PE swizzle auto-forced)."""
@@ -2495,7 +2461,7 @@ class TestMatmulMxfp8GenericKernel:
         rhs_dist=get_dists(num=SWEEP_NUM_VALUES, edge_rate=0.3),
         spill_reload=[True, False],
         enable_scale_packing=[True, False],
-        enable_psum_copy_in=[True, False],
+        psum_copy_in_ratio=[1, 0],
         filter=filter_illegal_combinations,
         coverage="singles",
         enable_automatic_boundary_tests=False,  # TODO: Fix assertions
@@ -2524,7 +2490,7 @@ class TestMatmulMxfp8GenericKernel:
         rhs_is_swizzled,
         spill_reload,
         lnc_2_shard_rhs,
-        enable_psum_copy_in,
+        psum_copy_in_ratio,
     ):
         if not platform_target.is_trn3():
             pytest.skip("MX is only supported on TRN3.")
@@ -2560,7 +2526,7 @@ class TestMatmulMxfp8GenericKernel:
             enable_scale_packing=enable_scale_packing,
             lnc_2_shard_rhs=lnc_2_shard_rhs,
         )
-        conf.enable_psum_copy_in = enable_psum_copy_in
+        conf.psum_copy_in_ratio = psum_copy_in_ratio
         compiler_args = common_dataclasses.CompilerArgs(
             logical_nc_config=2 if run_with_lnc2 else 1,
             platform_target=platform_target,
@@ -2591,7 +2557,7 @@ class TestMatmulMxfp8GenericKernel:
         rhs_is_swizzled,
         spill_reload,
         lnc_2_shard_rhs,
-        enable_psum_copy_in,
+        psum_copy_in_ratio,
         *,
         load_with_PE_swizzle=False,
         quant_scheme="wrapX",
@@ -2642,7 +2608,7 @@ class TestMatmulMxfp8GenericKernel:
             lhs_orientation=lhs_orientation,
             rhs_orientation=rhs_orientation,
         )
-        conf.enable_psum_copy_in = enable_psum_copy_in
+        conf.psum_copy_in_ratio = psum_copy_in_ratio
         compiler_args = common_dataclasses.CompilerArgs(
             logical_nc_config=2 if run_with_lnc2 else 1,
             platform_target=platform_target,
@@ -2677,7 +2643,7 @@ class TestMatmulMxfp8GenericKernel:
         rhs_dist=get_dists(num=3, edge_rate=0.3),
         spill_reload=[True, False],
         enable_scale_packing=[True, False],
-        enable_psum_copy_in=[True, False],
+        psum_copy_in_ratio=[1, 0],
         filter=filter_pe_swizzle_combinations,
         coverage="singles",
         enable_automatic_boundary_tests=False,
@@ -2706,7 +2672,7 @@ class TestMatmulMxfp8GenericKernel:
         rhs_is_swizzled,
         spill_reload,
         lnc_2_shard_rhs,
-        enable_psum_copy_in,
+        psum_copy_in_ratio,
     ):
         """Coverage sweep for the wrapX PE-swizzle load path (unswizzled BF16, on-chip
         nc_transpose). Same parameter order as test_matmul_mxfp8_sweep, restricted to
@@ -2735,7 +2701,7 @@ class TestMatmulMxfp8GenericKernel:
             rhs_is_swizzled,
             spill_reload,
             lnc_2_shard_rhs,
-            enable_psum_copy_in,
+            psum_copy_in_ratio,
             load_with_PE_swizzle=True,
         )
 
@@ -2766,7 +2732,7 @@ class TestMatmulMxfp8GenericKernel:
         rhs_dist=get_dists(num=3, edge_rate=0.3),
         spill_reload=[True, False],
         enable_scale_packing=[True, False],
-        enable_psum_copy_in=[True, False],
+        psum_copy_in_ratio=[1, 0],
         # Orientation axes are parametrized on single-char string tokens ("f"/"k")
         # that map to TensorOrientation.{F_BY_K,K_BY_F} in the test body. The token
         # renders as a one-char node-ID value, keeping IDs within the path limit
@@ -2803,7 +2769,7 @@ class TestMatmulMxfp8GenericKernel:
         rhs_is_swizzled,
         spill_reload,
         lnc_2_shard_rhs,
-        enable_psum_copy_in,
+        psum_copy_in_ratio,
         lhs_orientation,
         rhs_orientation,
     ):
@@ -2837,7 +2803,7 @@ class TestMatmulMxfp8GenericKernel:
             rhs_is_swizzled,
             spill_reload,
             lnc_2_shard_rhs,
-            enable_psum_copy_in,
+            psum_copy_in_ratio,
             quant_scheme="1x32",
             lhs_orientation=_orientation_from_token(lhs_orientation),
             rhs_orientation=_orientation_from_token(rhs_orientation),
@@ -2883,3 +2849,219 @@ class TestMatmulMxfp8GenericKernel:
             platform_target=platform_target,
         )
         self.run_matmul_mxfp8_generic_test(test_manager, compiler_args, conf, gpu_golden_enabled=False)
+
+    @pytest.mark.fast
+    @pytest.mark.parametrize("K", [512, 896])
+    @pytest.mark.parametrize("enable_scale_packing", [False, True])
+    @pytest.mark.parametrize("spill_reload", [False, True])
+    def test_matmul_mxfp8_1x32_f_tail(self, test_manager, platform_target, K, enable_scale_packing, spill_reload):
+        """Validate F tails without BF16 zero-fill, including spill reload and K remainders."""
+        if not platform_target.is_trn3():
+            pytest.skip("MX is only supported on TRN3.")
+        np.random.seed(42)
+        conf = config_helper.TestConfig(
+            M=400,
+            K=K,
+            N=1040,
+            lhs_dtype=constants.MatrixPrecision.BFLOAT16,
+            rhs_dtype=constants.MatrixPrecision.BFLOAT16,
+            lhs_is_swizzled=False,
+            rhs_is_swizzled=False,
+            lhs_orientation=TensorOrientation.K_BY_F,
+            rhs_orientation=TensorOrientation.K_BY_F,
+            tile_m=128,
+            tile_n=512,
+            tile_k=512,
+            TILES_IN_BLOCK_K=1 if K == 512 else 2,
+            TILES_IN_BLOCK_M=2,
+            TILES_IN_BLOCK_N=1,
+            TILES_IN_LOAD_M=2,
+            TILES_IN_LOAD_N=1,
+            run_with_lnc2=False,
+            quant_scheme="1x32",
+            disable_dma_transpose=True,
+            enable_scale_packing=enable_scale_packing,
+            spill_reload=spill_reload,
+        )
+        compiler_args = common_dataclasses.CompilerArgs(
+            logical_nc_config=1,
+            platform_target=platform_target,
+        )
+        self.run_matmul_mxfp8_generic_test(test_manager, compiler_args, conf, gpu_golden_enabled=False)
+
+    @pytest.mark.fast
+    def test_matmul_mxfp8_single_tile_k_blocks_keep_fp32_psum(self, test_manager, platform_target):
+        """Cross-K-block partials with one K tile per block must not round to BF16 in PSUM.
+
+        K=1024 with TILES_IN_BLOCK_K=1 gives two K blocks. Every output sums to
+        129.5 in block 0 and -128 in block 1. Rounding the block-0 partial to BF16
+        gives 130, so the output becomes 2.0 instead of the exact 1.5. All inputs
+        are exact in MXFP8, so the kernel output must equal 1.5 exactly.
+        """
+        if not platform_target.is_trn3():
+            pytest.skip("MX is only supported on TRN3.")
+        M, K, N = 128, 1024, 512
+        conf = config_helper.TestConfig(
+            M=M,
+            K=K,
+            N=N,
+            lhs_dtype=constants.MatrixPrecision.BFLOAT16,
+            rhs_dtype=constants.MatrixPrecision.BFLOAT16,
+            lhs_is_swizzled=False,
+            rhs_is_swizzled=False,
+            output_dtype=constants.MatrixPrecision.BFLOAT16,
+            tile_m=128,
+            tile_n=512,
+            tile_k=512,
+            TILES_IN_BLOCK_K=1,
+            TILES_IN_BLOCK_M=1,
+            TILES_IN_BLOCK_N=1,
+            TILES_IN_LOAD_M=1,
+            TILES_IN_LOAD_N=1,
+            run_with_lnc2=False,
+        )
+
+        lhs = np.ones((M, K), dtype=np.float32)
+        rhs = np.zeros((K, N), dtype=np.float32)
+        rhs[0, :] = 128.0
+        rhs[32, :] = 1.0
+        rhs[64, :] = 0.5
+        rhs[512, :] = -128.0
+        expected = np.full((M, N), 1.5, dtype=nl.bfloat16)
+
+        def input_generator(test_config):
+            kernel_input = build_matmul_inputs(conf)
+            kernel_input["lhs"] = lhs.astype(nl.bfloat16)
+            kernel_input["rhs"] = np.ascontiguousarray(rhs.T.astype(nl.bfloat16))
+            return kernel_input
+
+        def output_tensors(kernel_input):
+            return {"out": np.zeros((M, N), dtype=nl.bfloat16)}
+
+        class _ExactValidator(common_dataclasses.CustomValidator):
+            @override
+            def validate(self, inference_output: npt.NDArray[Any]) -> bool:
+                out = inference_output.view(dtype=nl.bfloat16).reshape(M, N)
+                if not np.array_equal(out, expected):
+                    self._print_with_log(f"Expected 1.5 everywhere, got unique values {np.unique(out)}")
+                    return False
+                return True
+
+        def comparator(golden_dict, output_tensors):
+            return {
+                "out": common_dataclasses.CustomValidatorWithOutputTensorData(
+                    validator=_ExactValidator,
+                    output_ndarray=np.ndarray(shape=(M, N), dtype=nl.bfloat16),
+                )
+            }
+
+        framework = UnitTestFramework(
+            test_manager=test_manager,
+            kernel_entry=matmul_mxfp8_generic_kernel.matmul_mxfp8,
+            torch_ref=matmul_mxfp8_torch_ref,
+            kernel_input_generator=input_generator,
+            output_tensor_descriptor=output_tensors,
+        )
+        framework.run_test(
+            test_config=None,
+            compiler_args=common_dataclasses.CompilerArgs(logical_nc_config=1, platform_target=platform_target),
+            custom_comparator=comparator,
+        )
+
+
+# ============================================================================
+# Pre-quantized 1x32 weights, swizzled vs logical layout, on the Qwen3-32B TP4 shapes
+# ============================================================================
+#
+# The weight-stationary GEMMs of a pre-quantized linear: a BF16 activation [M, K] (quantized in
+# the kernel) times a weight pre-quantized either swizzled ([K / 4, N * 4] data, dense [K / 32, N]
+# scales) or logical (the weight's own shape, scales blocked along K in place):
+#
+#     fprop  y  = x @ W.T    W [N, K]                 logical F-by-K: data [N, K], scales [N, K / 32]
+#     dgrad  dx = dy @ W     W [K, N] read K-by-F     logical K-by-F: data [K, N], scales [K / 32, N]
+#
+# Tilings come from the matmul's own cache lookup, which keys both layouts the same, so on
+# hardware the pair also measures what the logical layout's load-time transpose costs.
+
+# (M, K, N, name): Qwen3-32B at TP4, micro-batch 2 x 4096 tokens.
+_QWEN3_32B_TP4_SHAPES = [
+    (8192, 5120, 2560, "qkv"),
+    (8192, 2048, 5120, "o_proj"),
+    (8192, 5120, 6400, "gate_up"),
+    (8192, 6400, 5120, "down"),
+]
+
+
+def _qwen3_prequant_weight_inputs(M, K, N, logical: bool, dgrad: bool, seed=42):
+    rng = np.random.default_rng(seed)
+    lhs = rng.standard_normal((M, K)).astype(np.float32).astype(nl.bfloat16)
+    if dgrad:
+        # W as the [K, N] weight of the dgrad GEMM, contracting its dim 0.
+        weight = rng.standard_normal((K, N)).astype(np.float32).astype(nl.bfloat16)
+        orientation = TensorOrientation.K_BY_F
+    else:
+        weight = rng.standard_normal((N, K)).astype(np.float32).astype(nl.bfloat16)
+        orientation = None
+    quantized = quantize_block_mxfp8_torch_ref(
+        weight, "float8_e4m3fn", quant_scheme="1x32", src_orientation=orientation, logical_layout=logical
+    )
+    kernel_input = {
+        "lhs": lhs,
+        "rhs": quantized["quantized_data_hbm"],
+        "rhs_scales": quantized["quantized_scales_hbm"],
+        "float8_dtype": "float8_e4m3fn",
+        "output_dtype": nl.bfloat16,
+        "run_with_lnc2": True,
+        "lhs_is_swizzled": False,
+        "load_with_PE_swizzle": True,
+        "quant_scheme": "1x32",
+    }
+    if logical and dgrad:
+        kernel_input["rhs_orientation"] = TensorOrientation.K_BY_F
+    return kernel_input
+
+
+def _qwen3_prequant_weight_comparator(M, N):
+    def comparator(golden_dict, output_tensors):
+        golden = golden_dict["out"]
+
+        class _Validator(common_dataclasses.CustomValidator):
+            def validate(self, inference_output) -> bool:
+                hw = inference_output.view(dtype=golden.dtype).reshape(golden.shape)
+                passed, metrics = matmul_utils.check_correctness(hw, golden)
+                if not passed:
+                    self._print_with_log(f"logical-layout perf validation FAILED: {metrics}")
+                return passed
+
+        return {
+            "out": common_dataclasses.CustomValidatorWithOutputTensorData(
+                validator=_Validator, output_ndarray=np.ndarray((M, N), dtype=golden.dtype)
+            )
+        }
+
+    return comparator
+
+
+@pytest.mark.platforms(exclude=[common_dataclasses.Platforms.TRN1, common_dataclasses.Platforms.TRN2])
+@pytest.mark.parametrize("M,K,N,name", _QWEN3_32B_TP4_SHAPES, ids=[s[3] for s in _QWEN3_32B_TP4_SHAPES])
+@pytest.mark.parametrize("dgrad", [False, True], ids=["fprop", "dgrad"])
+@pytest.mark.parametrize("logical", [False, True], ids=["swizzled", "logical"])
+def test_matmul_mxfp8_prequant_weight_layout_qwen3_32b(test_manager, platform_target, M, K, N, name, dgrad, logical):
+    if not platform_target.is_trn3():
+        pytest.skip("MX is only supported on TRN3.")
+    if dgrad:
+        # The dgrad GEMM of the same linear contracts the forward's N.
+        K, N = N, K
+    kernel_input = _qwen3_prequant_weight_inputs(M, K, N, logical, dgrad)
+    framework = UnitTestFramework(
+        test_manager=test_manager,
+        kernel_entry=matmul_mxfp8_generic_kernel.matmul_mxfp8,
+        torch_ref=matmul_mxfp8_torch_ref,
+        kernel_input_generator=lambda _: kernel_input,
+        output_tensor_descriptor=lambda _: {"out": np.zeros((M, N), dtype=nl.bfloat16)},
+    )
+    framework.run_test(
+        test_config=None,
+        compiler_args=common_dataclasses.CompilerArgs(logical_nc_config=2, platform_target=platform_target),
+        custom_comparator=_qwen3_prequant_weight_comparator(M, N),
+    )

@@ -14,7 +14,6 @@
 
 
 from dataclasses import dataclass
-from typing import Optional
 
 import nki.language as nl
 
@@ -46,7 +45,7 @@ class TiledDimInfo(nl.NKIObject):
     # The number of tiles needed to cover the dimension being tiled
     tile_count: int
     # Subtile information (if there is any)
-    subtile_dim_info: "Optional[TiledDimInfo]" = None
+    subtile_dim_info: "TiledDimInfo | None" = None
 
     # Factory methods
     # ONLY CONSTRUCT THIS USING THE FACTORY METHODS BELOW

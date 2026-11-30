@@ -14,7 +14,7 @@
 
 """PyTorch reference implementation for qkv_cte kernel."""
 
-from typing import Any, Dict, Optional
+from typing import Any
 
 import nki.language as nl
 import numpy as np
@@ -40,10 +40,10 @@ def _apply_qk_norm(
     num_kv_heads: int,
     d_head: int,
     eps: float,
-    q_gamma: Optional[torch.Tensor],
-    k_gamma: Optional[torch.Tensor],
-    q_norm: Optional[NormType],
-    k_norm: Optional[NormType],
+    q_gamma: torch.Tensor | None,
+    k_gamma: torch.Tensor | None,
+    q_norm: NormType | None,
+    k_norm: NormType | None,
 ) -> None:
     """Apply per-head norm to Q and K heads in-place. V heads are unaltered."""
     for i_head in range(num_q_heads + num_kv_heads):
@@ -70,44 +70,44 @@ def qkv_cte_torch_ref(
     fused_qkv_weights: torch.Tensor,
     output_layout: QKVOutputLayout = QKVOutputLayout.BSD,
     # -- Bias
-    bias: Optional[torch.Tensor] = None,
+    bias: torch.Tensor | None = None,
     # -- Fused Residual Add
-    fused_residual_add: Optional[bool] = False,
-    mlp_prev: Optional[torch.Tensor] = None,
-    attention_prev: Optional[torch.Tensor] = None,
+    fused_residual_add: bool | None = False,
+    mlp_prev: torch.Tensor | None = None,
+    attention_prev: torch.Tensor | None = None,
     # --- Fused Norm Related
     fused_norm_type: NormType = NormType.NO_NORM,
-    gamma_norm_weights: Optional[torch.Tensor] = None,
-    layer_norm_bias: Optional[torch.Tensor] = None,
+    gamma_norm_weights: torch.Tensor | None = None,
+    layer_norm_bias: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
-    hidden_actual: Optional[int] = None,
+    hidden_actual: int | None = None,
     # --- Fused RoPE Related
-    fused_rope: Optional[bool] = False,
-    cos_cache: Optional[torch.Tensor] = None,
-    sin_cache: Optional[torch.Tensor] = None,
+    fused_rope: bool | None = False,
+    cos_cache: torch.Tensor | None = None,
+    sin_cache: torch.Tensor | None = None,
     # K-specific gamma-fused caches; accepted for parity. The test framework's
     # gamma_unfused_ref wrapper unfuses gamma before invoking this ref, so
     # k_cos_cache / k_sin_cache are unused here.
-    k_cos_cache: Optional[torch.Tensor] = None,  # noqa: ARG001
-    k_sin_cache: Optional[torch.Tensor] = None,  # noqa: ARG001
-    d_head: Optional[int] = None,
-    num_q_heads: Optional[int] = None,
-    num_kv_heads: Optional[int] = None,
+    k_cos_cache: torch.Tensor | None = None,  # noqa: ARG001
+    k_sin_cache: torch.Tensor | None = None,  # noqa: ARG001
+    d_head: int | None = None,
+    num_q_heads: int | None = None,
+    num_kv_heads: int | None = None,
     # --- KV Cache Related
-    k_cache: Optional[torch.Tensor] = None,
-    v_cache: Optional[torch.Tensor] = None,
-    k_scale: Optional[torch.Tensor] = None,
-    v_scale: Optional[torch.Tensor] = None,
-    fp8_max: Optional[float] = None,
-    fp8_min: Optional[float] = None,
-    kv_dtype: Optional[type] = None,
+    k_cache: torch.Tensor | None = None,
+    v_cache: torch.Tensor | None = None,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+    fp8_max: float | None = None,
+    fp8_min: float | None = None,
+    kv_dtype: type | None = None,
     # --- Block KV Cache Related
     use_block_kv: bool = False,
     transpose_k_cache: bool = False,
     fp8_packed: bool = False,
     head_split_kv_cache: bool = False,
-    block_size: Optional[int] = None,
-    slot_mapping: Optional[torch.Tensor] = None,
+    block_size: int | None = None,
+    slot_mapping: torch.Tensor | None = None,
     # --- Hardware-only — accepted for kernel signature parity, no-op on CPU
     store_output_in_sbuf: bool = False,  # noqa: ARG001
     sbm: Any = None,  # noqa: ARG001
@@ -116,8 +116,8 @@ def qkv_cte_torch_ref(
     load_input_with_DMA_transpose: bool = True,  # noqa: ARG001
     # --- Quantization Related
     quantization_type: QuantizationType = QuantizationType.NONE,
-    qkv_w_scale: Optional[torch.Tensor] = None,
-    qkv_in_scale: Optional[torch.Tensor] = None,
+    qkv_w_scale: torch.Tensor | None = None,
+    qkv_in_scale: torch.Tensor | None = None,
     # --- Input Swizzle (MX only)
     is_input_swizzled: bool = False,
     # Weight layout; torch ref assumes CONTIGUOUS (default). Other layouts
@@ -133,7 +133,7 @@ def qkv_cte_torch_ref(
     q_squared_sum_out: Any = None,
     k_squared_sum_out: Any = None,
     v_squared_sum_out: Any = None,
-) -> Dict[str, torch.Tensor]:
+) -> dict[str, torch.Tensor]:
     """PyTorch reference implementation for the QKV CTE (Context Encoding) kernel.
 
     Implements the same mathematical operations as the ``qkv_cte`` NKI kernel using
@@ -566,10 +566,21 @@ def qkv_cte_torch_ref(
             k_processed = k.numpy()
             v_processed = v.numpy()
         else:
-            # FP8 path: quantize K and V
+            # The SBUF projection is rounded before FP8 scaling.
+            projection_dtype = (
+                torch.float16
+                if input_original_dtype == torch.float16 and quantization_type != QuantizationType.STATIC
+                else torch.bfloat16
+            )
+            k = k.to(projection_dtype).to(torch.float32)
+            v = v.to(projection_dtype).to(torch.float32)
             k_scale_f32 = k_scale.to(torch.float32).flatten()[0]
             v_scale_f32 = v_scale.to(torch.float32).flatten()[0]
-            k_processed = (k / k_scale_f32).clamp(fp8_min, fp8_max).numpy()
+            k_scaled = k / k_scale_f32
+            if transpose_k_cache or fp8_packed:
+                # K scaling writes another projection-dtype buffer before the transpose.
+                k_scaled = k_scaled.to(projection_dtype).to(torch.float32)
+            k_processed = k_scaled.clamp(fp8_min, fp8_max).numpy()
             v_processed = (v / v_scale_f32).clamp(fp8_min, fp8_max).numpy()
 
         cache_shape = k_cache.shape
@@ -653,7 +664,7 @@ def qkv_cte_torch_ref(
     # the [B, S, I] projection output before it is reshaped to the requested
     # output layout, while the Q/K/V segments are still contiguous along the
     # last dimension.
-    squared_sums: Dict[str, torch.Tensor] = {}
+    squared_sums: dict[str, torch.Tensor] = {}
     if q_squared_sum_out is not None or k_squared_sum_out is not None or v_squared_sum_out is not None:
         q_dim = num_q_heads * d_head
         kv_dim = num_kv_heads * d_head

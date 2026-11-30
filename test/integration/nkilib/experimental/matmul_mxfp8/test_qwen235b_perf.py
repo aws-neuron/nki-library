@@ -229,8 +229,10 @@ def _run_matmul_perf_test(test_manager, conf, platform_target):
     )
 
 
-# Pipeline suite (tagged "model"/"optimal"): only the arms that do NOT use
-# fast_dma_transpose. The fast-DGT arms live in TestQwen235BMatmulPerfLocalOnly.
+# Pipeline suite (tagged "model"/"optimal"): all QKV/O-projection forward arms,
+# including the fast_dma_transpose ones. fast_dma_transpose is a B1-only instruction
+# and the TRN3 model-regression stage runs on B1 (the platform mark below deselects A0),
+# so every arm runs in-pipeline on B1.
 @pytest_test_metadata(name="Qwen3-235B Matmul Perf Benchmarks", tags=[])
 @pytest_marks(["generic_matmul_mxfp8_perf", "mx", "mxfp8", "model", "optimal"])
 @pytest.mark.platforms(
@@ -242,7 +244,7 @@ def _run_matmul_perf_test(test_manager, conf, platform_target):
     ]
 )
 class TestQwen235BMatmulPerf:
-    """Qwen3-235B QKV/O projection perf; pipeline arms (no fast_dma_transpose)."""
+    """Qwen3-235B QKV/O projection forward perf; all pipeline arms (B1)."""
 
     @pytest.mark.parametrize("conf", GRID_TP4_PREQUANT_WEIGHT_1X32)
     def test_tp4_prequant_weight_1x32(self, test_manager, conf, platform_target):
@@ -278,24 +280,9 @@ class TestQwen235BMatmulPerf:
     def test_tp4_bf16_inputs_pe_wrapx(self, test_manager, conf, platform_target):
         _run_matmul_perf_test(test_manager, conf, platform_target)
 
-
-# LOCAL-ONLY: no @pytest_test_metadata, so the pipeline does not discover it (see
-# test/README.internal.md, "Pipeline Test Discovery"). These arms use fast_dma_transpose,
-# not yet supported in the pipeline; run by hand.
-# TODO: when fast_dma_transpose is pipeline-supported, fold these back into
-# TestQwen235BMatmulPerf (restore @pytest_test_metadata + model/optimal marks).
-@pytest_marks(["generic_matmul_mxfp8_perf", "mx", "mxfp8"])
-@pytest.mark.platforms(
-    exclude=[
-        common_dataclasses.Platforms.TRN1,
-        common_dataclasses.Platforms.TRN2,
-        common_dataclasses.Platforms.TRN3_A0,
-        common_dataclasses.Platforms.TRN3_PDS_A0,
-    ]
-)
-class TestQwen235BMatmulPerfLocalOnly:
-    """Qwen3-235B forward perf arms that use fast_dma_transpose (local-only)."""
-
+    # fast_dma_transpose arms (B1-only): BF16 DGT inputs and prequant-weight wrapX (the
+    # wrapX DMA-transpose column). Both load via fast_dma_transpose, a B1-only
+    # instruction; they run in-pipeline on B1 (A0 deselected by the platform mark above).
     @pytest.mark.parametrize("conf", GRID_TP4_BF16_INPUTS)
     def test_tp4_bf16_inputs_fp8_matmul(self, test_manager, conf, platform_target):
         _run_matmul_perf_test(test_manager, conf, platform_target)

@@ -75,7 +75,7 @@ FEATURES:
 8. Position Bias (position_bias provided):
    - Adds a position-bias tensor to QK scores before scaling and masking
    - Supports relative position bias schemes such as T5 and ALiBi
-   - Bias is pre-loaded into PSUM before the matmul (accumulate mode), giving zero overhead
+   - Bias is seeded into PSUM by an identity matmul, and the QK matmul accumulates on top of it
    - Masking paths operate on the already-biased scores: final = mask(scale * (QK + bias))
    - Two storage layouts are supported via the bias_layout kwarg:
        * "dense" (default): rectangular (batch, seqlen_q, seqlen_kv) in the kernel's
@@ -131,7 +131,7 @@ bfloat16 for other operations.
 
 import math
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any
 
 import nki
 import nki.isa as nisa
@@ -139,7 +139,6 @@ import nki.language as nl
 import nki.language.opcode as _nl_opcode
 
 from ..utils.allocator import align_to
-from ..utils.interleave_copy import interleave_copy
 from ..utils.kernel_assert import assert_shape, kernel_assert
 from ..utils.kernel_helpers import (
     PSUM_BANK_SIZE,
@@ -202,11 +201,6 @@ _SWA_ALLOCATION_STRATEGY_THRESHOLD = (
 )
 
 
-def _sbuf_scratch_budget() -> int:
-    """Per-partition SBUF this kernel may claim, net of what the compiler reserves."""
-    return nl.tile_size.total_available_sbuf_size - _SBUF_COMPILER_RESERVE
-
-
 @nki.jit
 def attention_cte(
     q: nl.NkiTensor,
@@ -214,30 +208,33 @@ def attention_cte(
     v: nl.NkiTensor,
     scale: float = 1.0,
     causal_mask: bool = True,
-    k_prior: Optional[nl.NkiTensor] = None,
-    v_prior: Optional[nl.NkiTensor] = None,
-    prior_used_len: Optional[nl.NkiTensor] = None,
-    sink: Optional[nl.NkiTensor] = None,
-    sliding_window: Optional[int] = None,
+    k_prior: nl.NkiTensor | None = None,
+    v_prior: nl.NkiTensor | None = None,
+    prior_used_len: nl.NkiTensor | None = None,
+    sink: nl.NkiTensor | None = None,
+    sliding_window: int | None = None,
     tp_q: bool = True,
     tp_k: bool = False,
     tp_out: bool = False,
     cache_softmax: bool = False,
-    softmax_dtype=nl.float32,
-    mm_out_dtype=nl.float32,
-    cp_offset: Optional[nl.NkiTensor] = None,
+    softmax_dtype: nl.DType = nl.float32,
+    mm_out_dtype: nl.DType = nl.float32,
+    cp_offset: nl.NkiTensor | None = None,
     global_cp_deg: int = None,
     cp_strided_q_slicing: bool = False,
-    bound_min: Optional[nl.NkiTensor] = None,
-    bound_max: Optional[nl.NkiTensor] = None,
+    bound_min: nl.NkiTensor | None = None,
+    bound_max: nl.NkiTensor | None = None,
     cp_striped_input: bool = False,
     skip_output_normalization: bool = False,
-    position_bias: Optional[nl.NkiTensor] = None,
+    position_bias: nl.NkiTensor | None = None,
     bias_layout: str = "dense",
-    bias_band_params: Optional[dict] = None,
+    bias_band_params: dict | None = None,
     allow_vector_exp: bool = True,
+    out_dtype: nl.DType | None = None,
 ):
     """Entrypoint NKI kernel that supports multiple attention variants.
+
+    Intended for context encoding (prefill) with batch size ≤ 512 and head dimension d ≤ 512.
 
     The kernel can be invoked with 1D SPMD grid for LNC2 or without grid.
 
@@ -250,14 +247,18 @@ def attention_cte(
         d: Head dimension size
 
     Args:
-      q (nt.tensor): Query tensor with layout dependent on tp_q parameter
-      k (nt.tensor): Key tensor with layout dependent on tp_k parameter
+      q (nt.tensor): Query tensor with layout dependent on tp_q parameter. Shape (batch_size, seqlen_q, d)
+                     when tp_q is True, (batch_size, d, seqlen_q) when tp_q is False
+      k (nt.tensor): Key tensor with layout dependent on tp_k parameter. Shape (batch_size_kv, seqlen_kv, d)
+                     when tp_k is True, (batch_size_kv, d, seqlen_kv) when tp_k is False
       v (nt.tensor): Value tensor with shape (batch_size_kv, seqlen, d)
       scale (float, optional): Scaling factor for attention scores. It must be set to 1.0 (default value) when
                      using sliding window, context parallel, or prefix caching. In these cases, q
                      can be scaled before calling the kernel.
       causal_mask (bool, optional): whether to use causal mask (default True)
-      k_prior (nt.tensor, optional): (Prefix caching) Prior key tensor with layout dependent on tp_k parameter
+      k_prior (nt.tensor, optional): (Prefix caching) Prior key tensor with layout dependent on tp_k parameter.
+                     Shape (batch_size_kv, seqlen_prior, d) when tp_k is True, (batch_size_kv, d, seqlen_prior)
+                     when tp_k is False
       v_prior (nt.tensor, optional): (Prefix caching) Prior value tensor with shape (batch_size_kv, seqlen_prior, d)
       prior_used_len (nt.tensor, optional): (Prefix caching) Actual used length in prior with shape (1,)
       sink (nt.tensor, optional): Sink token tensor with shape (batch_size, 1)
@@ -267,6 +268,8 @@ def attention_cte(
       tp_out (bool): Output tensor transpose flag (default False)
       cache_softmax (bool): Whether to cache softmax intermediate values (default False)
       softmax_dtype (nl.dtype): Data type for softmax computations (current implementation tested with float32)
+      mm_out_dtype (nl.dtype): Data type of the matmul (PSUM) output. Must be float32, or bfloat16 on gen4+
+                     (Trn3+) only (default nl.float32)
       cp_offset (nt.tensor, optional): Context parallel offset tensor with shape (1, 1)
       global_cp_deg (int, optional): Global context parallel degree
       cp_strided_q_slicing (bool, optional): Whether Q is strided for load balancing (default False)
@@ -293,8 +296,8 @@ def attention_cte(
                      Default False.
       position_bias (nt.tensor, optional): Position bias tensor added to QK scores
                      before scaling and masking. Implements relative position bias as used
-                     in T5 and ALiBi. The bias is pre-loaded into PSUM and the matmul
-                     accumulates on top, giving:
+                     in T5 and ALiBi. The bias is seeded into PSUM by an identity matmul and
+                     the QK matmul accumulates on top, giving:
                          final_scores = mask(scale * (Q @ K^T + position_bias)).
                      Shape depends on ``bias_layout``:
                        - ``"dense"`` (default): ``(batch_size, seqlen_q, seqlen_kv)``, where
@@ -337,6 +340,10 @@ def attention_cte(
                      padding columns after the active band to absorb shear overshoot on
                      the last Q tile.
       allow_vector_exp (bool): Allow the Vector Engine exp on trn3. False uses the Scalar Engine. Default True.
+      out_dtype (nl.DType, optional): Data type of the attention output: q.dtype (default) or nl.float32.
+                     The output is normalized in float32 and cast only at the store, so nl.float32 costs
+                     no extra compute. Use it for training: attention_bwd forms rowsum(dy * o) from this
+                     tensor, and a bf16 o corrupts that term for rows with near one-hot attention.
 
     Returns:
       Output tensor with attention results. Shape depends on tp_out parameter.
@@ -455,7 +462,13 @@ def attention_cte(
         bias_layout=bias_layout,
         bias_band_params=bias_band_params,
         allow_vector_exp=allow_vector_exp,
+        out_dtype=out_dtype,
     )
+
+
+def _sbuf_scratch_budget() -> int:
+    """Per-partition SBUF this kernel may claim, net of what the compiler reserves."""
+    return nl.tile_size.total_available_sbuf_size - _SBUF_COMPILER_RESERVE
 
 
 # DMA-to-PE lowering uses shared transpose scratch. Allow the compiler to
@@ -466,47 +479,48 @@ if _psum_num_banks() == 7:
 
 def _attention_cte(
     q: nl.NkiTensor,
-    k: Optional[nl.NkiTensor] = None,
-    v: Optional[nl.NkiTensor] = None,
+    k: nl.NkiTensor | None = None,
+    v: nl.NkiTensor | None = None,
     scale: float = 1.0,
     causal_mask: bool = True,
-    k_prior: Optional[nl.NkiTensor] = None,
-    v_prior: Optional[nl.NkiTensor] = None,
-    prior_used_len: Optional[nl.NkiTensor] = None,
-    sink: Optional[nl.NkiTensor] = None,
-    sliding_window: Optional[int] = None,
+    k_prior: nl.NkiTensor | None = None,
+    v_prior: nl.NkiTensor | None = None,
+    prior_used_len: nl.NkiTensor | None = None,
+    sink: nl.NkiTensor | None = None,
+    sliding_window: int | None = None,
     tp_q: bool = True,
     tp_k: bool = False,
     tp_out: bool = False,
     cache_softmax: bool = False,
-    softmax_dtype=nl.float32,
-    mm_out_dtype=nl.float32,
-    cp_offset: Optional[nl.NkiTensor] = None,
+    softmax_dtype: nl.DType = nl.float32,
+    mm_out_dtype: nl.DType = nl.float32,
+    cp_offset: nl.NkiTensor | None = None,
     global_cp_deg: int = None,
     cp_strided_q_slicing: bool = False,
-    bound_min: Optional[nl.NkiTensor] = None,
-    bound_max: Optional[nl.NkiTensor] = None,
+    bound_min: nl.NkiTensor | None = None,
+    bound_max: nl.NkiTensor | None = None,
     cp_striped_input: bool = False,
     skip_output_normalization: bool = False,
-    k_cache_sbuf: Optional[List[nl.NkiTensor]] = None,
-    v_cache_sbuf: Optional[List[nl.NkiTensor]] = None,
-    k_prior_sbuf: Optional[List[nl.NkiTensor]] = None,
-    v_prior_sbuf: Optional[List[nl.NkiTensor]] = None,
-    out_o_hbm=None,
-    out_neg_max_hbm=None,
-    out_sum_hbm=None,
+    k_cache_sbuf: list[list[nl.NkiTensor]] | None = None,
+    v_cache_sbuf: list[list[nl.NkiTensor]] | None = None,
+    k_prior_sbuf: list[list[nl.NkiTensor]] | None = None,
+    v_prior_sbuf: list[list[nl.NkiTensor]] | None = None,
+    out_o_hbm: nl.NkiTensor | None = None,
+    out_neg_max_hbm: nl.NkiTensor | None = None,
+    out_sum_hbm: nl.NkiTensor | None = None,
+    out_dtype: nl.DType | None = None,
     init_sbuf_addr: int = 0,
-    position_bias: Optional[nl.NkiTensor] = None,
+    position_bias: nl.NkiTensor | None = None,
     bias_layout: str = "dense",
-    bias_band_params: Optional[dict] = None,
-    k_scale_sb=None,
-    kv_used_len: Optional[nl.NkiTensor] = None,
+    bias_band_params: dict | None = None,
+    k_scale_sb: nl.NkiTensor | None = None,
+    kv_used_len: nl.NkiTensor | None = None,
     block_size: int = 0,
-    kvp_rank_id=None,
+    kvp_rank_id: nl.NkiTensor | None = None,
     kvp_group_size: int = 0,
-    kvp_seg_block_offset=None,
+    kvp_seg_block_offset: nl.NkiTensor | None = None,
     kvp_cp_offset_int: int = 0,
-    kvp_k_threshold_sb=None,
+    kvp_k_threshold_sb: nl.NkiTensor | None = None,
     kvp_seg_block_offset_int: int = 0,
     allow_vector_exp: bool = True,
 ):
@@ -519,10 +533,10 @@ def _attention_cte(
     See attention_cte() for documentation of shared parameters.
 
     Additional internal parameters:
-      k_cache_sbuf: List[nl.NkiTensor]: List of k cache tiles, shape (batch_size_kv, d, k_tile_sz), k_tile_sz = 512
-      v_cache_sbuf: List[nl.NkiTensor]: List of v cache tiles, shape (batch_size_kv, v_tile_sz, d), v_tile_sz = 128
-      k_prior_sbuf: List[nl.NkiTensor]: (Segmented attention) List of k prior tiles in SBUF, shape (d, 512) per tile
-      v_prior_sbuf: List[nl.NkiTensor]: (Segmented attention) List of v prior tiles in SBUF, shape (128, d) per tile
+      k_cache_sbuf: list[list[nl.NkiTensor]]: K cache tiles in SBUF, indexed [k tile][d tile], each of shape (d_tile_size, k_tile_sz), k_tile_sz = 512
+      v_cache_sbuf: list[list[nl.NkiTensor]]: V cache tiles in SBUF, indexed [v tile][d tile], each of shape (v_tile_sz, d_tile_size), v_tile_sz = 128
+      k_prior_sbuf: list[list[nl.NkiTensor]]: (Segmented attention) K prior tiles in SBUF, indexed [k tile][d tile], each of shape (d_tile_size, 512)
+      v_prior_sbuf: list[list[nl.NkiTensor]]: (Segmented attention) V prior tiles in SBUF, indexed [v tile][d tile], each of shape (128, d_tile_size)
       init_sbuf_addr: the address where the sbuf allocation should start
       k_scale_sb: Optional SBUF tensor (pmax, 1) for delayed fp8 K dequantization. When provided,
                   Q is scaled by k_scale_sb in SBUF instead of scaling all K tiles, avoiding redundant
@@ -607,7 +621,7 @@ def _attention_cte(
         kernel_assert(global_cp_deg is None, "kv_used_len is not compatible with context parallelism")
         kernel_assert(
             sliding_window is None or sliding_window == 0,
-            "kv_used_len is not compatible with sliding_window",
+            f"kv_used_len is not compatible with sliding_window ({sliding_window=})",
         )
         expected_shape = (1, 1) if is_sbuf_tensor(kv_used_len) else (1,)
         kernel_assert(
@@ -679,14 +693,17 @@ def _attention_cte(
             )
             kernel_assert(
                 sliding_window == 0,
-                "is_sequence_packed with CP does not support sliding window attention",
+                f"is_sequence_packed with CP does not support sliding window attention ({sliding_window=})",
             )
 
     # Use out_o_hbm if provided, otherwise allocate result in HBM
+    if out_dtype is not None:
+        kernel_assert(out_o_hbm is None, "out_dtype and out_o_hbm are mutually exclusive")
+        kernel_assert(out_dtype in (q.dtype, nl.float32), f"out_dtype must be {q.dtype} or float32, got {out_dtype}")
     if out_o_hbm is not None:
         result = out_o_hbm
     else:
-        result = nl.ndarray(shape=out_shape, dtype=q.dtype, buffer=nl.shared_hbm)
+        result = nl.ndarray(shape=out_shape, dtype=out_dtype or q.dtype, buffer=nl.shared_hbm)
 
     out_sum_recip, out_neg_max = None, None
     if cache_softmax:
@@ -726,20 +743,20 @@ def _attention_cte(
     # Sequence length checks (warnings, not assertions — the kernel handles
     # arbitrary seqlen via 8K flash-attention tiling internally)
     seqlen_k_total = seqlen_k_active + seqlen_k_prior if seqlen_k_prior else seqlen_k_active
-    if seqlen_q > _MAX_SEQLEN:
+    if seqlen_q > _MAX_SEQLEN:  # pragma: no branch - defensive guard, absurd shape not in matrix
         logger.warn(
             f"attention_cte kernel is not tested for seqlen above {_MAX_SEQLEN}, got {seqlen_q=}.",
         )
-    if seqlen_k_total > _MAX_SEQLEN:
+    if seqlen_k_total > _MAX_SEQLEN:  # pragma: no branch - defensive guard, absurd shape not in matrix
         logger.warn(
             f"attention_cte kernel is not tested for seqlen above {_MAX_SEQLEN}, got {seqlen_k_total=}.",
         )
     bs_seqlen_qk_product = float(bs * seqlen_q) * seqlen_k_total  # use float to avoid overflow
-    if bs_seqlen_qk_product > _MAX_BS_TIMES_SEQLEN_QK:
+    if bs_seqlen_qk_product > _MAX_BS_TIMES_SEQLEN_QK:  # pragma: no branch - absurd-shape guard
         logger.warn(
             f"attention_cte kernel is not tested for batch size x seqlen_q x seqlen_k above {_MAX_BS_TIMES_SEQLEN_QK}, got {bs_seqlen_qk_product=}.",
         )
-    if sliding_window > _MAX_SEQLEN:
+    if sliding_window > _MAX_SEQLEN:  # pragma: no branch - defensive absurd-value guard
         logger.warn(
             f"attention_cte kernel is not tested for sliding window above {_MAX_SEQLEN}, got {sliding_window=}.",
         )
@@ -869,7 +886,7 @@ def _attention_cte(
     _scale_is_pow2 = scale > 0.0 and math.frexp(scale)[0] == 0.5
     q_prescale = 1.0
     if scale != 1.0 and (_uses_range_select or (_plain_causal and _scale_is_pow2 and position_bias is None)):
-        # position_bias is preloaded into PSUM, so MM1 accumulates QK + bias and the evict scales
+        # position_bias is seeded into PSUM, so MM1 accumulates QK + bias and the evict scales
         # the sum: mask(scale * (QK + bias)). Folding into Q gives scale * QK + bias instead, so
         # the caller must pre-divide the bias -- which the position_bias docstring already
         # describes for the ALiBi case.
@@ -1129,7 +1146,7 @@ class AttnConfig(nl.NKIObject):
 
     # Position bias: a per-(batch, seqlen_q, col) tensor added into the MM1
     # PSUM before masking so the final score is mask(scale * (QK + bias)). The
-    # tensor is pre-loaded into PSUM and the matmul accumulates on top of it.
+    # tensor is seeded into PSUM by an identity matmul and the QK matmul accumulates on top of it.
     use_position_bias: bool = None
     bias_layout: str = None  # "dense" or "banded"
     # Banded-layout column geometry (unused when bias_layout == "dense").
@@ -1152,34 +1169,34 @@ class AttnConfig(nl.NKIObject):
 
 
 def _attention_cte_impl(
-    q,
-    k_active,
-    v_active,
-    k_prior,
-    v_prior,
-    prior_used_len,
-    o,
-    batch_id,
-    batch_id_kv,
+    q: nl.NkiTensor,
+    k_active: nl.NkiTensor | None,
+    v_active: nl.NkiTensor | None,
+    k_prior: nl.NkiTensor | None,
+    v_prior: nl.NkiTensor | None,
+    prior_used_len: nl.NkiTensor | None,
+    o: nl.NkiTensor,
+    batch_id: int,
+    batch_id_kv: int,
     ac: AttnConfig,
-    sink=None,
-    out_neg_max=None,
-    out_sum_recip=None,
-    shard_seqlen_q_start=-1,
-    shard_seqlen_q_length=-1,
+    sink: nl.NkiTensor | None = None,
+    out_neg_max: nl.NkiTensor | None = None,
+    out_sum_recip: nl.NkiTensor | None = None,
+    shard_seqlen_q_start: int = -1,
+    shard_seqlen_q_length: int = -1,
     cp_offset: Any = None,
     bound_min: Any = None,
     bound_max: Any = None,
-    k_cache_sbuf: Optional[List[nl.NkiTensor]] = None,
-    v_cache_sbuf: Optional[List[nl.NkiTensor]] = None,
-    k_prior_sbuf: Optional[List[nl.NkiTensor]] = None,
-    v_prior_sbuf: Optional[List[nl.NkiTensor]] = None,
+    k_cache_sbuf: list[list[nl.NkiTensor]] | None = None,
+    v_cache_sbuf: list[list[nl.NkiTensor]] | None = None,
+    k_prior_sbuf: list[list[nl.NkiTensor]] | None = None,
+    v_prior_sbuf: list[list[nl.NkiTensor]] | None = None,
     init_sbuf_addr: int = 0,
-    position_bias: Optional[nl.NkiTensor] = None,
+    position_bias: nl.NkiTensor | None = None,
     bias_layout: str = "dense",
-    bias_band_params: Optional[dict] = None,
-    k_scale_sb=None,
-    kv_used_len: Optional[nl.NkiTensor] = None,
+    bias_band_params: dict | None = None,
+    k_scale_sb: nl.NkiTensor | None = None,
+    kv_used_len: nl.NkiTensor | None = None,
 ):
     """
     Internal implementation function for attention computation.
@@ -1567,7 +1584,7 @@ class AttnInternalBuffers(nl.NKIObject):
     k_threshold_sb = None  # static interleaved K-position threshold for masking
 
     # Position bias
-    position_bias_sb = None  # SBUF tile used to stage [sb_p, _K_TILE_SZ] bias slices before PSUM preload
+    position_bias_sb = None  # SBUF tile used to stage [sb_p, _K_TILE_SZ] bias slices for the PSUM seed matmul
     position_bias_hbm = None  # Reference to the HBM position bias tensor (dense or banded)
 
 
@@ -1793,6 +1810,8 @@ def _compute_tile_parameters(
     use_flash_attn = total_seqlen_k > (_FLASH_ATTENTION_THRESHOLD // atp.num_d_tiles)
     if use_flash_attn:
         scaled_section_len = _FLASH_ATTENTION_SECTION_LENGTH // atp.num_d_tiles
+        # QK and exp/PV address sections in K tiles, so section boundaries must be K-tile aligned.
+        scaled_section_len = (scaled_section_len // _K_TILE_SZ) * _K_TILE_SZ
         atp.section_len = min(total_seqlen_k, scaled_section_len)
     else:
         atp.section_len = total_seqlen_k
@@ -1803,7 +1822,7 @@ def _compute_tile_parameters(
     if not use_flash_attn:
         kernel_assert(
             atp.num_sections == 1,
-            "Logic fault, must only have 1 section if not using flash_attn",
+            f"Logic fault, must only have 1 section if not using flash_attn ({atp.num_sections=})",
         )
 
     # Tile counts per section
@@ -1882,7 +1901,7 @@ def _setup_range_select_bounds(
             kernel_assert((cp_offset is not None), "cp_offset missing but global_cp_deg is provided")
             kernel_assert(
                 (cp_offset.shape == (1, 1)),
-                "cp_offset shape must be (1, 1) for CP attn",
+                f"cp_offset shape must be (1, 1) for CP attn ({cp_offset.shape=})",
             )
             cp_offset_sb = allocator.alloc_sbuf_tensor(shape=(atp.sb_p, 1), dtype=nl.float32)
 
@@ -2090,8 +2109,8 @@ def _allocate_attention_buffers(
     atp: AttnTileParams,
     bufs: AttnInternalBuffers,
     sink: Any,
-    k_cache_sbuf: Optional[List[nl.NkiTensor]] = None,
-    v_cache_sbuf: Optional[List[nl.NkiTensor]] = None,
+    k_cache_sbuf: list[list[nl.NkiTensor]] | None = None,
+    v_cache_sbuf: list[list[nl.NkiTensor]] | None = None,
 ):
     """
     Allocate all SBUF and PSUM buffers needed for attention computation.
@@ -2420,8 +2439,8 @@ def _allocate_attention_buffers(
         bufs.mm2_psum.append(grp_row)
 
     # Position bias SBUF tile — one [sb_p, _K_TILE_SZ] scratch per Q group.
-    # Loaded from HBM before each matmul and tensor_copy'd into mm1_psum_tile
-    # so nc_matmul(accumulate=True) gives PSUM = QK + position_bias.
+    # Loaded from HBM before each matmul and seeded into mm1_psum_tile by an identity
+    # matmul, so the QK matmul (accumulate=True) gives PSUM = QK + position_bias.
     if ac.use_position_bias:
         bufs.position_bias_sb = allocator.alloc_sbuf_tensor(
             shape=(atp.sb_p, _K_TILE_SZ),
@@ -2461,22 +2480,22 @@ def _q_to_kv_batch_id(batch_id: int, bs: int, bs_kv: int) -> int:
 
 
 def _check_input_and_return_shape(
-    q,
-    k,
-    v,
-    is_prefix_caching,
-    k_prior,
-    v_prior,
-    prior_used_len,
-    tp_q,
-    tp_k,
-    tp_out,
-    cache_softmax,
-    k_cache_sbuf=None,
-    v_cache_sbuf=None,
-    k_prior_sbuf=None,
-    v_prior_sbuf=None,
-    skip_output_normalization=False,
+    q: nl.NkiTensor,
+    k: nl.NkiTensor | None,
+    v: nl.NkiTensor | None,
+    is_prefix_caching: bool,
+    k_prior: nl.NkiTensor | None,
+    v_prior: nl.NkiTensor | None,
+    prior_used_len: nl.NkiTensor | None,
+    tp_q: bool,
+    tp_k: bool,
+    tp_out: bool,
+    cache_softmax: bool,
+    k_cache_sbuf: list[list[nl.NkiTensor]] | None = None,
+    v_cache_sbuf: list[list[nl.NkiTensor]] | None = None,
+    k_prior_sbuf: list[list[nl.NkiTensor]] | None = None,
+    v_prior_sbuf: list[list[nl.NkiTensor]] | None = None,
+    skip_output_normalization: bool = False,
 ) -> tuple:
     """Validate input tensor shapes and compute output shapes.
 
@@ -2586,7 +2605,17 @@ def _check_input_and_return_shape(
     return (seqlen_q, seqlen_k, seqlen_k_prior, d, d_v, out_shape, cache_softmax_shape)
 
 
-def _load_q_tile(q, out, tp_q, batch_id, grp_i, seqlen_offset, load_dtype, sbuf_addr, grps_per_load=1) -> int:
+def _load_q_tile(
+    q: nl.NkiTensor,
+    out: list[list[nl.NkiTensor]],
+    tp_q: bool,
+    batch_id: int,
+    grp_i: int,
+    seqlen_offset: int,
+    load_dtype: nl.DType,
+    sbuf_addr: int,
+    grps_per_load: int = 1,
+) -> int:
     """Load Q tile from HBM to SBUF, handling transpose based on tp_q flag.
 
     When tp_q is True, assumes q = (bs, seqlen, d).
@@ -2595,7 +2624,7 @@ def _load_q_tile(q, out, tp_q, batch_id, grp_i, seqlen_offset, load_dtype, sbuf_
 
     out[grp_i // grps_per_load][d_tile] has shape (d_tile_size, 128 * grps_per_load)
     """
-    kernel_assert(str(load_dtype) == str(out[0][0].dtype), "Conflicting dtype")
+    kernel_assert(str(load_dtype) == str(out[0][0].dtype), f"Conflicting dtype ({load_dtype=}, {out[0][0].dtype=})")
     local_allocator = ModularAllocator(initial_address=sbuf_addr)
     if tp_q:
         _, seqlen, actual_d = q.shape
@@ -2641,7 +2670,7 @@ def _load_q_tile(q, out, tp_q, batch_id, grp_i, seqlen_offset, load_dtype, sbuf_
                 # Use NC transpose
                 kernel_assert(
                     grps_per_load == 1,
-                    "tp Q on Trn1/shard on seqlen does not yet support packed load",
+                    f"tp Q on Trn1/shard on seqlen does not yet support packed load ({grps_per_load=})",
                 )
                 loaded = local_allocator.alloc_sbuf_tensor(shape=(_Q_GRP_SZ, d), dtype=load_dtype)
                 tp_dt = load_dtype
@@ -2684,13 +2713,13 @@ def _load_q_tile(q, out, tp_q, batch_id, grp_i, seqlen_offset, load_dtype, sbuf_
 
 
 def _get_kv_tile_apc(
-    is_prefix_caching,
-    k_active,
-    k_prior,
-    seqlen_active,
-    seqlen_prior,
-    seqlen_offset,
-    load_offset_active,
+    is_prefix_caching: bool,
+    k_active: nl.NkiTensor | bool,
+    k_prior: nl.NkiTensor | bool | None,
+    seqlen_active: int,
+    seqlen_prior: int | None,
+    seqlen_offset: int,
+    load_offset_active: nl.NkiTensor | None,
 ) -> tuple:
     """Determine which KV tensor (active or prior) to use based on sequence offset.
 
@@ -2717,16 +2746,16 @@ def _get_kv_tile_apc(
 
 
 def _load_k_tile(
-    k_active,
-    k_prior,
-    out,
-    batch_id,
+    k_active: nl.NkiTensor,
+    k_prior: nl.NkiTensor | None,
+    out: list[list[nl.NkiTensor]],
+    batch_id: int,
     sp: SectionParams,
-    load_dtype,
-    tp_k,
-    num_tiles,
-    sbuf_addr,
-    load_offset_active=None,
+    load_dtype: nl.DType,
+    tp_k: bool,
+    num_tiles: int,
+    sbuf_addr: int,
+    load_offset_active: nl.NkiTensor | None = None,
 ) -> int:
     """Load K tiles from HBM to SBUF in _K_TILE_SZ (512)-element chunks, handling transpose and prefix caching.
 
@@ -2747,14 +2776,14 @@ def _load_k_tile(
             _, seqlen_prior, _ = k_prior.shape
         else:
             _, _, seqlen_prior = k_prior.shape
-    if num_tiles > 0:
+    if num_tiles > 0:  # pragma: no branch - num_tiles>=1; false arc UnboundLocalError on n
         d_tile_size, n = out[0][0].shape
         num_d_tiles = len(out[0])
     sb_p = nl.tile_size.pmax
     stride_f = _K_TILE_SZ
 
     kernel_assert(n == _K_TILE_SZ, f"expect to load in tile of size {_K_TILE_SZ=}")
-    kernel_assert(str(load_dtype) == str(out[0][0].dtype), "load dtype mismatch")
+    kernel_assert(str(load_dtype) == str(out[0][0].dtype), f"load dtype mismatch ({load_dtype=}, {out[0][0].dtype=})")
     local_allocator = ModularAllocator(initial_address=sbuf_addr)
     sbuf_addr_max = sbuf_addr
     if tp_k:
@@ -2842,7 +2871,7 @@ def _load_k_tile(
                                     indirect_dim=1,
                                 )
                                 nisa.dma_copy(dst=loaded_dst_pat, src=k_src_pat)
-                    else:  # not load_offset
+                    else:  # pragma: no cover - dead: enclosing not-use_dma_tp implies load_offset is not None
                         # Use strided load to load four tiles of [128, d]
                         if seqlen_offset < seqlen:
                             # case 1: handle rectangular
@@ -2939,15 +2968,15 @@ def _load_k_tile(
 
 
 def _load_v_tile(
-    v_active,
-    v_prior,
-    out,
-    batch_id,
+    v_active: nl.NkiTensor,
+    v_prior: nl.NkiTensor | None,
+    out: list[list[nl.NkiTensor]],
+    batch_id: int,
     sp: SectionParams,
-    load_dtype,
-    num_tiles,
-    sbuf_addr,
-    load_offset_active=None,
+    load_dtype: nl.DType,
+    num_tiles: int,
+    sbuf_addr: int,
+    load_offset_active: nl.NkiTensor | None = None,
 ) -> int:
     """Load V tiles from HBM to SBUF in _V_TILE_SZ (128)-element chunks, handling prefix caching.
 
@@ -2961,11 +2990,11 @@ def _load_v_tile(
     is_prefix_caching = v_prior is not None
     if is_prefix_caching:
         _, seqlen_prior, _ = v_prior.shape
-    if num_tiles > 0:
+    if num_tiles > 0:  # pragma: no branch - num_v_tiles_per_section>=1; false arc IndexError
         p, d_tile_size = out[0][0].shape
         num_d_tiles = len(out[0])
 
-    kernel_assert(str(load_dtype) == str(out[0][0].dtype), "load dtype mismatch")
+    kernel_assert(str(load_dtype) == str(out[0][0].dtype), f"load dtype mismatch ({load_dtype=}, {out[0][0].dtype=})")
 
     # All tiles share the same dynamic base load_offset_active; hold it in ONE
     # GpSimd register instead of a per-tile scalar_offset tile (which would burn
@@ -3010,7 +3039,9 @@ def _load_v_tile(
     return local_allocator.get_current_address()
 
 
-def _compute_section_offset_active(k_section_offset, is_prefix_caching, seqlen_k_prior_padded) -> tuple:
+def _compute_section_offset_active(
+    k_section_offset: int, is_prefix_caching: bool, seqlen_k_prior_padded: int | None
+) -> tuple[int, bool]:
     """Compute active K offset and determine if section contains prefix data for proper masking."""
     section_contains_prefix = False
     k_section_offset_active = k_section_offset
@@ -3026,14 +3057,14 @@ def _compute_section_offset_active(k_section_offset, is_prefix_caching, seqlen_k
 
 
 def _load_q_impl(
-    grp_i,
+    grp_i: int,
     ac: AttnConfig,
     atp: AttnTileParams,
     sp: SectionParams,
     bufs: AttnInternalBuffers,
-    q,
-    batch_id,
-    sbuf_addr,
+    q: nl.NkiTensor,
+    batch_id: int,
+    sbuf_addr: int,
 ):
     """Load Q group from HBM to SBUF if compute is needed for this group."""
     # Only load every num_q_grps_per_load grps
@@ -3084,7 +3115,7 @@ def _load_q_impl(
 
 
 def _qk_and_max_impl(
-    grp_i,
+    grp_i: int,
     ac: AttnConfig,
     atp: AttnTileParams,
     sp: SectionParams,
@@ -3110,12 +3141,12 @@ def _qk_and_max_impl(
 
 
 def _update_max_impl(
-    grp_i,
+    grp_i: int,
     ac: AttnConfig,
     atp: AttnTileParams,
     sp: SectionParams,
     bufs: AttnInternalBuffers,
-    sink,
+    sink: nl.NkiTensor | None,
 ):
     """Update running maximum across sections and compute flash attention correction factor."""
     has_any_compute_pred = (
@@ -3184,7 +3215,7 @@ class KTileInfo(nl.NKIObject):
         self.num_valid_k = self.seqlen_k - self.k_start_pos
 
 
-def _classify_and_mask_tile(grp, seqlen_offset, tile_sz, ac: AttnConfig, atp: AttnTileParams):
+def _classify_and_mask_tile(grp: int, seqlen_offset: int, tile_sz: int, ac: AttnConfig, atp: AttnTileParams):
     """Classify a K tile as prior / active and decide whether it has unmasked, in-range keys.
 
     Shared core of ``_k_tile_selection`` and ``_exp_tile_selection``. Resolves the tile against the
@@ -3250,7 +3281,9 @@ def _classify_and_mask_tile(grp, seqlen_offset, tile_sz, ac: AttnConfig, atp: At
     return tile_info
 
 
-def _exp_tile_selection(grp_i, large_tile_idx, exp_tile_idx, ac: AttnConfig, atp: AttnTileParams, sp: SectionParams):
+def _exp_tile_selection(
+    grp_i: int, large_tile_idx: int, exp_tile_idx: int, ac: AttnConfig, atp: AttnTileParams, sp: SectionParams
+):
     """Decide whether one exp tile is processed, and how many valid keys it has.
 
     Delegates classification + masking to ``_classify_and_mask_tile`` (shared with
@@ -3272,16 +3305,18 @@ def _exp_tile_selection(grp_i, large_tile_idx, exp_tile_idx, ac: AttnConfig, atp
     """
     seqlen_offset = sp.section_offset + large_tile_idx * _LARGE_TILE_SZ + exp_tile_idx * atp.exp_inst_elems
     tile_info = _classify_and_mask_tile(grp_i, seqlen_offset, atp.exp_inst_elems, ac, atp)
-    return tile_info.unmasked, tile_info.num_valid_k
+    exp_tile_idx_in_section = large_tile_idx * atp.num_exp_insts_per_large_tile + exp_tile_idx
+    in_section = exp_tile_idx_in_section < atp.num_k_tiles_per_section
+    return in_section and tile_info.unmasked, tile_info.num_valid_k
 
 
 def _exp_impl(
-    grp_i,
+    grp_i: int,
     ac: AttnConfig,
     atp: AttnTileParams,
     sp: SectionParams,
     bufs: AttnInternalBuffers,
-    sink,
+    sink: nl.NkiTensor | None,
 ):
     """Compute exp(QK - row max) for one Q group for one k-v section, accumulate the softmax row-sum, and
     transpose the result for MM2 (the PV matmul). Skips fully-masked Q groups; folds in the
@@ -3399,8 +3434,7 @@ def _exp_impl(
                 )
 
             # Step 2: Perform DMA transpose
-            num_f_outer = num_f // atp.sb_p
-            num_f_inner = num_f % atp.sb_p
+            num_f_outer, num_f_inner = divmod(num_f, atp.sb_p)
             # split dma_transpose into two parts to satisfy API since we have both Q and K sequence masking
             # Focusing on exp_tp_sb which is arranged as [128, 4, 128] where each of the 4 [128, 128] blocks
             # share the same Q seqlen (on free dim) and cover 4 tiles of K seqlen (partition dim)
@@ -3472,7 +3506,7 @@ def _exp_impl(
 
 
 def _pv_impl(
-    grp_i,
+    grp_i: int,
     ac: AttnConfig,
     atp: AttnTileParams,
     sp: SectionParams,
@@ -3493,7 +3527,7 @@ def _pv_impl(
 
 
 def _fused_qkmax_and_pv_impl(
-    grp_i,
+    grp_i: int,
     ac: AttnConfig,
     atp: AttnTileParams,
     sp: SectionParams,
@@ -3528,13 +3562,13 @@ def _fused_qkmax_and_pv_impl(
 
 
 def _write_back_impl(
-    grp_i,
+    grp_i: int,
     ac: AttnConfig,
     atp: AttnTileParams,
     sp: SectionParams,
     bufs: AttnInternalBuffers,
-    o,
-    batch_id,
+    o: nl.NkiTensor,
+    batch_id: int,
 ):
     """Finalize output using flash attention: accumulate across sections, apply softmax normalization, write to HBM."""
     has_any_compute_pred = (
@@ -3690,15 +3724,15 @@ def _write_back_impl(
 
 
 def _scale_reciprocal_write_back_impl(
-    src_bufs,
-    grp_i,
+    src_bufs: list[nl.NkiTensor],
+    grp_i: int,
     ac: AttnConfig,
     atp: AttnTileParams,
     bufs: AttnInternalBuffers,
-    o,
-    batch_id,
-    num_p,
-    num_f,
+    o: nl.NkiTensor,
+    batch_id: int,
+    num_p: int,
+    num_f: int,
 ):
     """
     Write back o for the final section after multiplication by reciprocal. Transposes reciprocal if tp_out.
@@ -3737,7 +3771,16 @@ def _scale_reciprocal_write_back_impl(
     _write_back_o_impl(bufs.mm2_final[grp_i], grp_i, ac, atp, o, batch_id, num_p, num_f)
 
 
-def _write_back_o_impl(src_bufs, grp_i, ac: AttnConfig, atp: AttnTileParams, o, batch_id, num_p, num_f):
+def _write_back_o_impl(
+    src_bufs: list[nl.NkiTensor],
+    grp_i: int,
+    ac: AttnConfig,
+    atp: AttnTileParams,
+    o: nl.NkiTensor,
+    batch_id: int,
+    num_p: int,
+    num_f: int,
+):
     """Write source buffers to output (o) with proper transpose handling, iterating over d-tiles.
 
     Args:
@@ -3776,7 +3819,7 @@ def _load_position_bias_tile(
     ac: AttnConfig,
     atp: AttnTileParams,
     bufs: AttnInternalBuffers,
-    bias_sb_tile,
+    bias_sb_tile: nl.NkiTensor,
     batch_id: int,
     q_seqlen_offset: int,
     num_p_bias: int,
@@ -3791,7 +3834,7 @@ def _load_position_bias_tile(
       ``position_bias[batch_id, q_seqlen_offset:+num_p_bias, abs_k_pos:+num_k_bias]``.
       When the K tile overlaps the end of the bias tensor, the trailing
       columns of ``bias_sb_tile`` are zeroed so the subsequent
-      ``accumulate=True`` matmul doesn't pick up stale SBUF values.
+      bias seed matmul doesn't pick up stale SBUF values.
 
     - ``"banded"``: sheared access. Columns ``[0, prior_band_width)`` hold a
       rectangular prior band (identical across Q rows); the sheared active band
@@ -3803,10 +3846,9 @@ def _load_position_bias_tile(
       active range (``abs_k_pos >= seqlen_k_prior_padded``). Mixed tiles are
       rejected by the upstream validation.
 
-    Returns True if bias was loaded (PSUM should be preloaded via tensor_copy
-    and the matmul should use ``accumulate=True``). Returns False when the
-    requested K range is fully outside the bias tensor (no preload needed;
-    matmul overwrites PSUM).
+    Returns True if bias was loaded (the caller seeds PSUM with it and the QK
+    matmul uses ``accumulate=True``). Returns False when the requested K range
+    is fully outside the bias tensor (no seed needed; the QK matmul overwrites PSUM).
     """
     pb = bufs.position_bias_hbm
     if ac.bias_layout == "dense":
@@ -3815,7 +3857,7 @@ def _load_position_bias_tile(
             return False
         num_k_bias = min(seqlen_kv_bias - abs_k_pos, num_f)
         # Zero the tail when the DMA covers fewer columns than num_f so the
-        # accumulate=True matmul doesn't sample stale SBUF cells.
+        # bias seed matmul doesn't sample stale SBUF cells.
         if num_k_bias < num_f:
             nisa.memset(bias_sb_tile[:num_p_bias, num_k_bias:num_f], 0.0)
         nisa.dma_copy(
@@ -3884,7 +3926,9 @@ def _load_position_bias_tile(
     return True
 
 
-def _k_tile_selection(qkmax_grp, large_tile_idx, k_tile_idx, ac: AttnConfig, atp: AttnTileParams, sp: SectionParams):
+def _k_tile_selection(
+    qkmax_grp: int, large_tile_idx: int, k_tile_idx: int, ac: AttnConfig, atp: AttnTileParams, sp: SectionParams
+):
     """Decide whether one K tile is processed by the QK + row-max pass, and return its position.
 
     Called once per K tile inside ``_qk_and_max_large_tile_impl`` (the QK+max loop): it gates whether
@@ -3911,7 +3955,7 @@ def _k_tile_selection(qkmax_grp, large_tile_idx, k_tile_idx, ac: AttnConfig, atp
     return tile_info, should_process_tile
 
 
-def _k_tile_mask_branch(qkmax_grp, tile, should_process, ac: AttnConfig, atp: AttnTileParams):
+def _k_tile_mask_branch(qkmax_grp: int, tile: KTileInfo, should_process: bool, ac: AttnConfig, atp: AttnTileParams):
     """Classify Step-3 masking for one k-tile: returns ``(kvp_tile_fully_visible, diagonal_sel_mask)``.
 
     Trace-time only. Shared by the Step-3 emit loop and by the row-max chain planner so the two always
@@ -3946,7 +3990,7 @@ def _k_tile_mask_branch(qkmax_grp, tile, should_process, ac: AttnConfig, atp: At
     return kvp_tile_fully_visible, diagonal_sel_mask
 
 
-def _row_max_on_scalar(kvp_tile_fully_visible, diagonal_sel_mask, tile, atp: AttnTileParams):
+def _row_max_on_scalar(kvp_tile_fully_visible: bool, diagonal_sel_mask: bool, tile: KTileInfo, atp: AttnTileParams):
     """Whether this k-tile evicts MM1 with a tensor_scalar-style instruction, which ``activate2`` can run
     on the Scalar Engine. ``range_select`` (the dynamic/prior mask) and the interleaved-KV
     three-instruction path are Vector-only. Branch order mirrors the Step-3 emit loop.
@@ -3959,7 +4003,14 @@ def _row_max_on_scalar(kvp_tile_fully_visible, diagonal_sel_mask, tile, atp: Att
     return True  # no masking
 
 
-def _emit_row_max_evict(dst, data, scale, reduce_res, reduce_cmd, on_scalar):
+def _emit_row_max_evict(
+    dst: nl.NkiTensor,
+    data: nl.NkiTensor,
+    scale: float,
+    reduce_res: nl.NkiTensor | None,
+    reduce_cmd: nisa.reduce_cmd,
+    on_scalar: bool,
+):
     """Evict MM1 scores scaled, with a fused row-max onto the chosen engine's accumulator.
 
     ``activate2`` computes ``op(data * imm0 + imm1)`` before reducing, so ``nl.copy`` with ``imm0=scale``
@@ -3992,7 +4043,13 @@ def _emit_row_max_evict(dst, data, scale, reduce_res, reduce_cmd, on_scalar):
         )
 
 
-def _row_max_chain_endpoints(k_tile_selections, ac: AttnConfig, atp: AttnTileParams, qkmax_grp, split_by_engine):
+def _row_max_chain_endpoints(
+    k_tile_selections: list[tuple[KTileInfo, bool]],
+    ac: AttnConfig,
+    atp: AttnTileParams,
+    qkmax_grp: int,
+    split_by_engine: bool,
+):
     """Return ``{on_scalar: (first, last)}``: per reduce accumulator, the first and last executed k-tile
     index in this large tile whose row-max reduces can be chained (reset on first, accumulate on the rest,
     read out once on last), or None to fall back to per-tile reduces (also None when fewer than two tiles
@@ -4036,8 +4093,8 @@ def _row_max_chain_endpoints(k_tile_selections, ac: AttnConfig, atp: AttnTilePar
 
 
 def _qk_and_max_large_tile_impl(
-    qkmax_grp,
-    large_tile_idx,
+    qkmax_grp: int,
+    large_tile_idx: int,
     ac: AttnConfig,
     atp: AttnTileParams,
     sp: SectionParams,
@@ -4047,18 +4104,19 @@ def _qk_and_max_large_tile_impl(
     """Compute QK^T matmul (MM1) and find row-wise maximum for this Q group and large (2048) K tile.
     Also apply masking and position bias if relevant.
 
-    When position_bias is provided, bias is pre-loaded into PSUM before the matmul, and the matmul
-    accumulates QK on top of it (accumulate=True). This gives PSUM = QK + bias with zero extra
-    instructions beyond a single tensor_copy (SBUF→PSUM). The masking paths then operate on the
-    already-biased scores unchanged, giving: final = mask(scale * (QK + bias)).
+    When position_bias is provided, the bias tile is loaded into SBUF and seeded into PSUM with an
+    identity matmul (accumulate=False); the QK matmul then accumulates on top (accumulate=True),
+    giving PSUM = QK + bias on the Tensor Engine with no extra Vector/Scalar work. The masking
+    paths then operate on the already-biased scores unchanged, giving:
+    final = mask(scale * (QK + bias)).
     """
 
     q_seqlen_offset = qkmax_grp * atp.sb_p
     # Valid query rows in this Q group (partition dim); loop-invariant across k-tiles.
     num_p = min(ac.seqlen_q - q_seqlen_offset, _Q_GRP_SZ)
 
-    # Whether position-bias preload is active for this invocation. The actual
-    # bias preload happens per-K-tile in the matmul loop below.
+    # Whether position bias is active for this invocation. The bias is loaded
+    # and seeded into PSUM per K tile in the matmul loop below.
     has_bias = ac.use_position_bias and bufs.position_bias_hbm is not None
 
     # perform matmul and masking in 512 (_K_TILE_SZ) tile increment on the seqlen dimension
@@ -4092,14 +4150,13 @@ def _qk_and_max_large_tile_impl(
         k_tile_idx_in_section = large_tile_idx * _NUM_K_TILES_IN_LARGE_TILE + k_tile_idx
         num_f = min(tile.num_valid_k, _K_TILE_SZ)
 
-        # Step 1: Load position bias into PSUM before matmul (if present)
-        # This pre-seeds PSUM with bias so that after matmul accumulation,
-        # PSUM contains QK + bias. The DMA for bias can overlap with Q/K loads.
-        use_accumulate = False
+        # Step 1: Load the position bias tile into SBUF (if present). The DMA can overlap with
+        # the Q/K loads; the bias is seeded into PSUM by the identity matmul below.
+        bias_loaded = False
         if has_bias:
             abs_k_pos = sp.section_offset + k_tile_idx_in_section * _K_TILE_SZ
             bias_sb_tile = bufs.position_bias_sb[qkmax_grp]
-            preload_ok = _load_position_bias_tile(
+            bias_loaded = _load_position_bias_tile(
                 ac=ac,
                 atp=atp,
                 bufs=bufs,
@@ -4110,12 +4167,12 @@ def _qk_and_max_large_tile_impl(
                 abs_k_pos=abs_k_pos,
                 num_f=num_f,
             )
-            if preload_ok:
-                # Preload bias into PSUM; matmul below will accumulate on top.
-                interleave_copy(mm1_psum_tile[:num_p, :num_f], bias_sb_tile[:num_p, :num_f], index=k_tile_idx)
-                use_accumulate = True
 
-        # Step 2: MM1 matmul (accumulates onto bias if pre-loaded, otherwise overwrites)
+        # Step 2: MM1 matmul. With a bias, seed PSUM with the bias through the Tensor Engine
+        # (identity @ bias, accumulate=False) and accumulate QK on top, so PSUM = bias + QK with no
+        # extra Vector/Scalar work. The seed must be a matmul: on NeuronCore-v2/v3, accumulating a
+        # matmul into PSUM initialized by a non-matmul instruction (tensor_copy, memset) is
+        # undefined behavior.
         if tile.is_prior and bufs.k_sb_prior is not None:
             k_tile_to_use = bufs.k_sb_prior[tile.k_start_pos // _K_TILE_SZ]
         elif bufs.k_sb_prior is not None:
@@ -4123,16 +4180,25 @@ def _qk_and_max_large_tile_impl(
         else:
             k_tile_to_use = bufs.k_sb[k_tile_idx_in_section]
 
+        if bias_loaded:
+            nisa.nc_matmul(
+                mm1_psum_tile[:num_p, :num_f],
+                nl.shared_identity_matrix(_Q_GRP_SZ, dtype=bias_sb_tile.dtype)[:num_p, :num_p],
+                bias_sb_tile[:num_p, :num_f],
+                accumulate=False,
+            )
+
+        q_load_idx, q_grp_in_load = divmod(qkmax_grp, atp.num_q_grps_per_load)
         for d_tile in range(atp.num_d_tiles):
             d_chunk = min(atp.d_tile_size_par_dim, ac.d - d_tile * atp.d_tile_size_par_dim)
             nisa.nc_matmul(
                 mm1_psum_tile[:num_p, :num_f],
-                bufs.q_sb[qkmax_grp // atp.num_q_grps_per_load][d_tile][
+                bufs.q_sb[q_load_idx][d_tile][
                     :d_chunk,
-                    nl.ds((qkmax_grp % atp.num_q_grps_per_load) * _Q_GRP_SZ, num_p),
+                    nl.ds(q_grp_in_load * _Q_GRP_SZ, num_p),
                 ],
                 k_tile_to_use[d_tile][:d_chunk, :num_f],
-                accumulate=True if use_accumulate else None,
+                accumulate=True if bias_loaded else None,
             )
 
         # Step 3: Masking + scale + max reduce (unchanged from no-bias path)
@@ -4265,7 +4331,7 @@ def _qk_and_max_large_tile_impl(
                 bound0 = bufs.range_sel_lbs_prior[:num_p, qkmax_grp] if ac.use_swa else bufs.zero_bias_tensor
                 bound1 = bufs.range_sel_ubs_prior[:num_p, qkmax_grp]
                 comp_op1 = nl.less  # k < prior_used_len
-                kernel_assert(ac.scale == 1.0, "range_select path doesn't support scale != 1.0")
+                kernel_assert(ac.scale == 1.0, f"range_select path doesn't support scale != 1.0 ({ac.scale=})")
                 nisa.range_select(
                     mm1_masked_tile[:num_p, nl.ds(k_tile_idx * _K_TILE_SZ, num_f)],
                     on_true_tile=mm1_psum_tile[:num_p, :num_f],
@@ -4283,7 +4349,7 @@ def _qk_and_max_large_tile_impl(
                 bound0 = bufs.range_sel_lbs[:num_p, nl.ds(qkmax_grp, 1)]
                 bound1 = bufs.range_sel_ubs[:num_p, nl.ds(qkmax_grp, 1)]
                 comp_op1 = nl.less_equal if atp.is_causal else nl.less
-                kernel_assert(ac.scale == 1.0, "range_select path doesn't support scale != 1.0")
+                kernel_assert(ac.scale == 1.0, f"range_select path doesn't support scale != 1.0 ({ac.scale=})")
                 nisa.range_select(
                     mm1_masked_tile[:num_p, nl.ds(k_tile_idx * _K_TILE_SZ, num_f)],
                     on_true_tile=mm1_psum_tile[:num_p, :num_f],
@@ -4301,7 +4367,7 @@ def _qk_and_max_large_tile_impl(
                 bound0 = bufs.range_sel_lbs[:num_p, qkmax_grp] if ac.use_swa else bufs.zero_bias_tensor
                 bound1 = bufs.range_sel_ubs[:num_p, qkmax_grp]
                 comp_op1 = nl.less_equal  # k <= q + cp_offset
-                kernel_assert(ac.scale == 1.0, "range_select path doesn't support scale != 1.0")
+                kernel_assert(ac.scale == 1.0, f"range_select path doesn't support scale != 1.0 ({ac.scale=})")
                 nisa.range_select(
                     mm1_masked_tile[:num_p, nl.ds(k_tile_idx * _K_TILE_SZ, num_f)],
                     on_true_tile=mm1_psum_tile[:num_p, :num_f],
@@ -4340,7 +4406,7 @@ class Mm2TileInfo(nl.NKIObject):
     num_f: int  # valid query rows in this Q group
 
 
-def _pv_mm2_tile_selection(pv_grp, large_tile_idx, ac: AttnConfig, atp: AttnTileParams, sp: SectionParams):
+def _pv_mm2_tile_selection(pv_grp: int, large_tile_idx: int, ac: AttnConfig, atp: AttnTileParams, sp: SectionParams):
     """Decide which MM2 (P@V) matmuls one (Q group, large tile) pair runs, and where they read from.
 
     Trace-time only: it emits no instructions. ``_pv_large_tile_impl`` calls it for its own large tile
@@ -4420,8 +4486,8 @@ def _pv_mm2_tile_selection(pv_grp, large_tile_idx, ac: AttnConfig, atp: AttnTile
 
 
 def _pv_large_tile_impl(
-    pv_grp,
-    large_tile_idx,
+    pv_grp: int,
+    large_tile_idx: int,
     ac: AttnConfig,
     atp: AttnTileParams,
     sp: SectionParams,

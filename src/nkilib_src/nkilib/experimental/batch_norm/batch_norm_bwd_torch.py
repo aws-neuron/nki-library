@@ -29,6 +29,8 @@ def batch_norm_bwd_torch_ref(
     eps: float,
     fuse_relu: Optional[bool] = False,
     relu_mask: Optional[torch.Tensor] = None,
+    residuals_in: Optional[torch.Tensor] = None,
+    compute_dresidual: bool = False,
 ) -> dict[str, torch.Tensor]:
     """
     PyTorch reference implementation of the batch normalization backward kernel.
@@ -57,11 +59,19 @@ def batch_norm_bwd_torch_ref(
             (1 where it passed its input through, 0 where it clipped). Optional even when
             fuse_relu is True: omitting it recomputes the mask from the forward output, which
             is what the kernel does in that case too.
+        residuals_in (Optional[torch.Tensor]): [B, C, D, H, W] residual added after batchnorm
+            and before ReLU.
+        compute_dresidual (bool): Include the gradient w.r.t. residuals_in in the result.
 
     Returns:
-        dict[str, torch.Tensor]: keys "dx" [B, C, D, H, W], "dgamma" [C, 1] and
-            "dbeta" [C, 1].
+        dict[str, torch.Tensor]: keys "dx" [B, C, D, H, W], "dgamma" [C, 1],
+            "dbeta" [C, 1], and optionally "dresidual" [B, C, D, H, W].
     """
+    if residuals_in != None and not fuse_relu:
+        raise ValueError("residuals_in requires fuse_relu=True")
+    if compute_dresidual and residuals_in == None:
+        raise ValueError("compute_dresidual=True requires residuals_in")
+
     C = dy.shape[1]
     # Per-channel params broadcast over the batch and spatial dims.
     view_shape = (1, C, 1, 1, 1)
@@ -79,6 +89,10 @@ def batch_norm_bwd_torch_ref(
     mean = means.float().reshape(view_shape) + (batch_mean - batch_mean.detach())
     var = variances.float().reshape(view_shape) + (batch_var - batch_var.detach())
     y = (x - mean) * torch.rsqrt(var + eps) * g.reshape(view_shape) + b.reshape(view_shape)
+    residual = None
+    if residuals_in != None:
+        residual = residuals_in.float().detach().requires_grad_(compute_dresidual)
+        y = y + residual
 
     grad_out = dy.float()
     if fuse_relu:
@@ -86,10 +100,15 @@ def batch_norm_bwd_torch_ref(
         mask = (y > 0) if relu_mask == None else relu_mask.float()
         grad_out = grad_out * mask
 
-    dx, dgamma, dbeta = torch.autograd.grad(y, (x, g, b), grad_outputs=grad_out)
+    grad_inputs = (x, g, b, residual) if compute_dresidual else (x, g, b)
+    gradients = torch.autograd.grad(y, grad_inputs, grad_outputs=grad_out)
+    dx, dgamma, dbeta = gradients[:3]
 
-    return {
+    outputs = {
         "dx": dx.to(dy.dtype).detach(),
         "dgamma": dgamma.detach(),
         "dbeta": dbeta.detach(),
     }
+    if compute_dresidual:
+        outputs["dresidual"] = gradients[3].to(dy.dtype).detach()
+    return outputs

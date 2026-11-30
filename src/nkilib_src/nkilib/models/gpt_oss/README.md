@@ -71,11 +71,12 @@ on the environment (they are provided by the build/test toolchain):
 - `torch`, `numpy` — tensor libraries
 - stdlib: `dataclasses`, `enum`, `math`, `os`, `sys`, `typing`
 
-## Contents (86 modules across 19 packages)
+## Contents (90 modules across 19 packages)
 
 <details><summary>Vendored modules</summary>
 
 - `c128_giga_kernel/core/attention/attention_tkg.py`
+- `c128_giga_kernel/core/attention/attention_tkg_seq_packed.py`
 - `c128_giga_kernel/core/attention/attention_tkg_torch.py`
 - `c128_giga_kernel/core/attention/attention_tkg_utils.py`
 - `c128_giga_kernel/core/attention/gen_mask_tkg.py`
@@ -138,6 +139,7 @@ on the environment (they are provided by the build/test toolchain):
 - `c128_giga_kernel/core/utils/allocator.py`
 - `c128_giga_kernel/core/utils/common_types.py`
 - `c128_giga_kernel/core/utils/cross_partition_copy.py`
+- `c128_giga_kernel/core/utils/dma_names.py`
 - `c128_giga_kernel/core/utils/interleave_copy.py`
 - `c128_giga_kernel/core/utils/kernel_assert.py`
 - `c128_giga_kernel/core/utils/kernel_helpers.py`
@@ -145,9 +147,11 @@ on the environment (they are provided by the build/test toolchain):
 - `c128_giga_kernel/core/utils/lnc_subscriptable.py`
 - `c128_giga_kernel/core/utils/logging.py`
 - `c128_giga_kernel/core/utils/mx_torch_common.py`
+- `c128_giga_kernel/core/utils/rotation_matrix.py`
 - `c128_giga_kernel/core/utils/stream_shuffle_broadcast.py`
 - `c128_giga_kernel/core/utils/tiled_range.py`
 - `c128_giga_kernel/core/utils/torch_ref_wrapper.py`
+- `c128_giga_kernel/core/utils/tp_broadcast.py`
 - `c128_giga_kernel/core/utils/tree_logger.py`
 - `c128_giga_kernel/experimental/collectives/distributed_adapter.py`
 - `c128_giga_kernel/experimental/gpt_oss/attention_block_tp.py`
@@ -156,6 +160,7 @@ on the environment (they are provided by the build/test toolchain):
 - `c128_giga_kernel/experimental/gpt_oss/gpt_oss_mxfp4_decode_layer.py`
 - `c128_giga_kernel/experimental/gpt_oss/moe_block_dp_ep.py`
 - `c128_giga_kernel/experimental/gpt_oss/moe_block_dp_ep_torch.py`
+- `c128_giga_kernel/experimental/trace_caches.py`
 - `c128_giga_kernel/experimental/transformer/attention_block_tkg.py`
 - `c128_giga_kernel/experimental/transformer/attention_block_tkg_sharding.py`
 - `c128_giga_kernel/experimental/transformer/attention_block_tkg_torch.py`

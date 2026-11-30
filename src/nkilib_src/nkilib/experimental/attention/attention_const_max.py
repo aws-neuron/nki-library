@@ -79,7 +79,7 @@ def attention_const_max(
     Computes attention assuming a pre-known global softmax max.
 
     Dimensions:
-        N: Number of attention heads (batch of heads)
+        N: Number of attention heads (batch of heads), shared by Q, K and V (MHA only)
         d: Head dimension (must be pmax=128)
         Sq: Query sequence length
         Sk: Key/Value sequence length
@@ -137,11 +137,11 @@ def attention_const_max(
                 store(O)
     """
     Nq, Sq, d = _extract_dims(q_hbm, q_layout)
-    _, Sk, d_k = _extract_dims(k_hbm, k_layout)
-    Sv, d_v = v_hbm.shape[1], v_hbm.shape[2]
+    Nk, Sk, d_k = _extract_dims(k_hbm, k_layout)
+    Nv, Sv, d_v = v_hbm.shape
 
     softmax_scale = d ** (-0.5) if softmax_scale == None else softmax_scale
-    _validate_inputs(Nq, Sq, d, Sk, d_k, Sv, d_v, q_hbm.dtype, k_hbm.dtype, v_hbm.dtype, softmax_max)
+    _validate_inputs(Nq, Sq, d, Nk, Sk, d_k, Nv, Sv, d_v, q_hbm.dtype, k_hbm.dtype, v_hbm.dtype, softmax_max)
 
     # Prepare the constant max for the exp path once, up front. A scalar passes through as a
     # (pre-signed) float; a runtime HBM tensor is loaded into SBUF. See _prepare_softmax_max.
@@ -197,9 +197,11 @@ def _prepare_softmax_max(softmax_max: Union[float, nl.NkiTensor]) -> Union[float
     return neg_max_sbuf
 
 
-def _validate_inputs(Nq, Sq, d, Sk, d_k, Sv, d_v, q_dtype, k_dtype, v_dtype, softmax_max):
+def _validate_inputs(Nq, Sq, d, Nk, Sk, d_k, Nv, Sv, d_v, q_dtype, k_dtype, v_dtype, softmax_max):
     """Validate tensor shapes, dtypes, and softmax_max at kernel entry."""
     kernel_assert(d == _P, f"d must be pmax (128), got {d}")
+    kernel_assert(Nk == Nq, f"K head count must match Q (GQA is not supported), got {Nk=}, {Nq=}")
+    kernel_assert(Nv == Nq, f"V head count must match Q (GQA is not supported), got {Nv=}, {Nq=}")
     kernel_assert(d_k == d, f"K head dim must match Q, got {d_k=}, {d=}")
     kernel_assert(d_v == d, f"V head dim must match Q, got {d_v=}, {d=}")
     kernel_assert(Sv == Sk, f"V seq length must match K, got {Sv=}, {Sk=}")

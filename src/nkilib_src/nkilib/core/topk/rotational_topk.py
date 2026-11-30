@@ -18,7 +18,7 @@ Uses multi-stage rotation and reduction optimized for NeuronCore architecture.
 """
 
 from enum import Enum
-from typing import Optional, Tuple
+from typing import Any, Callable
 
 import nki
 import nki.isa as nisa
@@ -26,7 +26,7 @@ import nki.language as nl
 
 from ..max.cascaded_max_utils import predicated_folded_load, unfolded_store
 from ..utils.kernel_assert import kernel_assert
-from ..utils.kernel_helpers import get_verified_program_sharding_info
+from ..utils.kernel_helpers import get_ceil_aligned_size, get_verified_program_sharding_info
 from ..utils.rotation_matrix import build_rotation_matrix
 from .rotational_topk_utils import (
     HW_PARAMS,
@@ -37,7 +37,6 @@ from .rotational_topk_utils import (
     chunked_nc_n_gather,
     create_rotational_topk_config,
     create_topk_config,
-    get_ceil_aligned_size,
     insert,
     naive_scanning_topk,
     pe_unfold_supported,
@@ -51,22 +50,16 @@ from .rotational_topk_utils import (
 )
 
 
-class SupportedTopkMethods(Enum):
-    """Enumeration of supported top-k algorithm methods."""
-
-    SCANNING = 0
-    CASCADED = 1
-    ROTATIONAL = 2
-
-
 @nki.jit
-def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Find the k largest elements along the last dimension using rotational algorithm.
 
     This kernel implements a multi-stage rotational reduction algorithm that efficiently
     finds top-k elements by rotating local maxima across stages and accumulating results.
     The algorithm is optimized for NeuronCore architecture with support for LNC sharding.
+
+    TODO: Specify intended usage range
 
     Dimensions:
         B: Batch size
@@ -123,7 +116,10 @@ def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> Tuple[nl
     # prg_id and n_prgs must come from the NKI runtime context inside the kernel,
     # not from config construction time outside the kernel.
     shard_info = get_verified_program_sharding_info("topk", (0, 1), 2)
-    kernel_assert(shard_info[1] == config.n_prgs or config.BxS == 1, "n_prgs mismatch")
+    kernel_assert(
+        shard_info[1] == config.n_prgs or config.BxS == 1,
+        f"n_prgs mismatch ({shard_info[1]=}, {config.n_prgs=}, {config.BxS=})",
+    )
     if config.BxS > 1:
         n_prgs = shard_info[1]
         prg_id = shard_info[2]
@@ -151,8 +147,7 @@ def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> Tuple[nl
         idx_sb = nl.ndarray((tile_rows, true_k), dtype=index_dtype, buffer=nl.sbuf)
         nisa.iota(idx_sb, [[1, true_k]], offset=0)
 
-        n_full_tiles = BxS // tile_rows
-        remainder = BxS % tile_rows
+        n_full_tiles, remainder = divmod(BxS, tile_rows)
         for tile_idx in nl.affine_range(n_full_tiles):
             nisa.dma_copy(dst=topk_indices[nl.ds(tile_idx * tile_rows, tile_rows), :], src=idx_sb)
         if remainder > 0:
@@ -310,6 +305,14 @@ def rotational_topk(inp: nl.NkiTensor, config: RotationalTopkConfig) -> Tuple[nl
     return topk_values, topk_indices
 
 
+class SupportedTopkMethods(Enum):
+    """Enumeration of supported top-k algorithm methods."""
+
+    SCANNING = 0
+    CASCADED = 1
+    ROTATIONAL = 2
+
+
 def _topk_rotated_core(
     inp: nl.NkiTensor,
     config: RotationalTopkConfig,
@@ -318,7 +321,7 @@ def _topk_rotated_core(
     rotation: nl.NkiTensor,
     rotation_f32: nl.NkiTensor,
     indices: nl.NkiTensor,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Core rotational top-k algorithm implementation.
 
@@ -427,7 +430,7 @@ SUPPORTED_TOPK_METHOD_MAPPING = {
 }
 
 
-def _kernel(fn):
+def _kernel(fn: Callable):
     """
     Decorator to create kernel wrapper with grid support.
 
@@ -444,8 +447,8 @@ def _kernel(fn):
     class Wrapper:
         __name__: str = "topk_kernel"
 
-        def __getitem__(self, grid):
-            def launcher(*args, **kw):
+        def __getitem__(self, grid: int | None):
+            def launcher(*args: Any, **kw: Any):
                 return fn(*args, **kw, lnc=grid)
 
             return launcher
@@ -459,8 +462,8 @@ def topk(
     k: int,
     sorted_flag: bool = True,
     method: SupportedTopkMethods = SupportedTopkMethods.ROTATIONAL,
-    lnc: Optional[int] = None,
-) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
+    lnc: int | None = None,
+) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Find the k largest elements along the last dimension of input tensor.
 

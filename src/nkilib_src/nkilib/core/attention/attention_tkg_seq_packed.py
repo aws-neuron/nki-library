@@ -19,7 +19,7 @@ scenarios where the active sequence length is small (typically 8 or smaller).
 
 import math
 from dataclasses import dataclass
-from typing import Any, Optional, Tuple
+from typing import Any
 
 import nki.isa as nisa
 import nki.language as nl
@@ -30,6 +30,7 @@ from ..utils.common_types import DtypeMode
 from ..utils.cross_partition_copy import cross_partition_copy
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil, resolve_fp8_e4m3_dtype
+from ..utils.logging import get_logger
 from ..utils.stream_shuffle_broadcast import (
     stream_shuffle_broadcast,
 )
@@ -42,6 +43,8 @@ from .attention_tkg_utils import (
     resize_cache_block_len_for_attention_tkg_kernel,
     uses_flash_attention,
 )
+
+logger = get_logger("attention_tkg_seq_packed")
 
 _MAX_D_HEAD = 128
 _MAX_S_PRIOR_ACCURATE_ROPE = 2**17
@@ -71,16 +74,16 @@ def attention_tkg_seq_packed(
     active_blocks_table: nl.NkiTensor,
     q_index_table: nl.NkiTensor,
     seq_id_table: nl.NkiTensor,
-    inv_freqs: Optional[nl.NkiTensor] = None,
-    rope_pos_ids: Optional[nl.NkiTensor] = None,
-    start_pos_ids: Optional[nl.NkiTensor] = None,
-    sink: Optional[nl.NkiTensor] = None,
-    k_out: Optional[nl.NkiTensor] = None,
-    DBG_TENSORS: Optional[tuple] = None,
+    inv_freqs: nl.NkiTensor | None = None,
+    rope_pos_ids: nl.NkiTensor | None = None,
+    start_pos_ids: nl.NkiTensor | None = None,
+    sink: nl.NkiTensor | None = None,
+    k_out: nl.NkiTensor | None = None,
+    DBG_TENSORS: tuple | None = None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
-    accumulator_partial_route_table: Optional[nl.NkiTensor] = None,
-    accumulator_group_state_route_table: Optional[nl.NkiTensor] = None,
-) -> Tuple[nl.NkiTensor, Optional[nl.NkiTensor]]:
+    accumulator_partial_route_table: nl.NkiTensor | None = None,
+    accumulator_group_state_route_table: nl.NkiTensor | None = None,
+) -> tuple[nl.NkiTensor, nl.NkiTensor | None]:
     """Sequence-packed token-generation attention for small ``s_active``.
 
     This kernel consumes canonical sequence IDs, precomputed Q indexing, packed
@@ -389,7 +392,7 @@ def attention_tkg_seq_packed(
 
     bufs.one_vec = sbm.alloc_stack(
         (TC.p_max, 1), dtype=atp.io_type, buffer=nl.sbuf, align=4
-    )  # align to 4 bytes to prevent race condition (TODO: fix properly in NKILIB-876)
+    )  # align to 4 bytes to prevent race condition
     nisa.memset(bufs.one_vec, value=1.0)
 
     # Load position IDs (needed for RoPE and mask generation)
@@ -573,7 +576,7 @@ def attention_tkg_seq_packed(
 
 
 def _gather_active_kv_by_seqid(
-    seq_id_table,
+    seq_id_table: nl.NkiTensor,
     spp: "SequencePackingParams",
     cfg: "AttnTKGConfig",
     sbm: "SbufManager",
@@ -598,7 +601,7 @@ def _gather_active_kv_by_seqid(
 
 
 def _select_q_by_seqid(
-    q_index_table,
+    q_index_table: nl.NkiTensor,
     atp: "AttnTileParams",
     spp: "SequencePackingParams",
     cfg: "AttnTKGConfig",
@@ -618,7 +621,7 @@ def _select_q_by_seqid(
     instead of bufs.q_sb directly.
     """
     num_elem = spp.slot_s_active_bqh
-    cols_q = (num_elem + 15) // 16  # ceil(num_elem / 16)
+    cols_q = div_ceil(num_elem, 16)  # ceil(num_elem / 16)
 
     # TI index tensors need dense storage strides, so copy this row's slice out
     # of the per-NC preload into its own dense buffer (DVE, not DMA).
@@ -648,7 +651,7 @@ def _select_q_by_seqid(
         )
 
 
-def _transpose_sbuf_tiled(dst, src, partition_size, free_size):
+def _transpose_sbuf_tiled(dst: nl.NkiTensor, src: nl.NkiTensor, partition_size: int, free_size: int):
     """Transpose SBUF views, tiling only when Vector Engine limits require it."""
     transpose_tile_size = 32
     if partition_size <= transpose_tile_size and free_size <= transpose_tile_size:
@@ -674,7 +677,9 @@ def _transpose_sbuf_tiled(dst, src, partition_size, free_size):
             )
 
 
-def _transpose_sbuf_columns_to_row(dst, src, num_elem, partition_tile_size, n_tiles):
+def _transpose_sbuf_columns_to_row(
+    dst: nl.NkiTensor, src: nl.NkiTensor, num_elem: int, partition_tile_size: int, n_tiles: int
+):
     """Flatten tiled SBUF columns into partition zero of a TI source."""
     for tile_idx in range(n_tiles):
         tile_start = tile_idx * partition_tile_size
@@ -687,7 +692,9 @@ def _transpose_sbuf_columns_to_row(dst, src, num_elem, partition_tile_size, n_ti
         )
 
 
-def _transpose_sbuf_row_to_columns(dst, src, num_elem, partition_tile_size, n_tiles):
+def _transpose_sbuf_row_to_columns(
+    dst: nl.NkiTensor, src: nl.NkiTensor, num_elem: int, partition_tile_size: int, n_tiles: int
+):
     """Unflatten partition zero of a TI source into tiled SBUF columns."""
     for tile_idx in range(n_tiles):
         tile_start = tile_idx * partition_tile_size
@@ -1331,20 +1338,20 @@ def _materialize_packed_accumulator_stats(
 
 
 def _prepare_fa_tile_body(
-    active_blocks_table,
-    q_index_table,
-    seq_id_table,
-    mask,
-    k_prior,
-    DBG_TENSORS,
-    atp,
-    spp,
-    cfg,
-    TC,
-    sbm,
-    bufs,
-    fa_ctx,
-    btc,
+    active_blocks_table: nl.NkiTensor,
+    q_index_table: nl.NkiTensor,
+    seq_id_table: nl.NkiTensor,
+    mask: nl.NkiTensor,
+    k_prior: nl.NkiTensor,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None,
+    atp: "AttnTileParams",
+    spp: "SequencePackingParams",
+    cfg: AttnTKGConfig,
+    TC: TileConstants,
+    sbm: SbufManager,
+    bufs: "AttnInternalBuffers",
+    fa_ctx: "FATileContext",
+    btc: "BatchTileContext",
 ):
     """Prepare one row and launch its DMA/QK work before prior accumulation."""
     _load_and_reshape_active_blk_table(active_blocks_table, atp, spp, sbm, bufs, fa_ctx)
@@ -1356,17 +1363,17 @@ def _prepare_fa_tile_body(
 
 
 def _finish_fa_tile_body(
-    v_prior,
-    v_active,
-    DBG_TENSORS,
-    atp,
-    spp,
-    cfg,
-    TC,
-    sbm,
-    bufs,
-    fa_ctx,
-    btc,
+    v_prior: nl.NkiTensor,
+    v_active: nl.NkiTensor,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None,
+    atp: "AttnTileParams",
+    spp: "SequencePackingParams",
+    cfg: AttnTKGConfig,
+    TC: TileConstants,
+    sbm: SbufManager,
+    bufs: "AttnInternalBuffers",
+    fa_ctx: "FATileContext",
+    btc: "BatchTileContext",
 ):
     """Finish a sink-free row partial before persistent accumulation."""
     _cascaded_max_reduce(None, DBG_TENSORS, atp, spp, cfg, TC, sbm, bufs, fa_ctx, btc)
@@ -1491,8 +1498,8 @@ class AttnTileParams(nl.NKIObject):
 
     use_v_dma_skipping: bool = False
     """Whether to use DMA skipping for V load (block KV). DMA skipping currently doesn't help since we become gpsimd/compute bound
-    in the majority of configurations, and it adds an extra memset. In addition, DMA batching does not currently support DMA skipping
-    (uCode-407). In future we can flip this switch.
+    in the majority of configurations, and it adds an extra memset. In addition, DMA batching does not currently support DMA skipping.
+    In future we can flip this switch.
     """
 
     # Flash attention parameters
@@ -1786,12 +1793,12 @@ def _compute_sequence_packing_params(
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
-    mask,
-    q_index_table,
-    seq_id_table,
-    accumulator_partial_route_table,
-    accumulator_group_state_route_table,
-    active_blocks_table,
+    mask: nl.NkiTensor,
+    q_index_table: nl.NkiTensor,
+    seq_id_table: nl.NkiTensor,
+    accumulator_partial_route_table: nl.NkiTensor | None,
+    accumulator_group_state_route_table: nl.NkiTensor | None,
+    active_blocks_table: nl.NkiTensor,
 ) -> SequencePackingParams:
     """Validate packed metadata and derive static per-NC slot geometry.
 
@@ -1807,10 +1814,10 @@ def _compute_sequence_packing_params(
     kernel_assert(seq_id_table != None, "Packed attention requires a sequence-ID table.")
     kernel_assert(active_blocks_table != None, "Packed attention requires a packed block table.")
     kernel_assert(atp.is_block_kv, "Packed attention requires block KV cache routing.")
-    kernel_assert(cfg.block_len > 0, "Packed attention requires a positive block length.")
+    kernel_assert(cfg.block_len > 0, f"Packed attention requires a positive block length ({cfg.block_len=}).")
     kernel_assert(
         atp.fa_tile_s_prior % cfg.block_len == 0,
-        "Packed FA tile size must divide evenly into cache blocks.",
+        f"Packed FA tile size must divide evenly into cache blocks ({atp.fa_tile_s_prior=}, {cfg.block_len=}).",
     )
     kernel_assert(
         len(active_blocks_table.shape) == 2,
@@ -1868,17 +1875,17 @@ def _compute_sequence_packing_params(
     blocks_per_slot = atp.fa_tile_s_prior // cfg.block_len
     kernel_assert(
         active_blocks_table.shape[1] % blocks_per_slot == 0,
-        "Packed block-table width must be an exact multiple of blocks_per_tile.",
+        f"Packed block-table width must be an exact multiple of blocks_per_tile ({active_blocks_table.shape[1]=}, {blocks_per_slot=}).",
     )
     spp.num_slots = active_blocks_table.shape[1] // blocks_per_slot
-    kernel_assert(spp.num_slots > 0, "Packed attention requires at least one compute slot per NC.")
+    kernel_assert(spp.num_slots > 0, f"Packed attention requires at least one compute slot per NC ({spp.num_slots=}).")
     kernel_assert(
         spp.num_slots % 2 == 0,
-        "Packed attention requires an even number of compute slots per NC.",
+        f"Packed attention requires an even number of compute slots per NC ({spp.num_slots=}).",
     )
     kernel_assert(
         spp.num_slots <= atp.bs_per_nc,
-        "Packed accumulator routing requires num_slots <= per-NC batch size.",
+        f"Packed accumulator routing requires num_slots <= per-NC batch size ({spp.num_slots=}, {atp.bs_per_nc=}).",
     )
 
     total_num_rows = q_index_table.shape[0]
@@ -1890,19 +1897,19 @@ def _compute_sequence_packing_params(
     expected_mask_width = atp.fa_n_sprior_tile * spp.num_slots * atp.s_active_qh
     kernel_assert(
         total_num_rows == active_blocks_table.shape[0],
-        "Packed Q-index and block tables must have the same row count.",
+        f"Packed Q-index and block tables must have the same row count ({total_num_rows=}, {active_blocks_table.shape[0]=}).",
     )
     kernel_assert(
         q_index_table.shape[1] == cfg.d_head and q_index_table.shape[2] == expected_q_index_columns,
-        "Packed Q-index rows must have shape [d_head, ceil(slot_bqh / 16)].",
+        f"Packed Q-index rows must have shape [d_head, ceil(slot_bqh / 16)] ({q_index_table.shape[1]=}, {cfg.d_head=}, {q_index_table.shape[2]=}, {expected_q_index_columns=}).",
     )
     kernel_assert(
         seq_id_table.shape[0] == total_num_rows,
-        "Packed sequence-ID and Q-index tables must have the same row count.",
+        f"Packed sequence-ID and Q-index tables must have the same row count ({seq_id_table.shape[0]=}, {total_num_rows=}).",
     )
     kernel_assert(
         seq_id_table.shape[1] == spp.num_slots,
-        "Packed sequence-ID table width must equal the number of compute slots.",
+        f"Packed sequence-ID table width must equal the number of compute slots ({seq_id_table.shape[1]=}, {spp.num_slots=}).",
     )
     if has_all_accumulator_routes:
         for route_table in (
@@ -1913,27 +1920,26 @@ def _compute_sequence_packing_params(
                 route_table.shape[0] == total_num_rows
                 and route_table.shape[1] == cfg.d_head
                 and route_table.shape[2] == expected_accumulator_index_columns,
-                "Packed accumulator TI rows must have shape [d_head, ceil(num_slots * s_active_qh / 16)].",
+                f"Packed accumulator TI rows must have shape [d_head, ceil(num_slots * s_active_qh / 16)] ({route_table.shape[0]=}, {total_num_rows=}, {route_table.shape[1]=}, {cfg.d_head=}).",
             )
     kernel_assert(
         mask.shape[0] == total_num_rows,
-        "Packed mask and Q-index tables must have the same row count.",
+        f"Packed mask and Q-index tables must have the same row count ({mask.shape[0]=}, {total_num_rows=}).",
     )
     kernel_assert(
         mask.shape[1] == TC.p_max and mask.shape[2] == expected_mask_width,
-        "Packed mask rows must have shape [p_max, tile_n_sprior * slot_bqh].",
+        f"Packed mask rows must have shape [p_max, tile_n_sprior * slot_bqh] ({mask.shape[1]=}, {TC.p_max=}, {mask.shape[2]=}, {expected_mask_width=}).",
     )
     kernel_assert(
         total_num_rows % atp.n_prgs == 0,
-        "Packed schedule rows must divide evenly across logical NCs.",
+        f"Packed schedule rows must divide evenly across logical NCs ({total_num_rows=}, {atp.n_prgs=}).",
     )
     schedule_nc_id = atp.sprior_prg_id if atp.sprior_n_prgs > 1 else atp.bs_prg_id
     spp.num_iters_per_nc = total_num_rows // atp.n_prgs
     spp.schedule_row_base = schedule_nc_id * spp.num_iters_per_nc
 
     spp.slot_s_active_bqh = spp.num_slots * atp.s_active_qh
-    spp.slot_s_active_bqh_remainder = spp.slot_s_active_bqh % TC.p_max
-    spp.slot_n_bsq_full_tiles = spp.slot_s_active_bqh // TC.p_max
+    spp.slot_n_bsq_full_tiles, spp.slot_s_active_bqh_remainder = divmod(spp.slot_s_active_bqh, TC.p_max)
     spp.slot_n_bsq_tiles = spp.slot_n_bsq_full_tiles + (spp.slot_s_active_bqh_remainder > 0)
     spp.slot_s_active_bqh_tile = TC.p_max if spp.slot_n_bsq_tiles > 1 else spp.slot_s_active_bqh
     spp.slot_batch_interleave_degree = (
@@ -1948,8 +1954,7 @@ def _set_atp_batch_dims(atp: AttnTileParams, batch_width: int, TC: TileConstants
     """Set the active batch-shaped aliases used by the existing compute helpers."""
     atp.bs = batch_width
     atp.s_active_bqh = batch_width * atp.s_active_qh
-    atp.s_active_bqh_remainder = atp.s_active_bqh % TC.p_max
-    atp.n_bsq_full_tiles = atp.s_active_bqh // TC.p_max
+    atp.n_bsq_full_tiles, atp.s_active_bqh_remainder = divmod(atp.s_active_bqh, TC.p_max)
     atp.n_bsq_tiles = atp.n_bsq_full_tiles + (atp.s_active_bqh_remainder > 0)
     atp.s_active_bqh_tile = TC.p_max if atp.n_bsq_tiles > 1 else atp.s_active_bqh
     atp.batch_interleave_degree = min(batch_width, TC.psum_b_max)
@@ -1963,12 +1968,12 @@ Initialization functions
 def _compute_tile_params(
     cfg: AttnTKGConfig,
     TC: TileConstants,
-    q,
-    k_prior,
-    v_prior,
-    k_active,
-    v_active,
-    active_blocks_table,
+    q: nl.NkiTensor,
+    k_prior: nl.NkiTensor,
+    v_prior: nl.NkiTensor,
+    k_active: nl.NkiTensor,
+    v_active: nl.NkiTensor,
+    active_blocks_table: nl.NkiTensor,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
 ) -> AttnTileParams:
     """Compute tiling and dimension parameters from configuration."""
@@ -2122,11 +2127,11 @@ def _compute_tile_params(
 
 
 def _setup_block_kv_cache(
-    k_prior,
-    v_prior,
-    k_active,
-    v_active,
-    active_blocks_table,
+    k_prior: nl.NkiTensor,
+    v_prior: nl.NkiTensor,
+    k_active: nl.NkiTensor,
+    v_active: nl.NkiTensor,
+    active_blocks_table: nl.NkiTensor,
     atp: AttnTileParams,
     spp: SequencePackingParams,
     cfg: AttnTKGConfig,
@@ -2146,7 +2151,7 @@ def _setup_block_kv_cache(
     # When use_dma_transpose is enabled, we convert to uint32
     # When use_dma_transpose is disabled, int32 indices with -1 enable oob_mode.skip in dma_copy.
     if active_blocks_table.dtype != nl.int32:
-        print(
+        logger.warn(
             f"WARNING: active_blocks_table dtype is {active_blocks_table.dtype}, not int32. "
             f"Use int32 with -1 for OOB indices to take advantage of DMA skipping."
         )
@@ -2272,7 +2277,9 @@ def _setup_block_kv_cache(
             )
 
 
-def _setup_debug_tensors(DBG_TENSORS, atp: AttnTileParams, TC: TileConstants, bufs: AttnInternalBuffers):
+def _setup_debug_tensors(
+    DBG_TENSORS: tuple[nl.NkiTensor, ...], atp: AttnTileParams, TC: TileConstants, bufs: AttnInternalBuffers
+):
     """Setup debug tensor references."""
     kernel_assert(
         len(DBG_TENSORS) == 4 + (1 if atp.is_block_kv else 0),
@@ -2554,7 +2561,7 @@ def _gather_and_compute_global_running_max_and_sum(
     sbm: SbufManager,
     bufs: AttnInternalBuffers,
     local_running_max: nl.NkiTensor,
-    sink_values: Optional[nl.NkiTensor] = None,
+    sink_values: nl.NkiTensor | None = None,
 ):
     """Gather remote running max AND running sum in a single sendrecv to produce the global max
     and global running sum (sink folded in if present).
@@ -2799,7 +2806,7 @@ def _fold_active_kv_into_packed_running_stats(
 
 
 def _fold_sink_into_packed_running_stats(
-    sink,
+    sink: nl.NkiTensor,
     atp: AttnTileParams,
     spp: SequencePackingParams,
     cfg: AttnTKGConfig,
@@ -2890,7 +2897,7 @@ def _fold_sink_into_packed_running_stats(
 
 
 def _finalize_and_store(
-    sink,
+    sink: nl.NkiTensor | None,
     out: nl.NkiTensor,
     atp: AttnTileParams,
     spp: SequencePackingParams,
@@ -2899,7 +2906,7 @@ def _finalize_and_store(
     sbm: SbufManager,
     bufs: AttnInternalBuffers,
     btc: BatchTileContext,
-    DBG_TENSORS=None,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None = None,
 ):
     """Finalize flash attention output: sync softmax across NCs (if sharded), normalize by running
     sum and store to HBM.
@@ -3004,7 +3011,9 @@ def _finalize_and_store(
     _gather_and_store_output(out, bufs.running_output, exp_v_sendrecv_gpsimd, atp, cfg, sbm, btc)
 
 
-def _load_and_broadcast_pos_ids(pos_ids, atp, cfg, TC, sbm, name):
+def _load_and_broadcast_pos_ids(
+    pos_ids: nl.NkiTensor, atp: AttnTileParams, cfg: AttnTKGConfig, TC: TileConstants, sbm: SbufManager, name: str
+):
     """Load position IDs and broadcast onto all 128 partitions (for TensorScalarPtr).
 
     Shared helper for loading both rope_pos_ids and start_pos_ids, which follow
@@ -3022,8 +3031,8 @@ def _load_and_broadcast_pos_ids(pos_ids, atp, cfg, TC, sbm, name):
 
 
 def _load_position_ids(
-    rope_pos_ids,
-    start_pos_ids,
+    rope_pos_ids: nl.NkiTensor | None,
+    start_pos_ids: nl.NkiTensor | None,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
@@ -3047,7 +3056,7 @@ def _load_position_ids(
 
 
 def _load_mask(
-    mask,
+    mask: nl.NkiTensor,
     TC: TileConstants,
     bufs: AttnInternalBuffers,
     fa_ctx: FATileContext,
@@ -3055,11 +3064,11 @@ def _load_mask(
     """Load one pre-aligned packed mask row."""
     kernel_assert(
         mask.shape[0] > fa_ctx.schedule_row,
-        "Packed mask is missing the current physical schedule row.",
+        f"Packed mask is missing the current physical schedule row ({mask.shape[0]=}, {fa_ctx.schedule_row=}).",
     )
     kernel_assert(
         mask.shape[1] == TC.p_max and mask.shape[2] >= bufs.mask_sb.shape[1],
-        "Packed mask rows must have shape [p_max, tile_n_sprior * slot_bqh].",
+        f"Packed mask rows must have shape [p_max, tile_n_sprior * slot_bqh] ({mask.shape[1]=}, {TC.p_max=}, {mask.shape[2]=}, {bufs.mask_sb.shape[1]=}).",
     )
     nisa.dma_copy(
         dst=bufs.mask_sb,
@@ -3069,10 +3078,10 @@ def _load_mask(
 
 
 def _perform_rope(
-    q,
-    k_active,
-    inv_freqs,
-    k_out,
+    q: nl.NkiTensor,
+    k_active: nl.NkiTensor,
+    inv_freqs: nl.NkiTensor,
+    k_out: nl.NkiTensor | None,
     atp: AttnTileParams,
     cfg: AttnTKGConfig,
     TC: TileConstants,
@@ -3138,8 +3147,8 @@ Main computation blocks
 
 
 def _compute_qk_matmul(
-    k_prior,
-    DBG_TENSORS,
+    k_prior: nl.NkiTensor,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None,
     atp: AttnTileParams,
     spp: SequencePackingParams,
     cfg: AttnTKGConfig,
@@ -3552,9 +3561,9 @@ def _compute_qk_matmul(
                     if cfg.fp8_packed:
                         # fp8_packed: k_sb_fp8 has interleaved even/odd layout.
                         # Map logical fp8 tile → bf16 chunk (strips parity), then remap for kbld-outer.
-                        parity = logical_tile_idx % 2
+                        bf16_chunk_idx, parity = divmod(logical_tile_idx, 2)
                         phys_tile = _k_tile_physical_index(
-                            logical_tile_idx // 2,
+                            bf16_chunk_idx,
                             k_block_len_row_tiled,
                             k_dma_batch_n_folds,
                             k_dma_batch_n_slots,
@@ -3696,7 +3705,6 @@ def _compute_qk_matmul(
                 )
                 if num_acc_cpy * atp.s_active_qh == 1:
                     # Use tensor_copy_predicated due to select_reduce bug with free dim 1
-                    # Tracked in NKI-2209
 
                     # Memset QK to -inf
                     # This is necessary because tensor_copy_predicated only copies positions where mask=1,
@@ -3763,8 +3771,8 @@ def _compute_qk_matmul(
 
 
 def _cascaded_max_reduce(
-    sink,
-    DBG_TENSORS,
+    sink: nl.NkiTensor | None,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None,
     atp: AttnTileParams,
     spp: SequencePackingParams,
     cfg: AttnTKGConfig,
@@ -4002,8 +4010,8 @@ def _transpose_max_psum(
 
 
 def _transpose_broadcast_max(
-    index,
-    tile_size,
+    index: int,
+    tile_size: int,
     atp: AttnTileParams,
     spp: SequencePackingParams,
     TC: TileConstants,
@@ -4030,7 +4038,7 @@ def _transpose_broadcast_max(
 
 
 def _compute_exp_qk(
-    DBG_TENSORS,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None,
     atp: AttnTileParams,
     spp: SequencePackingParams,
     TC: TileConstants,
@@ -4090,8 +4098,8 @@ def _compute_exp_qk(
 
 
 def _cascaded_sum_reduction(
-    sink,
-    DBG_TENSORS,
+    sink: nl.NkiTensor | None,
+    DBG_TENSORS: tuple[nl.NkiTensor, ...] | None,
     atp: AttnTileParams,
     spp: SequencePackingParams,
     cfg: AttnTKGConfig,
@@ -4187,9 +4195,9 @@ def _cascaded_sum_reduction(
 
 
 def _tile_sum_reduction(
-    index,
-    tile_size,
-    tile_n_sprior,
+    index: int,
+    tile_size: int,
+    tile_n_sprior: int,
     atp: AttnTileParams,
     spp: SequencePackingParams,
     TC: TileConstants,
@@ -4241,7 +4249,9 @@ def _tile_sum_reduction(
     )
 
 
-def _column_tile_transpose(src, dst, index, tile_size, tile_stride, TC: TileConstants):
+def _column_tile_transpose(
+    src: nl.NkiTensor, dst: nl.NkiTensor, index: int, tile_size: int, tile_stride: int, TC: TileConstants
+):
     """Transpose a column tile to a row and place it at the correct offset in dst.
 
     Transposes src[0:tile_size, index:index+1] to dst[0:1, base_offset:base_offset+tile_size]
@@ -4267,7 +4277,9 @@ def _column_tile_transpose(src, dst, index, tile_size, tile_stride, TC: TileCons
         )
 
 
-def _s_active_bqh_tile_transpose_broadcast(src, dst, atp: AttnTileParams, TC: TileConstants):
+def _s_active_bqh_tile_transpose_broadcast(
+    src: nl.NkiTensor, dst: nl.NkiTensor, atp: AttnTileParams, TC: TileConstants
+):
     """Transpose all tiles from src and broadcast to dst.
 
     Transposes src with shape [s_active_bqh_tile, n_bsq_tiles] to [1,s_active_bqh]
@@ -4285,8 +4297,8 @@ def _s_active_bqh_tile_transpose_broadcast(src, dst, atp: AttnTileParams, TC: Ti
 
 
 def _compute_pv_matmul_and_store(
-    v_prior,
-    v_active,
+    v_prior: nl.NkiTensor,
+    v_active: nl.NkiTensor,
     atp: AttnTileParams,
     spp: SequencePackingParams,
     cfg: AttnTKGConfig,
@@ -4715,7 +4727,7 @@ Sharding Logic
 """
 
 
-def _get_lnc_sharding(cfg: AttnTKGConfig) -> Tuple[int, int, int, int]:
+def _get_lnc_sharding(cfg: AttnTKGConfig) -> tuple[int, int, int, int]:
     """Return batch-only sharding parameters for packed attention."""
     n_prgs, prg_id = nl.num_programs(0), nl.program_id(0)
     kernel_assert(
@@ -4736,10 +4748,10 @@ RoPE
 
 
 def _apply_rope(
-    x_inp,
-    cos,
-    sin,
-    x_embed,
+    x_inp: nl.NkiTensor,
+    cos: nl.NkiTensor,
+    sin: nl.NkiTensor,
+    x_embed: nl.NkiTensor,
     cfg: AttnTKGConfig,
     ignore_heads: bool = False,
     sbm: SbufManager = None,
@@ -4821,7 +4833,7 @@ def _apply_rope(
     nisa.tensor_tensor(x_embed, x_cos, rotated_x, op=nl.add)
 
 
-def _rope(inv_freqs, pos_ids, bs: int, s_a: int, d_head: int, sbm: SbufManager):
+def _rope(inv_freqs: nl.NkiTensor, pos_ids: nl.NkiTensor, bs: int, s_a: int, d_head: int, sbm: SbufManager):
     """Computes rotary embedding for current pos_ids following this algorithm:
       freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)
       emb = torch.cat((freqs, freqs), dim=-1)
@@ -4894,7 +4906,7 @@ Other utilities
 """
 
 
-def _modulo(x, y: float, out, sbm=None):
+def _modulo(x: nl.NkiTensor, y: float, out: nl.NkiTensor, sbm: SbufManager | None = None):
     """Computes modulo with the following algorithm:
       q = round(x/y - 0.5)
       res = x - q * y
@@ -4909,7 +4921,7 @@ def _modulo(x, y: float, out, sbm=None):
     Returns:
       out: output sbuf tensor of the same shape as x
     """
-    kernel_assert(len(x.shape) == 2, "Expect 2D input x for modulo kernel.")
+    kernel_assert(len(x.shape) == 2, f"Expect 2D input x for modulo kernel ({len(x.shape)=}).")
     p, f = x.shape
 
     # Compute q = round(x/y - 0.5)
@@ -5014,12 +5026,12 @@ def _prep_sink(
 
 
 def _tile_sink_transpose(
-    index,
-    tile_size,
-    tile_stride,
-    sink_hbm,
-    sink_repeated,
-    sink_tp_repeated,
+    index: int,
+    tile_size: int,
+    tile_stride: int,
+    sink_hbm: nl.NkiTensor,
+    sink_repeated: nl.NkiTensor,
+    sink_tp_repeated: nl.NkiTensor,
     atp: AttnTileParams,
     TC: TileConstants,
     sbm: SbufManager,
@@ -5043,7 +5055,7 @@ def _tile_sink_transpose(
 
 
 def _load_packed_block_table_unresized(
-    active_blk_table,
+    active_blk_table: nl.NkiTensor,
     rows: int,
     base_row: int,
     num_slots: int,
@@ -5088,7 +5100,7 @@ def _load_packed_block_table_unresized(
 
 
 def _load_packed_block_table_resized(
-    active_blk_table,
+    active_blk_table: nl.NkiTensor,
     rows: int,
     base_row: int,
     num_slots: int,
@@ -5234,8 +5246,8 @@ def _preload_packed_accumulator_routes(
 
 
 def _preload_packed_row_metadata(
-    active_blk_table,
-    q_index_table,
+    active_blk_table: nl.NkiTensor,
+    q_index_table: nl.NkiTensor,
     atp: "AttnTileParams",
     spp: "SequencePackingParams",
     cfg: "AttnTKGConfig",
@@ -5267,7 +5279,7 @@ def _preload_packed_row_metadata(
     caller_blocks_per_row = num_slots * caller_blocks_per_slot
     kernel_assert(
         caller_blocks_per_row <= active_blk_table.shape[1],
-        "Packed block-table row is too short for this FA iteration.",
+        f"Packed block-table row is too short for this FA iteration ({caller_blocks_per_row=}, {active_blk_table.shape[1]=}).",
     )
 
     # --- packed block table -> [p_max, rows, num_slots * num_folds] (slot-major)
@@ -5313,7 +5325,7 @@ def _preload_packed_row_metadata(
 
 
 def _load_and_reshape_active_blk_table(
-    active_blk_table,
+    active_blk_table: nl.NkiTensor,
     atp: AttnTileParams,
     spp: SequencePackingParams,
     sbm: SbufManager,
@@ -5340,7 +5352,7 @@ def _compute_dma_batch_params(
     cap: int,
     sbm: SbufManager,
     batching_cap: int = 64,
-) -> Tuple[int, int]:
+) -> tuple[int, int]:
     """Compute fold-batching and batch-batching parameters for DMA calls.
 
     Two-step algorithm:
@@ -5371,7 +5383,9 @@ def _compute_dma_batch_params(
     return batch_n_folds, batch_n_batches
 
 
-def _rearrange_indices_for_batched_dma(active_blocks_sb_u32, total_columns, group_size, TC, sbm):
+def _rearrange_indices_for_batched_dma(
+    active_blocks_sb_u32: nl.NkiTensor, total_columns: int, group_size: int, TC: TileConstants, sbm: SbufManager
+):
     """Rearrange block index table for batched dma_copy 2D vector_offset column-major semantics.
 
     dma_copy with a [128, N] vector_offset reads indices in a "snake" pattern (column-major):
@@ -5448,7 +5462,9 @@ def _rearrange_indices_for_batched_dma(active_blocks_sb_u32, total_columns, grou
     return idx_table
 
 
-def _k_tile_physical_index(logical_tile_idx, k_block_len_row_tiled, k_dma_batch_n_folds, k_dma_batch_n_batches, i_b):
+def _k_tile_physical_index(
+    logical_tile_idx: int, k_block_len_row_tiled: int, k_dma_batch_n_folds: int, k_dma_batch_n_batches: int, i_b: int
+):
     """Map logical tile index to physical tile position in k_sb, accounting for kbld-outer layout.
 
     When DMA batching is active, the block table is batch-major so index columns in k_sb are ordered
@@ -5457,10 +5473,8 @@ def _k_tile_physical_index(logical_tile_idx, k_block_len_row_tiled, k_dma_batch_
     """
     k_dma_batch_size = k_dma_batch_n_folds * k_dma_batch_n_batches
     if k_dma_batch_size > 1:
-        fold = logical_tile_idx // k_block_len_row_tiled
-        pos_in_fold = logical_tile_idx % k_block_len_row_tiled
-        group = fold // k_dma_batch_n_folds
-        fold_in_group = fold % k_dma_batch_n_folds
+        fold, pos_in_fold = divmod(logical_tile_idx, k_block_len_row_tiled)
+        group, fold_in_group = divmod(fold, k_dma_batch_n_folds)
         batch_in_group = i_b % k_dma_batch_n_batches
         # Block table is batch-major: ic = batch_in_group * n_folds + fold_in_group
         # group offset accounts for multiple fold-groups within a single k_sb
@@ -5482,7 +5496,10 @@ def _get_safe_batch_interleave_degree(space_needed_per_batch: int, max_batch_int
         return 1
     # use 1 if auto alloc since otherwise it can fail despite enough space available
     space_available = sbm.get_free_space()
-    kernel_assert(max_batch_interleave_degree > 0, "batch_interleave_degree must be greater than 0")
+    kernel_assert(
+        max_batch_interleave_degree > 0,
+        f"batch_interleave_degree must be greater than 0 ({max_batch_interleave_degree=})",
+    )
 
     result = min(max_batch_interleave_degree, space_available // space_needed_per_batch)
 
@@ -5499,9 +5516,9 @@ def _get_safe_batch_interleave_degree(space_needed_per_batch: int, max_batch_int
 
 # Extended instructions require input/output tensors have multiple of 16 partitions
 # This is temporary, will go away once gpsimd sb2sb moves from extended isa to its final isa
-def pad_partitions_for_ext_inst(partitions):
+def pad_partitions_for_ext_inst(partitions: int):
     PARTITIONS_PER_GPSIMD_CORE = 16
-    return (partitions + PARTITIONS_PER_GPSIMD_CORE - 1) // PARTITIONS_PER_GPSIMD_CORE * PARTITIONS_PER_GPSIMD_CORE
+    return div_ceil(partitions, PARTITIONS_PER_GPSIMD_CORE) * PARTITIONS_PER_GPSIMD_CORE
 
 
 def _clamp_max_to_finite(dst: nl.NkiTensor, src: nl.NkiTensor, max_negated: bool = False):

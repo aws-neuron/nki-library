@@ -14,8 +14,6 @@
 
 """PyTorch reference implementation for Flash Attention backward pass kernel."""
 
-from typing import Optional, Tuple, Union
-
 import torch
 
 from ..utils.kernel_assert import kernel_assert
@@ -30,13 +28,13 @@ def attention_bwd_torch_ref(
     o_ref: torch.Tensor,
     dy_ref: torch.Tensor,
     lse_ref: torch.Tensor,
-    sinks_ref: Optional[torch.Tensor] = None,
-    bound_min: Optional[torch.Tensor] = None,
-    bound_max: Optional[torch.Tensor] = None,
+    sinks_ref: torch.Tensor | None = None,
+    bound_min: torch.Tensor | None = None,
+    bound_max: torch.Tensor | None = None,
     use_causal_mask: bool = False,
     mixed_precision: bool = False,
-    softmax_scale: Optional[float] = None,
-    sliding_window: Optional[int] = None,
+    softmax_scale: float | None = None,
+    sliding_window: int | None = None,
     transpose_dv: bool = False,
     cp_offset: int = 0,
 ) -> dict:
@@ -136,15 +134,15 @@ def compute_o_lse(
     v: torch.Tensor,
     use_causal_mask: bool = True,
     mixed_precision: bool = True,
-    softmax_scale: Optional[float] = None,
-    logit_bias: Optional[torch.Tensor] = None,
-    sliding_window: Optional[int] = None,
-    dropout_mask: Optional[torch.Tensor] = None,
-    sinks: Optional[torch.Tensor] = None,
-    bound_min: Optional[torch.Tensor] = None,
-    bound_max: Optional[torch.Tensor] = None,
+    softmax_scale: float | None = None,
+    logit_bias: torch.Tensor | None = None,
+    sliding_window: int | None = None,
+    dropout_mask: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+    bound_min: torch.Tensor | None = None,
+    bound_max: torch.Tensor | None = None,
     cp_offset: int = 0,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Compute forward attention output, log-sum-exp, and normalized scores.
 
@@ -282,11 +280,11 @@ def reduce_kv_grad(dx: torch.Tensor, num_kv_heads: int, mixed_precision: bool) -
 
 def softmax(
     x: torch.Tensor,
-    dim: Union[int, Tuple[int, ...]],
+    dim: int | tuple[int, ...],
     zero_max_mode: bool = False,
     mixed_precision: bool = False,
     return_max_reduce: bool = False,
-) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Numerically stable softmax with optional statistics caching.
 
@@ -316,7 +314,7 @@ def softmax(
 def softmax_dx(
     dy: torch.Tensor,
     y: torch.Tensor,
-    dim: Union[int, Tuple[int, ...]],
+    dim: int | tuple[int, ...],
     mixed_precision: bool = False,
 ) -> torch.Tensor:
     """
@@ -338,3 +336,79 @@ def softmax_dx(
         reduce = prod.sum(dim=dim, keepdim=True)
     subtract = dy - reduce
     return subtract * y
+
+
+def compute_o_fp64(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    use_causal_mask: bool = False,
+    softmax_scale: float | None = None,
+    cp_offset: int = 0,
+) -> torch.Tensor:
+    """
+    Exact (float64) attention forward output O of shape (B, Hq, d_v, seqlen_q); differentiable.
+
+    compute_o_lse rounds the normalized probabilities to the input dtype before the P @ V product, so even a
+    float32 O built from it carries that rounding (the top probability of a near one-hot row becomes exactly
+    1). The forward kernels instead round the unnormalized exponentials, whose argmax term is exactly 1, so
+    their float32 O does not have this defect; use this function to build such an O for attention_bwd tests.
+    """
+    Hq = q.shape[1]
+    seqlen_q, seqlen_k = q.shape[3], k.shape[3]
+    softmax_scale = softmax_scale or (1.0 / (q.shape[2] ** 0.5))
+    k_exp = expand_kv_heads(k.double(), Hq)
+    v_exp = expand_kv_heads(v.double(), Hq)
+    scores = torch.matmul(q.double().permute(0, 1, 3, 2), k_exp) * softmax_scale  # (B, Hq, seqlen_q, seqlen_k)
+    if use_causal_mask:
+        q_pos = torch.arange(seqlen_q).unsqueeze(1) + cp_offset
+        k_pos = torch.arange(seqlen_k).unsqueeze(0)
+        scores = scores.masked_fill(q_pos < k_pos, float("-inf"))
+    p = torch.softmax(scores, dim=-1)
+    return torch.matmul(v_exp, p.permute(0, 1, 3, 2))  # (B, Hq, d_v, seqlen_q)
+
+
+def attention_bwd_fp64_torch_ref(
+    q_ref: torch.Tensor,
+    k_ref: torch.Tensor,
+    v_ref: torch.Tensor,
+    o_ref: torch.Tensor,
+    dy_ref: torch.Tensor,
+    lse_ref: torch.Tensor,
+    sinks_ref: torch.Tensor | None = None,
+    bound_min: torch.Tensor | None = None,
+    bound_max: torch.Tensor | None = None,
+    use_causal_mask: bool = False,
+    mixed_precision: bool = False,
+    softmax_scale: float | None = None,
+    sliding_window: int | None = None,
+    transpose_dv: bool = False,
+    cp_offset: int = 0,
+) -> dict:
+    """
+    Exact (float64 autograd) reference for attention_bwd, for rows with near one-hot attention.
+
+    attention_bwd_torch_ref mirrors the kernel's mixed-precision arithmetic, including the bf16 attention
+    probabilities in the softmax backward, so it cannot certify the gradient of the argmax key once the top
+    probability rounds to 1. This reference differentiates the exact fp64 attention instead. Only causal
+    masking and softmax_scale are supported; o_ref and lse_ref are unused.
+
+    Returns:
+        dict with keys: out_dq_ref, out_dk_ref, out_dv_ref (in the input dtypes)
+    """
+    kernel_assert(sinks_ref is None, "attention_bwd_fp64_torch_ref does not support sinks")
+    kernel_assert(bound_min is None and bound_max is None, "attention_bwd_fp64_torch_ref does not support packing")
+    kernel_assert(not sliding_window, "attention_bwd_fp64_torch_ref does not support sliding window")
+    kernel_assert(not transpose_dv, "attention_bwd_fp64_torch_ref does not support transpose_dv")
+
+    q = q_ref.detach().double().requires_grad_(True)
+    k = k_ref.detach().double().requires_grad_(True)
+    v = v_ref.detach().double().requires_grad_(True)
+    o = compute_o_fp64(q, k, v, use_causal_mask=use_causal_mask, softmax_scale=softmax_scale, cp_offset=cp_offset)
+    o.backward(dy_ref.detach().double())
+
+    return {
+        "out_dq_ref": q.grad.to(q_ref.dtype),
+        "out_dk_ref": k.grad.to(k_ref.dtype),
+        "out_dv_ref": v.grad.to(v_ref.dtype),
+    }

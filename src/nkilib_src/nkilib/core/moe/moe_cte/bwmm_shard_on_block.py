@@ -15,7 +15,7 @@
 """This file implements blockwise matrix multiplication for MoE layers with block-level sharding strategies. The kernel processes tokens through expert-specific projections using static and dynamic loop structures for optimal performance."""
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 import nki
 import nki.isa as nisa
@@ -23,7 +23,8 @@ import nki.language as nl
 
 from ...utils import common_types
 from ...utils.kernel_assert import kernel_assert
-from ...utils.kernel_helpers import get_program_sharding_info
+from ...utils.kernel_helpers import div_ceil, get_program_sharding_info
+from ...utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 from .moe_cte_utils import (
     DVE_CHANNELS_PER_BANK,
     N_PSUM_BANKS,
@@ -36,9 +37,7 @@ from .moe_cte_utils import (
     SkipMode,
     calculate_expert_affinities,
     compute_intermediate_states,
-    div_ceil,
     load_block_expert,
-    stream_shuffle_broadcast,
 )
 
 BLOCK_PARALLEL_FACTOR = 3
@@ -46,23 +45,6 @@ GUP_LOAD_COALESCE_FACTOR = 2
 GUP_PROJ_DIM = 2
 _CHUNKED_I_TP_THRESHOLD = 1024  # I_TP sizes above this use chunked tiling to reduce SBUF pressure
 _I_TP_CHUNK_SIZE = 512  # Maximum chunk size for I_TP tiling in the chunked path
-
-
-@dataclass
-class DimensionSizes(nl.NKIObject):
-    B: int  # Block size (tokens per block)
-    H: int  # Hidden dimension size
-    T: int  # Total number of input tokens
-    E: int  # Number of experts
-    N: int  # Total number of blocks
-    I_TP: int  # Intermediate size divided by tensor parallelism degree
-
-    def __post_init__(self):
-        self.h_tile_count = div_ceil(self.H, PSUM_SIZE)
-        self.h_subtile_count = PSUM_SIZE // TILE_SIZE
-        self.h_subtile_count_gup = PSUM_SIZE // TILE_SIZE // GUP_LOAD_COALESCE_FACTOR
-        self.gup_tile_count = div_ceil(self.I_TP, TILE_SIZE)
-        self.n_psum_tile_count = div_ceil(self.B, PSUM_SIZE)
 
 
 @nki.jit
@@ -74,21 +56,21 @@ def bwmm_shard_on_block(
     block_size: int,
     token_position_to_id: nl.NkiTensor,
     block_to_expert: nl.NkiTensor,
-    gate_and_up_proj_bias: Optional[nl.NkiTensor] = None,
-    down_proj_bias: Optional[nl.NkiTensor] = None,
-    gate_up_proj_scale: Optional[nl.NkiTensor] = None,
-    down_proj_scale: Optional[nl.NkiTensor] = None,
-    down_activations: Optional[nl.NkiTensor] = None,
+    gate_and_up_proj_bias: nl.NkiTensor | None = None,
+    down_proj_bias: nl.NkiTensor | None = None,
+    gate_up_proj_scale: nl.NkiTensor | None = None,
+    down_proj_scale: nl.NkiTensor | None = None,
+    down_activations: nl.NkiTensor | None = None,
     activation_function: common_types.ActFnType = common_types.ActFnType.SiLU,
     skip_dma: SkipMode = SkipMode(False, False),
     compute_dtype: Any = nl.bfloat16,
     is_tensor_update_accumulating: bool = True,
     expert_affinities_scaling_mode: common_types.ExpertAffinityScaleMode = common_types.ExpertAffinityScaleMode.POST_SCALE,
     n_block_per_iter: int = 1,
-    gate_clamp_upper_limit: Optional[float] = None,
-    gate_clamp_lower_limit: Optional[float] = None,
-    up_clamp_upper_limit: Optional[float] = None,
-    up_clamp_lower_limit: Optional[float] = None,
+    gate_clamp_upper_limit: float | None = None,
+    gate_clamp_lower_limit: float | None = None,
+    up_clamp_upper_limit: float | None = None,
+    up_clamp_lower_limit: float | None = None,
     block_sharding_strategy: BlockShardStrategy = BlockShardStrategy.PING_PONG,
 ):
     """
@@ -179,14 +161,16 @@ def bwmm_shard_on_block(
         return output
     """
     kernel_assert(
-        block_sharding_strategy == BlockShardStrategy.PING_PONG, "Currently only support PING-PONG sharding strategy"
+        block_sharding_strategy == BlockShardStrategy.PING_PONG,
+        f"Currently only support PING-PONG sharding strategy ({block_sharding_strategy=})",
     )
     kernel_assert(
-        block_sharding_strategy == BlockShardStrategy.PING_PONG, "Currently only support PING-PONG sharding strategy"
+        block_sharding_strategy == BlockShardStrategy.PING_PONG,
+        f"Currently only support PING-PONG sharding strategy ({block_sharding_strategy=})",
     )
     kernel_assert(
         expert_affinities_scaling_mode != common_types.ExpertAffinityScaleMode.PRE_SCALE_DELAYED,
-        "Currently ExpertAffinityScaleMode PRE_SCALE_DELAYED is not support ",
+        f"Currently ExpertAffinityScaleMode PRE_SCALE_DELAYED is not support ({expert_affinities_scaling_mode=})",
     )
     # Infer configurations from the input shapes
     T, H = hidden_states.shape
@@ -235,6 +219,9 @@ def bwmm_shard_on_block(
     if is_tensor_update_accumulating:
         output = nl.ndarray((dims.T, 2, dims.H), dtype=hidden_states.dtype, buffer=nl.shared_hbm)
         bwmm_output_initialization(output, shard_id=shard_id)
+        # Let the zeroing land before any block reads its tokens' running sums back
+        if num_shards == 2:
+            nisa.core_barrier(output, (0, 1))
     else:
         output = nl.ndarray((dims.T, dims.H), dtype=hidden_states.dtype, buffer=nl.shared_hbm)
 
@@ -441,7 +428,7 @@ def bwmm_shard_on_block(
                     # ═══════════════════════════════════════════════════════════════════════
                     # PROCESS H_TILES IN PAIRS (fill 8 banks, then copy 8 banks)
                     # ═══════════════════════════════════════════════════════════════════════
-                    num_pairs = (dims.h_tile_count + 1) // 2
+                    num_pairs = div_ceil(dims.h_tile_count, 2)
 
                     for h_tile_pair in range(num_pairs):
                         h_tile_0 = h_tile_pair * 2  # Even h_tile → Set 0
@@ -1039,7 +1026,7 @@ def bwmm_shard_on_block(
 
     # final accumulation
     if is_tensor_update_accumulating and num_shards > 1:
-        kernel_assert(num_shards == 2, "only support reducing data from 2 shards")
+        kernel_assert(num_shards == 2, f"only support reducing data from 2 shards ({num_shards=})")
         reduce_tile_size = 128
         if skip_dma.skip_token:
             reduce_tiles = div_ceil(T, 128)
@@ -1062,6 +1049,23 @@ def bwmm_shard_on_block(
             reduce_outputs(output, zeros_dummy, nc1_tiles, reduce_tile_size, nc0_tiles, H)
 
     return output
+
+
+@dataclass
+class DimensionSizes(nl.NKIObject):
+    B: int  # Block size (tokens per block)
+    H: int  # Hidden dimension size
+    T: int  # Total number of input tokens
+    E: int  # Number of experts
+    N: int  # Total number of blocks
+    I_TP: int  # Intermediate size divided by tensor parallelism degree
+
+    def __post_init__(self):
+        self.h_tile_count = div_ceil(self.H, PSUM_SIZE)
+        self.h_subtile_count = PSUM_SIZE // TILE_SIZE
+        self.h_subtile_count_gup = PSUM_SIZE // TILE_SIZE // GUP_LOAD_COALESCE_FACTOR
+        self.gup_tile_count = div_ceil(self.I_TP, TILE_SIZE)
+        self.n_psum_tile_count = div_ceil(self.B, PSUM_SIZE)
 
 
 def compute_same_weights_block_parallel_hbm(
@@ -1087,7 +1091,7 @@ def compute_same_weights_block_parallel_hbm(
     Returns:
         nl.NkiTensor: Boolean mask indicating weight reuse opportunities
     """
-    kernel_assert(shard_strat == BlockShardStrategy.PING_PONG, "only support PING_PONG for right now")
+    kernel_assert(shard_strat == BlockShardStrategy.PING_PONG, f"only support PING_PONG for right now ({shard_strat=})")
     n_blocks_per_shard = div_ceil(N, num_shards)
     n_tile_minus_1 = div_ceil(n_blocks_per_shard - 1, TILE_SIZE)
     tile_size = min(TILE_SIZE, n_blocks_per_shard - 1)
@@ -1282,9 +1286,9 @@ def compute_same_weights_block_parallel_hbm(
 def load_down_proj_weight(
     down_proj_weight: nl.NkiTensor,
     block_expert: nl.NkiTensor,
-    compute_dtype,
+    compute_dtype: nl.DType,
     skip_dma: SkipMode = SkipMode(),
-    load_dst: Optional[list] = None,
+    load_dst: list | None = None,
 ) -> list:
     """
     Load down projection weights.
@@ -1304,10 +1308,14 @@ def load_down_proj_weight(
         - Partial tiles are zero-padded
         - Uses scalar_offset for dynamic expert indexing
     """
-    kernel_assert(len(down_proj_weight.shape) == 3, "Unsupported down_proj_weight layout, should be [E, I_TP, H]")
+    kernel_assert(
+        len(down_proj_weight.shape) == 3,
+        f"Unsupported down_proj_weight layout, should be [E, I_TP, H] ({len(down_proj_weight.shape)=})",
+    )
     _, I_TP, H = down_proj_weight.shape
     kernel_assert(
-        I_TP % 16 == 0, "Vector DGE expects the partition dimension to be either 1 or a multiple of 16. Please pad it."
+        I_TP % 16 == 0,
+        f"Vector DGE expects the partition dimension to be either 1 or a multiple of 16. Please pad it ({I_TP=}).",
     )
 
     gup_n_tile = div_ceil(I_TP, TILE_SIZE)
@@ -1361,9 +1369,9 @@ def load_down_proj_weight(
 def load_gate_up_proj_weights(
     gate_up_proj_weight: nl.NkiTensor,
     block_expert: nl.NkiTensor,
-    compute_dtype,
+    compute_dtype: nl.DType,
     skip_dma: SkipMode = SkipMode(),
-    load_dst: Optional[list] = None,
+    load_dst: list | None = None,
 ) -> list:
     """
     Load gate and up projection weights.
@@ -1384,7 +1392,8 @@ def load_gate_up_proj_weights(
         - Uses scalar_offset for dynamic expert indexing
     """
     kernel_assert(
-        len(gate_up_proj_weight.shape) == 4, "Unsupported gate_up_proj_weight layout, should be [E, H, 2, I_TP]"
+        len(gate_up_proj_weight.shape) == 4,
+        f"Unsupported gate_up_proj_weight layout, should be [E, H, 2, I_TP] ({len(gate_up_proj_weight.shape)=})",
     )
 
     _, H, _, I_TP = gate_up_proj_weight.shape
@@ -1473,19 +1482,19 @@ def load_gate_up_proj_weights(
 
 
 def compute_block_output(
-    intermediate_states,
-    dp_weights,
-    expert_affinity,
-    block_old,
-    down_activations,
-    block_idx,
-    H,
-    I_TP,
-    NUM_TILES,
-    output_dtype,
-    is_tensor_update_accumulating,
-    down_bias_broadcasted=None,
-    down_scale=None,
+    intermediate_states: list[nl.NkiTensor],
+    dp_weights: list[nl.NkiTensor],
+    expert_affinity: list[nl.NkiTensor] | None,
+    block_old: list[nl.NkiTensor],
+    down_activations: nl.NkiTensor | None,
+    block_idx: int,
+    H: int,
+    I_TP: int,
+    NUM_TILES: int,
+    output_dtype: nl.DType,
+    is_tensor_update_accumulating: bool,
+    down_bias_broadcasted: nl.NkiTensor | None = None,
+    down_scale: nl.NkiTensor | None = None,
 ):
     """
     Compute block output with down projection and expert affinity scaling.
@@ -1716,7 +1725,9 @@ def reduce_outputs(
         )
 
 
-def load_and_transpose_gup_bias(inps: InputTensors, dims: DimensionSizes, cfg: Configs, block_expert, skip_dma):
+def load_and_transpose_gup_bias(
+    inps: InputTensors, dims: DimensionSizes, cfg: Configs, block_expert: nl.NkiTensor, skip_dma: SkipMode
+):
     """
     Load and transpose gate/up projection bias for current expert.
 
@@ -1805,7 +1816,9 @@ def shard_strat2new_blk_idx_offset(
         return shard_id
 
 
-def load_and_broadcast_down_bias(inps: InputTensors, dims: DimensionSizes, cfg: Configs, block_expert, skip_dma):
+def load_and_broadcast_down_bias(
+    inps: InputTensors, dims: DimensionSizes, cfg: Configs, block_expert: nl.NkiTensor, skip_dma: SkipMode
+):
     """
     Load and broadcast down projection bias for the current block.
 
@@ -1836,7 +1849,7 @@ def load_and_broadcast_down_bias(inps: InputTensors, dims: DimensionSizes, cfg: 
     return down_bias_broadcasted
 
 
-def bwmm_output_initialization(output, shard_id=None):
+def bwmm_output_initialization(output: nl.NkiTensor, shard_id: int | None = None):
     """Zero initialize buffer at `output`. Required for accumulation (top K > 1)
 
     Args:
@@ -1863,7 +1876,13 @@ def bwmm_output_initialization(output, shard_id=None):
 
 
 def bwmm_load_old_block(
-    output, token_indices, NUM_TILES, dtype, skip_dma: SkipMode = SkipMode(), shard_id=None, token_indices_offset=0
+    output: nl.NkiTensor,
+    token_indices: nl.NkiTensor,
+    NUM_TILES: int,
+    dtype: nl.DType,
+    skip_dma: SkipMode = SkipMode(),
+    shard_id: int | None = None,
+    token_indices_offset: int = 0,
 ):
     """Loads the partially computed output hidden states for the current block's token indices."""
     H = output.shape[-1]
@@ -1923,7 +1942,9 @@ def bwmm_load_old_block(
     return block_old_lst
 
 
-def _clip_gate_up_projections(gate_and_up_proj_states_lst_sbuf, dims, cfg, free_size):
+def _clip_gate_up_projections(
+    gate_and_up_proj_states_lst_sbuf: list[list[list[nl.NkiTensor]]], dims: DimensionSizes, cfg: Configs, free_size: int
+):
     """Apply optional clamping to gate and up projection states in-place.
 
     Args:

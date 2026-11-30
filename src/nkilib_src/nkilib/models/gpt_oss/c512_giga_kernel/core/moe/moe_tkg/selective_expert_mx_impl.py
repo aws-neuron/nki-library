@@ -19,6 +19,7 @@ import nki.language as nl
 
 from ...quantization.fp8_quantize import pre_combine_dequant_scales, row_quantization, static_quantization
 from ...utils.allocator import SbufManager
+from ...utils.dma_names import dma_name, inst_name
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import div_ceil
 from ...utils.lnc_sendrecv import lnc_sendrecv
@@ -161,6 +162,7 @@ def _static_quantize_pre_gup_by_expert(
     gate_up_in_scale: nl.NkiTensor,
     inp_qtz_cur_t: nl.NkiTensor,
     i_t: int,
+    i_k: int,
     n_H512_tile_sharded: int,
     T_padded: int,
 ) -> nl.NkiTensor:
@@ -183,6 +185,7 @@ def _static_quantize_pre_gup_by_expert(
         dst=expert_gate_up_in_scale_sb,
         src=expert_gate_up_in_view,
         dge_mode=nisa.dge_mode.hwdge,
+        name=dma_name(f"sel_mx_gate_up_in_scale_t{i_t}_k{i_k}"),
     )
     # Extract token i_t from input_sb_shfl and flatten to [_pmax, n_H512_tile_sharded * _q_width]
     input_cur_t_flat = input_sb_shfl.reshape((_pmax, n_H512_tile_sharded, T_padded, _q_width))
@@ -193,13 +196,14 @@ def _static_quantize_pre_gup_by_expert(
         nisa.tensor_copy(
             dst=input_cur_t_slice[:, i_tile * _q_width : (i_tile + 1) * _q_width],
             src=input_cur_t_flat[:, i_tile, i_t, :],
+            name=inst_name(f"sel_mx_gup_qslice_copy_t{i_t}_k{i_k}_tile{i_tile}"),
         )
     # Quantize with per-expert scale
     quantized_input, cur_expert_dequant_scale = static_quantization(input_cur_t_slice, expert_gate_up_in_scale_sb)
     # Cast to fp8 and pack into inp_qtz_cur_t at position 0
     quantized_fp8_cur = nl.ndarray(quantized_input.shape, dtype=nl.float8_e4m3fn, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=quantized_fp8_cur, src=quantized_input)
-    nisa.memset(dst=inp_qtz_cur_t, value=0)
+    nisa.tensor_copy(dst=quantized_fp8_cur, src=quantized_input, name=inst_name(f"sel_mx_gup_qfp8_cast_t{i_t}_k{i_k}"))
+    nisa.memset(dst=inp_qtz_cur_t, value=0, name=inst_name(f"sel_mx_gup_qtz_memset_t{i_t}_k{i_k}"))
     inp_qtz_cur_t_u32 = inp_qtz_cur_t.view(nl.uint32)
     quantized_fp8_u32 = quantized_fp8_cur.view(nl.uint32)
     for i_tile in nl.affine_range(n_H512_tile_sharded):
@@ -207,6 +211,7 @@ def _static_quantize_pre_gup_by_expert(
             dst=inp_qtz_cur_t_u32[:, i_tile, 0],
             src=quantized_fp8_u32[:, i_tile],
             engine=nisa.vector_engine,
+            name=inst_name(f"sel_mx_gup_qtz_pack_t{i_t}_k{i_k}_tile{i_tile}"),
         )
     return cur_expert_dequant_scale
 
@@ -217,6 +222,8 @@ def _static_quantize_pre_interm_by_expert(
     down_in_scale: nl.NkiTensor,
     down_w_scale: nl.NkiTensor,
     n_I512_tile: int,
+    i_t: int,
+    i_k: int,
 ):
     """STATIC_MX: load per-expert down_in/down_w scales, static-quantize intermediate, pack as fp8_x4.
 
@@ -239,6 +246,7 @@ def _static_quantize_pre_interm_by_expert(
         dst=expert_down_in_scale_sb,
         src=down_in_view,
         dge_mode=nisa.dge_mode.hwdge,
+        name=dma_name(f"sel_mx_down_in_scale_t{i_t}_k{i_k}"),
     )
     # Load per-expert down_w_scale
     down_w_dequant_sb = nl.ndarray((_pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
@@ -251,6 +259,7 @@ def _static_quantize_pre_interm_by_expert(
         dst=down_w_dequant_sb,
         src=down_w_view,
         dge_mode=nisa.dge_mode.hwdge,
+        name=dma_name(f"sel_mx_down_w_scale_t{i_t}_k{i_k}"),
     )
     # static_quantization: divide intermediate by down_in_scale, clip to FP8 range
     T_inter = intermediate_state_sb.shape[2]
@@ -258,14 +267,21 @@ def _static_quantize_pre_interm_by_expert(
     quantized_inter, _ = static_quantization(inter_flat, expert_down_in_scale_sb)
     # Cast to fp8 and pack as fp8_x4
     quantized_fp8 = nl.ndarray(quantized_inter.shape, dtype=nl.float8_e4m3fn, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=quantized_fp8, src=quantized_inter)
+    nisa.tensor_copy(dst=quantized_fp8, src=quantized_inter, name=inst_name(f"sel_mx_inter_qfp8_cast_t{i_t}_k{i_k}"))
     total_x4 = n_I512_tile * T_inter
     inter_x4 = nl.ndarray((_pmax, total_x4), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=inter_x4.view(nl.uint32), src=quantized_fp8.view(nl.uint32), engine=nisa.vector_engine)
+    nisa.tensor_copy(
+        dst=inter_x4.view(nl.uint32),
+        src=quantized_fp8.view(nl.uint32),
+        engine=nisa.vector_engine,
+        name=inst_name(f"sel_mx_inter_qtz_pack_t{i_t}_k{i_k}"),
+    )
     inter_for_down = inter_x4.reshape((_pmax, n_I512_tile, T_inter))
     # Dummy 127 MX scale for pre_quantized path
     static_mx_dummy_inter_scale = nl.ndarray((_pmax, n_I512_tile, T_inter), dtype=nl.uint8, buffer=nl.sbuf)
-    nisa.memset(dst=static_mx_dummy_inter_scale, value=127)
+    nisa.memset(
+        dst=static_mx_dummy_inter_scale, value=127, name=inst_name(f"sel_mx_inter_scale_dummy_memset_t{i_t}_k{i_k}")
+    )
     # Pre-combine dequant: down_in_scale * down_w_scale
     down_combined_dequant = pre_combine_dequant_scales(expert_down_in_scale_sb, down_w_dequant_sb)
     return inter_for_down, static_mx_dummy_inter_scale, down_combined_dequant
@@ -372,6 +388,7 @@ def _selective_expert_moe_tkg_mxfp4(
                 nisa.tensor_copy(
                     dst=input_permuted[:, :T_padded, i_tile * _q_width + i_q],
                     src=input_4d[:, i_tile, :T_padded, i_q],
+                    name=inst_name(f"sel_mx_row_input_permute_tile{i_tile}_q{i_q}"),
                 )
         quantized_3d, row_mx_input_dequant_scale = row_quantization(input_permuted)
         swizzled = nl.ndarray(
@@ -382,20 +399,26 @@ def _selective_expert_moe_tkg_mxfp4(
                 nisa.tensor_copy(
                     dst=swizzled[:, i_tile, :T_padded, i_q],
                     src=quantized_3d[:, :T_padded, i_tile * _q_width + i_q],
+                    name=inst_name(f"sel_mx_row_input_swizzle_tile{i_tile}_q{i_q}"),
                 )
         # Cast bf16 → fp8, then reinterpret as fp8_x4
         swizzled_flat = swizzled.reshape((_pmax, n_H512_tile_sharded * T_padded * _q_width))
         quantized_fp8 = nl.ndarray(swizzled_flat.shape, dtype=nl.float8_e4m3fn, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=quantized_fp8, src=swizzled_flat)
-        nisa.tensor_copy(dst=inp_qtz.view(nl.uint32), src=quantized_fp8.view(nl.uint32), engine=nisa.vector_engine)
-        nisa.memset(dst=inp_scale, value=127)
+        nisa.tensor_copy(dst=quantized_fp8, src=swizzled_flat, name=inst_name("sel_mx_row_input_fp8_cast"))
+        nisa.tensor_copy(
+            dst=inp_qtz.view(nl.uint32),
+            src=quantized_fp8.view(nl.uint32),
+            engine=nisa.vector_engine,
+            name=inst_name("sel_mx_row_input_pack"),
+        )
+        nisa.memset(dst=inp_scale, value=127, name=inst_name("sel_mx_row_input_scale_memset"))
     elif is_static_quant:
         # STATIC_MX: quantization is deferred to per-(token, expert) inside the loop
         # because each expert has a different gate_up_in_scale. We only set dummy MX scales here.
-        nisa.memset(dst=inp_scale, value=127)
+        nisa.memset(dst=inp_scale, value=127, name=inst_name("sel_mx_static_input_scale_memset"))
     else:
         # Hardware MX quantization
-        nisa.quantize_mx(dst=inp_qtz, src=input_flat, dst_scale=inp_scale)
+        nisa.quantize_mx(dst=inp_qtz, src=input_flat, dst_scale=inp_scale, name=inst_name("sel_mx_input_quantize"))
 
     inp_qtz = inp_qtz.reshape((_pmax, n_H512_tile_sharded, T_padded))
     inp_scale = inp_scale.reshape(inp_qtz.shape)
@@ -417,13 +440,15 @@ def _selective_expert_moe_tkg_mxfp4(
     else:
         expert_idx = nl.ndarray((dims.T, dims.K), dtype=params.expert_params.expert_index.dtype, buffer=nl.sbuf)
         nisa.dma_copy(
-            dst=expert_idx, src=params.expert_params.expert_index[0 : dims.T, 0 : dims.K]
+            dst=expert_idx,
+            src=params.expert_params.expert_index[0 : dims.T, 0 : dims.K],
+            name=dma_name("sel_mx_expert_idx_load"),
         )  # indices have to be in SBUF
 
     # Prepare expert index into broadcasted form for generating DGE indices
     # These scalars are broadcasted 4 times on the pdim for DGE indices
     expert_idx_f32 = nl.ndarray(expert_idx.shape, dtype=nl.float32, buffer=nl.sbuf)
-    nisa.activation(dst=expert_idx_f32, op=nl.copy, data=expert_idx)
+    nisa.activation(dst=expert_idx_f32, op=nl.copy, data=expert_idx, name=inst_name("sel_mx_expert_idx_cast"))
     expert_idx_scalar_broadcasted = nl.ndarray(
         (4, dims.T, K_sharded), dtype=params.expert_params.expert_index.dtype, buffer=nl.sbuf
     )
@@ -437,24 +462,32 @@ def _selective_expert_moe_tkg_mxfp4(
             data=expert_idx_f32.ap(
                 pattern=[[dims.K, dims.T], [0, 4]], offset=i_k_lnc_adjusted
             ),  # repeated (by 4 times) read on f-dim
+            name=inst_name(f"sel_mx_expert_idx_tp_k{i_k}"),
         )
         nisa.activation(
             dst=expert_idx_scalar_broadcasted[:, :, i_k],
             op=nl.copy,
             data=expert_idx_cur_k_tp_psum[:, :],
+            name=inst_name(f"sel_mx_expert_idx_bcast_k{i_k}"),
         )
 
     # Prepare expert index into vector DGE indices format
     p_idx_vector_gup = nl.ndarray((_pmax, dims.T, K_sharded), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.memset(dst=p_idx_vector_gup, value=-1.0)
+    nisa.memset(dst=p_idx_vector_gup, value=-1.0, name=inst_name("sel_mx_pidx_gup_memset"))
 
     p_idx_vector_down = nl.ndarray((_pmax, dims.T, K_sharded), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.memset(dst=p_idx_vector_down, value=-1.0)
+    nisa.memset(dst=p_idx_vector_down, value=-1.0, name=inst_name("sel_mx_pidx_down_memset"))
 
     n_quadrants_needed = 4
     for i_quad in range(n_quadrants_needed):
         arange_4P = nl.ndarray((4, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.iota(dst=arange_4P, pattern=[[1, 1]], offset=i_quad * 4, channel_multiplier=1)
+        nisa.iota(
+            dst=arange_4P,
+            pattern=[[1, 1]],
+            offset=i_quad * 4,
+            channel_multiplier=1,
+            name=inst_name(f"sel_mx_arange_quad{i_quad}"),
+        )
 
         # Generate indices for gate and up
         nisa.activation(
@@ -463,6 +496,7 @@ def _selective_expert_moe_tkg_mxfp4(
             data=expert_idx_scalar_broadcasted,
             scale=float(16),
             bias=arange_4P,
+            name=inst_name(f"sel_mx_pidx_gup_gen_quad{i_quad}"),
         )
 
         # Generate indices for down
@@ -472,18 +506,27 @@ def _selective_expert_moe_tkg_mxfp4(
             data=expert_idx_scalar_broadcasted,
             scale=float(params.quant_params.down_w_scale.shape[1]),
             bias=arange_4P,
+            name=inst_name(f"sel_mx_pidx_down_gen_quad{i_quad}"),
         )
 
     # Load expert affinity
     expert_affinities_sb = nl.ndarray(
         (dims._pmax, dims.E), dtype=params.expert_params.expert_affinities.dtype, buffer=nl.sbuf
     )
-    nisa.memset(dst=expert_affinities_sb, value=0.0)
+    nisa.memset(dst=expert_affinities_sb, value=0.0, name=inst_name("sel_mx_expert_affinities_memset"))
     if params.expert_params.expert_affinities.buffer == nl.sbuf:
-        nisa.tensor_copy(dst=expert_affinities_sb[: dims.T, :], src=params.expert_params.expert_affinities)
+        nisa.tensor_copy(
+            dst=expert_affinities_sb[: dims.T, :],
+            src=params.expert_params.expert_affinities,
+            name=inst_name("sel_mx_expert_affinities_copy"),
+        )
     else:
         # Prefetch expertIndices (Up to 128 tokens input)
-        nisa.dma_copy(dst=expert_affinities_sb[: dims.T, :], src=params.expert_params.expert_affinities)
+        nisa.dma_copy(
+            dst=expert_affinities_sb[: dims.T, :],
+            src=params.expert_params.expert_affinities,
+            name=dma_name("sel_mx_expert_affinities_load"),
+        )
 
     # Gather expert affinities using utility function
     if params.expert_params.expert_affinities_eager != None:
@@ -497,12 +540,15 @@ def _selective_expert_moe_tkg_mxfp4(
                 (1, dims.T), dtype=params.expert_params.expert_affinities.dtype, buffer=nl.psum
             )
             nisa.nc_transpose(
-                dst=expert_affi_eager_tp, data=params.expert_params.expert_affinities_eager[: dims.T, i_k_lnc_adjusted]
+                dst=expert_affi_eager_tp,
+                data=params.expert_params.expert_affinities_eager[: dims.T, i_k_lnc_adjusted],
+                name=inst_name(f"sel_mx_affi_eager_tp_k{i_k}"),
             )
             nisa.tensor_copy(
                 dst=expert_affi_eager_sb[0:1, i_k, 0 : dims.T],
                 src=expert_affi_eager_tp[0:1, 0 : dims.T],
                 engine=nisa.vector_engine,
+                name=inst_name(f"sel_mx_affi_eager_copy_k{i_k}"),
             )
         expert_affi_eager_sb = expert_affi_eager_sb.reshape((dims._pmax, K_sharded * dims.T))
         stream_shuffle_broadcast(src=expert_affi_eager_sb, dst=expert_affi_eager_sb)
@@ -547,15 +593,19 @@ def _selective_expert_moe_tkg_mxfp4(
             for i_quad in range(n_quadrants):
                 q_start = i_quad * SBUF_QUADRANT_SIZE
                 nisa.memset(
-                    dst=gate_up_scale_sb_bufs[buf_i][q_start : q_start + SCALE_P_ELEM_PER_QUADRANT, :, :, :], value=127
+                    dst=gate_up_scale_sb_bufs[buf_i][q_start : q_start + SCALE_P_ELEM_PER_QUADRANT, :, :, :],
+                    value=127,
+                    name=inst_name(f"sel_mx_gup_scale_dummy_memset_b{buf_i}_q{i_quad}"),
                 )
                 nisa.memset(
-                    dst=down_scale_sb_bufs[buf_i][q_start : q_start + SCALE_P_ELEM_PER_QUADRANT, :, :], value=127
+                    dst=down_scale_sb_bufs[buf_i][q_start : q_start + SCALE_P_ELEM_PER_QUADRANT, :, :],
+                    value=127,
+                    name=inst_name(f"sel_mx_down_scale_dummy_memset_b{buf_i}_q{i_quad}"),
                 )
     else:
         for buf_i in range(2):
-            nisa.memset(dst=gate_up_scale_sb_bufs[buf_i], value=0)
-            nisa.memset(dst=down_scale_sb_bufs[buf_i], value=0)
+            nisa.memset(dst=gate_up_scale_sb_bufs[buf_i], value=0, name=inst_name(f"sel_mx_gup_scale_memset_b{buf_i}"))
+            nisa.memset(dst=down_scale_sb_bufs[buf_i], value=0, name=inst_name(f"sel_mx_down_scale_memset_b{buf_i}"))
 
     # Get sharding info on H (needed for _load_* helpers)
     shard_id_h, num_shards_h = (0, 1) if params.shard_on_h_disabled else (dims.shard_id, dims.num_shards)
@@ -565,7 +615,7 @@ def _selective_expert_moe_tkg_mxfp4(
     if is_row_quant:
         T_inter = 4  # padded token count for selective-expert
         row_mx_dummy_inter_scale = nl.ndarray((_pmax, n_I512_tile, T_inter), dtype=nl.uint8, buffer=nl.sbuf)
-        nisa.memset(dst=row_mx_dummy_inter_scale, value=127)
+        nisa.memset(dst=row_mx_dummy_inter_scale, value=127, name=inst_name("sel_mx_row_inter_scale_dummy_memset"))
 
     # Total number of (token, expert) iterations for double-buffering
     total_iters = dims.T * K_sharded
@@ -624,7 +674,7 @@ def _selective_expert_moe_tkg_mxfp4(
             if i_t < dims.T:
                 inp_qtz_cur_t = nl.ndarray((_pmax, n_H512_tile_sharded, 4), dtype=inp_qtz.dtype, buffer=nl.sbuf)
                 inp_scale_cur_t = nl.ndarray((_pmax, n_H512_tile_sharded, 4), dtype=inp_scale.dtype, buffer=nl.sbuf)
-                nisa.memset(dst=inp_scale_cur_t, value=0)
+                nisa.memset(dst=inp_scale_cur_t, value=0, name=inst_name(f"sel_mx_inp_scale_cur_memset_t{i_t}"))
                 nisa.tensor_copy(
                     dst=inp_qtz_cur_t.ap(
                         pattern=[[n_H512_tile_sharded * 4, _pmax], [4, n_H512_tile_sharded]], offset=0, dtype=nl.float32
@@ -635,9 +685,13 @@ def _selective_expert_moe_tkg_mxfp4(
                         dtype=nl.float32,
                     ),
                     engine=nisa.vector_engine,
+                    name=inst_name(f"sel_mx_inp_qtz_cur_copy_t{i_t}"),
                 )
                 nisa.tensor_copy(
-                    dst=inp_scale_cur_t[:, :, :1], src=inp_scale[:, :, i_t : i_t + 1], engine=nisa.vector_engine
+                    dst=inp_scale_cur_t[:, :, :1],
+                    src=inp_scale[:, :, i_t : i_t + 1],
+                    engine=nisa.vector_engine,
+                    name=inst_name(f"sel_mx_inp_scale_cur_copy_t{i_t}"),
                 )
 
                 for i_k in range(K_sharded):
@@ -660,6 +714,7 @@ def _selective_expert_moe_tkg_mxfp4(
                             params.quant_params.gate_up_in_scale,
                             inp_qtz_cur_t,
                             i_t,
+                            i_k,
                             n_H512_tile_sharded,
                             T_padded,
                         )
@@ -669,11 +724,13 @@ def _selective_expert_moe_tkg_mxfp4(
                             dst=gate_w_dequant_sb,
                             src=gate_w_view.slice(dim=0, start=0, end=1).broadcast(dim=0, size=_pmax),
                             dge_mode=nisa.dge_mode.hwdge,
+                            name=dma_name(f"sel_mx_gate_w_scale_t{i_t}_k{i_k}"),
                         )
                         nisa.dma_copy(
                             dst=up_w_dequant_sb,
                             src=gate_w_view.slice(dim=0, start=1, end=2).broadcast(dim=0, size=_pmax),
                             dge_mode=nisa.dge_mode.hwdge,
+                            name=dma_name(f"sel_mx_up_w_scale_t{i_t}_k{i_k}"),
                         )
                         # Combined dequant uses correct per-expert input scale
                         gate_combined_dequant = pre_combine_dequant_scales(cur_expert_dequant_scale, gate_w_dequant_sb)
@@ -692,17 +749,20 @@ def _selective_expert_moe_tkg_mxfp4(
                             dst=gate_combined_dequant,
                             src=gate_w_view.slice(dim=0, start=0, end=1).broadcast(dim=0, size=_pmax),
                             dge_mode=nisa.dge_mode.hwdge,
+                            name=dma_name(f"sel_mx_row_gate_w_scale_t{i_t}_k{i_k}"),
                         )
                         nisa.dma_copy(
                             dst=up_combined_dequant,
                             src=gate_w_view.slice(dim=0, start=1, end=2).broadcast(dim=0, size=_pmax),
                             dge_mode=nisa.dge_mode.hwdge,
+                            name=dma_name(f"sel_mx_row_up_w_scale_t{i_t}_k{i_k}"),
                         )
                         cur_token_input_dequant = nl.ndarray((_pmax, 4, 1), dtype=nl.float32, buffer=nl.sbuf)
                         for bxs_idx in nl.affine_range(4):
                             nisa.tensor_copy(
                                 dst=cur_token_input_dequant[:, bxs_idx, :],
                                 src=row_mx_input_dequant_scale[:, i_t, :],
+                                name=inst_name(f"sel_mx_row_cur_input_dequant_t{i_t}_k{i_k}_b{bxs_idx}"),
                             )
 
                     # Determine current and next buffer indices for double-buffering
@@ -792,6 +852,8 @@ def _selective_expert_moe_tkg_mxfp4(
                                 params.quant_params.down_in_scale,
                                 params.quant_params.down_w_scale,
                                 n_I512_tile,
+                                i_t,
+                                i_k,
                             )
                         )
                         use_pre_quantized = True
@@ -805,6 +867,7 @@ def _selective_expert_moe_tkg_mxfp4(
                                 nisa.tensor_copy(
                                     dst=inter_permuted[:, :T_inter, i_tile * _q_width + i_q],
                                     src=intermediate_state_sb[:, i_tile, :T_inter, i_q],
+                                    name=inst_name(f"sel_mx_row_inter_permute_t{i_t}_k{i_k}_tile{i_tile}_q{i_q}"),
                                 )
                         quantized_inter, inter_down_dequant_scale = row_quantization(inter_permuted)
                         swizzled_inter = nl.ndarray(
@@ -815,15 +878,21 @@ def _selective_expert_moe_tkg_mxfp4(
                                 nisa.tensor_copy(
                                     dst=swizzled_inter[:, i_tile, :T_inter, i_q],
                                     src=quantized_inter[:, :T_inter, i_tile * _q_width + i_q],
+                                    name=inst_name(f"sel_mx_row_inter_swizzle_t{i_t}_k{i_k}_tile{i_tile}_q{i_q}"),
                                 )
                         total_fp8 = n_I512_tile * T_inter * _q_width
                         total_x4 = n_I512_tile * T_inter
                         swizzled_flat = swizzled_inter.reshape((_pmax, total_fp8))
                         fp8_flat = nl.ndarray(swizzled_flat.shape, dtype=nl.float8_e4m3fn, buffer=nl.sbuf)
-                        nisa.tensor_copy(dst=fp8_flat, src=swizzled_flat)
+                        nisa.tensor_copy(
+                            dst=fp8_flat, src=swizzled_flat, name=inst_name(f"sel_mx_row_inter_fp8_cast_t{i_t}_k{i_k}")
+                        )
                         inter_x4 = nl.ndarray((_pmax, total_x4), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf)
                         nisa.tensor_copy(
-                            dst=inter_x4.view(nl.uint32), src=fp8_flat.view(nl.uint32), engine=nisa.vector_engine
+                            dst=inter_x4.view(nl.uint32),
+                            src=fp8_flat.view(nl.uint32),
+                            engine=nisa.vector_engine,
+                            name=inst_name(f"sel_mx_row_inter_pack_t{i_t}_k{i_k}"),
                         )
                         inter_for_down = inter_x4.reshape((_pmax, n_I512_tile, T_inter))
                         inter_scale_for_down = row_mx_dummy_inter_scale
@@ -845,6 +914,7 @@ def _selective_expert_moe_tkg_mxfp4(
                             dst=down_row_w_dequant,
                             src=down_w_view,
                             dge_mode=nisa.dge_mode.hwdge,
+                            name=dma_name(f"sel_mx_row_down_w_scale_t{i_t}_k{i_k}"),
                         )
 
                     down_cfg = ProjConfig(
@@ -874,7 +944,11 @@ def _selective_expert_moe_tkg_mxfp4(
                     # STATIC_MX: apply combined dequant externally (avoids SBUF collision in function)
                     if is_static_quant:
                         nisa.activation(
-                            dst=cur_down_out_view, op=nl.copy, data=cur_down_out_view, scale=down_combined_dequant
+                            dst=cur_down_out_view,
+                            op=nl.copy,
+                            data=cur_down_out_view,
+                            scale=down_combined_dequant,
+                            name=inst_name(f"sel_mx_down_dequant_t{i_t}_k{i_k}"),
                         )
 
                     # Apply affinity and accumulate to SB
@@ -886,7 +960,11 @@ def _selective_expert_moe_tkg_mxfp4(
                     )
                     if i_k == 0:
                         nisa.tensor_scalar(
-                            dst=output_temp[:, i_t, :], data=cur_down_out_view, op0=nl.multiply, operand0=cur_affinity
+                            dst=output_temp[:, i_t, :],
+                            data=cur_down_out_view,
+                            op0=nl.multiply,
+                            operand0=cur_affinity,
+                            name=inst_name(f"sel_mx_affinity_mul_t{i_t}_k{i_k}"),
                         )
                     else:
                         nisa.scalar_tensor_tensor(
@@ -896,6 +974,7 @@ def _selective_expert_moe_tkg_mxfp4(
                             operand0=cur_affinity,
                             op1=nl.add,
                             operand1=output_temp[:, i_t, :],
+                            name=inst_name(f"sel_mx_affinity_accum_t{i_t}_k{i_k}"),
                         )
 
         # If we shard on K, reduce result between two NCs
@@ -907,7 +986,13 @@ def _selective_expert_moe_tkg_mxfp4(
                 send_to_rank=(1 - shard_id),
                 recv_from_rank=(1 - shard_id),
             )
-            nisa.tensor_tensor(dst=output_temp, data1=output_temp, data2=output_temp_recv, op=nl.add)
+            nisa.tensor_tensor(
+                dst=output_temp,
+                data1=output_temp,
+                data2=output_temp_recv,
+                op=nl.add,
+                name=inst_name("sel_mx_shard_reduce_add"),
+            )
 
         # Now we have all tokens processed with all K experts, we shard on T to transpose and save (with optionally adding final down proj bias).
         T_sharded, T_has_remainder = dims.T // num_shards, (dims.T % num_shards > 0)
@@ -923,18 +1008,31 @@ def _selective_expert_moe_tkg_mxfp4(
             down_bias_sb = nl.ndarray(
                 (dims.E, dims.H), dtype=params.bias_params.down_proj_bias_tensor.dtype, buffer=nl.sbuf
             )
-            nisa.dma_copy(dst=down_bias_sb, src=params.bias_params.down_proj_bias_tensor)
+            nisa.dma_copy(
+                dst=down_bias_sb,
+                src=params.bias_params.down_proj_bias_tensor,
+                name=dma_name("sel_mx_down_bias_load"),
+            )
 
             expert_affinity_psum = nl.ndarray(
                 (dims.E, dims.T), dtype=params.expert_params.expert_affinities.dtype, buffer=nl.psum
             )
-            nisa.nc_transpose(dst=expert_affinity_psum, data=expert_affinities_sb[0 : dims.T, 0 : dims.E])
+            nisa.nc_transpose(
+                dst=expert_affinity_psum,
+                data=expert_affinities_sb[0 : dims.T, 0 : dims.E],
+                name=inst_name("sel_mx_bias_affinity_tp"),
+            )
 
             # Down cast the transposed expert affinities from FP32 to the same dtype as the down proj bias
             expert_affinity_tp = nl.ndarray(
                 (dims.E, dims.T), dtype=params.bias_params.down_proj_bias_tensor.dtype, buffer=nl.sbuf
             )
-            nisa.activation(dst=expert_affinity_tp, op=nl.copy, data=expert_affinity_psum)
+            nisa.activation(
+                dst=expert_affinity_tp,
+                op=nl.copy,
+                data=expert_affinity_psum,
+                name=inst_name("sel_mx_bias_affinity_cast"),
+            )
 
             # perform matmul with expert_affinity_tp to be LHS and down_bias_sb to be RHS
             # result has the layout of [dims.H0, dims.T, dims.H1_shard] layout to match output_temp
@@ -944,6 +1042,7 @@ def _selective_expert_moe_tkg_mxfp4(
                     dst=scaled_bias_psum[0 : dims.H0, i_h1, 0 : dims.T],
                     stationary=down_bias_sb[0 : dims.E, i_h1 * dims.H0 : (i_h1 + 1) * dims.H0],
                     moving=expert_affinity_tp[0 : dims.E, 0 : dims.T],
+                    name=inst_name(f"sel_mx_bias_matmul_h1_{i_h1}"),
                 )
 
             for i_t in range(dims.T):
@@ -952,6 +1051,7 @@ def _selective_expert_moe_tkg_mxfp4(
                     data1=output_temp[:, i_t, :],
                     data2=scaled_bias_psum[:, :, i_t],
                     op=nl.add,
+                    name=inst_name(f"sel_mx_bias_add_t{i_t}"),
                 )
 
         # Transpose output since down proj is lhs/rhs swapped and producing HT layout
@@ -959,14 +1059,24 @@ def _selective_expert_moe_tkg_mxfp4(
         for i_T_sharded in range(T_sharded):
             i_t = T_sharded * shard_id + i_T_sharded
             out_tp_psum = nl.ndarray((dims.H1_shard, dims.H0), dtype=output_temp.dtype, buffer=nl.psum)
-            nisa.nc_transpose(dst=out_tp_psum, data=output_temp[:, i_t, :])
-            nisa.activation(dst=output_temp_tp[:, i_t, :], op=nl.copy, data=out_tp_psum)
+            nisa.nc_transpose(dst=out_tp_psum, data=output_temp[:, i_t, :], name=inst_name(f"sel_mx_out_tp_t{i_t}"))
+            nisa.activation(
+                dst=output_temp_tp[:, i_t, :],
+                op=nl.copy,
+                data=out_tp_psum,
+                name=inst_name(f"sel_mx_out_tp_cast_t{i_t}"),
+            )
 
         if T_has_remainder and (shard_id == 0):
             i_t = T_sharded * num_shards
             out_tp_psum_r = nl.ndarray((dims.H1_shard, dims.H0), dtype=output_temp.dtype, buffer=nl.psum)
-            nisa.nc_transpose(dst=out_tp_psum_r, data=output_temp[:, i_t, :])
-            nisa.activation(dst=output_temp_tp[:, i_t, :], op=nl.copy, data=out_tp_psum_r)
+            nisa.nc_transpose(dst=out_tp_psum_r, data=output_temp[:, i_t, :], name=inst_name(f"sel_mx_out_tp_t{i_t}"))
+            nisa.activation(
+                dst=output_temp_tp[:, i_t, :],
+                op=nl.copy,
+                data=out_tp_psum_r,
+                name=inst_name(f"sel_mx_out_tp_cast_t{i_t}"),
+            )
 
         # Save output for each token.
         for i_T_sharded in range(T_sharded):
@@ -975,6 +1085,7 @@ def _selective_expert_moe_tkg_mxfp4(
             nisa.dma_copy(
                 dst=output.ap(pattern=[[dims.H0, dims.H1], [1, dims.H0]], offset=i_t * dims.H),
                 src=output_temp_tp[:, i_t, :],
+                name=dma_name(f"sel_mx_out_store_t{i_t}"),
             )
 
         if T_has_remainder and (shard_id == 0):
@@ -983,6 +1094,7 @@ def _selective_expert_moe_tkg_mxfp4(
             nisa.dma_copy(
                 dst=output.ap(pattern=[[dims.H0, dims.H1], [1, dims.H0]], offset=i_t * dims.H),
                 src=output_temp_tp[:, i_t, :],
+                name=dma_name(f"sel_mx_out_store_t{i_t}"),
             )
 
     auto_sbm.close_scope()

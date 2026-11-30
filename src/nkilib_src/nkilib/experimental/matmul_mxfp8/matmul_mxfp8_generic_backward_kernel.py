@@ -24,6 +24,8 @@ This kernel uses the operand-orientation feature to avoid explicit transpose ope
     - For dW: lhs=dY[M,N] (K-by-F, K_contraction=M, F=N), rhs=X[M,K] (K-by-F, K_contraction=M, F=K)
 """
 
+from typing import Optional
+
 import nki.language as nl
 
 from ..mxfp_utils.mxfp8_utils.common_dataclasses import TensorOrientation
@@ -57,6 +59,8 @@ def matmul_mxfp8_backward(
     disable_dma_transpose: bool = False,
     weights_is_f_by_k: bool = False,
     input_is_f_by_k: bool = False,
+    psum_copy_in_ratio: Optional[float] = None,
+    strided_copy_swizzle_1x32_ratio: Optional[float] = None,
 ) -> tuple:
     """
     Backward pass for matrix multiplication with MXFP8 quantization.
@@ -73,7 +77,10 @@ def matmul_mxfp8_backward(
     Args:
         output_grad: Output gradient (dY), shape [M, N] in BF16.
         weights: Weight matrix (W), shape [N, K]. BF16 (quantized on the fly), or a
-            pre-quantized MXFP8 buffer when weights_is_swizzled=True (+ weight_scales).
+            pre-quantized MXFP8 buffer when weights_is_swizzled=True (+ weight_scales), or 1x32 MXFP8
+            in the logical layout (+ weight_scales): data [N, K] (W's own shape) with scales
+            [N // 32, K], as quantize_block_mxfp8_kernel of W with src_orientation=K_BY_F and
+            logical_layout=True returns them; recognized by the scale shape.
         input_activation: Input activation (X), shape [M, K]. BF16 (quantized on the fly),
             or a pre-quantized MXFP8 buffer when input_is_swizzled=True (+ input_scales).
             W and X are independent: either, both, or neither may be pre-quantized.
@@ -91,7 +98,9 @@ def matmul_mxfp8_backward(
         weight_scales: Optional pre-computed scales for weights.
         input_scales: Optional pre-computed scales for input activation.
         use_scale_packing (bool): Assert packed scales for pre-quantized inputs.
-        spill_reload (bool): Spill quantized blocks to HBM for reuse.
+        spill_reload (bool): Spill quantized blocks to HBM for reuse, in both phases. A phase
+            config's own spill_reload also turns it on for that phase, as a tuned cache entry
+            does in matmul_mxfp8.
         output_grad_is_swizzled (bool): Whether output gradient is pre-swizzled.
         weights_is_swizzled (bool): Whether weights are pre-swizzled.
         input_is_swizzled (bool): Whether input activation is pre-swizzled.
@@ -107,6 +116,11 @@ def matmul_mxfp8_backward(
             the K-by-F round-trip transpose. Default False ([N, K], K-by-F).
         input_is_f_by_k (bool): X passed pre-transposed as [K, M] (F-by-K); leaves dY as the
             sole transposed operand in dW. Default False ([M, K], K-by-F).
+        psum_copy_in_ratio: Shared override for both phases. None inherits each
+            phase config; 0 disables PSUM copy-in.
+        strided_copy_swizzle_1x32_ratio: Shared override for both phases. None
+            inherits each phase config. Only applies to unswizzled 1x32 K-by-F
+            inputs; 0 uses PE swizzle and 1 uses strided tensor copy throughout.
 
     Returns:
         tuple: (input_grad, weight_grad) where:
@@ -137,11 +151,25 @@ def matmul_mxfp8_backward(
     dx_shard_rhs = input_grad_config.lnc_2_shard_rhs if input_grad_config is not None else lnc_2_shard_rhs
     dw_run_lnc2 = weight_grad_config.run_with_lnc2 if weight_grad_config is not None else run_with_lnc2
     dw_shard_rhs = weight_grad_config.lnc_2_shard_rhs if weight_grad_config is not None else lnc_2_shard_rhs
+    # Per-phase spill: an explicit tiling bypasses matmul_mxfp8's cache, which is where a phase
+    # would otherwise get its tuned spill_reload.
+    dx_spill = spill_reload or (input_grad_config is not None and input_grad_config.spill_reload)
+    dw_spill = spill_reload or (weight_grad_config is not None and weight_grad_config.spill_reload)
 
     # =========================================================================
     # Phase 1: Input gradient  dX = dY @ W
     # =========================================================================
     input_grad = matmul_mxfp8(
+        psum_copy_in_ratio=(
+            input_grad_config.psum_copy_in_ratio
+            if psum_copy_in_ratio is None and input_grad_config is not None
+            else psum_copy_in_ratio
+        ),
+        strided_copy_swizzle_1x32_ratio=(
+            input_grad_config.strided_copy_swizzle_1x32_ratio
+            if strided_copy_swizzle_1x32_ratio is None and input_grad_config is not None
+            else strided_copy_swizzle_1x32_ratio
+        ),
         lhs=output_grad,
         rhs=weights,
         TILES_IN_BLOCK_M=dx_tiles_m,
@@ -174,7 +202,7 @@ def matmul_mxfp8_backward(
         run_with_lnc2=dx_run_lnc2,
         lnc_2_shard_rhs=dx_shard_rhs,
         use_scale_packing=use_scale_packing,
-        spill_reload=spill_reload,
+        spill_reload=dx_spill,
         fast_dma_transpose=fast_dma_transpose,
         quant_scheme=quant_scheme,
         # When W is F-by-K neither dX operand is K-by-F, so the flag is a load-path no-op:
@@ -186,6 +214,16 @@ def matmul_mxfp8_backward(
     # Phase 2: Weight gradient  dW = dY^T @ X
     # =========================================================================
     weight_grad = matmul_mxfp8(
+        psum_copy_in_ratio=(
+            weight_grad_config.psum_copy_in_ratio
+            if psum_copy_in_ratio is None and weight_grad_config is not None
+            else psum_copy_in_ratio
+        ),
+        strided_copy_swizzle_1x32_ratio=(
+            weight_grad_config.strided_copy_swizzle_1x32_ratio
+            if strided_copy_swizzle_1x32_ratio is None and weight_grad_config is not None
+            else strided_copy_swizzle_1x32_ratio
+        ),
         lhs=output_grad,
         rhs=input_activation,
         TILES_IN_BLOCK_M=dw_tiles_m,
@@ -214,7 +252,7 @@ def matmul_mxfp8_backward(
         run_with_lnc2=dw_run_lnc2,
         lnc_2_shard_rhs=dw_shard_rhs,
         use_scale_packing=use_scale_packing,
-        spill_reload=spill_reload,
+        spill_reload=dw_spill,
         fast_dma_transpose=fast_dma_transpose,
         quant_scheme=quant_scheme,
         disable_dma_transpose=disable_dma_transpose,

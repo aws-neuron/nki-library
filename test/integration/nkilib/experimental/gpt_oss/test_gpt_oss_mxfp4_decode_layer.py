@@ -33,8 +33,8 @@ Two tests:
     kernel body is still a placeholder that returns zeros, so it is marked
     ``compile_only``: the framework traces + compiles the kernel but skips the
     numeric diff against the golden (which zeros would fail), including on
-    hardware. (Under ``--test-mode=simulation`` the marker instead skips the
-    test outright, since a mode marker is incompatible with simulation.) Drop
+    hardware. (Under an explicit ``--test-mode`` other than ``compile-only``,
+    e.g. ``simulation``, the marker instead deselects the test.) Drop
     the ``compile_only`` marker to re-enable the numeric comparison once the
     real kernel body lands. The test also pins the tracer frontend via
     ``CompilerArgs(nki_compilation_mode=...)``, so it traces without a Neuron
@@ -324,8 +324,8 @@ class TestGptOssMxfp4DecodeLayer:
         kernel_input.update(_scalar_inputs(sliding_window))
         return kernel_input
 
-    # Pins CompileOnly trace mode over the suite default (the trace_mode fixture
-    # honours the marker), skipping inference + the numeric diff a zero-returning
+    # Pins CompileOnly trace mode when no --test-mode is given (the trace_mode fixture
+    # honours the marker then), skipping inference + the numeric diff a zero-returning
     # stub cannot pass. See the module docstring; drop it when the real body lands.
     @pytest.mark.compile_only
     @pytest_parametrize(PARAM_NAMES, TEST_PARAMS, abbrevs=_ABBREVS)
@@ -343,8 +343,8 @@ class TestGptOssMxfp4DecodeLayer:
         real body is implemented. The ``compile_only`` marker pins this test to
         CompileOnly trace mode, so the run traces + compiles the kernel (and
         validates the kernel/torch-ref signatures) but skips inference and the
-        output comparison, including on hardware. (Under ``--test-mode=simulation``
-        the marker instead skips the test outright.) The kernel also pins the
+        output comparison, including on hardware. (Under an explicit ``--test-mode``
+        other than ``compile-only``, the marker instead deselects the test.) The kernel also pins the
         tracer frontend via ``CompilerArgs(nki_compilation_mode=NKICompilationMode.tracer)``
         so it traces the same way regardless of the suite-wide ``--nki-compilation-mode``.
         """

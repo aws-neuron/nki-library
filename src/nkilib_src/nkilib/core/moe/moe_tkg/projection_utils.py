@@ -14,7 +14,6 @@
 
 """Utility functions for MLP TKG kernel including input loading, normalization, and output transpose."""
 
-import nki
 import nki.isa as nisa
 import nki.language as nl
 
@@ -455,7 +454,7 @@ def input_norm_load(
                 # Contiguous load [T, H] + norm in [T, H] layout + transpose to [H0, H1_shard, T]
                 kernel_assert(
                     dims.hidden_layout == HiddenLayout.H0_H1_T,
-                    "For using (T, H) layout rmsnorm, the hidden layout should be set to (H0, H1, T)",
+                    f"For using (T, H) layout rmsnorm, the hidden layout should be set to (H0, H1, T) ({dims.hidden_layout=})",
                 )
                 hidden_flat = input.flatten_dims(start_dim=0, end_dim=1) if len(input.shape) == 3 else input
                 rmsnorm_tkg_th(
@@ -600,8 +599,7 @@ def _load_transposed_tile(
         use_dge (bool): If True, force SWDGE mode for all DMA operations.
     """
     src_dim = 0 if src_tensor.ndim == 1 else 1
-    num_full_tiles = total_size // tile_size
-    res_elements = total_size % tile_size
+    num_full_tiles, res_elements = divmod(total_size, tile_size)
 
     # When use_dge=True (inside dynamic loops), avoid the residual path which triggers
     # NCC_IGCA108 (loop-carried dependency). Instead, load full tiles and residual into
@@ -656,7 +654,7 @@ def _load_transposed_tile(
                 dge_mode=_DGE_MODE_UNKNOWN if use_dge else _DGE_MODE_NONE,
             )
         else:
-            # Workaround for dynamic access not supported by dma_transpose (NKI-415)
+            # Workaround for dynamic access not supported by dma_transpose
             tmp_sbuf = sbm.alloc_stack(
                 shape=(num_full_tiles, tile_size),
                 dtype=src_tensor.dtype,
@@ -695,7 +693,7 @@ def _load_transposed_tile(
         )
 
 
-def _clamp_lower_upper_limit(tensor: nl.NkiTensor, lower_limit, upper_limit) -> None:
+def _clamp_lower_upper_limit(tensor: nl.NkiTensor, lower_limit: float | None, upper_limit: float | None) -> None:
     """Apply optional lower and upper clamping to a tensor in-place."""
     if upper_limit is not None:
         nisa.tensor_scalar(data=tensor, dst=tensor, op0=nl.minimum, operand0=upper_limit)
@@ -707,7 +705,7 @@ def transpose_store(
     output_temp: nl.NkiTensor,
     output: nl.NkiTensor,
     dims: MLPTKGConstantsDimensionSizes,
-    output_dtype: nki.dtype,
+    output_dtype: nl.DType,
     sbm: SbufManager,
     T_offset: int = 0,
 ) -> None:
@@ -722,7 +720,7 @@ def transpose_store(
         output_temp (nl.NkiTensor): Temporary output tensor storage [H0, H1, T] in SBUF.
         output (nl.NkiTensor): Final output tensor [T, H] in HBM.
         dims (MLPTKGConstantsDimensionSizes): Dimension sizes object.
-        output_dtype (nki.dtype): Data type of the output tensor.
+        output_dtype (nl.DType): Data type of the output tensor.
         sbm (SbufManager): SbufManager for buffer allocation.
         T_offset (int): Offset into the T dimension for storing output. Default 0.
     """
@@ -764,7 +762,7 @@ def transpose_store_sbuf_copy(
     output_temp: nl.NkiTensor,
     output: nl.NkiTensor,
     dims: MLPTKGConstantsDimensionSizes,
-    output_dtype: nki.dtype,
+    output_dtype: nl.DType,
     sbm: SbufManager,
     T_offset: int = 0,
 ) -> None:
@@ -780,7 +778,7 @@ def transpose_store_sbuf_copy(
         output_temp (nl.NkiTensor): Temporary output tensor storage [H0, H1_shard, T] in SBUF.
         output (nl.NkiTensor): Final output tensor [T, H] in HBM.
         dims (MLPTKGConstantsDimensionSizes): Dimension sizes object.
-        output_dtype (nki.dtype): Data type of the output tensor.
+        output_dtype (nl.DType): Data type of the output tensor.
         sbm (SbufManager): SbufManager for buffer allocation.
         T_offset (int): Offset along the T dimension for the output store.
     """
@@ -829,3 +827,11 @@ def adaptive_dge_mode(tensor: nl.NkiTensor) -> int:
         return _DGE_MODE_NONE
     else:
         return _DGE_MODE_UNKNOWN
+
+
+def _down_proj_dge_mode(tensor: nl.NkiTensor, use_dge: bool, auto_alloc: bool):
+    """HWDGE for down-projection loads if use_dge, or if runtime-indexed on Trn2 in auto-alloc mode."""
+    mode = adaptive_dge_mode(tensor)
+    if use_dge or (auto_alloc and nisa.get_nc_version() == nisa.nc_version.gen3 and mode == _DGE_MODE_UNKNOWN):
+        return nisa.dge_mode.hwdge
+    return mode

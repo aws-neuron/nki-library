@@ -17,11 +17,13 @@
 import math
 import os
 from dataclasses import dataclass
-from typing import Tuple
 
 import nki.language as nl
 
 from ..utils.kernel_assert import kernel_assert
+from ..utils.logging import get_logger
+
+logger = get_logger("attention_tkg_utils")
 
 # QK-swap (transposed-score, column-tiled) MM1 is enabled by default on compatible shapes.
 # Set NKILIB_EXPERIMENTAL_ATTN_TKG_NO_SWAP=1 to force the default (non-swap) path, e.g. for A/B testing.
@@ -157,7 +159,7 @@ class TileConstants(nl.NKIObject):
         )
 
 
-def uses_flash_attention(cfg_flag: bool, s_prior: int) -> Tuple[bool, int]:
+def uses_flash_attention(cfg_flag: bool, s_prior: int) -> tuple[bool, int]:
     """
     Returns if flash attention should be enabled, also returns the tile size.
     """
@@ -175,7 +177,7 @@ def uses_batch_tiling(
     is_auto_alloc: bool,
     dtype_size: int,
     qk_swapped: bool = False,
-) -> Tuple[bool, int]:
+) -> tuple[bool, int]:
     """
     Determine if batch tiling is needed and compute the batch tile size.
 
@@ -217,12 +219,12 @@ def uses_batch_tiling(
     return (max_tile_bs < bs_per_nc, max_tile_bs)
 
 
-def is_fp8_e4m3(dtype) -> bool:
+def is_fp8_e4m3(dtype: nl.DType) -> bool:
     """Check if dtype is FP8 E4M3 (handles both numpy dtype and compiler internal name)."""
     return dtype in [nl.float8_e4m3, nl.float8_e4m3fn] or str(dtype) == "float8e4"
 
 
-def is_fp8_e5m2(dtype) -> bool:
+def is_fp8_e5m2(dtype: nl.DType) -> bool:
     """Check if dtype is FP8 E5M2 (handles both numpy dtype and compiler internal name)."""
     return dtype == nl.float8_e5m2 or str(dtype) == "float8e5"
 
@@ -465,8 +467,7 @@ def resize_cache_block_len_for_attention_tkg_kernel(
     kernel_assert(
         bucket_len % min_multiple == 0,
         (
-            "Cannot resize cache blocks for block KV. Number of blocks per batch must be a multiple of (sprior_n_prgs * p_max). "
-            "Consider changing the bucket length (num_blocks_per_batch * block_len) to at least a multiple of (sprior_n_prgs * p_max)."
+            f"Cannot resize cache blocks for block KV. Number of blocks per batch must be a multiple of (sprior_n_prgs * p_max). Consider changing the bucket length (num_blocks_per_batch * block_len) to at least a multiple of (sprior_n_prgs * p_max) ({bucket_len=}, {min_multiple=})."
         ),
     )
 
@@ -496,19 +497,19 @@ def resize_cache_block_len_for_attention_tkg_kernel(
     resize_factor = block_len // reduced_blk_len
 
     if resize_factor != 1:
-        print(
-            f"Token-gen bucket length of {num_blocks_per_batch * block_len}:",
-            f"reducing block length by {resize_factor}x,",
-            f"cache block length reduced from {block_len} to {reduced_blk_len}.",
-            f"Number of blocks per batch increased from {num_blocks_per_batch} to {resize_factor * num_blocks_per_batch}.",
+        logger.info(
+            f"Token-gen bucket length of {num_blocks_per_batch * block_len}: "
+            f"reducing block length by {resize_factor}x, "
+            f"cache block length reduced from {block_len} to {reduced_blk_len}. "
+            f"Number of blocks per batch increased from {num_blocks_per_batch} to {resize_factor * num_blocks_per_batch}."
         )
 
     if reduced_blk_len < 8:
         no_resize_multiple = block_len * min_multiple
         min_sprior_no_resize = ((bucket_len // no_resize_multiple) + 1) * no_resize_multiple
-        print(
+        logger.warn(
             f"WARNING: Smaller block length (<8) results in lower DMA bandwidth utilization. Consider increasing curr_sprior to at least {min_sprior_no_resize}."
         )
         if full_sprior > 0 and min_sprior_no_resize > full_sprior:
-            print(f"WARNING: This also requires increasing full_sprior to at least {min_sprior_no_resize}.")
+            logger.warn(f"WARNING: This also requires increasing full_sprior to at least {min_sprior_no_resize}.")
     return reduced_blk_len, resize_factor

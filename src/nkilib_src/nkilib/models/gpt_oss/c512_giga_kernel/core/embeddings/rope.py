@@ -20,6 +20,7 @@ import nki.isa as nisa
 import nki.language as nl
 
 from ..utils.allocator import sizeinbytes
+from ..utils.dma_names import dma_name, inst_name
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import get_verified_program_sharding_info
 
@@ -179,6 +180,7 @@ def RoPE(
                     .slice(1, b_start, b_start + batch_group_size)
                     .slice(2, h_start, h_start + head_group_size)
                     .slice(3, tile_start, tile_start + tile_size),
+                    name=dma_name(f"rope_x_in_even_load_b{b_start}_h{h_start}"),
                 )
                 nisa.dma_copy(
                     dst=x_in_sb[half_d:, :, :, :],
@@ -186,6 +188,7 @@ def RoPE(
                     .slice(1, b_start, b_start + batch_group_size)
                     .slice(2, h_start, h_start + head_group_size)
                     .slice(3, tile_start, tile_start + tile_size),
+                    name=dma_name(f"rope_x_in_odd_load_b{b_start}_h{h_start}"),
                 )
             else:
                 nisa.dma_copy(
@@ -196,16 +199,21 @@ def RoPE(
                         h_start : h_start + head_group_size,
                         tile_start : tile_start + tile_size,
                     ],
+                    name=dma_name(f"rope_x_in_load_b{b_start}_h{h_start}"),
                 )
 
             # Load cos/sin frequency tiles (broadcast over heads inside RoPE_sbuf)
             cos_sb = nl.ndarray((half_d, batch_group_size, tile_size), dtype=cos.dtype, buffer=nl.sbuf)
             sin_sb = nl.ndarray((half_d, batch_group_size, tile_size), dtype=sin.dtype, buffer=nl.sbuf)
             nisa.dma_copy(
-                dst=cos_sb, src=cos[:, b_start : b_start + batch_group_size, tile_start : tile_start + tile_size]
+                dst=cos_sb,
+                src=cos[:, b_start : b_start + batch_group_size, tile_start : tile_start + tile_size],
+                name=dma_name(f"rope_cos_load_b{b_start}_h{h_start}"),
             )
             nisa.dma_copy(
-                dst=sin_sb, src=sin[:, b_start : b_start + batch_group_size, tile_start : tile_start + tile_size]
+                dst=sin_sb,
+                src=sin[:, b_start : b_start + batch_group_size, tile_start : tile_start + tile_size],
+                name=dma_name(f"rope_sin_load_b{b_start}_h{h_start}"),
             )
 
             # Compute RoPE rotation in SBUF
@@ -221,6 +229,7 @@ def RoPE(
                     .slice(2, h_start, h_start + head_group_size)
                     .slice(3, tile_start, tile_start + tile_size),
                     src=x_out_sb[:half_d, :, :, :],
+                    name=dma_name(f"rope_x_out_even_store_b{b_start}_h{h_start}"),
                 )
                 nisa.dma_copy(
                     dst=x_out.slice(0, 1, d_head, 2)
@@ -228,6 +237,7 @@ def RoPE(
                     .slice(2, h_start, h_start + head_group_size)
                     .slice(3, tile_start, tile_start + tile_size),
                     src=x_out_sb[half_d:, :, :, :],
+                    name=dma_name(f"rope_x_out_odd_store_b{b_start}_h{h_start}"),
                 )
             else:
                 nisa.dma_copy(
@@ -238,6 +248,7 @@ def RoPE(
                         tile_start : tile_start + tile_size,
                     ],
                     src=x_out_sb,
+                    name=dma_name(f"rope_x_out_store_b{b_start}_h{h_start}"),
                 )
 
     return x_out
@@ -249,6 +260,7 @@ def RoPE_sbuf(
     sin_sb: nl.NkiTensor,
     x_out_sb: nl.NkiTensor,
     convert_from_interleaved: bool = False,
+    name_tag: str | None = None,
 ) -> nl.NkiTensor:
     """
     Apply RoPE on tensors in SBUF (for megakernel fusion).
@@ -280,17 +292,19 @@ def RoPE_sbuf(
     _validate_rope_inputs(x_in_sb, cos_sb, sin_sb, 'RoPE_sbuf')
     kernel_assert(x_in_sb.dtype == x_out_sb.dtype, 'RoPE_sbuf: dtype mismatch between x_in_sb and x_out_sb')
 
+    _sfx = f"_{name_tag}" if name_tag else ""
+
     # Convert interleaved to contiguous layout if needed
     if convert_from_interleaved:
-        convert_to_interleaved_mat = _compute_convert_to_interleaved_mat(x_in_sb)
-        x_in_sb = _convert_from_interleaved(x_in_sb, convert_to_interleaved_mat)
+        convert_to_interleaved_mat = _compute_convert_to_interleaved_mat(x_in_sb, name_tag=name_tag)
+        x_in_sb = _convert_from_interleaved(x_in_sb, convert_to_interleaved_mat, name_tag=name_tag)
 
     # These internal SBUF buffers (sb_odd + even_cos + odd_cos + even_sin + odd_sin)
     # are counted by _ROPE_SBUF_INTERNAL_BUFFERS; keep that constant in sync if this
     # allocation set changes (RoPE's group-tile budget depends on it).
     # Copy odd half to separate buffer (required for tensor_tensor base partition alignment)
     sb_odd = nl.ndarray((half_d, B, n_heads, S), dtype=x_in_sb.dtype, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=sb_odd, src=x_in_sb[half_d:, :, :, :])
+    nisa.tensor_copy(dst=sb_odd, src=x_in_sb[half_d:, :, :, :], name=inst_name(f"rope_odd_copy{_sfx}"))
 
     # Allocate buffers for intermediate products
     even_cos = nl.ndarray((half_d, B, n_heads, S), dtype=x_in_sb.dtype, buffer=nl.sbuf)
@@ -303,22 +317,32 @@ def RoPE_sbuf(
     cos_broadcast = cos_sb.expand_dim(2).broadcast(2, n_heads)
     sin_broadcast = sin_sb.expand_dim(2).broadcast(2, n_heads)
 
-    nisa.tensor_tensor(even_cos, x_in_sb[:half_d, :, :, :], cos_broadcast, nl.multiply)
-    nisa.tensor_tensor(odd_cos, sb_odd[:half_d, :, :, :], cos_broadcast, nl.multiply)
-    nisa.tensor_tensor(even_sin, x_in_sb[:half_d, :, :, :], sin_broadcast, nl.multiply)
-    nisa.tensor_tensor(odd_sin, sb_odd[:half_d, :, :, :], sin_broadcast, nl.multiply)
+    nisa.tensor_tensor(
+        even_cos, x_in_sb[:half_d, :, :, :], cos_broadcast, nl.multiply, name=inst_name(f"rope_even_cos_mul{_sfx}")
+    )
+    nisa.tensor_tensor(
+        odd_cos, sb_odd[:half_d, :, :, :], cos_broadcast, nl.multiply, name=inst_name(f"rope_odd_cos_mul{_sfx}")
+    )
+    nisa.tensor_tensor(
+        even_sin, x_in_sb[:half_d, :, :, :], sin_broadcast, nl.multiply, name=inst_name(f"rope_even_sin_mul{_sfx}")
+    )
+    nisa.tensor_tensor(
+        odd_sin, sb_odd[:half_d, :, :, :], sin_broadcast, nl.multiply, name=inst_name(f"rope_odd_sin_mul{_sfx}")
+    )
 
-    nisa.tensor_tensor(x_out_sb[:half_d, :, :, :], even_cos, odd_sin, nl.subtract)
-    nisa.tensor_tensor(x_out_sb[half_d:, :, :, :], odd_cos, even_sin, nl.add)
+    nisa.tensor_tensor(
+        x_out_sb[:half_d, :, :, :], even_cos, odd_sin, nl.subtract, name=inst_name(f"rope_out_even_sub{_sfx}")
+    )
+    nisa.tensor_tensor(x_out_sb[half_d:, :, :, :], odd_cos, even_sin, nl.add, name=inst_name(f"rope_out_odd_add{_sfx}"))
 
     # Convert back to interleaved layout if needed
     if convert_from_interleaved:
-        x_out_sb = _convert_to_interleaved(x_out_sb, convert_to_interleaved_mat)
+        x_out_sb = _convert_to_interleaved(x_out_sb, convert_to_interleaved_mat, name_tag=name_tag)
 
     return x_out_sb
 
 
-def _compute_convert_to_interleaved_mat(x_sb: nl.NkiTensor) -> nl.NkiTensor:
+def _compute_convert_to_interleaved_mat(x_sb: nl.NkiTensor, name_tag: str | None = None) -> nl.NkiTensor:
     """
     Generate permutation matrix for RoPE layout conversion.
 
@@ -347,17 +371,21 @@ def _compute_convert_to_interleaved_mat(x_sb: nl.NkiTensor) -> nl.NkiTensor:
     # This reads columns in stride-2 order: [0,2,4,...,1,3,5,...] per row.
     # Result: even rows get 1 in first half, odd rows get 1 in second half.
     # This creates P where P@X transforms [e0,e1,...,o0,o1,...] -> [e0,o0,e1,o1,...].
+    _sfx = f"_{name_tag}" if name_tag else ""
     convert_to_interleaved_mat = nl.ndarray((d_head, d_head), dtype=x_sb.dtype, buffer=nl.sbuf)
     nisa.tensor_copy(
         dst=convert_to_interleaved_mat.reshape((d_head, 2, half_d)),
         src=identity_sb.reshape_dim(1, (half_d, 2)).permute((0, 2, 1)),
         engine=nisa.scalar_engine,
+        name=inst_name(f"rope_perm_mat_copy{_sfx}"),
     )
 
     return convert_to_interleaved_mat
 
 
-def _convert_from_interleaved(x_sb: nl.NkiTensor, convert_to_interleaved_mat: nl.NkiTensor) -> nl.NkiTensor:
+def _convert_from_interleaved(
+    x_sb: nl.NkiTensor, convert_to_interleaved_mat: nl.NkiTensor, name_tag: str | None = None
+) -> nl.NkiTensor:
     """
     Convert interleaved to contiguous layout using matrix multiplication.
 
@@ -376,6 +404,7 @@ def _convert_from_interleaved(x_sb: nl.NkiTensor, convert_to_interleaved_mat: nl
     d_head, B, n_heads, S = x_sb.shape
     kernel_assert(x_sb.buffer == nl.sbuf, '_convert_from_interleaved: input must be in SBUF')
 
+    _sfx = f"_{name_tag}" if name_tag else ""
     total_free_dim = B * n_heads * S
     fmax = nl.tile_size.gemm_moving_fmax
     x_converted_sb = nl.ndarray(x_sb.shape, dtype=x_sb.dtype, buffer=nl.sbuf)
@@ -384,12 +413,24 @@ def _convert_from_interleaved(x_sb: nl.NkiTensor, convert_to_interleaved_mat: nl
     for t_start in range(0, total_free_dim, fmax):
         t_size = min(fmax, total_free_dim - t_start)
         x_psum = nl.ndarray((d_head, t_size), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(dst=x_psum, stationary=convert_to_interleaved_mat, moving=x_flat[:, nl.ds(t_start, t_size)])
-        nisa.activation(dst=x_out_flat[:, nl.ds(t_start, t_size)], op=nl.copy, data=x_psum)
+        nisa.nc_matmul(
+            dst=x_psum,
+            stationary=convert_to_interleaved_mat,
+            moving=x_flat[:, nl.ds(t_start, t_size)],
+            name=inst_name(f"rope_deint_mm_t{t_start}{_sfx}"),
+        )
+        nisa.activation(
+            dst=x_out_flat[:, nl.ds(t_start, t_size)],
+            op=nl.copy,
+            data=x_psum,
+            name=inst_name(f"rope_deint_act_t{t_start}{_sfx}"),
+        )
     return x_converted_sb
 
 
-def _convert_to_interleaved(x_sb: nl.NkiTensor, convert_to_interleaved_mat: nl.NkiTensor) -> nl.NkiTensor:
+def _convert_to_interleaved(
+    x_sb: nl.NkiTensor, convert_to_interleaved_mat: nl.NkiTensor, name_tag: str | None = None
+) -> nl.NkiTensor:
     """
     Convert contiguous to interleaved layout using matrix multiplication.
 
@@ -410,10 +451,18 @@ def _convert_to_interleaved(x_sb: nl.NkiTensor, convert_to_interleaved_mat: nl.N
     kernel_assert(x_sb.buffer == nl.sbuf, '_convert_to_interleaved: input must be in SBUF')
 
     # Pre-transpose to compensate for nc_matmul's implicit transpose
+    _sfx = f"_{name_tag}" if name_tag else ""
     convert_from_interleaved_sb = nl.ndarray((d_head, d_head), dtype=convert_to_interleaved_mat.dtype, buffer=nl.sbuf)
     convert_from_interleaved_psum = nl.ndarray((d_head, d_head), dtype=convert_to_interleaved_mat.dtype, buffer=nl.psum)
-    nisa.nc_transpose(dst=convert_from_interleaved_psum, data=convert_to_interleaved_mat)
-    nisa.tensor_copy(dst=convert_from_interleaved_sb, src=convert_from_interleaved_psum, engine=nisa.scalar_engine)
+    nisa.nc_transpose(
+        dst=convert_from_interleaved_psum, data=convert_to_interleaved_mat, name=inst_name(f"rope_perm_transpose{_sfx}")
+    )
+    nisa.tensor_copy(
+        dst=convert_from_interleaved_sb,
+        src=convert_from_interleaved_psum,
+        engine=nisa.scalar_engine,
+        name=inst_name(f"rope_perm_t_copy{_sfx}"),
+    )
 
     total_free_dim = B * n_heads * S
     fmax = nl.tile_size.gemm_moving_fmax
@@ -421,8 +470,18 @@ def _convert_to_interleaved(x_sb: nl.NkiTensor, convert_to_interleaved_mat: nl.N
     for t_start in range(0, total_free_dim, fmax):
         t_size = min(fmax, total_free_dim - t_start)
         x_psum = nl.ndarray((d_head, t_size), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(dst=x_psum, stationary=convert_from_interleaved_sb, moving=x_flat[:, nl.ds(t_start, t_size)])
-        nisa.tensor_copy(dst=x_flat[:, nl.ds(t_start, t_size)], src=x_psum, engine=nisa.scalar_engine)
+        nisa.nc_matmul(
+            dst=x_psum,
+            stationary=convert_from_interleaved_sb,
+            moving=x_flat[:, nl.ds(t_start, t_size)],
+            name=inst_name(f"rope_int_mm_t{t_start}{_sfx}"),
+        )
+        nisa.tensor_copy(
+            dst=x_flat[:, nl.ds(t_start, t_size)],
+            src=x_psum,
+            engine=nisa.scalar_engine,
+            name=inst_name(f"rope_int_copy_t{t_start}{_sfx}"),
+        )
     return x_sb
 
 

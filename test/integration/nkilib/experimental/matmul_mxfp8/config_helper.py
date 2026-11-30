@@ -22,14 +22,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from nkilib_src.nkilib.core.utils.kernel_helpers import div_ceil
 from nkilib_src.nkilib.experimental.matmul_mxfp8.matmul_mxfp8_config import (
     MatmulMxfp8KernelConfig,
+    _calc_sbuf_free_dim_size,
+    _fits_in_sbuf,
     _generate_k_chains,
     _generate_m_chains,
     _generate_n_chains,
+    _resolve_lnc2_sharding,
     auto_generate_default,
-    calc_sbuf_free_dim_size,
     calculate_sbuf_usage,
-    fits_in_sbuf,
-    resolve_lnc2_sharding,
 )
 from nkilib_src.nkilib.experimental.mxfp_utils.mxfp8_utils.common_dataclasses import (
     LncShardingMode,
@@ -177,7 +177,8 @@ class TestConfig:
         # 1x32 K-by-F loader replaces its DMA transpose with dma_copy + PE transpose.
         # Only meaningful with quant_scheme=="1x32" on unswizzled K-by-F operands.
         self.disable_dma_transpose = disable_dma_transpose
-        self.enable_psum_copy_in = None
+        self.psum_copy_in_ratio = None
+        self.strided_copy_swizzle_1x32_ratio = None
 
     # ------------------------------------------------------------------
     # Property accessors delegating to kernel_config for backward compat
@@ -306,6 +307,11 @@ class TestConfig:
             "fast_dma_transpose": self.fast_dma_transpose,
             "quant_scheme": self.quant_scheme,
             "disable_dma_transpose": self.disable_dma_transpose,
+            "psum_copy_in_ratio": self.psum_copy_in_ratio,
+            "strided_copy_swizzle_1x32_ratio": self.strided_copy_swizzle_1x32_ratio,
+            # Operand orientation feeds the cache key (K-by-F operands key as "*_kbyf").
+            "lhs_orientation": getattr(self.lhs_orientation, "value", None),
+            "rhs_orientation": getattr(self.rhs_orientation, "value", None),
             "spill_reload": self.spill_reload,
             "enable_scale_packing": self.enable_scale_packing,
             "lnc_2_shard_rhs": self.lnc_2_shard_rhs,
@@ -339,7 +345,7 @@ class TestConfig:
 
     def calc_sbuf_free_dim_size(self) -> int:
         """Calculate the maximum SBUF free dimension size for this configuration."""
-        return calc_sbuf_free_dim_size(
+        return _calc_sbuf_free_dim_size(
             self.kernel_config,
             lhs_dtype=self.lhs_dtype or 'mxfp8_x4',
             rhs_dtype=self.rhs_dtype or 'mxfp8_x4',
@@ -348,7 +354,7 @@ class TestConfig:
 
     def fits_in_sbuf(self) -> bool:
         """Check if this configuration fits within the SBUF memory limit."""
-        return fits_in_sbuf(
+        return _fits_in_sbuf(
             self.kernel_config,
             lhs_dtype=self.lhs_dtype or 'mxfp8_x4',
             rhs_dtype=self.rhs_dtype or 'mxfp8_x4',
@@ -404,7 +410,7 @@ class TestConfig:
         _run_with_lnc2 = self.kernel_config.run_with_lnc2 if self._orig_run_with_lnc2 is not None else True
         _lhs_is_prequant = lhs_dtype in (MatrixPrecision.MXFP8, MatrixPrecision.MXFP8_X4)
         _rhs_is_prequant = rhs_dtype in (MatrixPrecision.MXFP8, MatrixPrecision.MXFP8_X4)
-        _resolved_lnc_sharding = resolve_lnc2_sharding(
+        _resolved_lnc_sharding = _resolve_lnc2_sharding(
             self.M,
             self.N,
             LncShardingMode.from_bools(_run_with_lnc2, self.kernel_config.lnc_2_shard_rhs),
@@ -441,11 +447,18 @@ class TestConfig:
             # operand-layout / PE-swizzle facts are passed to auto_generate_default per
             # operand below (the config no longer stores them).
             quant_scheme=QuantScheme(self.quant_scheme),
+            psum_copy_in_ratio=self.psum_copy_in_ratio,
+            strided_copy_swizzle_1x32_ratio=self.strided_copy_swizzle_1x32_ratio,
         )
 
         # Delegate kernel-level auto-generation. Operand-layout facts are passed in
-        # per operand (the kernel config no longer stores them); PE swizzle only
-        # applies to an unswizzled operand.
+        # per operand (the kernel config no longer stores them) and mirror the kernel's
+        # TensorDescriptors, so the cache key matches the kernel's lookup: an unswizzled
+        # operand is PE-swizzled when requested, under 1x32, or when K-by-F, and a
+        # K-by-F one keys as "*_kbyf".
+        lhs_k_by_f = not self.lhs_is_swizzled and self.lhs_orientation == TensorOrientation.K_BY_F
+        rhs_k_by_f = not self.rhs_is_swizzled and self.rhs_orientation == TensorOrientation.K_BY_F
+        pe_swizzle = self.load_with_PE_swizzle or self.quant_scheme == "1x32"
         auto_generate_default(
             kc,
             lhs_dtype=lhs_dtype,
@@ -454,8 +467,11 @@ class TestConfig:
             fast_dma_transpose=self.fast_dma_transpose,
             lhs_is_swizzled=self.lhs_is_swizzled,
             rhs_is_swizzled=self.rhs_is_swizzled,
-            lhs_load_with_PE_swizzle=self.load_with_PE_swizzle and not self.lhs_is_swizzled,
-            rhs_load_with_PE_swizzle=self.load_with_PE_swizzle and not self.rhs_is_swizzled,
+            lhs_load_with_PE_swizzle=(pe_swizzle or lhs_k_by_f) and not self.lhs_is_swizzled,
+            rhs_load_with_PE_swizzle=(pe_swizzle or rhs_k_by_f) and not self.rhs_is_swizzled,
+            disable_dma_transpose=self.disable_dma_transpose,
+            lhs_k_by_f=lhs_k_by_f,
+            rhs_k_by_f=rhs_k_by_f,
         )
 
         # Resolve lnc_2_shard_rhs for the TestConfig wrapper
@@ -504,6 +520,9 @@ class TestConfig:
             quant_scheme=self.quant_scheme,
             disable_dma_transpose=self.disable_dma_transpose,
         )
+        # The explicit tiling bypasses the kernel's cache, so carry any cached ratios here.
+        config.psum_copy_in_ratio = kc.psum_copy_in_ratio
+        config.strided_copy_swizzle_1x32_ratio = kc.strided_copy_swizzle_1x32_ratio
 
         return [config]
 

@@ -29,9 +29,17 @@ import nki.isa as nisa
 import nki.language as nl
 
 from .common_types import ActFnType, DtypeMode, NormType
+from .dma_names import inst_name
 from .kernel_assert import kernel_assert
 
 _NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE = _os.environ.get("NKI_DMA_TRANSPOSE_AS_PE_TRANSPOSE", "").lower() == "true"
+
+_FLAG_OFF_VALUES = ("", "0", "false", "False")
+
+
+def mega_flag_default_on(name: str) -> bool:
+    """Return True unless the env var ``name`` explicitly disables the flag (ON by default)."""
+    return _os.environ.get(name, "1") not in _FLAG_OFF_VALUES
 
 
 # Temporary: will be replaced by nl.tile_size.psum_num_banks once the NKI API exposes it.
@@ -178,6 +186,18 @@ def get_floor_aligned_size(size: int, alignment_multiple: int) -> int:
     return get_floor_quotient(size, alignment_multiple) * alignment_multiple
 
 
+def scratch_hbm():
+    """HBM buffer for internal tensors that no collective writes.
+
+    ``VLLM_NEURON_MEGA_LNC1_CCDST_SHARED_ONLY=1`` returns ``nl.private_hbm`` so that, at LNC=1 with
+    ``NKI_LNC1_SHARED_HBM=1``, only collective destinations stay ``shared_hbm``. Off (default) returns
+    ``nl.shared_hbm``, the original allocation.
+    """
+    if _os.environ.get("VLLM_NEURON_MEGA_LNC1_CCDST_SHARED_ONLY", "0") == "1":
+        return nl.private_hbm
+    return nl.shared_hbm
+
+
 def is_hbm_buffer(tensor: nl.NkiTensor) -> bool:
     """Check if tensor buffer is any HBM type (hbm, shared_hbm, private_hbm)."""
     return tensor.buffer in (nl.hbm, nl.shared_hbm, nl.private_hbm)
@@ -239,7 +259,7 @@ def get_nl_act_fn_from_type(act_fn: ActFnType):
         return nl.relu
 
 
-def apply_activation(dst, data, act_fn: ActFnType, scale=1.0):
+def apply_activation(dst, data, act_fn: ActFnType, scale=1.0, name_tag: str | None = None):
     """
     Apply activation function to data, writing result to dst.
 
@@ -251,16 +271,35 @@ def apply_activation(dst, data, act_fn: ActFnType, scale=1.0):
         data: Source tensor slice (SBUF or PSUM).
         act_fn (ActFnType): Activation function type.
         scale (float): Pre-activation scale factor.
+        name_tag (str, optional): When set, names the emitted nisa ops for
+            DMA-order-constraint pinning. Inert (None) by default.
     """
     if act_fn == ActFnType.SquaredReLU:
-        nisa.activation(dst=dst, data=data, op=nl.relu, scale=scale)
-        nisa.activation(dst=dst, data=dst, op=nl.square)
+        nisa.activation(
+            dst=dst,
+            data=data,
+            op=nl.relu,
+            scale=scale,
+            name=inst_name(f"{name_tag}_sqrelu_relu") if name_tag is not None else None,
+        )
+        nisa.activation(
+            dst=dst,
+            data=dst,
+            op=nl.square,
+            name=inst_name(f"{name_tag}_sqrelu_square") if name_tag is not None else None,
+        )
     else:
         nl_op = get_nl_act_fn_from_type(act_fn)
-        nisa.activation(dst=dst, data=data, op=nl_op, scale=scale)
+        nisa.activation(
+            dst=dst,
+            data=data,
+            op=nl_op,
+            scale=scale,
+            name=inst_name(f"{name_tag}_act") if name_tag is not None else None,
+        )
 
 
-def apply_activation_dx(dst, data, act_fn: ActFnType):
+def apply_activation_dx(dst, data, act_fn: ActFnType, name_tag: str | None = None):
     """
     Apply activation derivative to data, writing result to dst.
 
@@ -271,13 +310,31 @@ def apply_activation_dx(dst, data, act_fn: ActFnType):
         dst: Destination SBUF tensor slice.
         data: Source tensor slice (SBUF).
         act_fn (ActFnType): Forward activation function type (derivative is inferred).
+        name_tag (str, optional): When set, names the emitted nisa ops for
+            DMA-order-constraint pinning. Inert (None) by default.
     """
     if act_fn == ActFnType.SquaredReLU:
-        nisa.activation(dst=dst, data=data, op=nl.relu, scale=2.0)
+        nisa.activation(
+            dst=dst,
+            data=data,
+            op=nl.relu,
+            scale=2.0,
+            name=inst_name(f"{name_tag}_sqrelu_dx") if name_tag is not None else None,
+        )
     elif act_fn == ActFnType.SiLU:
-        nisa.activation(dst=dst, data=data, op=nl.silu_dx)
+        nisa.activation(
+            dst=dst,
+            data=data,
+            op=nl.silu_dx,
+            name=inst_name(f"{name_tag}_silu_dx") if name_tag is not None else None,
+        )
     elif act_fn == ActFnType.Swish:
-        nisa.activation(dst=dst, data=data, op=nl.gelu_apprx_sigmoid_dx)
+        nisa.activation(
+            dst=dst,
+            data=data,
+            op=nl.gelu_apprx_sigmoid_dx,
+            name=inst_name(f"{name_tag}_swish_dx") if name_tag is not None else None,
+        )
     else:
         kernel_assert(False, f"apply_activation_dx: unsupported activation type {act_fn}")
 
