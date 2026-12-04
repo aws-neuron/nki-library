@@ -379,9 +379,12 @@ def attention_cte(
                      the last Q tile.
       allow_vector_exp (bool): Allow the Vector Engine exp on trn3. False uses the Scalar Engine. Default True.
       out_dtype (nl.DType, optional): Data type of the attention output: q.dtype (default) or nl.float32.
-                     The output is normalized in float32 and cast only at the store, so nl.float32 costs
-                     no extra compute. Use it for training: attention_bwd forms rowsum(dy * o) from this
-                     tensor, and a bf16 o corrupts that term for rows with near one-hot attention.
+                     The output is normalized in float32 and cast only at the final store, so nl.float32
+                     costs no extra compute. Between flash-attention sections the unnormalized running
+                     output is kept in a float32 HBM buffer whatever out_dtype is, so the output dtype
+                     does not add a rounding per section. Use nl.float32 for training: attention_bwd forms
+                     rowsum(dy * o) from this tensor, and a bf16 o corrupts that term for rows with near
+                     one-hot attention.
       k_blocks (int, optional): Number of memory blocks K and K prior are stored in. With k_blocks = B > 1,
                      k keeps the shape (batch_size_kv, d, seqlen) but its memory is [B, batch_size_kv, d,
                      seqlen / B], key r * (seqlen / B) + j being key j of block r (likewise k_prior),
@@ -1085,6 +1088,14 @@ def _attention_cte(
         num_shard = 1
         shard_id = 0
 
+    # With more than one flash-attention section, each Q group's unnormalized running output waits
+    # in HBM while the next K/V section is processed (_write_back_impl). Keep it in float32: storing
+    # it in the output dtype rounds the running sum once per section, and the error then grows with
+    # the number of sections (8K keys each). Only the final, normalized result is stored in `result`.
+    o_spill = None
+    if _compute_tile_parameters(ac, False).num_sections > 1 and str(result.dtype) != str(nl.float32):
+        o_spill = nl.ndarray(shape=result.shape, dtype=nl.float32, buffer=nl.shared_hbm)
+
     # Shard on batch size while it is divisible (if not sharded, num_shard = 1, shard_id = 0)
     num_bs_per_shard = bs // num_shard
     bs_offset = shard_id * num_bs_per_shard
@@ -1109,6 +1120,7 @@ def _attention_cte(
             batch_id=batch_id,
             batch_id_kv=kv_batch_id,
             ac=ac,
+            o_spill=o_spill,
             sink=sink,
             out_neg_max=out_neg_max,
             out_sum_recip=out_sum_recip,
@@ -1166,6 +1178,7 @@ def _attention_cte(
                 batch_id=last_batch,
                 batch_id_kv=last_batch_id,
                 ac=ac,
+                o_spill=o_spill,
                 sink=sink,
                 out_neg_max=out_neg_max,
                 out_sum_recip=out_sum_recip,
@@ -1193,6 +1206,7 @@ def _attention_cte(
                     batch_id=last_batch,
                     batch_id_kv=last_batch_id,
                     ac=ac,
+                    o_spill=o_spill,
                     sink=sink,
                     out_neg_max=out_neg_max,
                     out_sum_recip=out_sum_recip,
@@ -1327,6 +1341,7 @@ def _attention_cte_impl(
     bias_band_params: dict | None = None,
     k_scale_sb: nl.NkiTensor | None = None,
     kv_used_len: nl.NkiTensor | None = None,
+    o_spill: nl.NkiTensor | None = None,
 ):
     """
     Internal implementation function for attention computation.
@@ -1349,6 +1364,8 @@ def _attention_cte_impl(
       k_prior_sbuf, v_prior_sbuf: Optional pre-loaded K/V prior tiles in SBUF
       init_sbuf_addr: Initial SBUF address for allocation
       k_scale_sb: Optional SBUF tensor (pmax, 1) for delayed fp8 K dequantization
+      o_spill: Optional float32 HBM tensor shaped like o that holds the unnormalized running
+        output between sections; None keeps it in o itself
 
     High-level logic:
     For large enough K/V length, we divide the K/V into sections of 8k.
@@ -1390,6 +1407,7 @@ def _attention_cte_impl(
     allocator = ModularAllocator(initial_address=init_sbuf_addr)
     bufs = AttnInternalBuffers()
     bufs.k_scale_sb = k_scale_sb
+    bufs.o_spill = o_spill
 
     # Write softmax intermediates
 
@@ -1666,6 +1684,7 @@ class AttnInternalBuffers(nl.NKIObject):
     mm2_prev_output = None  # output from previous section, loaded from HBM to SBUF
     mm2_accum_flash_attn = None  # Accumulated and scaled by flash_attn_correction_factor output of MM2 across sections
     mm2_final = None  # Output in final section, scaled by exp_sum_reciprocal
+    o_spill = None  # float32 HBM home of the unnormalized running output between sections, else o
     # Caller-owned SBUF output accumulator (one slot per Q group); the caller writes o.
     o_acc_sb = None
 
@@ -4283,6 +4302,9 @@ def _write_back_impl(
                     operand1=bufs.mm2_sb[group_i][d_tile][:num_p, :d],
                 )
         return
+    # Where the running output waits between sections: the float32 spill if there is one, else o.
+    # Only the last section with compute writes o.
+    spill = bufs.o_spill if bufs.o_spill is not None else o
     if atp.num_sections != 1:
         if sp.section_idx == 0:
             if is_last_section_with_compute:
@@ -4315,7 +4337,7 @@ def _write_back_impl(
                     group_i=group_i,
                     ac=ac,
                     atp=atp,
-                    o=o,
+                    o=spill,
                     batch_id=batch_id,
                     num_p=num_p,
                     num_f=num_f,
@@ -4330,7 +4352,7 @@ def _write_back_impl(
                     prev_dst_pat = bufs.mm2_prev_output[group_i][d_tile].ap(
                         pattern=[[atp.sb_p, d], [1, num_f]], offset=0
                     )
-                    o_src_pat = o.ap(
+                    o_src_pat = spill.ap(
                         pattern=[[ac.seqlen_q, d], [1, num_f]],
                         offset=batch_id * ac.d_v * ac.seqlen_q + d_offset * ac.seqlen_q + group_i * atp.sb_p,
                     )
@@ -4360,7 +4382,7 @@ def _write_back_impl(
                     )
                 else:
                     prev_dst_pat = bufs.mm2_prev_output[group_i][d_tile].ap(pattern=[[d, num_p], [1, d]], offset=0)
-                    o_src_pat = o.ap(
+                    o_src_pat = spill.ap(
                         pattern=[[ac.d_v, num_p], [1, d]],
                         offset=batch_id * ac.seqlen_q * ac.d_v + group_i * atp.sb_p * ac.d_v + d_offset,
                     )
@@ -4403,7 +4425,7 @@ def _write_back_impl(
                     group_i=group_i,
                     ac=ac,
                     atp=atp,
-                    o=o,
+                    o=spill,
                     batch_id=batch_id,
                     num_p=num_p,
                     num_f=num_f,
