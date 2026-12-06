@@ -89,6 +89,16 @@ DEFAULT_GROUP_SIZE = 8
 # live PSUM bank per member, so the footprint grows with `group_size` at that multiple.
 MAX_GROUP_SIZE = 16
 
+# Lanes (batch x value-head pairs) whose stage-3 recurrences are emitted in lockstep, see
+# LANE SETS in the kernel body. Each lane of a set holds its own group of stage-2 tiles, so
+# the SBUF/PSUM footprint grows with `lane_set_size * group_size`. Measured on trn2, bf16,
+# LNC=2, against one lane at a time: 4 lanes/set -19% at 8 lanes per core (B=4, Hk=2, Hv=4,
+# S=2048: 1018 -> 824 us; B=1, Hk=4, Hv=16, S=8192: 3902 -> 3152 us), beating 2 and 3; at 2
+# lanes per core the set is just those 2, -15% (S=4096: 519 -> 441 us; S=32768: 3912 ->
+# 3345 us). Group size 8 stays the optimum with lane sets (4 and 6 measured slower).
+DEFAULT_LANE_SET_SIZE = 4
+MAX_LANE_SET_SIZE = 4
+
 
 def gdn_cte_schur(
     query: nl.NkiTensor,
@@ -100,6 +110,7 @@ def gdn_cte_schur(
     scale: float = 1.0,
     group_size: int = DEFAULT_GROUP_SIZE,
     recurrent_state: Optional[nl.NkiTensor] = None,
+    lane_set_size: int = DEFAULT_LANE_SET_SIZE,
 ) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Chunked gated delta-rule (GDN) prefill kernel, Schur-complement intra-chunk inverse.
@@ -144,6 +155,10 @@ def gdn_cte_schur(
             Supplied, it is aliased to the second output, updated IN PLACE, and its
             incoming contents are the initial state. Omitted, the output is allocated and
             the state starts at zero with no load emitted.
+        lane_set_size (int): Lanes (batch x value-head pairs) per shard whose stage 3 is
+            emitted in lockstep, so one lane's recurrence fills another's dependency waits.
+            A shard's lanes run as full sets plus one smaller set of the remainder; 1 emits
+            one lane at a time. Defaults to DEFAULT_LANE_SET_SIZE.
 
     Returns:
         out (nl.NkiTensor): [B, Hv, S, Dv], Output hidden states in HBM in the compute
@@ -183,9 +198,14 @@ def gdn_cte_schur(
                 if level > 0: for member: Inv[member] = transpose(Inv_T[member])
                 for member: R[member]     = A[member] * neg_off_mask
                 for member: Mid[member]   = R[member]^T @ Inv_T[member]
-                for member: Off_T[member] = Inv[member]^T @ Mid[member]   # left in PSUM
-                for member: Inv_T[member] = Inv_T[member] + Off_T[member]
-            # STAGE 3: recurrent, sequential over the group
+                # 2-byte compute dtype: the add accumulates IN PSUM -- I^T @ Inv_T seeds the
+                # bank, Inv^T @ Mid accumulates onto it, one copy evacuates the sum
+                for member: Inv_T[member] = I^T @ Inv_T[member] + Inv[member]^T @ Mid[member]
+                # fp32 compute dtype: the product is left in PSUM and added on the vector engine
+                for member: Inv_T[member] = Inv_T[member] + Inv[member]^T @ Mid[member]
+            # STAGE 3: recurrent, sequential over the group. Lanes run in sets of
+            # `lane_set_size`; within a set each line below is emitted for every lane
+            # before the next line, so independent recurrences interleave.
             for member in range(n_group_chunks):
                 b_vec = beta*v - (beta*G) * (k^T state)
                 delta = Inv_T^T @ b_vec                # = (I + A)^-1 b_vec
@@ -226,6 +246,10 @@ def gdn_cte_schur(
     kernel_assert(
         1 <= group_size <= MAX_GROUP_SIZE,
         f"group_size must be in [1, {MAX_GROUP_SIZE}], got {group_size}.",
+    )
+    kernel_assert(
+        1 <= lane_set_size <= MAX_LANE_SET_SIZE,
+        f"lane_set_size must be in [1, {MAX_LANE_SET_SIZE}], got {lane_set_size}.",
     )
 
     v_heads_per_k_head = n_v_heads // n_k_heads
@@ -284,26 +308,75 @@ def gdn_cte_schur(
     # level 0 of the merge.
     eye_mat = nl.load(mask_pack[IDX_EYE, :, :])
     off0 = nl.load(mask_pack[IDX_OFF0, :, :])
+    """STAGE 2 ACCUMULATES IN PSUM at a 2-byte compute dtype only. There an identity matmul seeds
+    each merge level's accumulator with Inv_T, so the level's add rides on the tensor engine and
+    a one-input copy replaces the two-input vector-engine add. At fp32 the seed is a quarter-rate
+    fp32 matmul and costs more than the add it replaces, so fp32 keeps the add. Measured at
+    S=4096 (B=1, Hk=2, Hv=4, LNC=2): bf16 535 -> 519 us, fp32 672 -> 732 us."""
+    accumulate_in_psum = compute_dtype != nl.float32
+    eye_operand = None
+    if accumulate_in_psum:
+        # A matmul operand pair must share a dtype, so the fp32 plane cannot be the seed.
+        eye_operand = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
+        nisa.activation(dst=eye_operand, op=nl.copy, data=eye_mat)
+    """THE CUMULATIVE GATE'S PARTITION SPREAD (stage 1) is TWO bf16 matmuls at a 2-byte compute
+    dtype instead of one quarter-rate fp32 matmul. log_G = hi + lo with both halves bf16; against
+    the identity every product is exact, and PSUM adds them in fp32, which keeps ~16 bits of
+    log_G. That is invisible next to a 2-byte output (simulator errors unchanged at per-token gates
+    up to 60x the test suite's), but costs fp32 outputs up to 1e-3, so fp32 keeps the fp32 matmul
+    -- a 3-way split restores its accuracy but measured slower than the fp32 matmul. Measured
+    bf16, LNC=2: S=4096 (B=1, Hk=2, Hv=4) 442 -> 428 us; S=32768 3346 -> 3270 us."""
+    split_gate_spread = compute_dtype != nl.float32
+    eye_bf16 = None
+    if split_gate_spread:
+        if compute_dtype == nl.bfloat16:
+            eye_bf16 = eye_operand
+        else:
+            eye_bf16 = nl.ndarray((CHUNK, CHUNK), dtype=nl.bfloat16, buffer=nl.sbuf)
+            nisa.activation(dst=eye_bf16, op=nl.copy, data=eye_mat)
     """`neg_off_masks[i]` is the off-block mask for block size 2^(i+1). Level 0 has no plane
     because it is elementwise, so there is one fewer of these than there are merge levels."""
     neg_off_masks = []
     for level in range(N_MERGE_LEVELS - 1):
         neg_off_masks.append(nl.load(mask_pack[IDX_NEG_OFF + level, :, :]))
 
-    for lane_idx in range(lane_start, lane_start + lanes_per_shard):
-        # Batch-major, so lane order matches the nested (batch, head) loops this replaced.
-        batch_idx, v_head_idx = divmod(lane_idx, n_v_heads)
-        k_head_idx = v_head_idx // v_heads_per_k_head
-        if state_is_input:
-            state = nl.load(recurrent_state[batch_idx, v_head_idx, :, :], dtype=nl.float32)
-        else:
-            # No DMA, but the tile must exist before the first chunk's k^T @ state.
-            state = nl.ndarray((key_head_dim, value_head_dim), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.memset(dst=state, value=0.0)
-        """`state` is carried fp32 and consumed by matmuls in the operand dtype, so both
-        widths are live at once."""
-        state_operand = nl.ndarray((key_head_dim, value_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
-        nisa.activation(dst=state_operand, op=nl.copy, data=state)
+    """LANE SETS. One lane's stage 3 is a single serial chain: each chunk's state reaches the next
+    chunk's first matmul through six instructions that alternate tensor -> vector -> tensor ->
+    scalar -> tensor -> vector, so on its own it leaves two of the three engines waiting at
+    every step. Lanes share nothing, so `lane_set_size` of them go through the group loop
+    TOGETHER: stages 1 and 2 are emitted lane after lane, and stage 3 STEP-MAJOR across the
+    set, so each engine queue alternates between independent chains and one lane's step fills
+    another's wait. The shard's lanes are cut into full sets plus one smaller set of the rest."""
+    lane_stop = lane_start + lanes_per_shard
+    lane_sets = []
+    for set_start in range(lane_start, lane_stop, lane_set_size):
+        lane_sets.append(list(range(set_start, min(set_start + lane_set_size, lane_stop))))
+
+    for lane_set in lane_sets:
+        n_set_lanes = len(lane_set)
+        batch_idxs = []
+        v_head_idxs = []
+        k_head_idxs = []
+        states = []
+        state_operands = []
+        for lane_idx in lane_set:
+            # Batch-major, so lane order matches the nested (batch, head) loops this replaced.
+            batch_idx, v_head_idx = divmod(lane_idx, n_v_heads)
+            if state_is_input:
+                state = nl.load(recurrent_state[batch_idx, v_head_idx, :, :], dtype=nl.float32)
+            else:
+                # No DMA, but the tile must exist before the first chunk's k^T @ state.
+                state = nl.ndarray((key_head_dim, value_head_dim), dtype=nl.float32, buffer=nl.sbuf)
+                nisa.memset(dst=state, value=0.0)
+            """`state` is carried fp32 and consumed by matmuls in the operand dtype, so both
+            widths are live at once."""
+            state_operand = nl.ndarray((key_head_dim, value_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
+            nisa.activation(dst=state_operand, op=nl.copy, data=state)
+            batch_idxs.append(batch_idx)
+            v_head_idxs.append(v_head_idx)
+            k_head_idxs.append(v_head_idx // v_heads_per_k_head)
+            states.append(state)
+            state_operands.append(state_operand)
 
         # One emission per DISTINCT group width.
         for schedule_idx in range(len(group_widths)):
@@ -311,324 +384,440 @@ def gdn_cte_schur(
             chunk_offset = group_offsets[schedule_idx]
             for group_idx in nl.sequential_range(group_counts[schedule_idx]):
                 chunk_base = chunk_offset + group_idx * n_group_chunks
-                """Per-chunk tiles live across the level loop. Indexed by a HOST int
-                (static unroll), never a LoopVar: the tracer cannot index a Python list
-                with a loop variable."""
-                key_tiles = []
-                key_t_tiles = []
-                query_tiles = []
-                beta_value_tiles = []
-                beta_gate_tiles = []
-                gate_scaled_tiles = []
-                gate_last_tiles = []
-                interaction_tiles = []
-                inv_tiles = []
-                inv_t_tiles = []
-                w_t_tiles = []
+                """Per-chunk tiles live across the level loop, per lane of the set. Indexed by
+                HOST ints (static unroll), never a LoopVar: the tracer cannot index a Python
+                list with a loop variable."""
+                lane_operands = []
+                for lane_pos in range(n_set_lanes):
+                    batch_idx = batch_idxs[lane_pos]
+                    v_head_idx = v_head_idxs[lane_pos]
+                    k_head_idx = k_head_idxs[lane_pos]
+                    key_tiles = []
+                    key_t_tiles = []
+                    query_tiles = []
+                    beta_value_tiles = []
+                    beta_gate_tiles = []
+                    gate_scaled_tiles = []
+                    gate_last_tiles = []
+                    interaction_tiles = []
+                    inv_tiles = []
+                    inv_t_tiles = []
+                    w_t_tiles = []
 
-                """THE CUMULATIVE GATE, for every chunk of the group in one pass.
-                log_G[s] = cumsum(g_log[..s]) is a prefix sum along the free axis"""
-                g_log_rows = nl.ndarray((n_group_chunks, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
-                nisa.dma_copy(
-                    dst=g_log_rows,
-                    src=g_log_row_view[batch_idx, v_head_idx, chunk_base : chunk_base + n_group_chunks, :],
-                    dge_mode=nisa.dge_mode.none,
-                )
-                log_gate_rows = nl.ndarray((n_group_chunks, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
-                nisa.tensor_scalar_cumulative(dst=log_gate_rows, src=g_log_rows, op0=nl.multiply, imm0=1.0, op1=nl.add)
-                # (CHUNK, n_group_chunks): column `member_idx` is that chunk's log_G, per token.
-                log_gate_cols = transpose_tile(log_gate_rows, n_group_chunks, CHUNK)
-
-                """STAGE 1: per chunk, load + M + A + every state-INDEPENDENT stage-3
-                operand. Emitted together so sibling chunks' vector work fills each other's
-                matmul stalls. Level 0 of the inverse is NOT here -- it follows this loop,
-                emitted level-major over the group like stage 2."""
-                for member_idx in range(n_group_chunks):
-                    chunk_idx = chunk_base + member_idx
-
-                    """q/k arrive TOKEN-major. dma_transpose does the permute INSIDE the load."""
-                    q_tile = nl.ndarray((key_head_dim, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
-                    nisa.dma_transpose(
-                        dst=q_tile,
-                        src=query_view[batch_idx, k_head_idx, chunk_idx, :, :],
-                        dge_mode=nisa.dge_mode.none,
-                    )
-                    k_tile = nl.ndarray((key_head_dim, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
-                    nisa.dma_transpose(
-                        dst=k_tile,
-                        src=key_view[batch_idx, k_head_idx, chunk_idx, :, :],
-                        dge_mode=nisa.dge_mode.none,
-                    )
-                    """k a SECOND time, un-transposed, because the state update contracts
-                    over tokens and so needs the token axis on partitions. A second load
-                    rather than a tensor-engine transpose of `k_tile`: a load costs no
-                    engine instruction at all, only HBM bandwidth and DMA queue time, and
-                    the DMA engines run at well under half the utilization of the three
-                    compute engines this would otherwise occupy."""
-                    key_token_major = nl.ndarray((CHUNK, key_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
+                    """THE CUMULATIVE GATE, for every chunk of the group in one pass.
+                    log_G[s] = cumsum(g_log[..s]) is a prefix sum along the free axis"""
+                    g_log_rows = nl.ndarray((n_group_chunks, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
                     nisa.dma_copy(
-                        dst=key_token_major,
-                        src=key_view[batch_idx, k_head_idx, chunk_idx, :, :],
+                        dst=g_log_rows,
+                        src=g_log_row_view[batch_idx, v_head_idx, chunk_base : chunk_base + n_group_chunks, :],
                         dge_mode=nisa.dge_mode.none,
                     )
-                    v_tile = nl.ndarray((CHUNK, value_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
-                    nisa.dma_copy(
-                        dst=v_tile,
-                        src=value_view[batch_idx, v_head_idx, chunk_idx, :, :],
-                        dge_mode=nisa.dge_mode.none,
+                    log_gate_rows = nl.ndarray((n_group_chunks, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
+                    nisa.tensor_scalar_cumulative(
+                        dst=log_gate_rows, src=g_log_rows, op0=nl.multiply, imm0=1.0, op1=nl.add
                     )
-                    beta_col = nl.ndarray((CHUNK, 1), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.dma_copy(
-                        dst=beta_col,
-                        src=beta_view[batch_idx, v_head_idx, chunk_idx, :, :],
-                        dge_mode=nisa.dge_mode.none,
-                    )
+                    # (CHUNK, n_group_chunks): column `member_idx` is that chunk's log_G, per token.
+                    log_gate_cols = transpose_tile(log_gate_rows, n_group_chunks, CHUNK)
+                    if split_gate_spread:
+                        # hi = bf16(log_G), lo = bf16(log_G - hi), for the whole group at once.
+                        log_gate_hi = nl.ndarray((CHUNK, n_group_chunks), dtype=nl.bfloat16, buffer=nl.sbuf)
+                        nisa.tensor_copy(dst=log_gate_hi, src=log_gate_cols)
+                        log_gate_lo = nl.ndarray((CHUNK, n_group_chunks), dtype=nl.bfloat16, buffer=nl.sbuf)
+                        nisa.tensor_tensor(dst=log_gate_lo, data1=log_gate_cols, data2=log_gate_hi, op=nl.subtract)
 
-                    log_gate_col = log_gate_cols[:, member_idx : member_idx + 1]
-                    log_gate_bcast = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
-                    nisa.nc_matmul(dst=log_gate_bcast, stationary=log_gate_col.broadcast(1, CHUNK), moving=eye_mat)
-                    """The LAST column of `log_gate_bcast` is the chunk's total decay, and it
-                    is constant down the partitions -- so the one quantity that would
-                    otherwise need a partition broadcast arrives already broadcast, and is
-                    read straight out of PSUM by the two activations that want it below."""
-                    log_gate_last = log_gate_bcast[:, CHUNK - 1 : CHUNK]
+                    """STAGE 1: per chunk, load + M + A + every state-INDEPENDENT stage-3
+                    operand. Emitted together so sibling chunks' vector work fills each other's
+                    matmul stalls. Level 0 of the inverse is NOT here -- it follows this loop,
+                    emitted level-major over the group like stage 2."""
+                    for member_idx in range(n_group_chunks):
+                        chunk_idx = chunk_base + member_idx
 
-                    """M[r, s] = exp(log_G[r] - log_G[s]) for r >= s, strict upper masked out,
-                    as ONE scalar_tensor_tensor. `reverse0=True` makes `operand0` the LEFT
-                    operand, so the subtraction is (log_gate_col - log_gate_bcast): row index r
-                    from the column, column index s from the spread. That order is what keeps
-                    the exponent <= 0 on the retained triangle -- the gates are negative and
-                    log_G is their prefix sum, so log_G[r] <= log_G[s] for r >= s."""
-                    log_diff = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.scalar_tensor_tensor(
-                        dst=log_diff,
-                        data=log_gate_bcast,
-                        op0=nl.subtract,
-                        operand0=log_gate_col,
-                        reverse0=True,
-                        op1=nl.add,
-                        operand1=upper_neg,
-                    )
-                    decay_matrix = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.activation(dst=decay_matrix, op=nl.exp, data=log_diff)
+                        """q/k arrive TOKEN-major. dma_transpose does the permute INSIDE the load."""
+                        q_tile = nl.ndarray((key_head_dim, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
+                        nisa.dma_transpose(
+                            dst=q_tile,
+                            src=query_view[batch_idx, k_head_idx, chunk_idx, :, :],
+                            dge_mode=nisa.dge_mode.none,
+                        )
+                        k_tile = nl.ndarray((key_head_dim, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
+                        nisa.dma_transpose(
+                            dst=k_tile,
+                            src=key_view[batch_idx, k_head_idx, chunk_idx, :, :],
+                            dge_mode=nisa.dge_mode.none,
+                        )
+                        """k a SECOND time, un-transposed, because the state update contracts
+                        over tokens and so needs the token axis on partitions. A second load
+                        rather than a tensor-engine transpose of `k_tile`: a load costs no
+                        engine instruction at all, only HBM bandwidth and DMA queue time, and
+                        the DMA engines run at well under half the utilization of the three
+                        compute engines this would otherwise occupy."""
+                        key_token_major = nl.ndarray((CHUNK, key_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
+                        nisa.dma_copy(
+                            dst=key_token_major,
+                            src=key_view[batch_idx, k_head_idx, chunk_idx, :, :],
+                            dge_mode=nisa.dge_mode.none,
+                        )
+                        v_tile = nl.ndarray((CHUNK, value_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
+                        nisa.dma_copy(
+                            dst=v_tile,
+                            src=value_view[batch_idx, v_head_idx, chunk_idx, :, :],
+                            dge_mode=nisa.dge_mode.none,
+                        )
+                        beta_col = nl.ndarray((CHUNK, 1), dtype=nl.float32, buffer=nl.sbuf)
+                        nisa.dma_copy(
+                            dst=beta_col,
+                            src=beta_view[batch_idx, v_head_idx, chunk_idx, :, :],
+                            dge_mode=nisa.dge_mode.none,
+                        )
 
-                    # A = beta * M * (k^T k), strictly lower triangular.
-                    key_gram = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
-                    nisa.nc_matmul(dst=key_gram, stationary=k_tile, moving=k_tile)
-                    decay_gram = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.tensor_tensor(dst=decay_gram, data1=decay_matrix, data2=key_gram, op=nl.multiply)
-                    interaction = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.scalar_tensor_tensor(
-                        dst=interaction,
-                        data=decay_gram,
-                        op0=nl.multiply,
-                        operand0=beta_col,
-                        op1=nl.multiply,
-                        operand1=tril_strict,
-                    )
+                        log_gate_col = log_gate_cols[:, member_idx : member_idx + 1]
+                        log_gate_bcast = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
+                        if split_gate_spread:
+                            for part_idx, part in enumerate((log_gate_hi, log_gate_lo)):
+                                nisa.nc_matmul(
+                                    dst=log_gate_bcast,
+                                    stationary=part[:, member_idx : member_idx + 1].broadcast(1, CHUNK),
+                                    moving=eye_bf16,
+                                    accumulate=part_idx > 0,
+                                )
+                        else:
+                            nisa.nc_matmul(
+                                dst=log_gate_bcast, stationary=log_gate_col.broadcast(1, CHUNK), moving=eye_mat
+                            )
+                        """The LAST column of `log_gate_bcast` is the chunk's total decay, and it
+                        is constant down the partitions -- so the one quantity that would
+                        otherwise need a partition broadcast arrives already broadcast, and is
+                        read straight out of PSUM by the two activations that want it below."""
+                        log_gate_last = log_gate_bcast[:, CHUNK - 1 : CHUNK]
 
-                    """THE GATE COLUMNS, all (CHUNK, 1) and all state-independent. Each is
-                    consumed as a per-partition operand in stage 3, and each is fused with
-                    whatever multiply it would otherwise need a separate pass for:
-                    `beta*G` and `beta*v` make stage 3's b_vec one instruction, `scale*G`
-                    carries the query scale so `state` needs only one cast, and
-                    `G_last/G` carries the state update's decay ratio."""
-                    gate_col = nl.ndarray((CHUNK, 1), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.activation(dst=gate_col, op=nl.exp, data=log_gate_col)
-                    beta_gate_col = nl.ndarray((CHUNK, 1), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.tensor_tensor(dst=beta_gate_col, data1=gate_col, data2=beta_col, op=nl.multiply)
-                    gate_scaled_col = gate_col
-                    if scale != 1.0:
-                        gate_scaled_col = nl.ndarray((CHUNK, 1), dtype=nl.float32, buffer=nl.sbuf)
-                        nisa.tensor_scalar(dst=gate_scaled_col, data=gate_col, op0=nl.multiply, operand0=scale)
-                    # ratio[s] = exp(log_G_last - log_G[s]) as ONE activation.
-                    ratio_col = nl.ndarray((CHUNK, 1), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.activation(dst=ratio_col, op=nl.exp, data=log_gate_col, bias=log_gate_last, scale=-1.0)
-                    gate_last_col = nl.ndarray((key_head_dim, 1), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.activation(dst=gate_last_col, op=nl.exp, data=log_gate_last[0:key_head_dim, :])
-                    # beta*v, the state-independent half of stage 3's b_vec.
-                    beta_value = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.tensor_scalar(dst=beta_value, data=v_tile, op0=nl.multiply, operand0=beta_col)
+                        """M[r, s] = exp(log_G[r] - log_G[s]) for r >= s, strict upper masked out,
+                        as ONE scalar_tensor_tensor. `reverse0=True` makes `operand0` the LEFT
+                        operand, so the subtraction is (log_gate_col - log_gate_bcast): row index r
+                        from the column, column index s from the spread. That order is what keeps
+                        the exponent <= 0 on the retained triangle -- the gates are negative and
+                        log_G is their prefix sum, so log_G[r] <= log_G[s] for r >= s."""
+                        log_diff = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
+                        nisa.scalar_tensor_tensor(
+                            dst=log_diff,
+                            data=log_gate_bcast,
+                            op0=nl.subtract,
+                            operand0=log_gate_col,
+                            reverse0=True,
+                            op1=nl.add,
+                            operand1=upper_neg,
+                        )
+                        decay_matrix = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
+                        nisa.activation(dst=decay_matrix, op=nl.exp, data=log_diff)
 
-                    """W_T = (M * (q^T k))^T -- the output's intra-chunk operand. QK stays
-                    in PSUM for the multiply to read, and THE QUERY SCALE RIDES ON THE
-                    TRANSPOSE'S EVACUATION. Putting it here rather than on `delta` is what
-                    lets stage 3 feed one unweighted `delta` to both of its matmuls."""
-                    query_key = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
-                    nisa.nc_matmul(dst=query_key, stationary=q_tile, moving=k_tile)
-                    weighted_qk = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.tensor_tensor(dst=weighted_qk, data1=decay_matrix, data2=query_key, op=nl.multiply)
-                    w_t = transpose_tile(weighted_qk, CHUNK, CHUNK, out_dtype=compute_dtype, scale=scale)
+                        # A = beta * M * (k^T k), strictly lower triangular.
+                        key_gram = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
+                        nisa.nc_matmul(dst=key_gram, stationary=k_tile, moving=k_tile)
+                        decay_gram = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
+                        nisa.tensor_tensor(dst=decay_gram, data1=decay_matrix, data2=key_gram, op=nl.multiply)
+                        interaction = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
+                        nisa.scalar_tensor_tensor(
+                            dst=interaction,
+                            data=decay_gram,
+                            op0=nl.multiply,
+                            operand0=beta_col,
+                            op1=nl.multiply,
+                            operand1=tril_strict,
+                        )
 
-                    """THE DECAY RATIO RIDES ON k, not on delta: it is indexed by the token,
-                    which is the state-update matmul's contraction index, so it can sit on
-                    either operand -- and this one is state-independent, which takes a whole
-                    instruction off the recurrence's critical path."""
-                    key_t = nl.ndarray((CHUNK, key_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
-                    nisa.tensor_scalar(
-                        dst=key_t,
-                        data=key_token_major,
-                        op0=nl.multiply,
-                        operand0=ratio_col,
-                        engine=nisa.engine.scalar,
-                    )
+                        """THE GATE COLUMNS, all (CHUNK, 1) and all state-independent. Each is
+                        consumed as a per-partition operand in stage 3, and each is fused with
+                        whatever multiply it would otherwise need a separate pass for:
+                        `beta*G` and `beta*v` make stage 3's b_vec one instruction, `scale*G`
+                        carries the query scale so `state` needs only one cast, and
+                        `G_last/G` carries the state update's decay ratio."""
+                        gate_col = nl.ndarray((CHUNK, 1), dtype=nl.float32, buffer=nl.sbuf)
+                        nisa.activation(dst=gate_col, op=nl.exp, data=log_gate_col)
+                        beta_gate_col = nl.ndarray((CHUNK, 1), dtype=nl.float32, buffer=nl.sbuf)
+                        nisa.tensor_tensor(dst=beta_gate_col, data1=gate_col, data2=beta_col, op=nl.multiply)
+                        gate_scaled_col = gate_col
+                        if scale != 1.0:
+                            gate_scaled_col = nl.ndarray((CHUNK, 1), dtype=nl.float32, buffer=nl.sbuf)
+                            nisa.tensor_scalar(dst=gate_scaled_col, data=gate_col, op0=nl.multiply, operand0=scale)
+                        # ratio[s] = exp(log_G_last - log_G[s]) as ONE activation.
+                        ratio_col = nl.ndarray((CHUNK, 1), dtype=nl.float32, buffer=nl.sbuf)
+                        nisa.activation(dst=ratio_col, op=nl.exp, data=log_gate_col, bias=log_gate_last, scale=-1.0)
+                        gate_last_col = nl.ndarray((key_head_dim, 1), dtype=nl.float32, buffer=nl.sbuf)
+                        nisa.activation(dst=gate_last_col, op=nl.exp, data=log_gate_last[0:key_head_dim, :])
+                        # beta*v, the state-independent half of stage 3's b_vec.
+                        beta_value = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.sbuf)
+                        nisa.tensor_scalar(dst=beta_value, data=v_tile, op0=nl.multiply, operand0=beta_col)
 
-                    key_tiles.append(k_tile)
-                    key_t_tiles.append(key_t)
-                    query_tiles.append(q_tile)
-                    beta_value_tiles.append(beta_value)
-                    beta_gate_tiles.append(beta_gate_col)
-                    gate_scaled_tiles.append(gate_scaled_col)
-                    gate_last_tiles.append(gate_last_col)
-                    interaction_tiles.append(interaction)
-                    w_t_tiles.append(w_t)
+                        """W_T = (M * (q^T k))^T -- the output's intra-chunk operand. QK stays
+                        in PSUM for the multiply to read, and THE QUERY SCALE RIDES ON THE
+                        TRANSPOSE'S EVACUATION. Putting it here rather than on `delta` is what
+                        lets stage 3 feed one unweighted `delta` to both of its matmuls."""
+                        query_key = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
+                        nisa.nc_matmul(dst=query_key, stationary=q_tile, moving=k_tile)
+                        weighted_qk = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
+                        nisa.tensor_tensor(dst=weighted_qk, data1=decay_matrix, data2=query_key, op=nl.multiply)
+                        w_t = transpose_tile(weighted_qk, CHUNK, CHUNK, out_dtype=compute_dtype, scale=scale)
 
-                """LEVEL 0 of the merge, emitted LEVEL-MAJOR like stage 2 so the group's
-                same-kind operations issue back to back. It produces Inv rather than Inv_T
-                -- the transpose that follows then hands stage 2's first level both
-                orientations, so that level pays for no transpose of its own."""
-                # Block size 1 is PURE ELEMENTWISE: Inv == I there, so the merge reduces
-                # to Inv = I - (A * off0).
-                masked_tiles = []
-                for member_idx in range(n_group_chunks):
-                    masked = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.tensor_tensor(dst=masked, data1=interaction_tiles[member_idx], data2=off0, op=nl.multiply)
-                    masked_tiles.append(masked)
-                for member_idx in range(n_group_chunks):
-                    inv = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
-                    nisa.tensor_tensor(dst=inv, data1=eye_mat, data2=masked_tiles[member_idx], op=nl.subtract)
-                    inv_tiles.append(inv)
-                for member_idx in range(n_group_chunks):
-                    inv_t_tiles.append(transpose_tile(inv_tiles[member_idx], CHUNK, CHUNK))
+                        """THE DECAY RATIO RIDES ON k, not on delta: it is indexed by the token,
+                        which is the state-update matmul's contraction index, so it can sit on
+                        either operand -- and this one is state-independent, which takes a whole
+                        instruction off the recurrence's critical path."""
+                        key_t = nl.ndarray((CHUNK, key_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
+                        nisa.tensor_scalar(
+                            dst=key_t,
+                            data=key_token_major,
+                            op0=nl.multiply,
+                            operand0=ratio_col,
+                            engine=nisa.engine.scalar,
+                        )
 
-                """STAGE 2: block-merge levels, LEVEL-MAJOR over the group. Each
-                sub-loop emits this group's `n_group_chunks` same-kind operations back to back
-                with no dependency between them; do NOT merge these sub-loops into a
-                per-chunk loop."""
-                for level_idx in range(len(neg_off_masks)):
-                    neg_off_mask = neg_off_masks[level_idx]
-                    if level_idx > 0:
-                        # Inv = P^-1, derived from the carried Inv_T rather than stored.
-                        # Level 0 above already left it here.
-                        inv_tiles = []
+                        key_tiles.append(k_tile)
+                        key_t_tiles.append(key_t)
+                        query_tiles.append(q_tile)
+                        beta_value_tiles.append(beta_value)
+                        beta_gate_tiles.append(beta_gate_col)
+                        gate_scaled_tiles.append(gate_scaled_col)
+                        gate_last_tiles.append(gate_last_col)
+                        interaction_tiles.append(interaction)
+                        w_t_tiles.append(w_t)
+
+                    """LEVEL 0 of the merge, emitted LEVEL-MAJOR like stage 2 so the group's
+                    same-kind operations issue back to back. It produces Inv rather than Inv_T
+                    -- the transpose that follows then hands stage 2's first level both
+                    orientations, so that level pays for no transpose of its own."""
+                    # Block size 1 is PURE ELEMENTWISE: Inv == I there, so the merge reduces
+                    # to Inv = I - (A * off0).
+                    masked_tiles = []
+                    for member_idx in range(n_group_chunks):
+                        masked = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
+                        nisa.tensor_tensor(dst=masked, data1=interaction_tiles[member_idx], data2=off0, op=nl.multiply)
+                        masked_tiles.append(masked)
+                    for member_idx in range(n_group_chunks):
+                        inv = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
+                        nisa.tensor_tensor(dst=inv, data1=eye_mat, data2=masked_tiles[member_idx], op=nl.subtract)
+                        inv_tiles.append(inv)
+                    for member_idx in range(n_group_chunks):
+                        inv_t_tiles.append(transpose_tile(inv_tiles[member_idx], CHUNK, CHUNK))
+
+                    """STAGE 2: block-merge levels, LEVEL-MAJOR over the group. Each
+                    sub-loop emits this group's `n_group_chunks` same-kind operations back to back
+                    with no dependency between them; do NOT merge these sub-loops into a
+                    per-chunk loop."""
+                    for level_idx in range(len(neg_off_masks)):
+                        neg_off_mask = neg_off_masks[level_idx]
+                        if level_idx > 0:
+                            # Inv = P^-1, derived from the carried Inv_T rather than stored.
+                            # Level 0 above already left it here.
+                            inv_tiles = []
+                            for member_idx in range(n_group_chunks):
+                                inv_tiles.append(transpose_tile(inv_t_tiles[member_idx], CHUNK, CHUNK))
+                        r_tiles = []
                         for member_idx in range(n_group_chunks):
-                            inv_tiles.append(transpose_tile(inv_t_tiles[member_idx], CHUNK, CHUNK))
-                    r_tiles = []
-                    for member_idx in range(n_group_chunks):
-                        """R = -(A restricted to this level's off-blocks); the negation
-                        rides in the host mask, and A stands in for I + A because no off
-                        mask ever touches the diagonal."""
-                        r_tile = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
-                        nisa.tensor_tensor(
-                            dst=r_tile, data1=interaction_tiles[member_idx], data2=neg_off_mask, op=nl.multiply
-                        )
-                        r_tiles.append(r_tile)
-                    mid_tiles = []
-                    for member_idx in range(n_group_chunks):
-                        # Mid = -R^T @ (Q^-1)^T
-                        mid_psum = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
-                        nisa.nc_matmul(dst=mid_psum, stationary=r_tiles[member_idx], moving=inv_t_tiles[member_idx])
-                        mid_tile = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
-                        nisa.tensor_copy(dst=mid_tile, src=mid_psum, engine=COPY_ENGINE)
-                        mid_tiles.append(mid_tile)
-                    off_t_tiles = []
-                    for member_idx in range(n_group_chunks):
-                        # Off_T = (P^-1)^T @ Mid, LEFT IN PSUM and consumed straight
-                        # from there by the accumulate below.
-                        off_t_psum = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
-                        nisa.nc_matmul(dst=off_t_psum, stationary=inv_tiles[member_idx], moving=mid_tiles[member_idx])
-                        off_t_tiles.append(off_t_psum)
-                    for member_idx in range(n_group_chunks):
-                        """Un-masked scatter-add, writing the compute dtype directly so
-                        the accumulate and the operand format for the next level are ONE
-                        stage."""
-                        inv_t_next = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
-                        nisa.tensor_tensor(
-                            dst=inv_t_next, data1=inv_t_tiles[member_idx], data2=off_t_tiles[member_idx], op=nl.add
-                        )
-                        inv_t_tiles[member_idx] = inv_t_next
+                            """R = -(A restricted to this level's off-blocks); the negation
+                            rides in the host mask, and A stands in for I + A because no off
+                            mask ever touches the diagonal."""
+                            r_tile = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
+                            nisa.tensor_tensor(
+                                dst=r_tile, data1=interaction_tiles[member_idx], data2=neg_off_mask, op=nl.multiply
+                            )
+                            r_tiles.append(r_tile)
+                        mid_tiles = []
+                        for member_idx in range(n_group_chunks):
+                            # Mid = -R^T @ (Q^-1)^T
+                            mid_psum = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
+                            nisa.nc_matmul(dst=mid_psum, stationary=r_tiles[member_idx], moving=inv_t_tiles[member_idx])
+                            mid_tile = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
+                            nisa.tensor_copy(dst=mid_tile, src=mid_psum, engine=COPY_ENGINE)
+                            mid_tiles.append(mid_tile)
+                        """Inv_T + (P^-1)^T @ Mid, the un-masked scatter-add. Both forms leave the
+                        product in PSUM and write the compute dtype directly, so the accumulate and
+                        the operand format for the next level are ONE stage."""
+                        sum_tiles = []
+                        for member_idx in range(n_group_chunks):
+                            sum_psum = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
+                            if accumulate_in_psum:
+                                # I^T @ Inv_T seeds the bank, exactly: Inv_T is already in the operand
+                                # dtype and PSUM accumulates fp32. The off-block product lands on it.
+                                nisa.nc_matmul(
+                                    dst=sum_psum,
+                                    stationary=eye_operand,
+                                    moving=inv_t_tiles[member_idx],
+                                    accumulate=False,
+                                )
+                                nisa.nc_matmul(
+                                    dst=sum_psum,
+                                    stationary=inv_tiles[member_idx],
+                                    moving=mid_tiles[member_idx],
+                                    accumulate=True,
+                                )
+                            else:
+                                nisa.nc_matmul(
+                                    dst=sum_psum, stationary=inv_tiles[member_idx], moving=mid_tiles[member_idx]
+                                )
+                            sum_tiles.append(sum_psum)
+                        for member_idx in range(n_group_chunks):
+                            inv_t_next = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
+                            if accumulate_in_psum:
+                                """A one-input evacuation, ON THE VECTOR ENGINE, deliberately, not
+                                COPY_ENGINE: keeping it off the scalar engine leaves that queue free for
+                                stage 3, whose delta evacuation sits on the recurrence's critical path.
+                                Measured at S=32768 (B=1, Hk=2, Hv=4, LNC=2, bf16): 4138 us with the
+                                vector-engine add, 4113 us evacuating on the scalar engine, 3914 us here."""
+                                nisa.tensor_copy(dst=inv_t_next, src=sum_tiles[member_idx], engine=nisa.vector_engine)
+                            else:
+                                nisa.tensor_tensor(
+                                    dst=inv_t_next,
+                                    data1=inv_t_tiles[member_idx],
+                                    data2=sum_tiles[member_idx],
+                                    op=nl.add,
+                                )
+                            inv_t_tiles[member_idx] = inv_t_next
 
+                    # What stage 3 reads, per lane: tiles indexed [member_idx].
+                    lane_operands.append(
+                        {
+                            "key": key_tiles,
+                            "key_t": key_t_tiles,
+                            "query": query_tiles,
+                            "beta_value": beta_value_tiles,
+                            "beta_gate": beta_gate_tiles,
+                            "gate_scaled": gate_scaled_tiles,
+                            "gate_last": gate_last_tiles,
+                            "inv_t": inv_t_tiles,
+                            "w_t": w_t_tiles,
+                        }
+                    )
+
+                """STAGE 3, STEP-MAJOR across the lane set: every step below is emitted for each
+                lane before the next step for any lane. Do NOT fold the lane loops back into
+                one per-lane body -- that restores the serial chain this ordering hides."""
                 for member_idx in range(n_group_chunks):
                     chunk_idx = chunk_base + member_idx
-                    k_tile = key_tiles[member_idx]
-                    q_tile = query_tiles[member_idx]
+                    set_lanes = range(n_set_lanes)
 
                     """b_vec = beta*v - (beta*G) * (k^T state), as ONE instruction: both
                     beta products are chunk-local and were hoisted into stage 1, and this
                     writes the MATMUL OPERAND dtype straight out of PSUM, so neither the
                     fp32 intermediate nor the cast that followed it exists any more."""
-                    key_state = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.psum)
-                    nisa.nc_matmul(dst=key_state, stationary=k_tile, moving=state_operand)
-                    b_vec_operand = nl.ndarray((CHUNK, value_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
-                    nisa.scalar_tensor_tensor(
-                        dst=b_vec_operand,
-                        data=key_state,
-                        op0=nl.multiply,
-                        operand0=beta_gate_tiles[member_idx],
-                        op1=nl.subtract,
-                        operand1=beta_value_tiles[member_idx],
-                        reverse1=True,
-                    )
+                    key_states = []
+                    for lane_pos in set_lanes:
+                        key_state = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.psum)
+                        nisa.nc_matmul(
+                            dst=key_state,
+                            stationary=lane_operands[lane_pos]["key"][member_idx],
+                            moving=state_operands[lane_pos],
+                        )
+                        key_states.append(key_state)
+                    b_vec_operands = []
+                    for lane_pos in set_lanes:
+                        b_vec_operand = nl.ndarray((CHUNK, value_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
+                        nisa.scalar_tensor_tensor(
+                            dst=b_vec_operand,
+                            data=key_states[lane_pos],
+                            op0=nl.multiply,
+                            operand0=lane_operands[lane_pos]["beta_gate"][member_idx],
+                            op1=nl.subtract,
+                            operand1=lane_operands[lane_pos]["beta_value"][member_idx],
+                            reverse1=True,
+                        )
+                        b_vec_operands.append(b_vec_operand)
 
                     # delta = (I + A)^-1 b_vec. Inv_T is exactly (I + A)^-T here and is
                     # ALREADY the matmul operand dtype, so no cast sits on this read.
-                    delta_psum = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.psum)
-                    nisa.nc_matmul(dst=delta_psum, stationary=inv_t_tiles[member_idx], moving=b_vec_operand)
+                    delta_psums = []
+                    for lane_pos in set_lanes:
+                        delta_psum = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.psum)
+                        nisa.nc_matmul(
+                            dst=delta_psum,
+                            stationary=lane_operands[lane_pos]["inv_t"][member_idx],
+                            moving=b_vec_operands[lane_pos],
+                        )
+                        delta_psums.append(delta_psum)
                     """ONE evacuation of delta, feeding both matmuls below. The per-token weight each of
                     them wants -- the query scale, the decay ratio -- rides on the OTHER operand instead,
                     and both of those are state-independent."""
-                    delta_operand = nl.ndarray((CHUNK, value_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
-                    nisa.activation(dst=delta_operand, op=nl.copy, data=delta_psum)
+                    delta_operands = []
+                    for lane_pos in set_lanes:
+                        delta_operand = nl.ndarray((CHUNK, value_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
+                        nisa.activation(dst=delta_operand, op=nl.copy, data=delta_psums[lane_pos])
+                        delta_operands.append(delta_operand)
 
                     # o = (scale*G) * (q^T state) + (scale*W_T)^T @ delta, per the transpose
                     # convention in the Pseudocode: the matmul contracts its stationary operand.
-                    intra_chunk_psum = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.psum)
-                    nisa.nc_matmul(dst=intra_chunk_psum, stationary=w_t_tiles[member_idx], moving=delta_operand)
-                    intra_chunk = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.tensor_copy(dst=intra_chunk, src=intra_chunk_psum, engine=COPY_ENGINE)
-                    query_state = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.psum)
-                    nisa.nc_matmul(dst=query_state, stationary=q_tile, moving=state_operand)
-                    chunk_out = nl.ndarray((CHUNK, value_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
-                    nisa.scalar_tensor_tensor(
-                        dst=chunk_out,
-                        data=query_state,
-                        op0=nl.multiply,
-                        operand0=gate_scaled_tiles[member_idx],
-                        op1=nl.add,
-                        operand1=intra_chunk,
-                    )
+                    intra_chunks = []
+                    for lane_pos in set_lanes:
+                        intra_chunk_psum = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.psum)
+                        nisa.nc_matmul(
+                            dst=intra_chunk_psum,
+                            stationary=lane_operands[lane_pos]["w_t"][member_idx],
+                            moving=delta_operands[lane_pos],
+                        )
+                        intra_chunk = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.sbuf)
+                        nisa.tensor_copy(dst=intra_chunk, src=intra_chunk_psum, engine=COPY_ENGINE)
+                        intra_chunks.append(intra_chunk)
+                    chunk_outs = []
+                    for lane_pos in set_lanes:
+                        query_state = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.psum)
+                        nisa.nc_matmul(
+                            dst=query_state,
+                            stationary=lane_operands[lane_pos]["query"][member_idx],
+                            moving=state_operands[lane_pos],
+                        )
+                        chunk_out = nl.ndarray((CHUNK, value_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
+                        nisa.scalar_tensor_tensor(
+                            dst=chunk_out,
+                            data=query_state,
+                            op0=nl.multiply,
+                            operand0=lane_operands[lane_pos]["gate_scaled"][member_idx],
+                            op1=nl.add,
+                            operand1=intra_chunks[lane_pos],
+                        )
+                        chunk_outs.append(chunk_out)
 
                     # state = G_last * state + ((G_last/G) * k)^T @ delta, from PSUM.
-                    contribution = nl.ndarray((key_head_dim, value_head_dim), dtype=nl.float32, buffer=nl.psum)
-                    nisa.nc_matmul(dst=contribution, stationary=key_t_tiles[member_idx], moving=delta_operand)
-                    state_next = nl.ndarray((key_head_dim, value_head_dim), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.scalar_tensor_tensor(
-                        dst=state_next,
-                        data=state,
-                        op0=nl.multiply,
-                        operand0=gate_last_tiles[member_idx],
-                        op1=nl.add,
-                        operand1=contribution,
-                    )
+                    contributions = []
+                    for lane_pos in set_lanes:
+                        contribution = nl.ndarray((key_head_dim, value_head_dim), dtype=nl.float32, buffer=nl.psum)
+                        nisa.nc_matmul(
+                            dst=contribution,
+                            stationary=lane_operands[lane_pos]["key_t"][member_idx],
+                            moving=delta_operands[lane_pos],
+                        )
+                        contributions.append(contribution)
+                    state_nexts = []
+                    for lane_pos in set_lanes:
+                        state_next = nl.ndarray((key_head_dim, value_head_dim), dtype=nl.float32, buffer=nl.sbuf)
+                        nisa.scalar_tensor_tensor(
+                            dst=state_next,
+                            data=states[lane_pos],
+                            op0=nl.multiply,
+                            operand0=lane_operands[lane_pos]["gate_last"][member_idx],
+                            op1=nl.add,
+                            operand1=contributions[lane_pos],
+                        )
+                        state_nexts.append(state_next)
                     """The same value again, narrow: the next chunk's matmul operand. Written from
                     `state` and `contribution` so it does not wait on `state_next`."""
-                    state_operand = nl.ndarray((key_head_dim, value_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
-                    nisa.scalar_tensor_tensor(
-                        dst=state_operand,
-                        data=state,
-                        op0=nl.multiply,
-                        operand0=gate_last_tiles[member_idx],
-                        op1=nl.add,
-                        operand1=contribution,
-                    )
-                    state = state_next
+                    for lane_pos in set_lanes:
+                        state_operand = nl.ndarray((key_head_dim, value_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
+                        nisa.scalar_tensor_tensor(
+                            dst=state_operand,
+                            data=states[lane_pos],
+                            op0=nl.multiply,
+                            operand0=lane_operands[lane_pos]["gate_last"][member_idx],
+                            op1=nl.add,
+                            operand1=contributions[lane_pos],
+                        )
+                        state_operands[lane_pos] = state_operand
+                        states[lane_pos] = state_nexts[lane_pos]
 
-                    nisa.dma_copy(
-                        dst=out_view[batch_idx, v_head_idx, chunk_idx, :, :],
-                        src=chunk_out,
-                        dge_mode=nisa.dge_mode.none,
-                    )
+                    for lane_pos in set_lanes:
+                        nisa.dma_copy(
+                            dst=out_view[batch_idxs[lane_pos], v_head_idxs[lane_pos], chunk_idx, :, :],
+                            src=chunk_outs[lane_pos],
+                            dge_mode=nisa.dge_mode.none,
+                        )
 
-        nl.store(recurrent_state[batch_idx, v_head_idx, :, :], state)
+        for lane_pos in range(n_set_lanes):
+            nl.store(recurrent_state[batch_idxs[lane_pos], v_head_idxs[lane_pos], :, :], states[lane_pos])
 
     return out, recurrent_state
