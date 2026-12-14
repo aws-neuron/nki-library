@@ -60,7 +60,7 @@ operands, the q/k/v tiles and `out`. The recurrent state is always fp32 (it accu
 across the whole sequence) and PSUM accumulates fp32 whatever the operand width.
 """
 
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import nki.isa as nisa
 import nki.language as nl
@@ -98,6 +98,10 @@ MAX_GROUP_SIZE = 16
 # 3345 us). Group size 8 stays the optimum with lane sets (4 and 6 measured slower).
 DEFAULT_LANE_SET_SIZE = 4
 MAX_LANE_SET_SIZE = 4
+
+# Chunks per instruction in the 2-byte half-width merge (`_half_merge_inverse`): two half-width
+# (CHUNK/2) tiles fill one CHUNK-wide free dimension.
+UNIT_SIZE = 2
 
 
 def gdn_cte_schur(
@@ -193,15 +197,14 @@ def gdn_cte_schur(
             for member: Inv[member]   = I - A[member] * off0
             for member: Inv_T[member] = transpose(Inv[member])
             # STAGE 2: block-merge levels, LEVEL-MAJOR over the group. Inv arrives from
-            # level 0 already, so only later levels pay for the transpose.
+            # level 0 already, so only later levels pay for the transpose. This is the fp32
+            # form (`_full_merge_inverse`); at a 2-byte dtype `_half_merge_inverse` computes the
+            # same thing on half-width tiles, two chunks per instruction, with the add
+            # accumulated in PSUM (I^T @ Inv_T seeds the bank).
             for level in merge_levels:            # block sizes 2, 4, ... 64
                 if level > 0: for member: Inv[member] = transpose(Inv_T[member])
                 for member: R[member]     = A[member] * neg_off_mask
                 for member: Mid[member]   = R[member]^T @ Inv_T[member]
-                # 2-byte compute dtype: the add accumulates IN PSUM -- I^T @ Inv_T seeds the
-                # bank, Inv^T @ Mid accumulates onto it, one copy evacuates the sum
-                for member: Inv_T[member] = I^T @ Inv_T[member] + Inv[member]^T @ Mid[member]
-                # fp32 compute dtype: the product is left in PSUM and added on the vector engine
                 for member: Inv_T[member] = Inv_T[member] + Inv[member]^T @ Mid[member]
             # STAGE 3: recurrent, sequential over the group. Lanes run in sets of
             # `lane_set_size`; within a set each line below is emitted for every lane
@@ -302,33 +305,55 @@ def gdn_cte_schur(
     beta_row_view = beta.reshape((batch, n_v_heads, n_chunks, CHUNK))
     out_view = out.reshape((batch, n_v_heads, n_chunks, CHUNK, value_head_dim))
 
+    """TWO PATHS, by compute dtype. At a 2-byte dtype (bf16/fp16) every optimization below is
+    on; at fp32 every one is off, each for its own reason:
+      - STAGE 2 ACCUMULATES IN PSUM: an identity matmul seeds each merge level's accumulator
+        with Inv_T, so the level's add rides on the tensor engine and a one-input copy replaces
+        the two-input vector-engine add. At fp32 the seed is a quarter-rate fp32 matmul and
+        costs more than the add. Measured at S=4096 (B=1, Hk=2, Hv=4, LNC=2): bf16 535 -> 519 us,
+        fp32 672 -> 732 us.
+      - THE CUMULATIVE GATE'S PARTITION SPREAD (stage 1) is TWO bf16 matmuls, not one
+        quarter-rate fp32 matmul: log_G = hi + lo with both halves bf16. Against the identity
+        every product is exact and PSUM adds them in fp32, keeping ~16 bits of log_G: invisible
+        next to a 2-byte output (simulator errors unchanged at per-token gates up to 60x the test
+        suite's), but up to 1e-3 on fp32 outputs. A 3-way split restores fp32 accuracy but
+        measured slower than the fp32 matmul. Measured bf16, LNC=2: S=4096 (B=1, Hk=2, Hv=4)
+        442 -> 428 us; S=32768 3346 -> 3270 us.
+      - A, AND EVERY MASK IT MEETS, IN THE COMPUTE DTYPE, so the merge's masking has 2-byte
+        inputs, which the vector engine runs in its 2x mode. Exact: every mask entry is 0 or
+        +-1, and each masked product was rounded to the compute dtype anyway. At fp32 there is
+        nothing to narrow. Measured bf16, LNC=2: S=4096 (B=1, Hk=2, Hv=4) 412 -> 391 us;
+        S=32768 3116 -> 2941 us; B=1, Hk=4, Hv=16, S=8192 2927 -> 2801 us.
+      - HALF-WIDTH MERGE (`_half_merge_inverse`), built on the PSUM accumulate. A merge level of
+        block size b pairs block P (columns [2jb, 2jb+b)) with block Q (columns
+        [2jb+b, 2(j+1)b)), and it changes ONLY Inv_T's Q columns (Inv_T + Inv^T @ Mid lands in
+        them) while reading only Inv's P columns (Mid is zero outside P rows, and Inv is lower
+        triangular). So every level runs on HALF-WIDTH (CHUNK/2) tiles, and two chunks (a
+        UNIT) share each instruction's free dimension: a unit is one CHUNK x (2 * CHUNK/2)
+        tile per operation, the width of a 128x128 tile. R's mask moves onto Mid's evacuation:
+        Mid = (A^T @ Inv_T) * neg_off^T on the Q columns, exact because Inv_T is block diagonal
+        at the level's block size, so the contraction only sees the block that the mask then
+        keeps or zeroes. Inv's P columns come from an identity matmul against Inv_T (one
+        nonzero term per sum: exact), not a full transpose. Measured bf16, LNC=2: S=4096
+        (B=1, Hk=2, Hv=4) 391.6 -> 335.9 us; B=4, S=2048 722.0 -> 603.3 us. At fp32 its identity
+        matmuls are quarter-rate, and it measured slower than `_full_merge_inverse`: S=4096
+        527 -> 634 us, B=4, S=2048 972 -> 1072 us, B=1, Hk=1, Hv=2, S=8192 652 -> 696 us."""
+    two_byte = compute_dtype != nl.float32
+
     # Constant masks, loaded once.
     upper_neg = nl.load(mask_pack[IDX_UPPER_NEG, :, :])
     # The identity serves the cumulative gate's partition spread, `off0` the elementwise
     # level 0 of the merge.
     eye_mat = nl.load(mask_pack[IDX_EYE, :, :])
     off0 = nl.load(mask_pack[IDX_OFF0, :, :])
-    """STAGE 2 ACCUMULATES IN PSUM at a 2-byte compute dtype only. There an identity matmul seeds
-    each merge level's accumulator with Inv_T, so the level's add rides on the tensor engine and
-    a one-input copy replaces the two-input vector-engine add. At fp32 the seed is a quarter-rate
-    fp32 matmul and costs more than the add it replaces, so fp32 keeps the add. Measured at
-    S=4096 (B=1, Hk=2, Hv=4, LNC=2): bf16 535 -> 519 us, fp32 672 -> 732 us."""
-    accumulate_in_psum = compute_dtype != nl.float32
     eye_operand = None
-    if accumulate_in_psum:
-        # A matmul operand pair must share a dtype, so the fp32 plane cannot be the seed.
+    eye_bf16 = None
+    if two_byte:
+        # The identity as a matmul operand for the PSUM seed and the half-width merge's P
+        # columns: a matmul operand pair must share a dtype, so the fp32 plane cannot serve.
         eye_operand = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
         nisa.activation(dst=eye_operand, op=nl.copy, data=eye_mat)
-    """THE CUMULATIVE GATE'S PARTITION SPREAD (stage 1) is TWO bf16 matmuls at a 2-byte compute
-    dtype instead of one quarter-rate fp32 matmul. log_G = hi + lo with both halves bf16; against
-    the identity every product is exact, and PSUM adds them in fp32, which keeps ~16 bits of
-    log_G. That is invisible next to a 2-byte output (simulator errors unchanged at per-token gates
-    up to 60x the test suite's), but costs fp32 outputs up to 1e-3, so fp32 keeps the fp32 matmul
-    -- a 3-way split restores its accuracy but measured slower than the fp32 matmul. Measured
-    bf16, LNC=2: S=4096 (B=1, Hk=2, Hv=4) 442 -> 428 us; S=32768 3346 -> 3270 us."""
-    split_gate_spread = compute_dtype != nl.float32
-    eye_bf16 = None
-    if split_gate_spread:
+        # The hi/lo gate spread is always bf16, so fp16 needs a bf16 identity of its own.
         if compute_dtype == nl.bfloat16:
             eye_bf16 = eye_operand
         else:
@@ -339,21 +364,11 @@ def gdn_cte_schur(
     neg_off_masks = []
     for level in range(N_MERGE_LEVELS - 1):
         neg_off_masks.append(nl.load(mask_pack[IDX_NEG_OFF + level, :, :]))
-    """A, AND EVERY MASK IT MEETS, IN THE COMPUTE DTYPE. At a 2-byte dtype the merge's masking
-    (level 0 and one R per level) then has 2-byte inputs, which the vector engine runs in its 2x
-    mode. Exact: every mask entry is 0 or +-1, and each masked product was rounded to the compute
-    dtype anyway. Measured bf16, LNC=2: S=4096 (B=1, Hk=2, Hv=4) 412 -> 391 us; S=32768
-    3116 -> 2941 us; B=1, Hk=4, Hv=16, S=8192 2927 -> 2801 us."""
-    eye_merge = eye_mat
-    if compute_dtype != nl.float32:
-        eye_merge = eye_operand
-        narrow_off0 = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=narrow_off0, src=off0)
-        off0 = narrow_off0
-        for level in range(len(neg_off_masks)):
-            narrow_mask = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=narrow_mask, src=neg_off_masks[level])
-            neg_off_masks[level] = narrow_mask
+
+    # Half-width merge constants, 2-byte only: built once, here, before any lane's work.
+    half_masks = None
+    if two_byte:
+        half_masks = _half_merge_masks(eye_mat, eye_operand, off0, neg_off_masks)
 
     """LANE SETS. One lane's stage 3 is a single serial chain: each chunk's state reaches the next
     chunk's first matmul through six instructions that alternate tensor -> vector -> tensor ->
@@ -397,6 +412,8 @@ def gdn_cte_schur(
         for schedule_idx in range(len(group_widths)):
             n_group_chunks = group_widths[schedule_idx]
             chunk_offset = group_offsets[schedule_idx]
+            # Chunks of the group in UNITs of `UNIT_SIZE` (the last one may be short).
+            units = [list(range(u, min(u + UNIT_SIZE, n_group_chunks))) for u in range(0, n_group_chunks, UNIT_SIZE)]
             for group_idx in nl.sequential_range(group_counts[schedule_idx]):
                 chunk_base = chunk_offset + group_idx * n_group_chunks
                 """Per-chunk tiles live across the level loop, per lane of the set. Indexed by
@@ -415,9 +432,13 @@ def gdn_cte_schur(
                     gate_scaled_tiles = []
                     gate_last_tiles = []
                     interaction_tiles = []
-                    inv_tiles = []
-                    inv_t_tiles = []
                     w_t_tiles = []
+                    interaction_units = []
+                    if two_byte:
+                        for unit in units:
+                            interaction_units.append(
+                                nl.ndarray((CHUNK, len(unit), CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
+                            )
 
                     """THE CUMULATIVE GATE, for every chunk of the group in one pass.
                     log_G[s] = cumsum(g_log[..s]) is a prefix sum along the free axis"""
@@ -477,7 +498,7 @@ def gdn_cte_schur(
                     nisa.activation(dst=ratio_cols, op=nl.exp, data=log_ratio_cols)
                     gate_last_cols = nl.ndarray((CHUNK, n_group_chunks), dtype=nl.float32, buffer=nl.sbuf)
                     nisa.activation(dst=gate_last_cols, op=nl.exp, data=log_gate_last)
-                    if split_gate_spread:
+                    if two_byte:
                         # hi = bf16(log_G), lo = bf16(log_G - hi), for the whole group at once.
                         log_gate_hi = nl.ndarray((CHUNK, n_group_chunks), dtype=nl.bfloat16, buffer=nl.sbuf)
                         nisa.tensor_copy(dst=log_gate_hi, src=log_gate_cols)
@@ -526,7 +547,7 @@ def gdn_cte_schur(
 
                         log_gate_col = log_gate_cols[:, member_idx : member_idx + 1]
                         log_gate_bcast = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
-                        if split_gate_spread:
+                        if two_byte:
                             for part_idx, part in enumerate((log_gate_hi, log_gate_lo)):
                                 nisa.nc_matmul(
                                     dst=log_gate_bcast,
@@ -566,7 +587,10 @@ def gdn_cte_schur(
                         3262 -> 3156 us."""
                         key_gram = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
                         nisa.nc_matmul(dst=key_gram, stationary=k_tile, moving=k_tile)
-                        interaction = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
+                        if two_byte:
+                            interaction = interaction_units[member_idx // UNIT_SIZE][:, member_idx % UNIT_SIZE, :]
+                        else:
+                            interaction = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
                         nisa.scalar_tensor_tensor(
                             dst=interaction,
                             data=key_gram,
@@ -617,97 +641,10 @@ def gdn_cte_schur(
                         interaction_tiles.append(interaction)
                         w_t_tiles.append(w_t)
 
-                    """LEVEL 0 of the merge, emitted LEVEL-MAJOR like stage 2 so the group's
-                    same-kind operations issue back to back. It produces Inv rather than Inv_T
-                    -- the transpose that follows then hands stage 2's first level both
-                    orientations, so that level pays for no transpose of its own."""
-                    # Block size 1 is PURE ELEMENTWISE: Inv == I there, so the merge reduces
-                    # to Inv = I - (A * off0).
-                    masked_tiles = []
-                    for member_idx in range(n_group_chunks):
-                        masked = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
-                        nisa.tensor_tensor(dst=masked, data1=interaction_tiles[member_idx], data2=off0, op=nl.multiply)
-                        masked_tiles.append(masked)
-                    for member_idx in range(n_group_chunks):
-                        inv = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
-                        nisa.tensor_tensor(dst=inv, data1=eye_merge, data2=masked_tiles[member_idx], op=nl.subtract)
-                        inv_tiles.append(inv)
-                    for member_idx in range(n_group_chunks):
-                        inv_t_tiles.append(transpose_tile(inv_tiles[member_idx], CHUNK, CHUNK))
-
-                    """STAGE 2: block-merge levels, LEVEL-MAJOR over the group. Each
-                    sub-loop emits this group's `n_group_chunks` same-kind operations back to back
-                    with no dependency between them; do NOT merge these sub-loops into a
-                    per-chunk loop."""
-                    for level_idx in range(len(neg_off_masks)):
-                        neg_off_mask = neg_off_masks[level_idx]
-                        if level_idx > 0:
-                            # Inv = P^-1, derived from the carried Inv_T rather than stored.
-                            # Level 0 above already left it here.
-                            inv_tiles = []
-                            for member_idx in range(n_group_chunks):
-                                inv_tiles.append(transpose_tile(inv_t_tiles[member_idx], CHUNK, CHUNK))
-                        r_tiles = []
-                        for member_idx in range(n_group_chunks):
-                            """R = -(A restricted to this level's off-blocks); the negation
-                            rides in the host mask, and A stands in for I + A because no off
-                            mask ever touches the diagonal."""
-                            r_tile = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
-                            nisa.tensor_tensor(
-                                dst=r_tile, data1=interaction_tiles[member_idx], data2=neg_off_mask, op=nl.multiply
-                            )
-                            r_tiles.append(r_tile)
-                        mid_tiles = []
-                        for member_idx in range(n_group_chunks):
-                            # Mid = -R^T @ (Q^-1)^T
-                            mid_psum = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
-                            nisa.nc_matmul(dst=mid_psum, stationary=r_tiles[member_idx], moving=inv_t_tiles[member_idx])
-                            mid_tile = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
-                            nisa.tensor_copy(dst=mid_tile, src=mid_psum, engine=COPY_ENGINE)
-                            mid_tiles.append(mid_tile)
-                        """Inv_T + (P^-1)^T @ Mid, the un-masked scatter-add. Both forms leave the
-                        product in PSUM and write the compute dtype directly, so the accumulate and
-                        the operand format for the next level are ONE stage."""
-                        sum_tiles = []
-                        for member_idx in range(n_group_chunks):
-                            sum_psum = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
-                            if accumulate_in_psum:
-                                # I^T @ Inv_T seeds the bank, exactly: Inv_T is already in the operand
-                                # dtype and PSUM accumulates fp32. The off-block product lands on it.
-                                nisa.nc_matmul(
-                                    dst=sum_psum,
-                                    stationary=eye_operand,
-                                    moving=inv_t_tiles[member_idx],
-                                    accumulate=False,
-                                )
-                                nisa.nc_matmul(
-                                    dst=sum_psum,
-                                    stationary=inv_tiles[member_idx],
-                                    moving=mid_tiles[member_idx],
-                                    accumulate=True,
-                                )
-                            else:
-                                nisa.nc_matmul(
-                                    dst=sum_psum, stationary=inv_tiles[member_idx], moving=mid_tiles[member_idx]
-                                )
-                            sum_tiles.append(sum_psum)
-                        for member_idx in range(n_group_chunks):
-                            inv_t_next = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
-                            if accumulate_in_psum:
-                                """A one-input evacuation, ON THE VECTOR ENGINE, deliberately, not
-                                COPY_ENGINE: keeping it off the scalar engine leaves that queue free for
-                                stage 3, whose delta evacuation sits on the recurrence's critical path.
-                                Measured at S=32768 (B=1, Hk=2, Hv=4, LNC=2, bf16): 4138 us with the
-                                vector-engine add, 4113 us evacuating on the scalar engine, 3914 us here."""
-                                nisa.tensor_copy(dst=inv_t_next, src=sum_tiles[member_idx], engine=nisa.vector_engine)
-                            else:
-                                nisa.tensor_tensor(
-                                    dst=inv_t_next,
-                                    data1=inv_t_tiles[member_idx],
-                                    data2=sum_tiles[member_idx],
-                                    op=nl.add,
-                                )
-                            inv_t_tiles[member_idx] = inv_t_next
+                    if two_byte:
+                        inv_t_tiles = _half_merge_inverse(interaction_units, units, half_masks)
+                    else:
+                        inv_t_tiles = _full_merge_inverse(interaction_tiles, eye_mat, off0, neg_off_masks)
 
                     # What stage 3 reads, per lane: tiles indexed [member_idx].
                     lane_operands.append(
@@ -858,3 +795,231 @@ def gdn_cte_schur(
             nl.store(recurrent_state[batch_idxs[lane_pos], v_head_idxs[lane_pos], :, :], states[lane_pos])
 
     return out, recurrent_state
+
+
+def _half_cols(t, blk, which):
+    """P (which=0) or Q (which=1) columns of a (CHUNK, CHUNK) tile, at merge block size `blk`."""
+    n_pairs = CHUNK // (2 * blk)
+    return t.reshape_dim(1, (n_pairs, 2, blk))[:, :, which, :]
+
+
+def _unit_half_cols(t, blk, which):
+    """P or Q columns of a (CHUNK, width, CHUNK) unit tile, at merge block size `blk`."""
+    n_pairs = CHUNK // (2 * blk)
+    return t.reshape_dim(2, (n_pairs, 2, blk))[:, :, :, which, :]
+
+
+class _HalfMergeMasks(NamedTuple):
+    """Constants of the 2-byte half-width merge, all in the compute dtype."""
+
+    eye: nl.NkiTensor  # (CHUNK, CHUNK) identity, the matmul operand
+    eye_unit: nl.NkiTensor  # (CHUNK, UNIT_SIZE, CHUNK): the identity per unit member
+    off0_unit: nl.NkiTensor  # (CHUNK, UNIT_SIZE, CHUNK): level 0's off-block mask per unit member
+    neg_off_t_q: list  # per later level: the negated off-block mask transposed, Q columns, per member
+
+
+def _half_merge_masks(eye_mat, eye_operand, off0, neg_off_masks):
+    """Build the half-width merge's constants from the fp32 mask planes.
+
+    Per later level: the off-block mask transposed and restricted to the Q columns (applied
+    on Mid's evacuation); and the identity and `off0`, each repeated per unit member (level 0).
+    """
+    dtype = eye_operand.dtype
+    neg_off_t_masks_q = []
+    narrow_off0 = nl.ndarray((CHUNK, CHUNK), dtype=dtype, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=narrow_off0, src=off0)
+    narrow_masks = []
+    for level in range(len(neg_off_masks)):
+        narrow_mask = nl.ndarray((CHUNK, CHUNK), dtype=dtype, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=narrow_mask, src=neg_off_masks[level])
+        narrow_masks.append(narrow_mask)
+    for level in range(N_MERGE_LEVELS - 1):
+        blk = 2 ** (level + 1)
+        n_pairs = CHUNK // (2 * blk)
+        neg_off_t = transpose_tile(narrow_masks[level], CHUNK, CHUNK)
+        mask_q = nl.ndarray((CHUNK, UNIT_SIZE, n_pairs, blk), dtype=dtype, buffer=nl.sbuf)
+        for j in range(UNIT_SIZE):
+            nisa.tensor_copy(dst=mask_q[:, j], src=neg_off_t.reshape_dim(1, (n_pairs, 2, blk))[:, :, 1, :])
+        neg_off_t_masks_q.append(mask_q)
+    eye_u = nl.ndarray((CHUNK, UNIT_SIZE, CHUNK), dtype=dtype, buffer=nl.sbuf)
+    off0_u = nl.ndarray((CHUNK, UNIT_SIZE, CHUNK), dtype=dtype, buffer=nl.sbuf)
+    for j in range(UNIT_SIZE):
+        nisa.tensor_copy(dst=eye_u[:, j, :], src=eye_mat)
+        nisa.tensor_copy(dst=off0_u[:, j, :], src=narrow_off0)
+    return _HalfMergeMasks(eye=eye_operand, eye_unit=eye_u, off0_unit=off0_u, neg_off_t_q=neg_off_t_masks_q)
+
+
+def _half_merge_inverse(interaction_units, units, masks: _HalfMergeMasks):
+    """2-byte: level 0 and stage 2 on half-width unit tiles (see TWO PATHS in the kernel).
+
+    Args:
+        interaction_units: per unit, A as a (CHUNK, len(unit), CHUNK) tile in the compute dtype.
+        units: the group's chunk indices in units of up to UNIT_SIZE.
+        masks: from `_half_merge_masks`.
+
+    Returns:
+        Each chunk's Inv_T as a (CHUNK, CHUNK) view, which is what stage 3 reads.
+    """
+    dtype = interaction_units[0].dtype
+    n_units = len(units)
+    inv_tiles = []
+    inv_t_tiles = []
+    inv_units = []
+    inv_t_units = []
+    for unit in units:
+        inv_u = nl.ndarray((CHUNK, len(unit), CHUNK), dtype=dtype, buffer=nl.sbuf)
+        inv_t_u = nl.ndarray((CHUNK, len(unit), CHUNK), dtype=dtype, buffer=nl.sbuf)
+        inv_units.append(inv_u)
+        inv_t_units.append(inv_t_u)
+        for j in range(len(unit)):
+            inv_tiles.append(inv_u[:, j, :])
+            inv_t_tiles.append(inv_t_u[:, j, :])
+
+    # LEVEL 0, level-major like stage 2: Inv = I - (A * off0), one instruction per unit.
+    masked_tiles = []
+    for unit_idx in range(n_units):
+        width = len(units[unit_idx])
+        masked = nl.ndarray((CHUNK, width, CHUNK), dtype=dtype, buffer=nl.sbuf)
+        nisa.tensor_tensor(
+            dst=masked, data1=interaction_units[unit_idx], data2=masks.off0_unit[:, 0:width, :], op=nl.multiply
+        )
+        masked_tiles.append(masked)
+    for unit_idx in range(n_units):
+        width = len(units[unit_idx])
+        nisa.tensor_tensor(
+            dst=inv_units[unit_idx], data1=masks.eye_unit[:, 0:width, :], data2=masked_tiles[unit_idx], op=nl.subtract
+        )
+    for unit_idx in range(n_units):
+        width = len(units[unit_idx])
+        transposed = nl.ndarray((CHUNK, width, CHUNK), dtype=dtype, buffer=nl.psum)
+        for j in range(width):
+            nisa.nc_transpose(dst=transposed[:, j, :], data=inv_units[unit_idx][:, j, :], engine=nisa.tensor_engine)
+        nisa.tensor_copy(dst=inv_t_units[unit_idx], src=transposed, engine=COPY_ENGINE)
+
+    # STAGE 2, level-major over the units.
+    for level_idx in range(N_MERGE_LEVELS - 1):
+        blk = 2 ** (level_idx + 1)
+        n_pairs = CHUNK // (2 * blk)
+
+        mid_tiles = []
+        for unit_idx in range(n_units):
+            width = len(units[unit_idx])
+            if level_idx > 0:
+                # Inv's P columns from Inv_T by an identity matmul. Level 0 left all of Inv.
+                inv_p = nl.ndarray((CHUNK, width, n_pairs, blk), dtype=nl.float32, buffer=nl.psum)
+                for j, member_idx in enumerate(units[unit_idx]):
+                    nisa.nc_matmul(
+                        dst=inv_p[:, j], stationary=inv_t_tiles[member_idx], moving=_half_cols(masks.eye, blk, 0)
+                    )
+                nisa.tensor_copy(dst=_unit_half_cols(inv_units[unit_idx], blk, 0), src=inv_p, engine=nisa.scalar_engine)
+            # Mid = -R^T @ Inv_T, Q columns only, with R's mask applied on the evacuation.
+            mid_psum = nl.ndarray((CHUNK, width, n_pairs, blk), dtype=nl.float32, buffer=nl.psum)
+            for j, member_idx in enumerate(units[unit_idx]):
+                nisa.nc_matmul(
+                    dst=mid_psum[:, j],
+                    stationary=interaction_units[unit_idx][:, j, :],
+                    moving=_unit_half_cols(inv_t_units[unit_idx], blk, 1)[:, j],
+                )
+            mid_u = nl.ndarray((CHUNK, width, n_pairs, blk), dtype=dtype, buffer=nl.sbuf)
+            nisa.tensor_tensor(
+                dst=mid_u, data1=mid_psum, data2=masks.neg_off_t_q[level_idx][:, 0:width], op=nl.multiply
+            )
+            mid_tiles.append(mid_u)
+        sum_tiles = []
+        for unit_idx in range(n_units):
+            width = len(units[unit_idx])
+            # Inv_T(Q) + Inv^T @ Mid in PSUM: one identity matmul seeds the unit's Q columns.
+            sum_psum = nl.ndarray((CHUNK, width, n_pairs, blk), dtype=nl.float32, buffer=nl.psum)
+            nisa.nc_matmul(
+                dst=sum_psum,
+                stationary=masks.eye,
+                moving=_unit_half_cols(inv_t_units[unit_idx], blk, 1),
+                accumulate=False,
+            )
+            for j, member_idx in enumerate(units[unit_idx]):
+                nisa.nc_matmul(
+                    dst=sum_psum[:, j],
+                    stationary=inv_tiles[member_idx],
+                    moving=mid_tiles[unit_idx][:, j],
+                    accumulate=True,
+                )
+            sum_tiles.append(sum_psum)
+        for unit_idx in range(n_units):
+            # In place: only the Q columns of Inv_T change at this level.
+            nisa.tensor_copy(
+                dst=_unit_half_cols(inv_t_units[unit_idx], blk, 1), src=sum_tiles[unit_idx], engine=nisa.scalar_engine
+            )
+    return inv_t_tiles
+
+
+def _full_merge_inverse(interaction_tiles, eye_mat, off0, neg_off_masks):
+    """fp32: level 0 and stage 2 on full (CHUNK, CHUNK) tiles.
+
+    Args:
+        interaction_tiles: per chunk, A as a (CHUNK, CHUNK) tile in the compute dtype.
+        eye_mat, off0: the identity and level 0's off-block mask.
+        neg_off_masks: per later level, the negated off-block mask.
+
+    Returns:
+        Each chunk's Inv_T, which is what stage 3 reads.
+    """
+    dtype = interaction_tiles[0].dtype
+    n_group_chunks = len(interaction_tiles)
+    """LEVEL 0 of the merge, emitted LEVEL-MAJOR like stage 2 so the group's same-kind
+    operations issue back to back. It produces Inv rather than Inv_T -- the transpose that
+    follows then hands stage 2's first level both orientations, so that level pays for no
+    transpose of its own."""
+    # Block size 1 is PURE ELEMENTWISE: Inv == I there, so the merge reduces to
+    # Inv = I - (A * off0).
+    masked_tiles = []
+    for member_idx in range(n_group_chunks):
+        masked = nl.ndarray((CHUNK, CHUNK), dtype=dtype, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=masked, data1=interaction_tiles[member_idx], data2=off0, op=nl.multiply)
+        masked_tiles.append(masked)
+    inv_tiles = []
+    for member_idx in range(n_group_chunks):
+        inv = nl.ndarray((CHUNK, CHUNK), dtype=dtype, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=inv, data1=eye_mat, data2=masked_tiles[member_idx], op=nl.subtract)
+        inv_tiles.append(inv)
+    inv_t_tiles = []
+    for member_idx in range(n_group_chunks):
+        inv_t_tiles.append(transpose_tile(inv_tiles[member_idx], CHUNK, CHUNK))
+
+    """STAGE 2: block-merge levels, LEVEL-MAJOR over the group. Each sub-loop emits this
+    group's `n_group_chunks` same-kind operations back to back with no dependency between
+    them; do NOT merge these sub-loops into a per-chunk loop."""
+    for level_idx in range(len(neg_off_masks)):
+        neg_off_mask = neg_off_masks[level_idx]
+        if level_idx > 0:
+            # Inv = P^-1, derived from the carried Inv_T rather than stored. Level 0 above
+            # already left it here.
+            inv_tiles = []
+            for member_idx in range(n_group_chunks):
+                inv_tiles.append(transpose_tile(inv_t_tiles[member_idx], CHUNK, CHUNK))
+        r_tiles = []
+        for member_idx in range(n_group_chunks):
+            """R = -(A restricted to this level's off-blocks); the negation rides in the host
+            mask, and A stands in for I + A because no off mask ever touches the diagonal."""
+            r_tile = nl.ndarray((CHUNK, CHUNK), dtype=dtype, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=r_tile, data1=interaction_tiles[member_idx], data2=neg_off_mask, op=nl.multiply)
+            r_tiles.append(r_tile)
+        mid_tiles = []
+        for member_idx in range(n_group_chunks):
+            # Mid = -R^T @ (Q^-1)^T
+            mid_psum = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
+            nisa.nc_matmul(dst=mid_psum, stationary=r_tiles[member_idx], moving=inv_t_tiles[member_idx])
+            mid_tile = nl.ndarray((CHUNK, CHUNK), dtype=dtype, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=mid_tile, src=mid_psum, engine=COPY_ENGINE)
+            mid_tiles.append(mid_tile)
+        # Inv_T + (P^-1)^T @ Mid, the un-masked scatter-add: the product stays in PSUM and
+        # the vector engine adds it.
+        sum_tiles = []
+        for member_idx in range(n_group_chunks):
+            sum_psum = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
+            nisa.nc_matmul(dst=sum_psum, stationary=inv_tiles[member_idx], moving=mid_tiles[member_idx])
+            sum_tiles.append(sum_psum)
+        for member_idx in range(n_group_chunks):
+            inv_t_next = nl.ndarray((CHUNK, CHUNK), dtype=dtype, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=inv_t_next, data1=inv_t_tiles[member_idx], data2=sum_tiles[member_idx], op=nl.add)
+            inv_t_tiles[member_idx] = inv_t_next
+    return inv_t_tiles
