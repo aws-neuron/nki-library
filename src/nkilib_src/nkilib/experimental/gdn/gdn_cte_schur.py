@@ -91,13 +91,14 @@ MAX_GROUP_SIZE = 16
 
 # Lanes (batch x value-head pairs) whose stage-3 recurrences are emitted in lockstep, see
 # LANE SETS in the kernel body. Each lane of a set holds its own group of stage-2 tiles, so
-# the SBUF/PSUM footprint grows with `lane_set_size * group_size`. Measured on trn2, bf16,
+# the SBUF/PSUM footprint grows with `LANE_SET_SIZE * group_size`. Measured on trn2, bf16,
 # LNC=2, against one lane at a time: 4 lanes/set -19% at 8 lanes per core (B=4, Hk=2, Hv=4,
 # S=2048: 1018 -> 824 us; B=1, Hk=4, Hv=16, S=8192: 3902 -> 3152 us), beating 2 and 3; at 2
 # lanes per core the set is just those 2, -15% (S=4096: 519 -> 441 us; S=32768: 3912 ->
-# 3345 us). Group size 8 stays the optimum with lane sets (4 and 6 measured slower).
-DEFAULT_LANE_SET_SIZE = 4
-MAX_LANE_SET_SIZE = 4
+# 3345 us). Group size 8 stays the optimum with lane sets (4 and 6 measured slower). The
+# largest pair, MAX_GROUP_SIZE with LANE_SET_SIZE, compiles and matches the reference on
+# trn2 (B=1, Hk=2, Hv=8, S=4096, LNC=2): no spills at bf16, spills but still correct at fp32.
+LANE_SET_SIZE = 4
 
 # Chunks per instruction in the 2-byte half-width merge (`_half_merge_inverse`): two half-width
 # (CHUNK/2) tiles fill one CHUNK-wide free dimension.
@@ -114,7 +115,6 @@ def gdn_cte_schur(
     scale: float = 1.0,
     group_size: int = DEFAULT_GROUP_SIZE,
     recurrent_state: Optional[nl.NkiTensor] = None,
-    lane_set_size: int = DEFAULT_LANE_SET_SIZE,
 ) -> tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Chunked gated delta-rule (GDN) prefill kernel, Schur-complement intra-chunk inverse.
@@ -159,10 +159,6 @@ def gdn_cte_schur(
             Supplied, it is aliased to the second output, updated IN PLACE, and its
             incoming contents are the initial state. Omitted, the output is allocated and
             the state starts at zero with no load emitted.
-        lane_set_size (int): Lanes (batch x value-head pairs) per shard whose stage 3 is
-            emitted in lockstep, so one lane's recurrence fills another's dependency waits.
-            A shard's lanes run as full sets plus one smaller set of the remainder; 1 emits
-            one lane at a time. Defaults to DEFAULT_LANE_SET_SIZE.
 
     Returns:
         out (nl.NkiTensor): [B, Hv, S, Dv], Output hidden states in HBM in the compute
@@ -207,7 +203,7 @@ def gdn_cte_schur(
                 for member: Mid[member]   = R[member]^T @ Inv_T[member]
                 for member: Inv_T[member] = Inv_T[member] + Inv[member]^T @ Mid[member]
             # STAGE 3: recurrent, sequential over the group. Lanes run in sets of
-            # `lane_set_size`; within a set each line below is emitted for every lane
+            # LANE_SET_SIZE; within a set each line below is emitted for every lane
             # before the next line, so independent recurrences interleave.
             for member in range(n_group_chunks):
                 b_vec = beta*v - (beta*G) * (k^T state)
@@ -249,10 +245,6 @@ def gdn_cte_schur(
     kernel_assert(
         1 <= group_size <= MAX_GROUP_SIZE,
         f"group_size must be in [1, {MAX_GROUP_SIZE}], got {group_size}.",
-    )
-    kernel_assert(
-        1 <= lane_set_size <= MAX_LANE_SET_SIZE,
-        f"lane_set_size must be in [1, {MAX_LANE_SET_SIZE}], got {lane_set_size}.",
     )
 
     v_heads_per_k_head = n_v_heads // n_k_heads
@@ -338,7 +330,7 @@ def gdn_cte_schur(
         (B=1, Hk=2, Hv=4) 391.6 -> 335.9 us; B=4, S=2048 722.0 -> 603.3 us. At fp32 its identity
         matmuls are quarter-rate, and it measured slower than `_full_merge_inverse`: S=4096
         527 -> 634 us, B=4, S=2048 972 -> 1072 us, B=1, Hk=1, Hv=2, S=8192 652 -> 696 us."""
-    two_byte = compute_dtype != nl.float32
+    is_two_byte = compute_dtype != nl.float32
 
     # Constant masks, loaded once.
     upper_neg = nl.load(mask_pack[IDX_UPPER_NEG, :, :])
@@ -348,7 +340,7 @@ def gdn_cte_schur(
     off0 = nl.load(mask_pack[IDX_OFF0, :, :])
     eye_operand = None
     eye_bf16 = None
-    if two_byte:
+    if is_two_byte:
         # The identity as a matmul operand for the PSUM seed and the half-width merge's P
         # columns: a matmul operand pair must share a dtype, so the fp32 plane cannot serve.
         eye_operand = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
@@ -367,20 +359,20 @@ def gdn_cte_schur(
 
     # Half-width merge constants, 2-byte only: built once, here, before any lane's work.
     half_masks = None
-    if two_byte:
-        half_masks = _half_merge_masks(eye_mat, eye_operand, off0, neg_off_masks)
+    if is_two_byte:
+        half_masks = _half_merge_masks(eye_mat=eye_mat, eye_operand=eye_operand, off0=off0, neg_off_masks=neg_off_masks)
 
     """LANE SETS. One lane's stage 3 is a single serial chain: each chunk's state reaches the next
     chunk's first matmul through six instructions that alternate tensor -> vector -> tensor ->
     scalar -> tensor -> vector, so on its own it leaves two of the three engines waiting at
-    every step. Lanes share nothing, so `lane_set_size` of them go through the group loop
+    every step. Lanes share nothing, so LANE_SET_SIZE of them go through the group loop
     TOGETHER: stages 1 and 2 are emitted lane after lane, and stage 3 STEP-MAJOR across the
     set, so each engine queue alternates between independent chains and one lane's step fills
     another's wait. The shard's lanes are cut into full sets plus one smaller set of the rest."""
     lane_stop = lane_start + lanes_per_shard
     lane_sets = []
-    for set_start in range(lane_start, lane_stop, lane_set_size):
-        lane_sets.append(list(range(set_start, min(set_start + lane_set_size, lane_stop))))
+    for set_start in range(lane_start, lane_stop, LANE_SET_SIZE):
+        lane_sets.append(list(range(set_start, min(set_start + LANE_SET_SIZE, lane_stop))))
 
     for lane_set in lane_sets:
         n_set_lanes = len(lane_set)
@@ -413,7 +405,10 @@ def gdn_cte_schur(
             n_group_chunks = group_widths[schedule_idx]
             chunk_offset = group_offsets[schedule_idx]
             # Chunks of the group in UNITs of `UNIT_SIZE` (the last one may be short).
-            units = [list(range(u, min(u + UNIT_SIZE, n_group_chunks))) for u in range(0, n_group_chunks, UNIT_SIZE)]
+            units = [
+                list(range(unit_start, min(unit_start + UNIT_SIZE, n_group_chunks)))
+                for unit_start in range(0, n_group_chunks, UNIT_SIZE)
+            ]
             for group_idx in nl.sequential_range(group_counts[schedule_idx]):
                 chunk_base = chunk_offset + group_idx * n_group_chunks
                 """Per-chunk tiles live across the level loop, per lane of the set. Indexed by
@@ -434,7 +429,7 @@ def gdn_cte_schur(
                     interaction_tiles = []
                     w_t_tiles = []
                     interaction_units = []
-                    if two_byte:
+                    if is_two_byte:
                         for unit in units:
                             interaction_units.append(
                                 nl.ndarray((CHUNK, len(unit), CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
@@ -462,7 +457,7 @@ def gdn_cte_schur(
                     )
                     # (CHUNK, 2 * n_group_chunks): column `member_idx` is that chunk's log_G, per
                     # token, and column `n_group_chunks + member_idx` its beta.
-                    gate_beta_cols = transpose_tile(gate_beta_rows, 2 * n_group_chunks, CHUNK)
+                    gate_beta_cols = transpose_tile(tile=gate_beta_rows, rows=2 * n_group_chunks, cols=CHUNK)
                     log_gate_cols = gate_beta_cols[:, 0:n_group_chunks]
                     beta_cols = gate_beta_cols[:, n_group_chunks : 2 * n_group_chunks]
 
@@ -498,7 +493,7 @@ def gdn_cte_schur(
                     nisa.activation(dst=ratio_cols, op=nl.exp, data=log_ratio_cols)
                     gate_last_cols = nl.ndarray((CHUNK, n_group_chunks), dtype=nl.float32, buffer=nl.sbuf)
                     nisa.activation(dst=gate_last_cols, op=nl.exp, data=log_gate_last)
-                    if two_byte:
+                    if is_two_byte:
                         # hi = bf16(log_G), lo = bf16(log_G - hi), for the whole group at once.
                         log_gate_hi = nl.ndarray((CHUNK, n_group_chunks), dtype=nl.bfloat16, buffer=nl.sbuf)
                         nisa.tensor_copy(dst=log_gate_hi, src=log_gate_cols)
@@ -547,7 +542,7 @@ def gdn_cte_schur(
 
                         log_gate_col = log_gate_cols[:, member_idx : member_idx + 1]
                         log_gate_bcast = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
-                        if two_byte:
+                        if is_two_byte:
                             for part_idx, part in enumerate((log_gate_hi, log_gate_lo)):
                                 nisa.nc_matmul(
                                     dst=log_gate_bcast,
@@ -587,7 +582,7 @@ def gdn_cte_schur(
                         3262 -> 3156 us."""
                         key_gram = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.psum)
                         nisa.nc_matmul(dst=key_gram, stationary=k_tile, moving=k_tile)
-                        if two_byte:
+                        if is_two_byte:
                             interaction = interaction_units[member_idx // UNIT_SIZE][:, member_idx % UNIT_SIZE, :]
                         else:
                             interaction = nl.ndarray((CHUNK, CHUNK), dtype=compute_dtype, buffer=nl.sbuf)
@@ -616,7 +611,9 @@ def gdn_cte_schur(
                         nisa.nc_matmul(dst=query_key, stationary=q_tile, moving=k_tile)
                         weighted_qk = nl.ndarray((CHUNK, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
                         nisa.tensor_tensor(dst=weighted_qk, data1=decay_matrix, data2=query_key, op=nl.multiply)
-                        w_t = transpose_tile(weighted_qk, CHUNK, CHUNK, out_dtype=compute_dtype, scale=scale)
+                        w_t = transpose_tile(
+                            tile=weighted_qk, rows=CHUNK, cols=CHUNK, out_dtype=compute_dtype, scale=scale
+                        )
 
                         """THE DECAY RATIO RIDES ON k, not on delta: it is indexed by the token,
                         which is the state-update matmul's contraction index, so it can sit on
@@ -641,32 +638,35 @@ def gdn_cte_schur(
                         interaction_tiles.append(interaction)
                         w_t_tiles.append(w_t)
 
-                    if two_byte:
-                        inv_t_tiles = _half_merge_inverse(interaction_units, units, half_masks)
+                    if is_two_byte:
+                        inv_t_tiles = _half_merge_inverse(
+                            interaction_units=interaction_units, units=units, masks=half_masks
+                        )
                     else:
-                        inv_t_tiles = _full_merge_inverse(interaction_tiles, eye_mat, off0, neg_off_masks)
+                        inv_t_tiles = _full_merge_inverse(
+                            interaction_tiles=interaction_tiles, eye_mat=eye_mat, off0=off0, neg_off_masks=neg_off_masks
+                        )
 
-                    # What stage 3 reads, per lane: tiles indexed [member_idx].
                     lane_operands.append(
-                        {
-                            "key": key_tiles,
-                            "key_t": key_t_tiles,
-                            "query": query_tiles,
-                            "beta_value": beta_value_tiles,
-                            "beta_gate": beta_gate_tiles,
-                            "gate_scaled": gate_scaled_tiles,
-                            "gate_last": gate_last_tiles,
-                            "inv_t": inv_t_tiles,
-                            "w_t": w_t_tiles,
-                        }
+                        _LaneOperands(
+                            key=key_tiles,
+                            key_t=key_t_tiles,
+                            query=query_tiles,
+                            beta_value=beta_value_tiles,
+                            beta_gate=beta_gate_tiles,
+                            gate_scaled=gate_scaled_tiles,
+                            gate_last=gate_last_tiles,
+                            inv_t=inv_t_tiles,
+                            w_t=w_t_tiles,
+                        )
                     )
 
                 """STAGE 3, STEP-MAJOR across the lane set: every step below is emitted for each
                 lane before the next step for any lane. Do NOT fold the lane loops back into
                 one per-lane body -- that restores the serial chain this ordering hides."""
+                set_lanes = range(n_set_lanes)
                 for member_idx in range(n_group_chunks):
                     chunk_idx = chunk_base + member_idx
-                    set_lanes = range(n_set_lanes)
 
                     """b_vec = beta*v - (beta*G) * (k^T state), as ONE instruction: both
                     beta products are chunk-local and were hoisted into stage 1, and this
@@ -677,7 +677,7 @@ def gdn_cte_schur(
                         key_state = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.psum)
                         nisa.nc_matmul(
                             dst=key_state,
-                            stationary=lane_operands[lane_pos]["key"][member_idx],
+                            stationary=lane_operands[lane_pos].key[member_idx],
                             moving=state_operands[lane_pos],
                         )
                         key_states.append(key_state)
@@ -688,9 +688,9 @@ def gdn_cte_schur(
                             dst=b_vec_operand,
                             data=key_states[lane_pos],
                             op0=nl.multiply,
-                            operand0=lane_operands[lane_pos]["beta_gate"][member_idx],
+                            operand0=lane_operands[lane_pos].beta_gate[member_idx],
                             op1=nl.subtract,
-                            operand1=lane_operands[lane_pos]["beta_value"][member_idx],
+                            operand1=lane_operands[lane_pos].beta_value[member_idx],
                             reverse1=True,
                         )
                         b_vec_operands.append(b_vec_operand)
@@ -702,7 +702,7 @@ def gdn_cte_schur(
                         delta_psum = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.psum)
                         nisa.nc_matmul(
                             dst=delta_psum,
-                            stationary=lane_operands[lane_pos]["inv_t"][member_idx],
+                            stationary=lane_operands[lane_pos].inv_t[member_idx],
                             moving=b_vec_operands[lane_pos],
                         )
                         delta_psums.append(delta_psum)
@@ -722,7 +722,7 @@ def gdn_cte_schur(
                         intra_chunk_psum = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.psum)
                         nisa.nc_matmul(
                             dst=intra_chunk_psum,
-                            stationary=lane_operands[lane_pos]["w_t"][member_idx],
+                            stationary=lane_operands[lane_pos].w_t[member_idx],
                             moving=delta_operands[lane_pos],
                         )
                         intra_chunk = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.sbuf)
@@ -733,7 +733,7 @@ def gdn_cte_schur(
                         query_state = nl.ndarray((CHUNK, value_head_dim), dtype=nl.float32, buffer=nl.psum)
                         nisa.nc_matmul(
                             dst=query_state,
-                            stationary=lane_operands[lane_pos]["query"][member_idx],
+                            stationary=lane_operands[lane_pos].query[member_idx],
                             moving=state_operands[lane_pos],
                         )
                         chunk_out = nl.ndarray((CHUNK, value_head_dim), dtype=compute_dtype, buffer=nl.sbuf)
@@ -741,7 +741,7 @@ def gdn_cte_schur(
                             dst=chunk_out,
                             data=query_state,
                             op0=nl.multiply,
-                            operand0=lane_operands[lane_pos]["gate_scaled"][member_idx],
+                            operand0=lane_operands[lane_pos].gate_scaled[member_idx],
                             op1=nl.add,
                             operand1=intra_chunks[lane_pos],
                         )
@@ -753,7 +753,7 @@ def gdn_cte_schur(
                         contribution = nl.ndarray((key_head_dim, value_head_dim), dtype=nl.float32, buffer=nl.psum)
                         nisa.nc_matmul(
                             dst=contribution,
-                            stationary=lane_operands[lane_pos]["key_t"][member_idx],
+                            stationary=lane_operands[lane_pos].key_t[member_idx],
                             moving=delta_operands[lane_pos],
                         )
                         contributions.append(contribution)
@@ -764,7 +764,7 @@ def gdn_cte_schur(
                             dst=state_next,
                             data=states[lane_pos],
                             op0=nl.multiply,
-                            operand0=lane_operands[lane_pos]["gate_last"][member_idx],
+                            operand0=lane_operands[lane_pos].gate_last[member_idx],
                             op1=nl.add,
                             operand1=contributions[lane_pos],
                         )
@@ -777,7 +777,7 @@ def gdn_cte_schur(
                             dst=state_operand,
                             data=states[lane_pos],
                             op0=nl.multiply,
-                            operand0=lane_operands[lane_pos]["gate_last"][member_idx],
+                            operand0=lane_operands[lane_pos].gate_last[member_idx],
                             op1=nl.add,
                             operand1=contributions[lane_pos],
                         )
@@ -797,16 +797,56 @@ def gdn_cte_schur(
     return out, recurrent_state
 
 
-def _half_cols(t, blk, which):
-    """P (which=0) or Q (which=1) columns of a (CHUNK, CHUNK) tile, at merge block size `blk`."""
-    n_pairs = CHUNK // (2 * blk)
-    return t.reshape_dim(1, (n_pairs, 2, blk))[:, :, which, :]
+class _LaneOperands(NamedTuple):
+    """What stage 3 reads for one lane of a lane set, each a list indexed by `member_idx`."""
+
+    key: list[nl.NkiTensor]  # (Dk, CHUNK) k tiles, the k^T @ state stationary
+    key_t: list[nl.NkiTensor]  # (CHUNK, Dk) (G_last/G) * k, the state update's stationary
+    query: list[nl.NkiTensor]  # (Dk, CHUNK) q tiles
+    beta_value: list[nl.NkiTensor]  # (CHUNK, Dv) beta * v, fp32
+    beta_gate: list[nl.NkiTensor]  # (CHUNK, 1) beta * G
+    gate_scaled: list[nl.NkiTensor]  # (CHUNK, 1) scale * G
+    gate_last: list[nl.NkiTensor]  # (Dk, 1) G_last
+    inv_t: list[nl.NkiTensor]  # (CHUNK, CHUNK) (I + A)^-T in the compute dtype
+    w_t: list[nl.NkiTensor]  # (CHUNK, CHUNK) (scale * M * (q^T k))^T in the compute dtype
 
 
-def _unit_half_cols(t, blk, which):
-    """P or Q columns of a (CHUNK, width, CHUNK) unit tile, at merge block size `blk`."""
-    n_pairs = CHUNK // (2 * blk)
-    return t.reshape_dim(2, (n_pairs, 2, blk))[:, :, :, which, :]
+# Which half of a merge level's block pair `_half_cols` and `_unit_half_cols` select.
+_P_HALF = 0
+_Q_HALF = 1
+
+
+def _half_cols(tile: nl.NkiTensor, block_size: int, half: int) -> nl.NkiTensor:
+    """View the P or Q columns of a (CHUNK, CHUNK) tile at merge block size `block_size`.
+
+    A merge level pairs block P (columns [2jb, 2jb+b)) with block Q (columns [2jb+b, 2(j+1)b)),
+    for b = `block_size` and every pair j.
+
+    Args:
+        tile (nl.NkiTensor): [CHUNK, CHUNK], SBUF tile.
+        block_size (int): Merge block size b, a power of two below CHUNK.
+        half (int): `_P_HALF` or `_Q_HALF`.
+
+    Returns:
+        nl.NkiTensor: [CHUNK, CHUNK // (2 * b), b], View of that half's columns.
+    """
+    n_block_pairs = CHUNK // (2 * block_size)
+    return tile.reshape_dim(1, (n_block_pairs, 2, block_size))[:, :, half, :]
+
+
+def _unit_half_cols(unit_tile: nl.NkiTensor, block_size: int, half: int) -> nl.NkiTensor:
+    """View the P or Q columns of every member of a unit tile, as `_half_cols` does for one.
+
+    Args:
+        unit_tile (nl.NkiTensor): [CHUNK, unit width, CHUNK], SBUF tile, one chunk per member.
+        block_size (int): Merge block size b, a power of two below CHUNK.
+        half (int): `_P_HALF` or `_Q_HALF`.
+
+    Returns:
+        nl.NkiTensor: [CHUNK, unit width, CHUNK // (2 * b), b], View of that half's columns.
+    """
+    n_block_pairs = CHUNK // (2 * block_size)
+    return unit_tile.reshape_dim(2, (n_block_pairs, 2, block_size))[:, :, :, half, :]
 
 
 class _HalfMergeMasks(NamedTuple):
@@ -815,50 +855,74 @@ class _HalfMergeMasks(NamedTuple):
     eye: nl.NkiTensor  # (CHUNK, CHUNK) identity, the matmul operand
     eye_unit: nl.NkiTensor  # (CHUNK, UNIT_SIZE, CHUNK): the identity per unit member
     off0_unit: nl.NkiTensor  # (CHUNK, UNIT_SIZE, CHUNK): level 0's off-block mask per unit member
-    neg_off_t_q: list  # per later level: the negated off-block mask transposed, Q columns, per member
+    neg_off_t_q: list[nl.NkiTensor]  # per later level: the negated off-block mask transposed, Q columns, per member
 
 
-def _half_merge_masks(eye_mat, eye_operand, off0, neg_off_masks):
+def _half_merge_masks(
+    eye_mat: nl.NkiTensor,
+    eye_operand: nl.NkiTensor,
+    off0: nl.NkiTensor,
+    neg_off_masks: list[nl.NkiTensor],
+) -> _HalfMergeMasks:
     """Build the half-width merge's constants from the fp32 mask planes.
 
-    Per later level: the off-block mask transposed and restricted to the Q columns (applied
-    on Mid's evacuation); and the identity and `off0`, each repeated per unit member (level 0).
+    Per later level: the negated off-block mask transposed and restricted to the Q columns
+    (applied on Mid's evacuation). For level 0: the identity and `off0`, each repeated per
+    unit member.
+
+    Args:
+        eye_mat (nl.NkiTensor): [CHUNK, CHUNK], fp32 identity plane (SBUF).
+        eye_operand (nl.NkiTensor): [CHUNK, CHUNK], Identity in the compute dtype (SBUF).
+        off0 (nl.NkiTensor): [CHUNK, CHUNK], fp32 level-0 off-block mask (SBUF).
+        neg_off_masks (list[nl.NkiTensor]): Per later level, the fp32 negated off-block mask
+            [CHUNK, CHUNK] (SBUF).
+
+    Returns:
+        _HalfMergeMasks: The constants, in the dtype of `eye_operand`.
     """
     dtype = eye_operand.dtype
-    neg_off_t_masks_q = []
     narrow_off0 = nl.ndarray((CHUNK, CHUNK), dtype=dtype, buffer=nl.sbuf)
     nisa.tensor_copy(dst=narrow_off0, src=off0)
     narrow_masks = []
-    for level in range(len(neg_off_masks)):
+    for level_idx in range(len(neg_off_masks)):
         narrow_mask = nl.ndarray((CHUNK, CHUNK), dtype=dtype, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=narrow_mask, src=neg_off_masks[level])
+        nisa.tensor_copy(dst=narrow_mask, src=neg_off_masks[level_idx])
         narrow_masks.append(narrow_mask)
-    for level in range(N_MERGE_LEVELS - 1):
-        blk = 2 ** (level + 1)
-        n_pairs = CHUNK // (2 * blk)
-        neg_off_t = transpose_tile(narrow_masks[level], CHUNK, CHUNK)
-        mask_q = nl.ndarray((CHUNK, UNIT_SIZE, n_pairs, blk), dtype=dtype, buffer=nl.sbuf)
-        for j in range(UNIT_SIZE):
-            nisa.tensor_copy(dst=mask_q[:, j], src=neg_off_t.reshape_dim(1, (n_pairs, 2, blk))[:, :, 1, :])
-        neg_off_t_masks_q.append(mask_q)
-    eye_u = nl.ndarray((CHUNK, UNIT_SIZE, CHUNK), dtype=dtype, buffer=nl.sbuf)
-    off0_u = nl.ndarray((CHUNK, UNIT_SIZE, CHUNK), dtype=dtype, buffer=nl.sbuf)
-    for j in range(UNIT_SIZE):
-        nisa.tensor_copy(dst=eye_u[:, j, :], src=eye_mat)
-        nisa.tensor_copy(dst=off0_u[:, j, :], src=narrow_off0)
-    return _HalfMergeMasks(eye=eye_operand, eye_unit=eye_u, off0_unit=off0_u, neg_off_t_q=neg_off_t_masks_q)
+    neg_off_t_q_masks = []
+    for level_idx in range(len(neg_off_masks)):
+        block_size = 2 ** (level_idx + 1)
+        n_block_pairs = CHUNK // (2 * block_size)
+        neg_off_t = transpose_tile(tile=narrow_masks[level_idx], rows=CHUNK, cols=CHUNK)
+        neg_off_t_q = nl.ndarray((CHUNK, UNIT_SIZE, n_block_pairs, block_size), dtype=dtype, buffer=nl.sbuf)
+        for unit_pos in range(UNIT_SIZE):
+            nisa.tensor_copy(
+                dst=neg_off_t_q[:, unit_pos], src=_half_cols(tile=neg_off_t, block_size=block_size, half=_Q_HALF)
+            )
+        neg_off_t_q_masks.append(neg_off_t_q)
+    eye_unit = nl.ndarray((CHUNK, UNIT_SIZE, CHUNK), dtype=dtype, buffer=nl.sbuf)
+    off0_unit = nl.ndarray((CHUNK, UNIT_SIZE, CHUNK), dtype=dtype, buffer=nl.sbuf)
+    for unit_pos in range(UNIT_SIZE):
+        nisa.tensor_copy(dst=eye_unit[:, unit_pos, :], src=eye_mat)
+        nisa.tensor_copy(dst=off0_unit[:, unit_pos, :], src=narrow_off0)
+    return _HalfMergeMasks(eye=eye_operand, eye_unit=eye_unit, off0_unit=off0_unit, neg_off_t_q=neg_off_t_q_masks)
 
 
-def _half_merge_inverse(interaction_units, units, masks: _HalfMergeMasks):
-    """2-byte: level 0 and stage 2 on half-width unit tiles (see TWO PATHS in the kernel).
+def _half_merge_inverse(
+    interaction_units: list[nl.NkiTensor],
+    units: list[list[int]],
+    masks: _HalfMergeMasks,
+) -> list[nl.NkiTensor]:
+    """2-byte: level 0 and stage 2 of the merge on half-width unit tiles (see TWO PATHS in the kernel).
 
     Args:
-        interaction_units: per unit, A as a (CHUNK, len(unit), CHUNK) tile in the compute dtype.
-        units: the group's chunk indices in units of up to UNIT_SIZE.
-        masks: from `_half_merge_masks`.
+        interaction_units (list[nl.NkiTensor]): Per unit, A as a [CHUNK, len(unit), CHUNK]
+            SBUF tile in the compute dtype, one chunk per member.
+        units (list[list[int]]): The group's chunk indices in units of up to UNIT_SIZE.
+        masks (_HalfMergeMasks): From `_half_merge_masks`.
 
     Returns:
-        Each chunk's Inv_T as a (CHUNK, CHUNK) view, which is what stage 3 reads.
+        list[nl.NkiTensor]: Per chunk of the group, Inv_T = (I + A)^-T as a [CHUNK, CHUNK]
+            view into its unit tile, which is what stage 3 reads.
     """
     dtype = interaction_units[0].dtype
     n_units = len(units)
@@ -867,13 +931,13 @@ def _half_merge_inverse(interaction_units, units, masks: _HalfMergeMasks):
     inv_units = []
     inv_t_units = []
     for unit in units:
-        inv_u = nl.ndarray((CHUNK, len(unit), CHUNK), dtype=dtype, buffer=nl.sbuf)
-        inv_t_u = nl.ndarray((CHUNK, len(unit), CHUNK), dtype=dtype, buffer=nl.sbuf)
-        inv_units.append(inv_u)
-        inv_t_units.append(inv_t_u)
-        for j in range(len(unit)):
-            inv_tiles.append(inv_u[:, j, :])
-            inv_t_tiles.append(inv_t_u[:, j, :])
+        inv_unit = nl.ndarray((CHUNK, len(unit), CHUNK), dtype=dtype, buffer=nl.sbuf)
+        inv_t_unit = nl.ndarray((CHUNK, len(unit), CHUNK), dtype=dtype, buffer=nl.sbuf)
+        inv_units.append(inv_unit)
+        inv_t_units.append(inv_t_unit)
+        for unit_pos in range(len(unit)):
+            inv_tiles.append(inv_unit[:, unit_pos, :])
+            inv_t_tiles.append(inv_t_unit[:, unit_pos, :])
 
     # LEVEL 0, level-major like stage 2: Inv = I - (A * off0), one instruction per unit.
     masked_tiles = []
@@ -892,76 +956,96 @@ def _half_merge_inverse(interaction_units, units, masks: _HalfMergeMasks):
     for unit_idx in range(n_units):
         width = len(units[unit_idx])
         transposed = nl.ndarray((CHUNK, width, CHUNK), dtype=dtype, buffer=nl.psum)
-        for j in range(width):
-            nisa.nc_transpose(dst=transposed[:, j, :], data=inv_units[unit_idx][:, j, :], engine=nisa.tensor_engine)
+        for unit_pos in range(width):
+            nisa.nc_transpose(
+                dst=transposed[:, unit_pos, :], data=inv_units[unit_idx][:, unit_pos, :], engine=nisa.engine.tensor
+            )
         nisa.tensor_copy(dst=inv_t_units[unit_idx], src=transposed, engine=COPY_ENGINE)
 
     # STAGE 2, level-major over the units.
     for level_idx in range(N_MERGE_LEVELS - 1):
-        blk = 2 ** (level_idx + 1)
-        n_pairs = CHUNK // (2 * blk)
+        block_size = 2 ** (level_idx + 1)
+        n_block_pairs = CHUNK // (2 * block_size)
 
         mid_tiles = []
         for unit_idx in range(n_units):
             width = len(units[unit_idx])
             if level_idx > 0:
                 # Inv's P columns from Inv_T by an identity matmul. Level 0 left all of Inv.
-                inv_p = nl.ndarray((CHUNK, width, n_pairs, blk), dtype=nl.float32, buffer=nl.psum)
-                for j, member_idx in enumerate(units[unit_idx]):
+                inv_p = nl.ndarray((CHUNK, width, n_block_pairs, block_size), dtype=nl.float32, buffer=nl.psum)
+                for unit_pos, member_idx in enumerate(units[unit_idx]):
                     nisa.nc_matmul(
-                        dst=inv_p[:, j], stationary=inv_t_tiles[member_idx], moving=_half_cols(masks.eye, blk, 0)
+                        dst=inv_p[:, unit_pos],
+                        stationary=inv_t_tiles[member_idx],
+                        moving=_half_cols(tile=masks.eye, block_size=block_size, half=_P_HALF),
                     )
-                nisa.tensor_copy(dst=_unit_half_cols(inv_units[unit_idx], blk, 0), src=inv_p, engine=nisa.scalar_engine)
-            # Mid = -R^T @ Inv_T, Q columns only, with R's mask applied on the evacuation.
-            mid_psum = nl.ndarray((CHUNK, width, n_pairs, blk), dtype=nl.float32, buffer=nl.psum)
-            for j, member_idx in enumerate(units[unit_idx]):
-                nisa.nc_matmul(
-                    dst=mid_psum[:, j],
-                    stationary=interaction_units[unit_idx][:, j, :],
-                    moving=_unit_half_cols(inv_t_units[unit_idx], blk, 1)[:, j],
+                nisa.tensor_copy(
+                    dst=_unit_half_cols(unit_tile=inv_units[unit_idx], block_size=block_size, half=_P_HALF),
+                    src=inv_p,
+                    engine=nisa.engine.scalar,
                 )
-            mid_u = nl.ndarray((CHUNK, width, n_pairs, blk), dtype=dtype, buffer=nl.sbuf)
+            # Mid = -R^T @ Inv_T, Q columns only, with R's mask applied on the evacuation.
+            inv_t_q = _unit_half_cols(unit_tile=inv_t_units[unit_idx], block_size=block_size, half=_Q_HALF)
+            mid_psum = nl.ndarray((CHUNK, width, n_block_pairs, block_size), dtype=nl.float32, buffer=nl.psum)
+            for unit_pos in range(width):
+                nisa.nc_matmul(
+                    dst=mid_psum[:, unit_pos],
+                    stationary=interaction_units[unit_idx][:, unit_pos, :],
+                    moving=inv_t_q[:, unit_pos],
+                )
+            mid_unit = nl.ndarray((CHUNK, width, n_block_pairs, block_size), dtype=dtype, buffer=nl.sbuf)
             nisa.tensor_tensor(
-                dst=mid_u, data1=mid_psum, data2=masks.neg_off_t_q[level_idx][:, 0:width], op=nl.multiply
+                dst=mid_unit, data1=mid_psum, data2=masks.neg_off_t_q[level_idx][:, 0:width], op=nl.multiply
             )
-            mid_tiles.append(mid_u)
+            mid_tiles.append(mid_unit)
         sum_tiles = []
         for unit_idx in range(n_units):
             width = len(units[unit_idx])
             # Inv_T(Q) + Inv^T @ Mid in PSUM: one identity matmul seeds the unit's Q columns.
-            sum_psum = nl.ndarray((CHUNK, width, n_pairs, blk), dtype=nl.float32, buffer=nl.psum)
+            sum_psum = nl.ndarray((CHUNK, width, n_block_pairs, block_size), dtype=nl.float32, buffer=nl.psum)
             nisa.nc_matmul(
                 dst=sum_psum,
                 stationary=masks.eye,
-                moving=_unit_half_cols(inv_t_units[unit_idx], blk, 1),
+                moving=_unit_half_cols(unit_tile=inv_t_units[unit_idx], block_size=block_size, half=_Q_HALF),
                 accumulate=False,
             )
-            for j, member_idx in enumerate(units[unit_idx]):
+            for unit_pos, member_idx in enumerate(units[unit_idx]):
                 nisa.nc_matmul(
-                    dst=sum_psum[:, j],
+                    dst=sum_psum[:, unit_pos],
                     stationary=inv_tiles[member_idx],
-                    moving=mid_tiles[unit_idx][:, j],
+                    moving=mid_tiles[unit_idx][:, unit_pos],
                     accumulate=True,
                 )
             sum_tiles.append(sum_psum)
         for unit_idx in range(n_units):
             # In place: only the Q columns of Inv_T change at this level.
             nisa.tensor_copy(
-                dst=_unit_half_cols(inv_t_units[unit_idx], blk, 1), src=sum_tiles[unit_idx], engine=nisa.scalar_engine
+                dst=_unit_half_cols(unit_tile=inv_t_units[unit_idx], block_size=block_size, half=_Q_HALF),
+                src=sum_tiles[unit_idx],
+                engine=nisa.engine.scalar,
             )
     return inv_t_tiles
 
 
-def _full_merge_inverse(interaction_tiles, eye_mat, off0, neg_off_masks):
-    """fp32: level 0 and stage 2 on full (CHUNK, CHUNK) tiles.
+def _full_merge_inverse(
+    interaction_tiles: list[nl.NkiTensor],
+    eye_mat: nl.NkiTensor,
+    off0: nl.NkiTensor,
+    neg_off_masks: list[nl.NkiTensor],
+) -> list[nl.NkiTensor]:
+    """fp32: level 0 and stage 2 of the merge on full [CHUNK, CHUNK] tiles.
 
     Args:
-        interaction_tiles: per chunk, A as a (CHUNK, CHUNK) tile in the compute dtype.
-        eye_mat, off0: the identity and level 0's off-block mask.
-        neg_off_masks: per later level, the negated off-block mask.
+        interaction_tiles (list[nl.NkiTensor]): Per chunk of the group, A as a [CHUNK, CHUNK]
+            SBUF tile in the compute dtype.
+        eye_mat (nl.NkiTensor): [CHUNK, CHUNK], fp32 identity (SBUF).
+        off0 (nl.NkiTensor): [CHUNK, CHUNK], fp32 level-0 off-block mask (SBUF).
+        neg_off_masks (list[nl.NkiTensor]): Per later level, the fp32 negated off-block mask
+            [CHUNK, CHUNK] (SBUF).
 
     Returns:
-        Each chunk's Inv_T, which is what stage 3 reads.
+        list[nl.NkiTensor]: Per chunk of the group, Inv_T = (I + A)^-T as a [CHUNK, CHUNK]
+            SBUF tile, which is what stage 3 reads.
     """
     dtype = interaction_tiles[0].dtype
     n_group_chunks = len(interaction_tiles)
@@ -983,7 +1067,7 @@ def _full_merge_inverse(interaction_tiles, eye_mat, off0, neg_off_masks):
         inv_tiles.append(inv)
     inv_t_tiles = []
     for member_idx in range(n_group_chunks):
-        inv_t_tiles.append(transpose_tile(inv_tiles[member_idx], CHUNK, CHUNK))
+        inv_t_tiles.append(transpose_tile(tile=inv_tiles[member_idx], rows=CHUNK, cols=CHUNK))
 
     """STAGE 2: block-merge levels, LEVEL-MAJOR over the group. Each sub-loop emits this
     group's `n_group_chunks` same-kind operations back to back with no dependency between
@@ -995,7 +1079,7 @@ def _full_merge_inverse(interaction_tiles, eye_mat, off0, neg_off_masks):
             # already left it here.
             inv_tiles = []
             for member_idx in range(n_group_chunks):
-                inv_tiles.append(transpose_tile(inv_t_tiles[member_idx], CHUNK, CHUNK))
+                inv_tiles.append(transpose_tile(tile=inv_t_tiles[member_idx], rows=CHUNK, cols=CHUNK))
         r_tiles = []
         for member_idx in range(n_group_chunks):
             """R = -(A restricted to this level's off-blocks); the negation rides in the host
