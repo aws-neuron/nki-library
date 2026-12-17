@@ -28,6 +28,7 @@ from ...core.attention.attention_bwd import (
     setup_config,
     transpose_tiles,
 )
+from ...core.utils._collective_guards import CROSS_NODE_RING_MAX_BYTES, assert_cross_node_ring_supported
 from ...core.utils.kernel_assert import kernel_assert
 from ...core.utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 
@@ -99,6 +100,8 @@ def ring_attention_spmd_bwd(
         - Sequence length S must be divisible by 128.
         - striped_attention requires use_causal_mask=True.
         - When B is not divisible by lnc_size, the last batch is handled with duplicate work.
+        - Some platforms limit S when a replica group spans more than one node; the kernel then fails at trace
+          time with the largest supported S.
 
     Pseudocode:
         # For each (batch, head) pair:
@@ -153,6 +156,15 @@ def ring_attention_spmd_bwd(
 
     qbs = dh * sl
     lbs = 128 * (sl // 128)
+    if num_workers > 1:
+        max_sl = CROSS_NODE_RING_MAX_BYTES // (lnc_size * dh * 4) // 128 * 128
+        assert_cross_node_ring_supported(
+            nbytes=lnc_size * qbs * 4,
+            replica_groups=replica_groups,
+            message=f"ring_attention_spmd_bwd: unsupported configuration: S={sl} with D={dh} and lnc_size={lnc_size} "
+            f"when a replica group spans more than one node. The largest supported S here is {max_sl}. "
+            f"Use a shorter sequence per rank or keep each replica group within one node.",
+        )
     sq = nl.ndarray((lnc_size * qbs, 1), dtype=q_ref.dtype, buffer=nl.shared_hbm, name="sq")
     rq = nl.ndarray((lnc_size * qbs, 1), dtype=q_ref.dtype, buffer=nl.shared_hbm, name="rq")
     sdy = nl.ndarray((lnc_size * qbs, 1), dtype=q_ref.dtype, buffer=nl.shared_hbm, name="sdy")

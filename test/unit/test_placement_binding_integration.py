@@ -62,9 +62,9 @@ _DEPLOYMENT_SIZE = 4
 _A_HOSTS = ("a0", "a1", "a2", "a3")
 _L_HOSTS = ("l0", "l1", "l2", "l3")
 _EVERY_HOST = _A_HOSTS + _L_HOSTS
-# Neuron-ls reports of 16 and of 8 devices of 4 NeuronCores each: a trn2 host reports 64, never 32.
+# Neuron-ls reports of 16 and of 6 devices of 4 NeuronCores each: a trn2 host reports 64, never 24.
 _TRN2_HOST_REPORT = thm._neuron_ls_stdout(num_devices=16)
-_UNEXPECTED_HOST_REPORT = thm._neuron_ls_stdout(num_devices=8)
+_UNEXPECTED_HOST_REPORT = thm._neuron_ls_stdout(num_devices=6)
 _NEW_ADDRESS = "10.0.9.2"
 
 
@@ -337,7 +337,7 @@ def test_a_recoverable_request_fails_at_once_with_both_reasons_when_the_addresse
 
     assert set(exc.value.reasons) == {"L", "A"}
     assert "no collective address is recorded for l0, l1, l2, l3" in exc.value.reasons["L"]
-    assert "host a2 reports 32 NeuronCores" in exc.value.reasons["A"]
+    assert "host a2 reports 24 NeuronCores" in exc.value.reasons["A"]
     # No back-off and no further wait: the only sleep is the poll interval during which a1 joins.
     assert clock.sleeps == ([fleet.manager._RECOVERABLE_CLAIM_POLL_SECONDS] if a1_joins_during_the_wait else [])
     assert _metric_values(collector, MetricName.DEPLOYMENT_INCOMPATIBLE_COUNT) == [1]

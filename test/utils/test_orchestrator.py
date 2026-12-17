@@ -124,7 +124,7 @@ from .profiler_utils import (
 from .s3_utils import parse_s3_uri
 
 # NeuronCore counts, summed over its devices, that a host of a supported platform reports.
-_HOST_NEURON_CORE_COUNTS = (4, 8, 64, 128)
+_HOST_NEURON_CORE_COUNTS = (4, 8, 16, 32, 64, 128)
 
 # Trace modes that run the compiled kernel on hardware hosts.
 _HARDWARE_TRACE_MODES = frozenset({TraceMode.CompileAndInfer, TraceMode.CompileAndInferAndSeparate, TraceMode.Debugger})

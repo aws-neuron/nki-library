@@ -108,9 +108,9 @@ def test_run_inference_tags_arch_check_failure_with_the_failing_node(tmp_path):
     group.soft_join_queue.assert_not_called()
 
 
-# Neuron-ls reports of 16 and of 8 devices of 4 NeuronCores each: 64 is a core count a trn2 host reports, 32 is not.
+# Neuron-ls reports of 16 and of 6 devices of 4 NeuronCores each: 64 is a core count a trn2 host reports, 24 is not.
 _TRN2_HOST_REPORT = thm._neuron_ls_stdout(num_devices=16)
-_UNEXPECTED_HOST_REPORT = thm._neuron_ls_stdout(num_devices=8)
+_UNEXPECTED_HOST_REPORT = thm._neuron_ls_stdout(num_devices=6)
 
 
 def _reporting_host(tmp_path, alias: str, report: str = _TRN2_HOST_REPORT) -> SshHost:
@@ -169,7 +169,7 @@ def test_arch_check_failure_on_a_deployment_host_rules_out_the_deployment_as_cla
             _orchestrator(tmp_path, _offering(group))._run_inference(_kernel(256), {})
 
     assert (exc.value.unit_id, exc.value.fingerprint) == ("m0", placement.fingerprint)
-    assert "host m2 reports 32 NeuronCores" in exc.value.reason
+    assert "host m2 reports 24 NeuronCores" in exc.value.reason
     soft_join.assert_not_called()
 
 
