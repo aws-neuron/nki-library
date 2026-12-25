@@ -2308,6 +2308,20 @@ class TestMlpTkgKernel:
             up_clamp_lower_limit=float(-6.0),
         )
 
+    @pytest.mark.fast
+    def test_mlp_tkg_partial_column_group(self, test_manager: Orchestrator, platform_target: Platforms):
+        """3 H tiles per core in PSUM column groups of 2: the last group is smaller than the others."""
+        self._build_and_run_tkg_sweep(
+            test_manager,
+            batch=1,
+            seqlen=40,
+            hidden=768,
+            intermediate=512,
+            config=COLUMN_TILING_BASIC_CONFIG,
+            is_negative_test_case=False,
+            platform_target=platform_target,
+        )
+
     def test_mlp_tkg_direct_no_sbm(
         self,
         test_manager: Orchestrator,

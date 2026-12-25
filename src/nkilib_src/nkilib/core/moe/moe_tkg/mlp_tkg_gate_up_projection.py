@@ -203,7 +203,7 @@ def gate_up_projection(
                         tile_position=(0, dims.column_tiling_dim * column_idx),
                         tile_size=(H0, dims.column_tiling_dim),
                     )
-            used_columns = max(used_columns, column_tile.size)
+                used_columns = max(used_columns, column_tile.size)
 
     # ---------- Accumulate PSUMs into output ----------
     for i_tile in TiledRange(I, dims._psum_fmax):
