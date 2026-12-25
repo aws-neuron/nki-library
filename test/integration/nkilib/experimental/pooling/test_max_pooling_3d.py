@@ -84,6 +84,8 @@ MAX_POOL_3D_BASIC_ALL_PARAMS = [
     pytest.param(8, 16, (6, 8, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1), nl.float32,  "NCDHW", "NCDHW"),
     pytest.param(8, 16, (6, 8, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1), nl.bfloat16, "NCDHW", "NCDHW"),
     pytest.param(8, 16, (6, 8, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1), nl.float16,  "NCDHW", "NCDHW"),
+    # k2s1 pad1: every axis grows, so the last reduce stage is larger than the first
+    pytest.param(1, 4, (4, 4, 4), (2, 2, 2), (1, 1, 1), (1, 1, 1), nl.float32,  "NCDHW", "NCDHW"),
     # C > 128, NCDHW
     pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.float32,  "NCDHW", "NCDHW"),
     pytest.param(1, 130, (4, 6, 6), (2, 2, 2), (2, 2, 2), (0, 0, 0), nl.bfloat16, "NCDHW", "NCDHW", marks=pytest.mark.fast),

@@ -456,6 +456,14 @@ def _reduce_all_axes(cur, n_lead, cfg, sbm, tile):
     out_lens, pad_lo = tile[1], tile[4]
     result = sbm.alloc_stack((part,) + lead + out_lens, dtype=cfg.dtype, buffer=nl.sbuf)
 
+    stage_vols = []
+    dims = list(cur.shape[1 + n_lead :])
+    for axis_idx in range(cfg.pool_rank):
+        if _is_identity_axis(cfg.ks[axis_idx], cfg.st[axis_idx], pad_lo[axis_idx]):
+            continue
+        dims[axis_idx] = out_lens[axis_idx]
+        stage_vols.append(_prod(lead) * _prod(dims))
+
     sbm.open_scope(interleave_degree=cfg.reduce_interleave, name="pool_reduce")
     for axis_idx in range(cfg.pool_rank):
         if _is_identity_axis(cfg.ks[axis_idx], cfg.st[axis_idx], pad_lo[axis_idx]):
@@ -470,6 +478,10 @@ def _reduce_all_axes(cur, n_lead, cfg, sbm, tile):
             cfg.dtype,
             sbm,
         )
+        if len(stage_vols) == _POOL_RANK and stage_vols[2] > stage_vols[0]:
+            # Stage 2 reuses the section of stage 0: reserve its larger extent before stage 1 starts
+            sbm.alloc_stack((part, stage_vols[2] - stage_vols[0]), dtype=cfg.dtype, buffer=nl.sbuf)
+            stage_vols[0] = stage_vols[2]
         sbm.increment_section()
     nisa.tensor_copy(dst=result[...], src=cur[...], engine=nisa.engine.scalar)
     sbm.close_scope()
