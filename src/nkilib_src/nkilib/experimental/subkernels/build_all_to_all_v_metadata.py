@@ -63,7 +63,7 @@ def build_all_to_all_v_metadata(
     send_displs_sb = nl.ndarray((1, replica_group_size), dtype=nl.uint32, buffer=nl.sbuf)
     init_sb = nl.ndarray((1, 1), dtype=nl.float32)
     ones_sb = nl.ndarray((1, replica_group_size - 1), dtype=nl.float32)
-    # NOTE: we purposely leave row 2 full of zeros; recv_counts must be allocated but is not yet supported
+    # NOTE: rows 2+ are zero-filled; recv_counts must be allocated but is not yet supported
     n_metadata_rows = 4 if has_rdispls else 3
     metadata_hbm = nl.ndarray((n_metadata_rows, replica_group_size), dtype=nl.uint32, buffer=nl.shared_hbm)
 
@@ -131,6 +131,10 @@ def build_all_to_all_v_metadata(
     # Step 4: Copy outputs into corresponding rows in output buffer
     nisa.dma_copy(metadata_hbm[0, :], send_counts_sb)
     nisa.dma_copy(metadata_hbm[1, :], send_displs_sb)
+
+    recv_zeros_sb = nl.ndarray((n_metadata_rows - 2, replica_group_size), dtype=nl.uint32, buffer=nl.sbuf)
+    nisa.memset(recv_zeros_sb, 0)
+    nisa.dma_copy(metadata_hbm[2:, :], recv_zeros_sb)
 
     return metadata_hbm
 
