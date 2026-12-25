@@ -137,6 +137,9 @@ CONV3D_BWD_BASIC_PARAMS = [
     pytest.param(7, 16, 32, 1, 7, 7, 1, 3, 3, 1, 1, 1, 0, 0, 2, 2, 2, 2, 1, 2, 2, False, True, False, nl.bfloat16, marks=pytest.mark.slow, id="gather_batch_repl_tail"),
     pytest.param(8, 64, 32, 1, 8, 8, 1, 3, 3, 1, 1, 1, 0, 0, 2, 2, 2, 2, 1, 2, 2, False, True, False, nl.bfloat16, marks=pytest.mark.fast, id="gather_mixed_ci2_co4_repl"),
 
+    # Last input row read by no output, alone in its band: its dx is zero
+    pytest.param(1, 2, 2, 1, 17, 2560, 1, 16, 16, 1, 16, 16, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, False, False, nl.bfloat16, marks=pytest.mark.fast, id="dx_only_unused_last_row"),
+
     # Medium
     (1, 48, 96, 4, 16, 16, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, True, True, nl.bfloat16),
     (1, 64, 128, 4, 16, 16, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, True, True, nl.bfloat16),
