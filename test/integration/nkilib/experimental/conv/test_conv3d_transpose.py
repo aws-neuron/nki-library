@@ -148,6 +148,8 @@ CONV3D_TRANSPOSE_BASIC_PARAMS_LIST = [
     ),
     # Dilation with a different value per axis, unit stride
     (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 1, 1, 3, 2, 1, False, None, False, "KDHW_CO_CI", nl.float32, 0, 0, 0, False),
+    # C_in one past a full tile: the last C_in tile is smaller than the PSUM partition stride
+    pytest.param(1, 129, 8, 1, 6, 6, 1, 1, 1, 1, 1, 2, 0, 0, 0, 1, 1, 1, False, None, False, "KDHW_CO_CI", nl.float32, 0, 0, 0, False, marks=pytest.mark.fast, id="c_in_one_past_full_tile"),
     # Slow test parameters (long compilation time >10 minutes).
     (6, 512, 512, 1,  50,  29, 1, 3, 3, 1, 2, 2, 0, 1, 1, 1, 1, 1, False, None, False, "KDHW_CO_CI", nl.bfloat16, 0, 0, 0, False),
     (6, 256, 256, 1,  80,  46, 1, 3, 3, 1, 2, 2, 0, 1, 1, 1, 1, 1, False, None, False, "KDHW_CO_CI", nl.bfloat16, 0, 0, 0, False),
