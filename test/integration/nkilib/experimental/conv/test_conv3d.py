@@ -307,6 +307,9 @@ CONV3D_BASIC_PARAMS = [
     (1, 16, 32, 4, 8, 8, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, True, ActFnType.SiLU, False, nl.bfloat16),
     (2, 32, 64, 4, 8, 8, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16),
 
+    # W padding beyond the kernel reach with C_in > 64: output columns no input reaches
+    pytest.param(1, 128, 8, 1, 6, 6, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, False, None, False, nl.float32, marks=pytest.mark.fast, id="uncovered_w_columns"),
+
     # Medium
     (1, 48, 96, 4, 16, 16, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, False, None, False, nl.bfloat16),
     (1, 64, 128, 4, 16, 16, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, True, ActFnType.GELU, False, nl.bfloat16),
