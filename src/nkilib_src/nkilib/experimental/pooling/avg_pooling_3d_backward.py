@@ -426,7 +426,7 @@ def _fused_spread(dst, src, cfg, kernel_len, stride_len, out_len, own_len, own_o
 def _can_fuse_spread(kernel_len, stride_len, out_len, own_len, own_off, num_out, num_in):
     """Whether_fused_spread covers this axis exactly."""
     if out_len == 1:
-        return own_off + own_len <= kernel_len
+        return own_off >= 0 and own_off + own_len <= kernel_len
     if kernel_len != stride_len or own_off != 0 or own_len != out_len * stride_len:
         return False
     return num_out == 1 or num_in == 1
