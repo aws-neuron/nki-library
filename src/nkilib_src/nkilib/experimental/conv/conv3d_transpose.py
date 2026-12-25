@@ -2752,6 +2752,9 @@ def conv3d_transpose(
     # (layout [B, C_out, D_out, H_out, W_out]) to the true transpose extent
     if crop_d_lo or crop_d_hi or crop_h_lo or crop_h_hi or crop_w_lo or crop_w_hi:
         B_out, C_out_out, core_d, core_h, core_w = core_out.shape
+        _, n_prgs, prg_id = get_verified_program_sharding_info("conv3d_transpose", (0, 1))
+        if n_prgs > 1:
+            nisa.core_barrier(core_out, (0, 1))
         cropped_view = (
             core_out.slice(dim=2, start=crop_d_lo, end=core_d - crop_d_hi, step=1)
             .slice(dim=3, start=crop_h_lo, end=core_h - crop_h_hi, step=1)
@@ -2768,7 +2771,8 @@ def conv3d_transpose(
             dtype=core_out.dtype,
             buffer=nl.shared_hbm,
         )
-        nisa.dma_copy(dst=y_out, src=cropped_view)
+        if prg_id == 0:
+            nisa.dma_copy(dst=y_out, src=cropped_view)
         return y_out
 
     return core_out
