@@ -210,6 +210,10 @@ def gen_mask_tkg_hbm(
         sprior_sharded = True
         batch_sharded = False
         s_prior_per_shard = s_prior // lnc
+        kernel_assert(
+            s_prior_per_shard % nl.tile_size.pmax == 0,
+            f"Sharded s_prior must be divisible by 128, got {s_prior_per_shard=}",
+        )
     elif lnc == 2 and is_batch_sharded_fn(
         bs=cfg.bs,
         q_head=cfg.q_head,
