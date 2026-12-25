@@ -125,6 +125,8 @@ AVG_POOL_3D_BWD_BASIC_ALL_PARAMS = [
     # Global pool
     pytest.param(8, 16, (1, 7, 7), (1, 7, 7), (1, 7, 7), (0, 0, 0), nl.bfloat16, "NCDHW", "NCDHW"),
     pytest.param(8, 16, (1, 7, 7), (1, 7, 7), (1, 7, 7), (0, 0, 0), nl.bfloat16, "NDHWC", "NDHWC", marks=pytest.mark.fast),
+    # Stride larger than the kernel, with tiles that start before a window
+    pytest.param(1, 1, (9, 67, 59), (1, 1, 1), (8, 4, 1), (0, 0, 0), nl.float32,  "NCDHW", "NCDHW", id="stride_beyond_kernel"),
     # Spatially tiled
     pytest.param(1, 4, (1, 128, 128),   (1, 3, 3),       (1, 2, 2),       (0, 1, 1), nl.float32,  "NCDHW", "NCDHW", marks=pytest.mark.fast),
     pytest.param(1, 2, (128, 16, 16),   (2, 2, 2),       (2, 2, 2),       (0, 0, 0), nl.float32,  "NCDHW", "NCDHW"),
