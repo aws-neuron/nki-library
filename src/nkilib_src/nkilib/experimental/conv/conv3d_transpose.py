@@ -1486,6 +1486,13 @@ def _scatter_input_to_stacked(
                 packed_phase_w_start = kw_vs
                 packed_phase_w_step = cfg.input_dilation_w if cfg.input_dilation_w > 1 else 1
 
+        if use_packed_this and partition_stride > c_in_tile_size:
+            nisa.memset(
+                dst=raw_buf[:stacked_filter_dim, : packed_num_valid_dh * packed_num_valid_w],
+                value=0.0,
+                engine=_get_memset_engine(memset_engine_idx + k_outer_idx, memset_engine_modulo),
+            )
+
         if not use_packed_this and needs_zero_init and not has_input_dilation:
             nisa.memset(
                 dst=raw_buf[:stacked_filter_dim, valid_free_start:valid_free_end],
