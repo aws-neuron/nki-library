@@ -582,7 +582,8 @@ def _gen_mask_sprior_partition_layout(
     # Step 3: Optionally load active mask onto the last section of mask_out.
     # Skip if this FA tile doesn't reach the active region (last s_active positions).
     tile_end = s_prior_offset + n_sprior_tile * P_MAX
-    if active_mask is not None and (s_prior_per_shard <= 0 or tile_end > s_prior_per_shard - s_active):
+    is_fa_strided = strided_mm1 and n_sprior_tile_total > 0
+    if active_mask is not None and (is_fa_strided or s_prior_per_shard <= 0 or tile_end > s_prior_per_shard - s_active):
         _load_active_mask(
             mask_out=mask_out,
             active_mask=active_mask,
@@ -1645,7 +1646,7 @@ def _gen_mask_tkg_hbm_sprior_partition_layout(
             if (
                 active_mask is not None
                 and has_overlap
-                and (s_prior_per_shard <= 0 or sp_tile_end > s_prior_per_shard - s_active)
+                and (strided_mm1 or s_prior_per_shard <= 0 or sp_tile_end > s_prior_per_shard - s_active)
             ):
                 _load_active_mask_hbm(
                     mask_out=mask_out_sbuf[:, :, overlap_local : overlap_local + overlap_bs, :, :],
