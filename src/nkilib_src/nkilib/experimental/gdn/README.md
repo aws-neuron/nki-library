@@ -47,7 +47,7 @@ is solved:
 | head dims | any `Dk, Dv <= 128`, `Dk != Dv` allowed | any `D <= 128`, but one `D` for q/k/v (`Dk == Dv`) |
 | initial recurrent state | optional mutable in/out | none; always starts from zero |
 | chunk grouping | `group_size` chunks (default 8) honored at every length -- full groups plus one residual group -- with the merge levels emitted **level-major** across the group | fixed 8 chunks per group, with a partial final group; sub-block work batched onto the 128-partition axis |
-| bottleneck at S=12288 bf16 | **none singly**: the three engines that can reach PSUM all sit within 9% of each other at 71-77% busy, and the rest of the wall clock is cross-engine dependency stall | **scalar**, 5951 us of 9566 us wall, with 6.6x the DMA time |
+| bottleneck at S=12288 bf16 | **none singly**: tensor (74%), vector (68%) and scalar (61%) stay balanced across 1766 us wall (99.5% active), with the remainder in cross-engine dependency stalls | **vector / scalar**, 4723 / 4706 us of 11629 us wall, with 8.4x the DMA time |
 
 Selecting one:
 
@@ -101,23 +101,23 @@ below use.
 
 Every configuration below was scored against the per-token fp32 reference in `gdn_cte_torch.py`
 BY THE RUN THAT TIMED IT, so these tables report time only. Worst case over the twelve bf16 rows,
-both algorithms: `6.4e-03` on `out` and `5.4e-03` on the state; in fp32, `6.5e-06` and `2.8e-06`,
-against the test suite's `2e-2` tolerance.
+both algorithms: `6.4e-03` on `out` and `5.3e-03` on the state; in fp32, `1.2e-06` and `1.3e-06`,
+against the test suite's tolerances (`2e-2` bf16, `5e-3` fp16, `1e-3` fp32).
 
 Nine of these shapes are also device cases in
 `test/integration/nkilib/experimental/gdn/test_gdn_cte.py` -- both algorithms on `32,1,1,128`,
 `1,2,4,768`, `1,1,1,8192`, `1,2,4,12288`, `32,1,1,2176`, `32,1,1,2304` and `1,1,1,8320`, schur
-alone on `1,1,1,128` and `1,1,1,640`, and neumann alone on `1,1,1,64`. The `256`, GQA-`256`, `896`
-and `32,1,1,64` rows and both fp32 rows are BENCHMARK-ONLY: the suite was trimmed to a minimal
-branch-covering set, so it no longer exercises fp32 or a head dim other than 128 on device.
+alone on `1,1,1,128` and `1,1,1,640`, and neumann alone on `1,1,1,64` (the suite also covers
+fp32 and fp16 on device in `test_gdn_cte_dtypes` and `test_gdn_cte_large_decay`). The `256`,
+`896`, `32,1,1,64` and `S=8192`/`12288` fp32 rows below are BENCHMARK-ONLY.
 
 Device metrics come from a `neuron-explorer` trace of the third of three executions,
 captured with the real inputs and with `recurrent_state` supplied (the aliased in/out
 path). `speedup` is the neumann `total_time` over the schur `total_time`; MFU and MBU are
 the profiler's estimated matmul-FLOP and memory-bandwidth utilizations.
 
-Measured on trn2 (`trn2.48xlarge`, LNC=1, one NeuronCore), nki 0.5.0, neuronx-cc
-2.26.6360.0, neuron-explorer 2.31.0, bf16 q/k/v with fp32 `g_log`/`beta`/state, zero
+Measured on trn2 (`trn2.3xlarge`, LNC=1, one NeuronCore), nki 0.8.1, neuronx-cc
+2.29.40821.0, neuron-explorer 2.34.0, bf16 q/k/v with fp32 `g_log`/`beta`/state, zero
 initial state, `group_size` at its default of 8.
 
 The neumann rows also carry the layout adaptation described above: its key/query heads are
@@ -126,33 +126,33 @@ outside everything measured here -- it happens before the NEFF is even compiled.
 
 | B | Hk | Hv | S | schur | neumann | speedup | schur MFU | neumann MFU | schur MBU | neumann MBU |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 1 | 1 | 128 | 33.7 us | 61.3 us | **1.82x** | 3.64% | 0.55% | 3.94% | 1.72% |
-| 32 | 1 | 1 | 128 | 524.8 us | 1401.3 us | **2.67x** | 7.48% | 0.77% | 2.69% | 2.41% |
-| 1 | 1 | 1 | 256 | 35.4 us | 82.4 us | **2.33x** | 6.94% | 1.20% | 4.41% | 2.45% |
-| 1 | 2 | 4 | 256 | 93.9 us | 270.8 us | **2.88x** | 10.45% | 1.46% | 3.43% | 2.98% |
-| 1 | 1 | 1 | 640 | 57.0 us | 173.8 us | **3.05x** | 10.77% | 2.46% | 3.95% | 2.82% |
-| 1 | 2 | 4 | 768 | 192.7 us | 688.0 us | **3.57x** | 15.28% | 2.87% | 3.30% | 3.41% |
-| 1 | 2 | 4 | 896 | 221.9 us | 757.1 us | **3.41x** | 15.48% | 3.21% | 3.21% | 3.61% |
-| 32 | 1 | 1 | 2176 | 3869.9 us | 14104.3 us | **3.64x** | 17.24% | 3.66% | 3.41% | 3.73% |
-| 32 | 1 | 1 | 2304 | 3975.8 us | 14984.8 us | **3.77x** | 17.77% | 3.58% | 3.51% | 3.72% |
-| 1 | 1 | 1 | 8192 | **441.9 us** | 1614.6 us | **3.65x** | 17.76% | 3.91% | 3.58% | 3.82% |
-| 1 | 1 | 1 | 8320 | 462.1 us | 1649.7 us | **3.57x** | 17.25% | 3.85% | 3.48% | 3.80% |
-| 1 | 2 | 4 | 12288 | **2555.8 us** | 9565.7 us | **3.74x** | 18.43% | 3.96% | 3.52% | 3.87% |
+| 1 | 1 | 1 | 128 | 40.0 us | 68.1 us | **1.71x** | 3.00% | 0.49% | 3.10% | 0.47% |
+| 32 | 1 | 1 | 128 | 368.3 us | 1530.7 us | **4.16x** | 10.43% | 0.70% | 3.60% | 0.67% |
+| 1 | 1 | 1 | 256 | 43.2 us | 97.3 us | **2.25x** | 5.55% | 1.01% | 3.39% | 0.57% |
+| 1 | 2 | 4 | 256 | 89.4 us | 314.0 us | **3.51x** | 10.74% | 1.26% | 3.14% | 0.70% |
+| 1 | 1 | 1 | 640 | 59.6 us | 192.6 us | **3.23x** | 10.07% | 2.22% | 3.62% | 0.65% |
+| 1 | 2 | 4 | 768 | 145.1 us | 801.1 us | **5.52x** | 19.85% | 2.46% | 3.71% | 0.74% |
+| 1 | 2 | 4 | 896 | 165.8 us | 888.6 us | **5.36x** | 20.26% | 2.74% | 3.64% | 0.77% |
+| 32 | 1 | 1 | 2176 | 2707.0 us | 16827.7 us | **6.22x** | 24.12% | 3.07% | 4.06% | 0.76% |
+| 32 | 1 | 1 | 2304 | 2853.8 us | 18136.8 us | **6.36x** | 24.22% | 2.96% | 4.08% | 0.75% |
+| 1 | 1 | 1 | 8192 | **431.7 us** | 1972.3 us | **4.57x** | 17.79% | 3.20% | 3.65% | 0.75% |
+| 1 | 1 | 1 | 8320 | 445.2 us | 2012.9 us | **4.52x** | 17.52% | 3.15% | 3.59% | 0.75% |
+| 1 | 2 | 4 | 12288 | **1765.8 us** | 11628.6 us | **6.59x** | 26.10% | 3.26% | 3.32% | 0.76% |
 
 Sequence lengths only `gdn_cte_neumann` accepts (a multiple of 64, not of 128):
 
 | B | Hk | Hv | S | neumann | neumann MFU | neumann MBU |
 |---|---|---|---:|---:|---:|---:|
-| 1 | 1 | 1 | 64 | 53.5 us | 0.26% | 1.07% |
-| 32 | 1 | 1 | 64 | 1126.9 us | 0.40% | 1.63% |
+| 1 | 1 | 1 | 64 | 66.8 us | 0.21% | 0.31% |
+| 32 | 1 | 1 | 64 | 1366.4 us | 0.33% | 0.48% |
 
 Same kernels with an **fp32 compute dtype** (pass fp32 `query`/`key`/`value`; nothing else
 changes):
 
 | B | Hk | Hv | S | schur | neumann | speedup | schur MFU | neumann MFU | schur MBU | neumann MBU |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 1 | 1 | 8192 | 537.2 us | 1762.7 us | **3.28x** | 50.83% | 14.33% | 5.67% | 4.33% |
-| 1 | 2 | 4 | 12288 | 3170.0 us | 10443.2 us † | **3.29x** | 51.69% | 14.52% | 5.61% | 4.38% |
+| 1 | 1 | 1 | 8192 | 641.9 us | 2260.2 us | **3.52x** | 42.54% | 11.18% | 4.62% | 1.04% |
+| 1 | 2 | 4 | 12288 | 2902.7 us | 13375.4 us † | **4.61x** | 56.45% | 11.33% | 3.81% | 1.06% |
 
 † `gdn_cte_neumann` is NON-DETERMINISTIC on this configuration: two identical runs of the
 same NEFF measured 6.5e-06 and 7.1e-05 error on `out` (the state is stable at 2.84e-06), and
