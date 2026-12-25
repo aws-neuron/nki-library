@@ -1758,6 +1758,7 @@ def _gen_mask_tkg_hbm_s_active_bqh_partition_layout(
     group_base = nc_batch_start * s_active_qh // P_MAX
     # This NC's base offset on the global s_prior axis (0 unless s_prior-sharded).
     hbm_shard_base = nc_id * s_prior_per_shard if sprior_sharded else 0
+    owns_active_region = not sprior_sharded or nc_id == lnc - 1
 
     # nisa.tensor_scalar requires fp32 operands (hardware constraint), so all SBUF mask compute
     # stays fp32.  The HBM output is emitted as uint8 (binary 0/1 mask); the final DMA store casts
@@ -1906,7 +1907,7 @@ def _gen_mask_tkg_hbm_s_active_bqh_partition_layout(
                 s_prior_offset=sp_offset,
                 block_len=block_len,
                 strided_mm1=False,
-                active_mask=active_mask,
+                active_mask=active_mask if owns_active_region else None,
                 sbm=sbm,
                 is_batch_sharded=batch_sharded,
                 batch_offset=b_start,
