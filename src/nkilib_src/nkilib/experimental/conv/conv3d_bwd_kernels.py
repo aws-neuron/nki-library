@@ -4337,6 +4337,8 @@ def _dxc_load_dy_band(
     bpi = t["band_pos_img"]
     pos0, pos1 = oo0 * rs, oo1 * rs
     n = pos1 - pos0
+    if n == 0:
+        return
     for j, b in enumerate(pack_bs):
         dyb = dy_flat.select(dim=0, index=b)  # [C_out, spatial_out]
         base = j * bpi
@@ -4663,9 +4665,7 @@ def _conv3d_dx_col2im(cfg: Conv3dBwdConfig, dy: nl.NkiTensor, filters: nl.NkiTen
             io1 = min(n_outer, io0 + band)
             oo0 = max(0, -(-(io0 - (k - 1) * dl + pad) // s))
             oo1 = min(out_n, -(-(io1 + pad) // s))
-            if oo1 <= oo0:
-                continue
-            schedule.append((pack_bs, oo0, oo1, io0, io1))
+            schedule.append((pack_bs, oo0, max(oo0, oo1), io0, io1))
     if schedule and ring_deg == 2:
         pb0, o0, o1, _, _ = schedule[0]
         _dxc_load_dy_band(cfg, t, dy_flat, dy_res_ring[0], pb0, o0, o1)
