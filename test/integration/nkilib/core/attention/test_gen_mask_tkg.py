@@ -1779,6 +1779,7 @@ class TestGenMaskTkgHbm:
     fa_tiling_active_mask_test_perms = [
         # LNC=1 — active mask at end of s_prior, only last tile loads it
         (8, 8, 8192, 5, 0, True, 1),
+        (16, 32, 1024, 7, 0, True, 1),     # strided, more than one s_prior tile
         (8, 8, 8192, 5, 0, False, 1),
         (8, 8, 8192, 5, 16, False, 1),     # block KV
         (8, 8, 8192, 5, 128, False, 1),    # block_len=128 + tiling + active mask
