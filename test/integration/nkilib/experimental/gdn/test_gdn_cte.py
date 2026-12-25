@@ -17,7 +17,7 @@
 inlines -- so this is the only prefill test file and everything here goes through `gdn_cte`.
 """
 
-from typing import Any
+from typing import Any, Optional
 
 import neuron_dtypes as dt
 import nki.language as nl
@@ -40,6 +40,13 @@ from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
 
 HEAD_DIM = 128
 QUERY_SCALE = float(1.0 / np.sqrt(np.float32(HEAD_DIM)))
+
+# Per-token |g| magnitude for the ordinary shapes. Real models have heads with much larger
+# decay; see `test_gdn_cte_large_decay`.
+MILD_DECAY_SCALE = 0.05
+
+# Per-dtype validation tolerances. 2e-2 is the bf16 floor; fp16 and fp32 are tighter.
+_DTYPE_TOL = {nl.bfloat16: 2e-2, nl.float16: 5e-3, nl.float32: 1e-3}
 
 # INPUT KEY FOR THE MUTABLE IN/OUT STATE. ".must_alias_input" is the harness convention for
 # an input a kernel aliases to an output.
@@ -83,6 +90,8 @@ def _generate_inputs(
     with_state: bool = True,
     key_head_dim: int = HEAD_DIM,
     value_head_dim: int = HEAD_DIM,
+    decay_scale: float = MILD_DECAY_SCALE,
+    group_size: Optional[int] = None,
 ) -> dict:
     """Production-shaped operands for either prefill algorithm (see module docstring)."""
     rng = np.random.RandomState(42)
@@ -108,7 +117,7 @@ def _generate_inputs(
         "key": dt.static_cast(key_heads, dtype),
         # `value` is the conv+silu output on the real path, so O(1) magnitude.
         "value": dt.static_cast(rng.randn(batch, n_v_heads, seqlen, value_head_dim).astype(np.float32) * 0.5, dtype),
-        "g_log": -np.abs(rng.randn(batch, n_v_heads, seqlen).astype(np.float32)) * 0.05,
+        "g_log": -np.abs(rng.randn(batch, n_v_heads, seqlen).astype(np.float32)) * decay_scale,
         "beta": 1.0 / (1.0 + np.exp(-rng.randn(batch, n_v_heads, seqlen).astype(np.float32))),
         "scale": float(1.0 / np.sqrt(np.float32(key_head_dim))),
         # Trace-time constant, so each algorithm compiles to its own NEFF.
@@ -116,6 +125,8 @@ def _generate_inputs(
     }
     if algorithm != ALGORITHM_NEUMANN:
         inputs["mask_pack"] = build_mask_pack()
+        if group_size is not None:
+            inputs["group_size"] = group_size
     if with_state and supports_state(algorithm):
         # fp32 and ALIASED to output 1: the kernel updates this buffer in place. Zeros for
         # a fresh prefill.
@@ -162,6 +173,9 @@ class TestGdnCte:
         "seqlen": "seq",
         "algorithm": "algo",
         "dtype": "dt",
+        "decay_scale": "gs",
+        "group_size": "g",
+        "logical_nc_config": "lnc",
     }
     _ALGORITHMS = [ALGORITHM_SCHUR, ALGORITHM_NEUMANN]
 
@@ -197,6 +211,33 @@ class TestGdnCte:
         (1, 1, 1, 64, ALGORITHM_NEUMANN, nl.bfloat16),
     ]
 
+    # Large per-token decay for the 2-byte dtypes. Real models (e.g. Qwen3.5) have heads with
+    # |g| ~ 100 per token and chunk sums beyond -20,000; every ordinary case above runs at
+    # |g| ~ 0.05 and never reaches that regime, where approximating log_G in lower precision
+    # corrupts the exponents of M (including its diagonal).
+    test_cases_large_decay = [
+        (nl.bfloat16, 5.0),
+        (nl.bfloat16, 12.0),
+        pytest.param(nl.bfloat16, 100.0, marks=pytest.mark.fast),
+        (nl.float16, 5.0),
+        (nl.float16, 12.0),
+        pytest.param(nl.float16, 100.0, marks=pytest.mark.fast),
+    ]
+
+    # Non-bf16 compute dtypes. `gdn_cte_schur` forks by dtype width: fp32 runs
+    # `_full_merge_inverse` while 2-byte dtypes (bf16/fp16) run `_half_merge_inverse`.
+    # S=1152 (9 chunks) with Hv=6 at LNC=1 exercises both a residual group / odd unit width
+    # and a partial lane set (6 lanes = 4 + 2), and group_size 1 / 8 / 16 cover ungrouped,
+    # default, and MAX_GROUP_SIZE.
+    test_cases_dtypes = [
+        pytest.param(1, 2, 6, 1152, nl.float32, 8, 1, marks=pytest.mark.fast),
+        (1, 2, 6, 1152, nl.float32, 1, 1),
+        (1, 2, 6, 1152, nl.float32, 16, 1),
+        pytest.param(1, 2, 6, 1152, nl.float16, 8, 1, marks=pytest.mark.fast),
+        (1, 2, 6, 1152, nl.float16, 1, 1),
+        (1, 2, 6, 1152, nl.float16, 16, 1),
+    ]
+
     def _run_test(
         self,
         test_manager,
@@ -208,10 +249,12 @@ class TestGdnCte:
         algorithm,
         dtype,
         with_state=True,
-        atol=2e-2,
-        rtol=2e-2,
+        atol=None,
+        rtol=None,
         key_head_dim=HEAD_DIM,
         value_head_dim=HEAD_DIM,
+        decay_scale=MILD_DECAY_SCALE,
+        group_size=None,
         logical_nc_config=None,
     ):
         def input_generator(test_config, input_tensor_def=None):
@@ -225,6 +268,8 @@ class TestGdnCte:
                 with_state,
                 key_head_dim=key_head_dim,
                 value_head_dim=value_head_dim,
+                decay_scale=decay_scale,
+                group_size=group_size,
             )
 
         def output_tensors(kernel_input):
@@ -240,6 +285,9 @@ class TestGdnCte:
             kernel_input_generator=input_generator,
             output_tensor_descriptor=output_tensors,
         )
+        tol = _DTYPE_TOL[dtype]
+        atol = tol if atol is None else atol
+        rtol = tol if rtol is None else rtol
         framework.run_test(
             test_config=None,
             compiler_args=(
@@ -293,6 +341,69 @@ class TestGdnCte:
         dtype,
     ):
         self._run_test(test_manager, platform_target, batch, n_k_heads, n_v_heads, seqlen, algorithm, dtype)
+
+    @pytest_parametrize("dtype, decay_scale", test_cases_large_decay, abbrevs=_ABBREVS)
+    def test_gdn_cte_large_decay(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        dtype,
+        decay_scale,
+    ):
+        """`gdn_cte_schur` stays accurate under large per-token decay for bf16 and fp16.
+
+        When |g| reaches 5-100 per token, cumulative `log_G` within a 128-token chunk reaches
+        -500 to -20,000, so any reduced-precision approximation of `log_G` before forming
+        `log_G[r] - log_G[s]` introduces large exponent errors (even on the diagonal of M).
+        Every other case in this file uses |g| ~ 0.05 and never reaches this regime.
+        """
+        self._run_test(
+            test_manager,
+            platform_target,
+            1,
+            2,
+            4,
+            256,
+            ALGORITHM_SCHUR,
+            dtype,
+            decay_scale=decay_scale,
+        )
+
+    @pytest_parametrize(
+        "batch, n_k_heads, n_v_heads, seqlen, dtype, group_size, logical_nc_config",
+        test_cases_dtypes,
+        abbrevs=_ABBREVS,
+    )
+    def test_gdn_cte_dtypes(
+        self,
+        test_manager: Orchestrator,
+        platform_target: Platforms,
+        batch,
+        n_k_heads,
+        n_v_heads,
+        seqlen,
+        dtype,
+        group_size,
+        logical_nc_config,
+    ):
+        """Cover fp32 (`_full_merge_inverse`) and fp16 (`_half_merge_inverse`) device paths.
+
+        The main test matrices are bf16-only, while `gdn_cte_schur` forks by dtype width.
+        Using S=1152 (9 chunks) and Hv=6 at LNC=1 also exercises residual groups / odd unit
+        widths and a partial lane set (6 lanes = 4 + 2) across group_size 1, 8, and 16.
+        """
+        self._run_test(
+            test_manager,
+            platform_target,
+            batch,
+            n_k_heads,
+            n_v_heads,
+            seqlen,
+            ALGORITHM_SCHUR,
+            dtype,
+            group_size=group_size,
+            logical_nc_config=logical_nc_config,
+        )
 
     @pytest_parametrize(
         "batch, n_v_heads, logical_nc_config",
