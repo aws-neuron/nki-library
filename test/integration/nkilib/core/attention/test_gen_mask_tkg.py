@@ -2012,6 +2012,40 @@ class TestGenMaskTkgHbm:
 
         self._run_test(test_manager, collector, platform_target, lnc, input_generator)
 
+    @pytest_parametrize(
+        "batch, q_head, s_ctx, s_active, block_len, lnc",
+        [(1, 32, 2048, 4, 16, 1), (1, 32, 2048, 4, 16, 2)],
+        abbrevs=_ABBREVS,
+    )
+    def test_transposed_hbm_with_active_mask(
+        self,
+        test_manager: Orchestrator,
+        collector: MetricsCollector,
+        platform_target: Platforms,
+        batch: int,
+        q_head: int,
+        s_ctx: int,
+        s_active: int,
+        block_len: int,
+        lnc: int,
+    ):
+        """Only the core that owns the end of s_prior may apply active_mask."""
+
+        def input_generator(test_config, input_tensor_def=None):
+            return generate_gen_mask_hbm_inputs(
+                batch=batch,
+                q_head=q_head,
+                s_ctx=s_ctx,
+                s_active=s_active,
+                block_len=block_len,
+                strided_mm1=False,
+                include_active_mask=True,
+                lnc=lnc,
+                transposed_out=True,
+            )
+
+        self._run_test(test_manager, collector, platform_target, lnc, input_generator)
+
 
 # ============================================================================
 # ACTIVE-MASK FA-TILE TESTS
