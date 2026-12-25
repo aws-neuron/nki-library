@@ -275,6 +275,8 @@ MLP_CTE_UNIT_TEST_CASES_ROW_QUANT = [
     # Intermediate size whose 256-row remainder exceeds 128, i.e. the double-row down projection
     # has a trailing pair of intermediate blocks that cannot be fed as one double-row matmul.
     pytest.param(1, 1, 256, 1024, 448, None, 4e-2, NormType.NO_NORM, QuantizationType.ROW, MLPGateUpWeightLayout.CONTIGUOUS, False, False, False, ActFnType.SiLU, False, False, False, False, marks=pytest.mark.fast),
+    # Gate and up projection biases, which are not scaled by the quantization scales
+    [1, 1, 256, 1024, 448, None, 4e-2, NormType.NO_NORM, QuantizationType.ROW, MLPGateUpWeightLayout.CONTIGUOUS, False, False, False, ActFnType.SiLU, True, True, False, False],
 ]
 
 MLP_CTE_UNIT_TEST_CASES_STATIC_QUANT = [
@@ -288,6 +290,8 @@ MLP_CTE_UNIT_TEST_CASES_STATIC_QUANT = [
     # Intermediate size whose 256-row remainder exceeds 128, i.e. the double-row down projection
     # has a trailing pair of intermediate blocks that cannot be fed as one double-row matmul.
     [1, 1, 384, 1024, 448, None, 3e-2, NormType.NO_NORM, QuantizationType.STATIC, MLPGateUpWeightLayout.CONTIGUOUS, False, False, False, ActFnType.SiLU, False, False, False, False],
+    # Gate and up projection biases, which are not scaled by the quantization scales
+    [1, 1, 384, 1024, 448, None, 3e-2, NormType.NO_NORM, QuantizationType.STATIC, MLPGateUpWeightLayout.CONTIGUOUS, False, False, False, ActFnType.SiLU, True, True, False, False],
 ]
 
 # Slow-compile
