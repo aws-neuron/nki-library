@@ -2087,8 +2087,22 @@ def _compute_unwritten_free_ranges(
             k_start,
             k_end,
         )
+        # Stacked K rows repeat the same W window: the columns between two windows stay unwritten.
+        k_ranges = []
+        for k_idx in range(k_start, k_end):
+            k_ranges.append(
+                _compute_valid_free_range(
+                    cfg, dh_positions, w_start, w_end, tile_cfg.used_k_positions, k_idx, k_idx + 1
+                )
+            )
+        w_lo, w_hi = valid_start % w_tile_size, (valid_end - 1) % w_tile_size + 1
+        same_w = True
+        for k_lo, k_hi in k_ranges:
+            if k_lo >= k_hi or k_lo % w_tile_size != w_lo or (k_hi - 1) % w_tile_size + 1 != w_hi:
+                same_w = False
         for pos in range(valid_start, valid_end):
-            written[pos] = True
+            if not same_w or w_lo <= pos % w_tile_size < w_hi:
+                written[pos] = True
 
     # Coalesce contiguous unwritten positions into ranges
     unwritten_ranges: list[tuple[int, int]] = []
