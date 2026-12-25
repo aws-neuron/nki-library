@@ -910,6 +910,38 @@ def _perform_doublerow_gate_up_projection(
         sbm.close_scope()  # up_projection
 
 
+def _dequantize_gate_up_res_tile(
+    mlp_params: MLPParameters,
+    constants: MLPCTEConstants,
+    src_tile: nl.NkiTensor,
+    dst_tile: nl.NkiTensor,
+    bxs_subtile: TiledRangeIterator,
+    int_tile: TiledRangeIterator,
+    static_scales_sbuf: nl.NkiTensor | None,
+    weight_row_scales_sbuf: nl.NkiTensor | None,
+    hidden_scales_sbuf_list: list[nl.NkiTensor] | None,
+):
+    """Dequantize a gate/up projection tile, so that a bias can be added in real units."""
+    if mlp_params.quant_params.is_quant_static():
+        scale = static_scales_sbuf[: bxs_subtile.size, 0:1]
+    else:
+        nisa.tensor_tensor(
+            dst=dst_tile,
+            op=nl.multiply,
+            data1=src_tile,
+            data2=weight_row_scales_sbuf[: bxs_subtile.size, nl.ds(int_tile.start_offset, int_tile.size)],
+        )
+        src_tile = dst_tile
+        scale = hidden_scales_sbuf_list[bxs_subtile.index][: bxs_subtile.size, 0:1]
+    nisa.activation(
+        dst=dst_tile,
+        op=nl.copy,
+        data=src_tile,
+        scale=scale,
+        bias=constants.bxs_dim_subtile_zero_bias_vector_sbuf[: bxs_subtile.size, 0:1],
+    )
+
+
 def _evict_gate_res_tile(
     mlp_params: MLPParameters,
     constants: MLPCTEConstants,
@@ -936,17 +968,31 @@ def _evict_gate_res_tile(
     # Apply bias if necessary and evict to SBUF
     # Signal to downstream operations whether to read the projection result from SBUF or PSUM
     if bias_sbuf is not None:
+        unbiased_tile = psum_bank[: bxs_subtile.size, : int_tile.size]
+        if mlp_params.quant_params.is_quant():
+            _dequantize_gate_up_res_tile(
+                mlp_params=mlp_params,
+                constants=constants,
+                src_tile=unbiased_tile,
+                dst_tile=dst_tile,
+                bxs_subtile=bxs_subtile,
+                int_tile=int_tile,
+                static_scales_sbuf=static_scales_sbuf,
+                weight_row_scales_sbuf=weight_row_scales_sbuf,
+                hidden_scales_sbuf_list=hidden_scales_sbuf_list,
+            )
+            unbiased_tile = dst_tile
         nisa.tensor_tensor(
             dst=dst_tile,
             op=nl.add,
-            data1=psum_bank[: bxs_subtile.size, : int_tile.size],
+            data1=unbiased_tile,
             data2=bias_sbuf[: bxs_subtile.size, nl.ds(int_tile.start_offset, int_tile.size)],
         )
         proj_res = dst_tile
     else:
         proj_res = psum_bank[: bxs_subtile.size, : int_tile.size]
 
-    if mlp_params.quant_params.is_quant_static():
+    if bias_sbuf is None and mlp_params.quant_params.is_quant_static():
         nisa.activation(
             dst=dst_tile,
             op=get_nl_act_fn_from_type(mlp_params.activation_fn),
@@ -954,7 +1000,7 @@ def _evict_gate_res_tile(
             scale=static_scales_sbuf[: bxs_subtile.size, 0:1],
             bias=bias_vector[: bxs_subtile.size, 0:1],
         )
-    elif mlp_params.quant_params.is_quant_row():
+    elif bias_sbuf is None and mlp_params.quant_params.is_quant_row():
         nisa.tensor_tensor(
             dst=dst_tile,
             op=nl.multiply,
@@ -1008,10 +1054,24 @@ def _evict_up_res_tile(
         bias_buffer_tile = bias_output_buffer_sbuf_list[bxs_subtile.index][
             : bxs_subtile.size, nl.ds(int_tile.start_offset, int_tile.size)
         ]
+        unbiased_tile = psum_bank[: bxs_subtile.size, : int_tile.size]
+        if mlp_params.quant_params.is_quant():
+            _dequantize_gate_up_res_tile(
+                mlp_params=mlp_params,
+                constants=constants,
+                src_tile=unbiased_tile,
+                dst_tile=bias_buffer_tile,
+                bxs_subtile=bxs_subtile,
+                int_tile=int_tile,
+                static_scales_sbuf=static_scales_sbuf,
+                weight_row_scales_sbuf=weight_row_scales_sbuf,
+                hidden_scales_sbuf_list=hidden_scales_sbuf_list,
+            )
+            unbiased_tile = bias_buffer_tile
         nisa.tensor_tensor(
             dst=bias_buffer_tile,
             op=nl.add,
-            data1=psum_bank[: bxs_subtile.size, : int_tile.size],
+            data1=unbiased_tile,
             data2=bias_sbuf[: bxs_subtile.size, nl.ds(int_tile.start_offset, int_tile.size)],
         )
         proj_res = bias_buffer_tile
@@ -1027,7 +1087,7 @@ def _evict_up_res_tile(
     )
 
     # dequantize
-    if mlp_params.quant_params.is_quant_static():
+    if bias_sbuf is None and mlp_params.quant_params.is_quant_static():
         nisa.activation(
             dst=dst_tile,
             op=nl.copy,
@@ -1035,7 +1095,7 @@ def _evict_up_res_tile(
             scale=static_scales_sbuf[: bxs_subtile.size, 0:1],
             bias=bias_vector[: bxs_subtile.size, 0:1],
         )
-    elif mlp_params.quant_params.is_quant_row():
+    elif bias_sbuf is None and mlp_params.quant_params.is_quant_row():
         nisa.tensor_tensor(
             dst=dst_tile,
             op=nl.multiply,
